@@ -37,6 +37,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Component, Path, PathBuf};
 
+use kronik_core::error::{ApiError, ErrorCode};
 use rustix::fs::{AtFlags, FileType, Gid, Mode, OFlags, Stat, Uid};
 
 /// How deep and how large a tree this module will list and hand over. A data
@@ -146,6 +147,30 @@ impl Ancestors {
 
 fn refused(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, message)
+}
+
+/// The refusal of something that this process trusts and that is not its
+/// own: an [`ApiError`] inside, with the stable code of the installer's
+/// refusal of a key in a place that others can write. The message says what
+/// to do, because a start that fails logs no hint.
+fn not_private(message: String) -> io::Error {
+    let refusal = ApiError::new(ErrorCode::BadRequest, message);
+    io::Error::new(io::ErrorKind::PermissionDenied, refusal)
+}
+
+/// Refuses `path`, whose metadata is `meta`, unless it belongs to the user
+/// the process runs as.
+fn own(path: &Path, meta: &Meta) -> io::Result<()> {
+    let euid = rustix::process::geteuid().as_raw();
+    if meta.uid != euid {
+        return Err(not_private(format!(
+            "{} belongs to uid {} (mode {:04o}), and this process runs as uid {euid}: its owner could have changed what Kronik trusts in it. Check it, then give it to uid {euid}",
+            path.display(),
+            meta.uid,
+            meta.mode
+        )));
+    }
+    Ok(())
 }
 
 fn invalid(message: String) -> io::Error {
@@ -482,6 +507,36 @@ impl Dir {
         Ok(self.stat()?.uid != euid)
     }
 
+    /// Refuses this directory unless it belongs to the user the process runs
+    /// as. Its owner can replace anything in it, whoever owns that.
+    pub fn check_owner(&self) -> io::Result<()> {
+        own(&self.label, &self.stat()?)
+    }
+
+    /// Whether the file `name` exists, for a file that this process trusts.
+    /// Refuses one that others may have written or read: it has to be a
+    /// regular file with one link that belongs to the user the process runs
+    /// as, without any permission for the group or others. It is looked at
+    /// and not opened: closing a descriptor of an SQLite database drops the
+    /// locks of this process's connections to it.
+    pub fn private_file(&self, name: &OsStr) -> io::Result<bool> {
+        let Some(meta) = self.entry(name)? else {
+            return Ok(false);
+        };
+        let euid = rustix::process::geteuid().as_raw();
+        if meta.kind != Kind::File || meta.nlink > 1 || meta.uid != euid || meta.mode & 0o077 != 0 {
+            return Err(not_private(format!(
+                "{} is {} of uid {} (mode {:04o}, link count {}), so others may have written or read it: it has to be a regular file of uid {euid}, which this process runs as, with mode 0600 and link count 1",
+                self.label.join(name).display(),
+                meta.kind.describe(),
+                meta.uid,
+                meta.mode,
+                meta.nlink
+            )));
+        }
+        Ok(true)
+    }
+
     /// Hard-links the file `from` of this directory as `to`, which must not
     /// exist (a link there is not followed, it is an error).
     pub fn link(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
@@ -631,6 +686,40 @@ impl Dir {
         }
         change(self, None)
     }
+}
+
+/// Whether the SQLite database `path` exists, for a caller that opens it by
+/// path next. Refuses one that others may have written or read
+/// ([`Dir::private_file`]), and the same for the journals that SQLite would
+/// read with it, a rollback journal included: SQLite plays that back whatever
+/// the database's journal mode is.
+///
+/// The directory that holds it has to belong to the user the process runs as
+/// and must not be a symbolic link; links on the way to it are followed. It is
+/// closed to everyone else (mode 0700) first, so what was checked is what the
+/// caller opens.
+pub fn private_database(path: &Path) -> io::Result<bool> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(invalid(format!("{} names no file", path.display())));
+    };
+    let fd = match rustix::fs::open(parent, DIR_FLAGS, Mode::empty()) {
+        Err(rustix::io::Errno::NOENT) => return Ok(false),
+        Err(e @ (rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR)) => {
+            return Err(not_private(open_error(parent, e).to_string()));
+        }
+        opened => opened.map_err(|e| open_error(parent, e))?,
+    };
+    let dir = Dir::from_fd(fd, parent.to_owned())?;
+    dir.check_owner()?;
+    if dir.stat()?.mode & 0o077 != 0 {
+        dir.set_mode(0o700)?;
+    }
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let mut journal = name.to_owned();
+        journal.push(suffix);
+        dir.private_file(&journal)?;
+    }
+    dir.private_file(name)
 }
 
 #[cfg(test)]
@@ -887,6 +976,85 @@ mod tests {
             error.to_string().contains("nobody else can enter"),
             "{error}"
         );
+    }
+
+    /// The refusal of `checked`: a stable code, and what is wrong with what.
+    fn says<T>(checked: io::Result<T>, path: &Path, why: &[&str]) {
+        let error = checked.err().unwrap_or_else(|| panic!("{why:?} passed"));
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+        let error = error.to_string();
+        assert!(error.starts_with("BAD_REQUEST: "), "{error}");
+        assert!(error.contains(&format!("{} ", path.display())), "{error}");
+        for part in why {
+            assert!(error.contains(part), "{part:?} is not in: {error}");
+        }
+    }
+
+    /// #1905: SQLite opens the daemon's token store by path, so nobody else
+    /// may have written what is there.
+    #[test]
+    fn a_private_database_is_the_processes_own_and_so_is_its_directory() {
+        let scene = scene();
+        let keys = scene.tree.join("keys");
+        let db = keys.join("secrets.db");
+        let chmod = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        assert!(!private_database(&scene.tree.join("absent/x.db")).unwrap());
+        assert!(!private_database(&keys.join("absent.db")).unwrap());
+        chmod(&db, 0o644);
+        says(private_database(&db), &db, &["mode 0644"]);
+        chmod(&db, 0o620);
+        says(private_database(&db), &db, &["mode 0620"]);
+        chmod(&db, 0o600);
+
+        chmod(&keys, 0o777);
+        assert!(private_database(&db).unwrap());
+        assert_eq!(std::fs::metadata(&keys).unwrap().mode() & 0o777, 0o700);
+
+        let other = keys.join("other");
+        std::fs::hard_link(&db, &other).unwrap();
+        says(private_database(&db), &db, &["link count 2"]);
+        std::fs::remove_file(&other).unwrap();
+        for suffix in ["-journal", "-wal", "-shm"] {
+            let sidecar = keys.join(format!("secrets.db{suffix}"));
+            symlink(scene.victim.join("a.conf"), &sidecar).unwrap();
+            says(private_database(&db), &sidecar, &["a symbolic link"]);
+            std::fs::remove_file(&sidecar).unwrap();
+        }
+        assert!(private_database(&db).unwrap());
+
+        let away = scene.tree.join("away");
+        std::fs::rename(&keys, &away).unwrap();
+        symlink(&away, &keys).unwrap();
+        says(private_database(&db), &keys, &["a symbolic link"]);
+    }
+
+    /// Root gives the files away; another user looks at root's.
+    #[test]
+    fn what_another_user_owns_is_refused_with_its_owner_and_mode() {
+        let scene = scene();
+        let keys = scene.tree.join("keys");
+        let (dir, name, owner) = if rustix::process::geteuid().is_root() {
+            for path in [&keys, &keys.join("secrets.db")] {
+                std::os::unix::fs::chown(path, Some(65_534), Some(65_534)).unwrap();
+            }
+            (keys.as_path(), "secrets.db", "uid 65534")
+        } else {
+            (Path::new("/etc"), "passwd", "uid 0")
+        };
+        let mode = |path: &Path| {
+            let mode = std::fs::metadata(path).unwrap().mode();
+            format!("mode {:04o}", mode & 0o7777)
+        };
+        let file = dir.join(name);
+        let before = (ctime(dir), ctime(&file));
+        let open = Dir::open(dir).unwrap();
+        says(open.check_owner(), dir, &[owner, &mode(dir)]);
+        let private = open.private_file(OsStr::new(name));
+        says(private, &file, &[owner, &mode(&file)]);
+        says(private_database(&file), dir, &[owner, &mode(dir)]);
+        assert_eq!((ctime(dir), ctime(&file)), before);
     }
 
     #[test]

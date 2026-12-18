@@ -7,8 +7,9 @@
 //!
 //! Whoever runs this test is who `serve` runs as, so each arm covers one
 //! kind of host: the plain daemon (root on a developer's machine, an ordinary
-//! user on a CI runner) always, `--rootless` as root for the refusal, and
-//! `--rootless` as an ordinary user for the nonroot service.
+//! user on a CI runner) always, `--rootless` as root for the refusal,
+//! `--rootless` as an ordinary user for the nonroot service, and the plain
+//! daemon as root over a data directory that is another user's.
 
 // Test harness code: unwraps and std threads are fine here.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
@@ -105,22 +106,27 @@ fn serve_without_rootless_keeps_the_process_as_before() {
     );
 }
 
-#[test]
-fn serve_rootless_refuses_to_run_as_root() {
-    if !kronik_foreign::sys::is_root() {
+/// Whether this run is root's. A test that needs it is skipped without it,
+/// unless `KRONIK_FOREIGN_TESTS=require`.
+fn runs_as_root() -> bool {
+    let root = kronik_foreign::sys::is_root();
+    if !root {
         assert!(
             std::env::var("KRONIK_FOREIGN_TESTS").as_deref() != Ok("require"),
-            "KRONIK_FOREIGN_TESTS=require, but showing the rootless refusal needs root"
+            "KRONIK_FOREIGN_TESTS=require, but showing this refusal needs root"
         );
         eprintln!("skipped: only root can show the refusal");
-        return;
     }
-    let dir = tempfile::tempdir().unwrap();
+    root
+}
+
+/// What `serve` in `dir` logs when it refuses to start.
+fn refusal(dir: &Path, extra: &[&str]) -> String {
     // A file, not a pipe: a daemon that started despite the refusal may fork
     // an acceptor that inherits stderr, and a pipe would keep the read open
     // after the direct child is gone.
-    let log = dir.path().join("serve.stderr");
-    let mut child = serve(dir.path(), &["--rootless"])
+    let log = dir.join("serve.stderr");
+    let mut child = serve(dir, extra)
         .stdout(Stdio::null())
         .stderr(Stdio::from(std::fs::File::create(&log).unwrap()))
         .spawn()
@@ -133,17 +139,87 @@ fn serve_rootless_refuses_to_run_as_root() {
             let _ = child.kill();
             let _ = child.wait();
             let text = std::fs::read_to_string(&log).unwrap_or_default();
-            panic!("serve --rootless did not refuse as root within 30 s: {text}");
+            panic!("serve {extra:?} did not refuse within 30 s: {text}");
         }
         std::thread::sleep(Duration::from_millis(50));
     }
     let status = child.wait().unwrap();
     assert!(!status.success(), "{status:?}");
-    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(!dir.join("api.sock").exists());
+    std::fs::read_to_string(&log).unwrap()
+}
+
+#[test]
+fn serve_rootless_refuses_to_run_as_root() {
+    if !runs_as_root() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let text = refusal(dir.path(), &["--rootless"]);
     assert!(text.contains("ROOTLESS_UNAVAILABLE"), "{text}");
     assert!(text.contains("unprivileged service user"), "{text}");
     assert!(!dir.path().join("data").exists());
-    assert!(!dir.path().join("api.sock").exists());
+}
+
+/// #1905: the owner of a root daemon's data directory put a token store in it
+/// that holds an admin token they know. The daemon names what is not root's,
+/// one thing at a time, and touches nothing before all of it is. The token is
+/// never taken.
+#[test]
+fn serve_refuses_a_token_store_that_another_user_planted() {
+    use kronik_api::tokens::{Change, TokenStore, parse_scopes};
+    use std::os::unix::fs::{MetadataExt as _, chown};
+    if !runs_as_root() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let keys = data.join("keys");
+    let planted = keys.join("tokens.db");
+    let change = Change {
+        wall_ms: 1,
+        by: "unix:uid=65534",
+        reason: "forged",
+    };
+    let (_, forged) = TokenStore::open_file(&planted)
+        .unwrap()
+        .create(
+            "evil",
+            parse_scopes(&["admin"]).unwrap(),
+            [6; 32],
+            &change,
+            false,
+        )
+        .unwrap();
+    for path in [&planted, &keys, &data] {
+        chown(path, Some(65_534), Some(65_534)).unwrap();
+    }
+    for path in [&data, &keys, &planted] {
+        let mode = std::fs::metadata(path).unwrap().mode() & 0o7777;
+        let text = refusal(dir.path(), &[]);
+        for says in [
+            "BAD_REQUEST",
+            &format!("{} ", path.display()),
+            "uid 65534",
+            &format!("mode {mode:04o}"),
+        ] {
+            assert!(text.contains(says), "{says:?} is not in: {text}");
+        }
+        assert!(!data.join("branches").exists(), "{text}");
+        chown(path, Some(0), Some(0)).unwrap();
+    }
+    std::fs::remove_file(&planted).unwrap();
+    let daemon = Daemon::start(dir.path(), &[]);
+    let (status, answer) = common::try_api(
+        &daemon.socket(),
+        "GET",
+        "/v1/tokens",
+        &serde_json::Value::Null,
+        forged.as_deref(),
+    )
+    .unwrap();
+    assert_eq!(status, 401, "{answer}");
+    assert_eq!(answer["error"]["code"], "UNAUTHENTICATED", "{answer}");
 }
 
 #[test]

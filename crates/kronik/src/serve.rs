@@ -14,6 +14,7 @@ use kronik_api::Api;
 use kronik_core::env::Env;
 use kronik_core::error::{ApiError, ErrorCode};
 use kronik_gateway::{Gateway, GatewayConfig};
+use kronik_privacy::owned_tree::{Dir, private_database};
 use kronik_sched::pool::concurrency_for;
 use kronik_sched::{NodeConfig, start_local};
 
@@ -554,8 +555,12 @@ pub(crate) fn foreign_config(
 /// The data directory is the daemon's alone (0700). With the API socket
 /// inside it, the group may pass through to the socket (0710), whose own
 /// mode (0660) then decides.
+///
+/// One that belongs to another user is refused, and so is a token store that
+/// others may have written: the daemon would believe every token in it. That
+/// is checked here, before the daemon recovers the log, starts an actor or
+/// sends anything.
 fn restrict_data_dir(data_dir: &Path, api_socket: &Path) -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
     std::fs::create_dir_all(data_dir)
         .with_context(|| format!("creating {}", data_dir.display()))?;
     // The socket's directory may not exist yet: then its absolute path, so
@@ -569,8 +574,12 @@ fn restrict_data_dir(data_dir: &Path, api_socket: &Path) -> anyhow::Result<()> {
         .parent()
         .is_some_and(|dir| canonical(dir).starts_with(canonical(data_dir)));
     let mode = if inside { 0o710 } else { 0o700 };
-    std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(mode))
-        .with_context(|| format!("setting the mode of {}", data_dir.display()))
+    let dir = Dir::open(data_dir).with_context(|| format!("opening {}", data_dir.display()))?;
+    dir.check_owner()?;
+    dir.set_mode(mode)
+        .with_context(|| format!("setting the mode of {}", data_dir.display()))?;
+    private_database(&data_dir.join("keys").join("tokens.db"))?;
+    Ok(())
 }
 
 /// Raises the soft limit on open files to the hard one, and returns the

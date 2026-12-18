@@ -274,13 +274,57 @@ that a turn generated from `random-bytes`.
 - At every start `kronik serve` gives the data directory mode 0700 (0710
   when the API socket is inside it, so that the socket's group can reach
   it), `keys/` mode 0700, and the key stores in it (`master.key`,
-  `secrets.db`, `keystore.db`, `tokens.db`, with their SQLite `-wal` and
-  `-shm` files) mode 0600. New or replaced KMS ciphertext envelopes are
-  mode 0600; loading an existing or custom `wrapped_file` does not
-  universally reset its permissions. The API socket has mode 0660. Where
-  Kronik sets no file mode, the process's default permissions apply; the
-  directory's mode keeps those files private. The systemd unit that
-  `kronik serve --init` installs creates the data directory with mode 0700 too.
+  `secrets.db` and `keystore.db`, with their SQLite `-wal` and `-shm`
+  files) mode 0600. It creates the token store, `tokens.db`, with mode 0600
+  too, but does not correct one that others could write: see
+  [who owns the data directory](#who-owns-the-data-directory). New or
+  replaced KMS ciphertext envelopes are mode 0600; loading an existing or
+  custom `wrapped_file` does not universally reset its permissions. The API
+  socket has mode 0660. Where Kronik sets no file mode, the process's
+  default permissions apply; the directory's mode keeps those files private.
+  The systemd unit that `kronik serve --init` installs creates the data
+  directory with mode 0700 too.
+
+## Who owns the data directory
+
+The data directory belongs to the user the daemon runs as: root for the root
+service, `kronik` for the nonroot service, and you for a daemon that you start
+yourself. The daemon accepts every API token whose hash is in
+`keys/tokens.db`, so whoever can write or replace that file can give a token
+of their own the `admin` scope.
+
+`kronik serve` therefore stops with `BAD_REQUEST`, before it reads the log,
+unless
+
+- the data directory and `keys/` belong to its own user, and `keys/` is not a
+  symbolic link;
+- `tokens.db` and the `-wal`, `-shm` and `-journal` files beside it, where
+  they exist, are regular files of that user with one hard link and no
+  permission for the group or others.
+
+The message names the path, its owner and its mode. A cluster member's copy of
+the token store has to meet the same rule, and so does `otel.key`, the key
+that a node without a master key hashes exported actor keys with.
+
+Kronik does not correct any of this itself: a file that others could write may
+already hold their token. Find out who could write there.
+
+- A copy or a backup that lost the file modes: `chmod 600` the file.
+- A user whose changes you can account for: stop that user's processes, since
+  one that has a file open can still write to it, and give the files to the
+  daemon's user. For uid 1000 and the root service that is
+  `chown -R --from=1000 root: /var/lib/kronik`. Without `--from`, `chown -R`
+  would also take the files of foreign actors, which have owners of their own.
+- Anyone else: move `tokens.db` and the files beside it whose names start with
+  `tokens.db-` out of the data directory, and create the tokens again with
+  `kronik token create`. Leave the other files in `keys/`: they hold the
+  secrets and the subject keys. Someone who owned the data directory itself
+  could have changed the log, the deployed code and the policies too, so in
+  that case restore the installation into a new directory.
+
+The directories above the data directory are not checked, and whoever can
+write to one of them can replace it: keep it below directories that only root
+can write to.
 
 ## Cluster members
 

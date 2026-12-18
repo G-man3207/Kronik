@@ -176,9 +176,12 @@ endpoint `/mcp` also listen on TCP, where every request needs
 `Authorization: Bearer <token>`; without one, or with an unknown or revoked
 token, the answer is 401 `UNAUTHENTICATED`. Tokens come from
 [`kronik token create`](#kronik-token-create) and live as hashes in
-`<data dir>/keys/tokens.db` (mode 0600). With `[tls]` in the file the TCP
-API uses the gateway's certificate; without TLS only a loopback address is
-accepted, so that tokens never cross a network in the clear:
+`<data dir>/keys/tokens.db` (mode 0600); `serve` does not start when others
+could have written that file
+([why](../guides/security.md#who-owns-the-data-directory)). With `[tls]` in
+the file the TCP API uses the gateway's certificate; without TLS only a
+loopback address is accepted, so that tokens never cross a network in the
+clear:
 
 ```text
 $ kronik serve --api-listen 0.0.0.0:7443
