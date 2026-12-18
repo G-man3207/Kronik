@@ -797,6 +797,7 @@ fn doctor_checks_the_host_and_the_configured_certificate() {
         "run_dir",
         "caps",
         "sandbox",
+        "data_dir",
         "disk",
         "clock",
         "tls",
@@ -867,7 +868,7 @@ fn doctor_checks_the_host_and_the_configured_certificate() {
     let (report, ok) = doctor(&config);
     assert!(!ok);
     assert_eq!(status(&report, "config")["status"], "fail");
-    assert_eq!(report["checks"].as_array().unwrap().len(), 21);
+    assert_eq!(report["checks"].as_array().unwrap().len(), 22);
 }
 
 #[test]

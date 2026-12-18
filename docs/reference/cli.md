@@ -314,7 +314,7 @@ foreign actor you add is the real proof.
 Checks what this host can run (M6): the configuration file, the kernel,
 gVisor's `runsc`, KVM, cgroups, whether it runs as root, and for foreign
 actors `runc`, network namespaces, the run directory and a sandbox; then
-free disk for the data directory, clock synchronization, the TLS
+the data directory's owner and its free disk, clock synchronization, the TLS
 certificate, shipping and the master key's source; and, from a daemon that
 answers on the API socket, its export streams, its secret backends and
 whether an open turn keeps the log past `[retention] history` (`retention`).
@@ -350,11 +350,12 @@ $ kronik doctor
   pass  netns   network namespaces with only lo can be created
   pass  run_dir /run/kronik is usable for sandbox state
   pass  sandbox runsc --platform=systrap runs a sandbox
+  pass  data_dir /var/lib/kronik belongs to root
   pass  disk    7.9 GiB free for /var/lib/kronik
   pass  clock   synchronized by NTP
   pass  tls     TLS is off: the gateway serves plain HTTP
   pass  ship    shipping is off
-13 passed, 1 warnings, 0 failed
+14 passed, 1 warnings, 0 failed
 ```
 
 ## kronik restore

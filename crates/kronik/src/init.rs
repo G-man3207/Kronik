@@ -5,6 +5,7 @@
 //! data decides (ADR 0063).
 #[path = "init/setup.rs"]
 mod setup;
+pub(crate) use setup::user_ids;
 use setup::*;
 
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};

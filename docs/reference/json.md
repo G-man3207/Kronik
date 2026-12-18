@@ -1147,7 +1147,7 @@ below it was is unknown, and `frames_written` is null.
       "type": "string"
     },
     "name": {
-      "description": "Stable: config, kernel, runsc, kvm, cgroup, root, runc, netns,\nrun_dir, caps, sandbox, disk, clock, tls, dns01_hook, wildcard, ship,\nexport, key_source, secrets; with `--rootless` also userns, uid_view,\nsubid, pin and delegate, and service_identity when a root invocation\nbecomes the service user; microvm where a microVM tool bundle is\ninstalled and the root service runs; retention, connections.",
+      "description": "Stable: config, kernel, runsc, kvm, cgroup, root, runc, netns,\nrun_dir, caps, sandbox, data_dir, disk, clock, tls, dns01_hook,\nwildcard, ship, export, key_source, secrets; with `--rootless` also\nuserns, uid_view, subid, pin and delegate, and service_identity when a\nroot invocation becomes the service user; microvm where a microVM tool\nbundle is installed and the root service runs; retention, connections.",
       "type": "string"
     },
     "status": {

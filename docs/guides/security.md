@@ -342,7 +342,8 @@ ReadWritePaths=/var/lib/kronik
 
 The directories above the data directory are not checked, and whoever can
 write to one of them can replace it: keep it below directories that only root
-can write to.
+can write to. `kronik doctor` reports a data directory that belongs to neither
+root nor the `kronik` user (`data_dir`).
 
 ## Cluster members
 
