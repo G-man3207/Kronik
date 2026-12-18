@@ -43,7 +43,10 @@ pub enum Delivery {
 /// Where a stream's records go.
 pub trait Sink: Send {
     /// What [`Sink::deliver`] sends, built once per batch and kept across
-    /// retries, so `prepare` may move the sink's state forward.
+    /// retries, so `prepare` may move the sink's state forward. A batch whose
+    /// publication went stale is prepared again and resumes only if the two
+    /// are equal, so equality is about what they disclose, not about when they
+    /// were prepared.
     type Batch: Send + Sync + PartialEq;
 
     /// Builds the delivery for committed records, in LSN order. Never

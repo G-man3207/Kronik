@@ -3,7 +3,8 @@
 - **Status:** Accepted
 - **Date:** 2026-10-31
 - **Updated:** 2026-12-04 (the native proof's runs, and #1004), 2026-12-12
-  (a record over a page of events, #1634)
+  (a record over a page of events, #1634), 2026-12-18 (a page refreshed
+  before it is persisted, #1994)
 
 ## Context
 
@@ -245,3 +246,24 @@ unified IO path.
   The follower shows `webhook_limit` and waits at that record until a
   replay or a restart, as it waits at a page another shard cannot send
   (#1516), and does not prepare it again on a timer.
+
+## Amendment (2026-12-18): a page refreshed before it is persisted (#1994)
+
+- **What was wrong.** #1055 covers a batch that was persisted: a refresh
+  gives that batch back. Before its first delivery a page is only staged in
+  memory, and a refresh prepares it again with a new signature timestamp.
+  The follower compared the timestamps too, so an unchanged page parked its
+  stream on `disclosure_conflict` before its first POST, until a replay or a
+  restart. The refresh happens when a rebuild of the secret inventory or a
+  configuration commit lands between the page's preparation and its first
+  delivery, or while persisting the page is retried. So a full disk that
+  kept a page from being persisted could leave its stream parked after there
+  was room again.
+- **Equality without the timestamp.** Two prepared pages are now equal when
+  their signing pin, source range, generation, events and "more follows" are
+  equal. The follower goes on with the refreshed page, so its timestamp is
+  the one that is persisted and signed. A page that differs in anything else
+  is still a `disclosure_conflict`, also before it was persisted.
+- **What stays.** The timestamp is fixed when the page is persisted, before
+  any MAC, and every retry sends it again. Persisting still compares the
+  whole batch with a pending one, the timestamp included.

@@ -123,10 +123,37 @@ struct State {
 
 /// A prepared page of one record's events, and whether the record has
 /// events after it (#1634). Only the batch is persisted.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Two are equal when they disclose the same, whatever their signing time.
+/// A page that `deliver` has not persisted is prepared again with a later
+/// time, and nothing was signed with the first one (#1994). A persisted page
+/// is given back whole, so its retries keep its time.
+#[derive(Clone, Debug)]
 pub struct Prepared {
     batch: Arc<Batch>,
     more: bool,
+}
+
+impl PartialEq for Prepared {
+    fn eq(&self, other: &Self) -> bool {
+        let Batch {
+            schema,
+            pin,
+            source,
+            through,
+            generation,
+            timestamp_ms: _,
+            events,
+        } = self.as_ref();
+        let theirs = other.as_ref();
+        self.more == other.more
+            && *schema == theirs.schema
+            && *pin == theirs.pin
+            && *source == theirs.source
+            && *through == theirs.through
+            && *generation == theirs.generation
+            && *events == theirs.events
+    }
 }
 
 impl AsRef<Batch> for Prepared {
@@ -929,7 +956,61 @@ impl Sink for Webhook {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_url;
+    use super::*;
+
+    /// The follower resumes a page only as an equal one: a later signing time
+    /// alone is equal, and a change of anything the page discloses is not.
+    #[test]
+    fn prepared_pages_differ_in_anything_but_their_signing_time() {
+        let native = |lsn| SourcePos::Actor { shard: None, lsn };
+        let batch = Batch {
+            schema: BatchSchema::V1,
+            pin: SecretVersion {
+                name: "webhook-key".into(),
+                version: 7,
+                branch: "main".into(),
+                version_hash: [7; 16],
+                hash_revision: 1,
+                backend: "local".into(),
+                binding: String::new(),
+                reference: String::new(),
+                canonical_ref: String::new(),
+                link_generation: 0,
+                source_version: String::new(),
+            },
+            source: native(5),
+            through: native(5),
+            generation: [1; 16],
+            timestamp_ms: 1_000,
+            events: vec![PreparedEvent {
+                id: "ke1.a".into(),
+                body: Bytes::from_static(b"{}"),
+            }],
+        };
+        let page = |batch: &Batch, more| Prepared {
+            batch: Arc::new(batch.clone()),
+            more,
+        };
+        let held = page(&batch, false);
+        let with = |change: &dyn Fn(&mut Batch)| {
+            let mut batch = batch.clone();
+            change(&mut batch);
+            page(&batch, false)
+        };
+        assert_eq!(held, with(&|b: &mut Batch| b.timestamp_ms += 1));
+        assert_ne!(held, page(&batch, true));
+        for changed in [
+            with(&|b: &mut Batch| b.pin.version = 8),
+            with(&|b: &mut Batch| b.source = native(4)),
+            with(&|b: &mut Batch| b.through = native(6)),
+            with(&|b: &mut Batch| b.generation = [2; 16]),
+            with(&|b: &mut Batch| b.events[0].id = "ke1.b".into()),
+            with(&|b: &mut Batch| b.events[0].body = Bytes::from_static(b"[]")),
+            with(&|b: &mut Batch| b.events.clear()),
+        ] {
+            assert_ne!(held, changed);
+        }
+    }
 
     /// A delivery carries events and their HMAC, so it goes to HTTPS, or to
     /// HTTP on loopback only, and never to a URL with credentials or a
