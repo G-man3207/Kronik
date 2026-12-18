@@ -12,7 +12,6 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS))  # benchmark-single-node.py imports kronikd
 BENCHMARK = runpy.run_path(str(SCRIPTS / "benchmark-single-node.py"))
-UI_COMMON = ROOT / "scripts/test-ui-common.cjs"
 
 
 class BenchmarkDigestTest(unittest.TestCase):
@@ -36,12 +35,11 @@ class BenchmarkDigestTest(unittest.TestCase):
 
 class UiSleepTest(unittest.TestCase):
     def test_sleep_is_the_node_timer_and_stays_exported(self):
-        source = UI_COMMON.read_text()
-        self.assertIn("const { setTimeout: sleep } = require('node:timers/promises');", source)
-        self.assertIn("module.exports = { chromeBin, sleep, connect, chromeArgs, serveUi, axeViolations };", source)
-        self.assertNotIn("new Promise((resolve) => setTimeout(resolve, ms))", source)
-        subprocess.run(["node", "--check", str(UI_COMMON)], check=True)
+        script = """
+            const { sleep } = require('./scripts/test-ui-common.cjs');
+            require('node:assert').strictEqual(sleep, require('node:timers/promises').setTimeout);
+            sleep(10).then(() => console.log('ok'));
+        """
         result = subprocess.run(
-            ["node", "-e", "require('./scripts/test-ui-common.cjs').sleep(10).then(() => console.log('ok'))"],
-            cwd=ROOT, check=True, capture_output=True, text=True, timeout=10)
-        self.assertEqual(result.stdout, "ok\n")
+            ["node", "-e", script], cwd=ROOT, capture_output=True, text=True, timeout=10)
+        self.assertEqual((result.returncode, result.stdout), (0, "ok\n"), result.stderr)
