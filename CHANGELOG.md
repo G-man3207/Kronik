@@ -14,6 +14,20 @@ until the v1.0 compatibility promise takes effect.
   Without its majority it gave up the shard and restarted, and the deploy
   got no answer. The compile now runs on a thread of its own.
 
+- **A former leader of shard 0 no longer gets a request run on another shard
+  (#1995).** When the member that led shard 0 was paused or cut off and
+  another member took over, it could still forward a send or a resend that it
+  had admitted through an open connection, such as a fleet controller's, and
+  a shard with another leader ran it. The request now carries the sender's
+  term of shard 0, and a shard's leader that knows a later term refuses it
+  with `NOT_LEADER` before it is queued. A member of an earlier version does
+  not send or check the term. The operations guide now says what a fleet
+  enrollment does when another member takes shard 0: the new leader admits
+  nothing and says why, and `kronik fleet revoke` and a fresh `kronik fleet
+  enroll` there restore control. See
+  [`[fleet]`](docs/guides/operations.md#fleet) and
+  [ADR 0186](docs/adr/0186-a-shard-checks-a-forwarded-operators-token.md).
+
 - **A webhook no longer stops at an unchanged event when the secret
   inventory is refreshed before its first delivery (#1994).** An event that
   was prepared but not yet saved was prepared again after a rebuild of the

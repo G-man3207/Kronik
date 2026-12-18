@@ -1685,6 +1685,31 @@ fn led_term(member: &Member) -> Option<u64> {
     (status.role == Some(Role::Leader)).then_some(status.term)
 }
 
+/// The refusal of an operator's request from a member that does not lead
+/// shard 0 any more: the API that authorized it was shard 0's leader's.
+fn superseded() -> ApiError {
+    ApiError::new(
+        ErrorCode::NotLeader,
+        "the member that took this request no longer leads shard 0",
+    )
+}
+
+/// Refuses an operator's request that a member sent while it led shard 0 in
+/// `term`, once this member knows a later term (#1995): a leader that was
+/// stopped or cut off sends it before it hears of its successor.
+fn still_leads(member: &Member, term: Option<u64>) -> Result<(), ApiError> {
+    if term.is_some_and(|term| term < member.status().term) {
+        return Err(superseded());
+    }
+    Ok(())
+}
+
+/// Whether `job` is an operator's message, which shard 0's API authorized.
+fn from_operator(job: &kronik_sched::RemoteJob) -> bool {
+    let kind = job.input.as_ref().and_then(|input| input.kind.as_ref());
+    matches!(kind, Some(pb::input::Kind::Message(m)) if m.source == pb::MessageSource::Operator as i32)
+}
+
 /// Returns once a send is admitted: `ask` asks the leader of shard 0 once,
 /// which answers how long the send waited there, or nothing.
 async fn paced<F>(clock: &dyn kronik_core::env::Clock, ask: impl Fn() -> F)
@@ -1748,6 +1773,10 @@ struct Jobs {
     /// A commit of shard 0 that has the keys the inputs are sealed with.
     #[prost(uint64, tag = "2")]
     keys: u64,
+    /// For an operator's message, the term in which its sender leads shard 0
+    /// ([`still_leads`]). An older sender leaves it out.
+    #[prost(uint64, optional, tag = "3")]
+    term: Option<u64>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -1831,6 +1860,9 @@ struct ApiResend {
     /// A commit of shard 0 whose token store has the token.
     #[prost(uint64, tag = "5")]
     commit: u64,
+    /// As [`Jobs::term`].
+    #[prost(uint64, optional, tag = "6")]
+    term: Option<u64>,
 }
 
 /// `/records/<shard>`: the shard's records from LSN `next` on, for a page
@@ -2237,6 +2269,11 @@ impl kronik_sched::ClusterLink for Link {
         use kronik_core::error::{ApiError, ErrorCode};
         use prost::Message as _;
         let callers = callers(&self.member, &jobs);
+        let operator = jobs.iter().any(from_operator);
+        let term = led_term(&self.member).filter(|_| operator);
+        if operator && term.is_none() {
+            return Box::pin(std::future::ready(Err(superseded())));
+        }
         let (running, data) = (self.running.clone(), self.data.clone());
         // Blobs between this member's own nodes come from its stores.
         if let Some(node) = self.running.node(shard) {
@@ -2254,7 +2291,7 @@ impl kronik_sched::ClusterLink for Link {
         let slot = self.prerequisites.slot.clone();
         Box::pin(async move {
             let keys = member.meta().commit();
-            let body = run_body(Jobs { jobs, keys }, shard)?;
+            let body = run_body(Jobs { jobs, keys, term }, shard)?;
             let leader = leader.ok_or_else(|| {
                 ApiError::new(
                     ErrorCode::NotLeader,
@@ -2811,6 +2848,9 @@ impl kronik_api::ApiShards for Router {
         token: String,
     ) -> BoxFuture<'static, kronik_api::ApiResponse> {
         use prost::Message as _;
+        let Some(term) = led_term(&self.member) else {
+            return Box::pin(std::future::ready(api_error(&superseded())));
+        };
         if let Some(node) = self.running.node(shard) {
             return Box::pin(async move {
                 kronik_api::Api::resend_shard(node, &id, audit, dry_run, &token).await
@@ -2831,6 +2871,7 @@ impl kronik_api::ApiShards for Router {
                 dry_run,
                 token,
                 commit: member.meta().commit(),
+                term: Some(term),
             };
             let path = format!("/resend/{shard}");
             // No answer timeout: the resend waits for its turn, as an input
@@ -3390,10 +3431,17 @@ async fn run_jobs(
     let Some((shard, node)) = shard.and_then(|s| running.node(s).map(|n| (s, n))) else {
         return Ok((503, Bytes::from_static(b"not the shard's leader")));
     };
-    let Jobs { mut jobs, keys } = Jobs::decode(body).context("jobs")?;
+    let Jobs {
+        mut jobs,
+        keys,
+        term,
+    } = Jobs::decode(body).context("jobs")?;
     wait_keys(member, slot, keys_of_jobs(&mut jobs), keys).await;
     wait_tokens(member, tokens, jobs.iter().map(|j| j.token.as_str()), keys).await;
-    let dones = run_brought(&node, data, jobs, sender, shard).await;
+    let dones = match still_leads(member, term) {
+        Ok(()) => run_brought(&node, data, jobs, sender, shard).await,
+        Err(e) => vec![kronik_sched::RemoteDone::refused(&e); jobs.len()],
+    };
     let keys = member.meta().commit();
     Ok((200, Bytes::from(Dones { dones, keys }.encode_to_vec())))
 }
@@ -3899,7 +3947,10 @@ async fn serve_resend(
     let r = ApiResend::decode(body).context("resend")?;
     let audit = r.audit.context("a resend without its audit")?;
     wait_tokens(member, tokens, std::iter::once(r.token.as_str()), r.commit).await;
-    let res = kronik_api::Api::resend_shard(node, &r.id, audit, r.dry_run, &r.token).await;
+    let res = match still_leads(member, r.term) {
+        Ok(()) => kronik_api::Api::resend_shard(node, &r.id, audit, r.dry_run, &r.token).await,
+        Err(e) => api_error(&e),
+    };
     Ok((200, Bytes::from(wire_response(res).encode_to_vec())))
 }
 
@@ -7528,7 +7579,7 @@ mod tests {
                 gateway: "g".repeat(n),
                 ..Default::default()
             }],
-            keys: 0,
+            ..Default::default()
         };
         let body = run_body(jobs(transport::MAX_BODY - 10), 1).unwrap();
         assert_eq!(body.len(), transport::MAX_BODY);
@@ -7792,7 +7843,7 @@ mod tests {
         };
         let body = Jobs {
             jobs: vec![job("a"), job("b")],
-            keys: 0,
+            ..Default::default()
         }
         .encode_to_vec();
         let sender: BlobFrom =
@@ -7826,6 +7877,82 @@ mod tests {
             assert!(
                 node.store().db().actor("counter", key).unwrap().is_none(),
                 "{key} was queued"
+            );
+        }
+    }
+
+    /// #1995: a leader of shard 0 that was stopped forwards an operator's
+    /// request before it hears of its successor. A member that knows the
+    /// successor's term refuses it before the turn is queued.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_operators_request_from_a_former_leader_of_shard_0_is_refused() {
+        use prost::Message as _;
+        let root = tempfile::tempdir().unwrap();
+        let (member, _) = first_member(root.path()).await;
+        let data = root.path().join("node");
+        std::fs::create_dir_all(&data).unwrap();
+        let env = Env::real(tokio::runtime::Handle::current());
+        let config = kronik_sched::NodeConfig::default();
+        let node = kronik_sched::start_local(env, &data, config).await.unwrap();
+        let running = Running {
+            nodes: Default::default(),
+        };
+        running.set(0, node, None);
+        let slot = KeystoreSlot::default();
+        let tokens = TokenCopy::new(data.join("keys/tokens.db"));
+        let to = kronik_core::ids::ActorRef::new("counter", "a").unwrap();
+        let job = kronik_sched::RemoteJob {
+            to: Some(to.to_pb()),
+            input: Some(pb::Input {
+                kind: Some(pb::input::Kind::Message(pb::MessageInput {
+                    source: pb::MessageSource::Operator as i32,
+                    message_id: "m".into(),
+                    msg: Some(pb::Message {
+                        name: "increment".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })),
+            }),
+            causal_key: Some(pb::CausalKey {
+                root: "00".repeat(16),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(from_operator(&job));
+        let now = led_term(&member).unwrap();
+        for (term, refused) in [(Some(now - 1), true), (Some(now), false), (None, false)] {
+            let body = Jobs {
+                jobs: vec![job.clone()],
+                term,
+                ..Default::default()
+            };
+            let body = Bytes::from(body.encode_to_vec());
+            let ran = run_jobs(&member, &slot, &tokens, &running, &data, None, "0", body);
+            let Dones { dones, .. } = Dones::decode(ran.await.unwrap().1).unwrap();
+            let done = &dones[0];
+            assert_eq!(
+                done.error_code == "NOT_LEADER",
+                refused,
+                "{term:?}: {done:?}"
+            );
+            assert_eq!(done.not_queued, refused, "{term:?}: {done:?}");
+
+            let body = ApiResend {
+                id: "main:1".into(),
+                audit: Some(pb::Audit::default()),
+                term,
+                ..Default::default()
+            };
+            let body = Bytes::from(body.encode_to_vec());
+            let sent = serve_resend(&member, &tokens, &running, "0", body).await;
+            let answer = WireResponse::decode(sent.unwrap().1).unwrap();
+            let error: ApiError = serde_json::from_slice(&answer.body).unwrap();
+            assert_eq!(
+                error.code == ErrorCode::NotLeader,
+                refused,
+                "{term:?}: {error:?}"
             );
         }
     }

@@ -458,7 +458,9 @@ ADR 0171 records the decisions; this is how they run.
    for the sender's commit of shard 0; the API socket's caller is that
    node's local operator, and shard 0 checks the caller's own lease before
    each try ([ADR 0186](../adr/0186-a-shard-checks-a-forwarded-operators-token.md),
-   #1717). Each shard `s > 0` is the event source `actor-<s>`: its leader
+   #1717). Both also carry the term in which the sender leads shard 0, and a
+   receiver that knows a later term answers `NOT_LEADER` before it queues
+   the turn (#1995). Each shard `s > 0` is the event source `actor-<s>`: its leader
    reads its records (`/records/<s>`), and shard 0's API makes the events
    with its own keys and secrets. A page of events without a `source` is
    the first source's, in order, that has anything at the cursor, and the
@@ -624,7 +626,11 @@ ADR 0171 records the decisions; this is how they run.
   binding are checked by shard 0 before each try, not by that shard. A
   member that has not written a token's revocation yet, outside the
   majority that the revocation waited for, accepts the token until it
-  has.
+  has. Likewise a member that has not heard of shard 0's new term yet still
+  runs a request of the former leader (#1995).
+- A fleet enrollment does not follow shard 0: its client key and bearer stay
+  on the member that enrolled, and the next leader needs an enrollment of its
+  own (ADR 0105, amendment 2026-12-18).
 - A request for an actor whose shard another member leads carries its body
   whole over the cluster port: the leader of shard 0 holds it in memory,
   and a body over 63 MiB is `PAYLOAD_TOO_LARGE` whatever the kind's upload

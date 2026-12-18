@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-10-31
-- **Updated:** 2026-12-04 (the binary uses the fleet path, and its proof ran)
+- **Updated:** 2026-12-18 (an enrollment when another member takes shard 0)
 
 ## Context
 
@@ -139,3 +139,40 @@ registered-source factories are still required before a whole M29
 acceptance claim. [ADR 0162](0162-member-seams-wait-for-a-member-runtime.md)
 removed the Member-only seams, `Host::Registered` among them, until a real
 producer exists.
+
+## Amendment (2026-12-18): an enrollment when another member takes shard 0
+
+A cluster has one enrollment, recorded in shard 0's log, and the member that
+leads shard 0 serves it. Its client key and bearer stay on the member that
+enrolled: they are not replicated, and recovery does not copy them (#1995).
+
+- **The former leader** may finish what it admitted. It cannot commit on
+  shard 0, and another shard refuses its later requests by shard 0's term
+  ([ADR 0186](0186-a-shard-checks-a-forwarded-operators-token.md), amendment
+  2026-12-18).
+- **The new leader** fails closed. It shows the same `active` enrollment with
+  `admitting: false`, `UNAVAILABLE` and the recovery hint, opens no
+  connection, and keeps the local API and CLI.
+- **Recovery** is a local `kronik fleet revoke` and a `kronik fleet enroll`
+  with a new one-time credential on the new leader. If the member that
+  enrolled leads shard 0 again first, the same enrollment connects again.
+
+`crates/kronik/tests/cluster_fleet.rs` shows this with three members of the
+real binary, two shards and `scripts/fleet-controller.py`, in `cargo test`.
+Member 1 is enrolled and leads shard 0, and member 2 leads shard 1:
+
+| Step | Shard 0's leader | Enrollment | Controller |
+| --- | --- | --- | --- |
+| Enrolled | member 1 | epoch 1, admitting | a turn on each shard 200, `GET /v1/tokens` 403 |
+| Member 1 paused | member 2 or 3 | epoch 1, not admitting, `UNAVAILABLE`, no `keys/fleet/` | the old connection stays open |
+| A request through the old connection, member 1 resumed | member 2 or 3 | unchanged | no 200, no turn; the connection closes |
+| Member 1 elected again | member 1 | the same request id, epoch, plan and key, admitting | a second connection; 200, 200 and 403 as before |
+| Instead, revoked and enrolled on the successor | member 2 or 3 | epoch 2, the same plan, another key, admitting | 200, 200 and 403 as before; the old bearer is 401 |
+| Revoked again | member 2 or 3 | `revoked` | the connection closes; the bearer is 401 |
+
+The same steps, except member 1's second election, passed by hand with a
+release build on three machines on 2026-12-18. `scripts/e2e-fleet.py` passed
+with that build too.
+
+It is evidence for these transitions, not for uninterrupted remote control and
+not for every race of a member and a leader at admission.
