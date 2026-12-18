@@ -980,12 +980,37 @@ shard 0, and `<name>:actor-<s>` for each shard `s` above 0. A stream that
 stalls on one shard holds only that shard's events. The leader of shard 0
 reads each shard's records from that shard's leader, and makes and signs
 the events with its own keys and secrets, as it makes the pages of
-`GET /v1/events` ([ADR 0176](../adr/0176-lists-ask-every-shard.md)). A new
-target's stream of shard 0 starts at the oldest record the log keeps; its
-stream of another shard starts at that shard's first record, so records the
-shard's retention already deleted count as a gap, with an `audit.gap` line.
-A crash between that line and the stream's checkpoint can write the line
-again.
+`GET /v1/events` ([ADR 0176](../adr/0176-lists-ask-every-shard.md)).
+
+A new target's stream starts at the oldest record the log keeps. On a
+cluster, with any number of shards, it starts at the shard's first record
+instead, so records that retention already deleted count as a gap, with an
+`audit.gap` line. A crash between that line and the stream's checkpoint can
+write the line again.
+
+**When another member takes shard 0 over**, it delivers the webhooks from
+then on. The cursors and the prepared event are in each member's own
+`<data_dir>/export.json` and do not move with the shard:
+
+- A member that never led shard 0 sends every event that the logs still
+  keep, from the oldest one on. That includes the event the old leader had
+  not got acknowledged, and repeats those it had. A repeated event has the
+  same `Kronik-Event-Id` and body, so a receiver that deduplicates by event
+  id handles each event once. Expect a burst of up to `[retention] history`
+  of events from every shard.
+- A member that led shard 0 before goes on from its own last checkpoint,
+  with the event it had prepared, and repeats what other members delivered
+  since.
+- Events that retention deleted before the new leader could send them are
+  not delivered. The stream shows a gap in `kronik events webhooks status`,
+  and the `audit.gap` line in `kronik audit show` names the stream and the
+  range. The range can include events that another member delivered; compare
+  it with what the receiver has. A replay cannot bring deleted events back,
+  so keep `[retention] history` longer than the longest outage of the
+  receiver you want to survive.
+
+No replay is needed after a transfer. Give every member the same
+`[[events.webhook]]` entries: a leader without them delivers nothing.
 
 `kronik events webhooks status` shows each stream's cursor (with its shard),
 last error and gaps. A stream of another shard whose next record is too

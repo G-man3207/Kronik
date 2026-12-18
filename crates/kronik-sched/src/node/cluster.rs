@@ -351,6 +351,11 @@ impl Node {
             .map(|c| c.link.clone())
     }
 
+    /// Whether this node is a cluster member's, with any number of shards.
+    pub fn is_cluster_member(&self) -> bool {
+        self.cfg.cluster.is_some()
+    }
+
     /// The cluster's number of shards, when it has more than one: this node
     /// then has one shard's history, not the cluster's.
     pub fn cluster_shards(&self) -> Option<u32> {
