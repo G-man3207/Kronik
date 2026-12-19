@@ -70,6 +70,9 @@ enum Command {
     /// Kronik as a cluster of members (M16).
     #[command(subcommand)]
     Cluster(cluster::ClusterCommand),
+    /// Maintenance of one member of a cluster (M17).
+    #[command(subcommand)]
+    Node(cluster::drain::NodeCommand),
     #[command(flatten)]
     Client(cli::Command),
 }
@@ -99,6 +102,7 @@ fn run() -> ExitCode {
         Command::Restore(_) => cli.client.refuse_remote("restore"),
         Command::Upgrade(_) => cli.client.refuse_remote("upgrade"),
         Command::Cluster(_) => cli.client.refuse_remote("cluster"),
+        Command::Node(_) => cli.client.refuse_remote("node"),
     };
     if let Some(code) = refused {
         return code;
@@ -115,6 +119,7 @@ fn run() -> ExitCode {
             return upgrade::check(args, cli.client.json);
         }
         Command::Cluster(command) => return cluster::run(command, cli.client.json),
+        Command::Node(command) => return cluster::drain::run(command, cli.client.json),
         Command::Client(command) => return cli::run(command, &cli.client),
     };
     if let Some((init, config, master_key_file)) = matches

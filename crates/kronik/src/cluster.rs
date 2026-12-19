@@ -43,6 +43,7 @@ use crate::cli::Mutation;
 use crate::config::Config;
 
 mod blobs;
+pub(crate) mod drain;
 mod snapshots;
 
 const DIR: &str = "cluster";
@@ -3324,6 +3325,12 @@ impl Handler for MemberHandler {
                     leave_lost(&member, &links, &p["/leave-lost/".len()..], body).await
                 }
                 ("/remove", Some(from)) => remove(&member, from, body).await,
+                (p, Some(_)) if p.starts_with("/drain/") => {
+                    drain::serve(&member, &p["/drain/".len()..], true, body).await
+                }
+                (p, Some(_)) if p.starts_with("/undrain/") => {
+                    drain::serve(&member, &p["/undrain/".len()..], false, body).await
+                }
                 _ => Ok((404, Bytes::new())),
             };
             result.unwrap_or_else(|e| (500, Bytes::from(format!("{e:#}"))))
@@ -3807,13 +3814,13 @@ struct LeaveStatus {
     shards: Vec<LeaveReplica>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct LeaveReplica {
     shard_id: u32,
     local: LeaveGroup,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct LeaveGroup {
     term: u64,
     role: String,
@@ -3822,6 +3829,7 @@ struct LeaveGroup {
     learners: Vec<NodeId>,
     configuration_index: u64,
     commit_index: u64,
+    persisted_index: u64,
 }
 
 /// A shard's evidence from one poll. A follower can rule out a leader
@@ -5136,6 +5144,7 @@ fn status_json(member: &Member, cluster: &str, me: NodeId, age: Duration) -> ser
                 "advertise": m.address,
                 "labels": m.labels,
                 "persisted_phase": phase,
+                "drained": m.drained(),
                 "committed_engine_version": kronik_runtime::ENGINE_VERSION,
                 "engine_version": (m.node == me).then_some(kronik_runtime::ENGINE_VERSION),
                 "registered_boot_id": null,

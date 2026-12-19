@@ -397,6 +397,10 @@ root nor the `kronik` user (`data_dir`).
   signing keys and any file master key. `leave` neither wipes those copies
   nor revokes the certificate or rotates shared keys. Protect or securely
   dispose of the disks and backups when decommissioning the host.
+- **A member can drain any other.** `kronik node drain` runs on any member
+  and needs only that member's certificate, so root on one member can move
+  the leaderships off another. The audit record has the reason and the local
+  user's id, not the member that the command ran on.
 
 See [A cluster](operations.md#a-cluster) for the setup and removal procedure.
 

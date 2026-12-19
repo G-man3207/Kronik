@@ -32,8 +32,9 @@ them and refuses them; it has `--api-socket`. `init`, `build`, `doctor`,
 and `--token` and refuses `--url`, and `$KRONIK_URL` without `--socket`
 (see [kronik mcp](#kronik-mcp)). `cluster init`, `cluster token`,
 `cluster join` and `cluster leave` refuse `--json` (exit 2): their result
-is a line of text, and a failure is the error text. `cluster status` takes
-`--json`.
+is a line of text, and a failure is the error text. `cluster status` and
+`node drain` take `--json`; like the other `cluster` commands they ask the
+members over the cluster port and refuse `--url` and `--token`.
 
 The CLI talks to `--url`, else `--socket`, else `$KRONIK_URL`, else the
 socket. Over TLS it trusts the system's root certificates; for a private
@@ -80,7 +81,8 @@ Every mutation (`deploy`, `send`, `dead-letters resend`, `grant`, `revoke`,
 `keys rewrap`, `token create`, `token revoke`, `snapshot create`,
 `export rewind`, `fleet enroll`, `fleet revoke`,
 `events webhooks replay`, `connections close`,
-`blobs gc`, `cluster init`, `cluster join`, `cluster leave`) requires `--reason`,
+`blobs gc`, `cluster init`, `cluster join`, `cluster leave`,
+`node drain`) requires `--reason`,
 which the history records with the change, and supports `--dry-run`, which
 checks the request and writes nothing (I12). `replay` writes only in its
 fork, and `send --fork` only in the fork; both require `--reason` and have
@@ -88,12 +90,12 @@ no dry run. A missing or blank reason fails with `REASON_REQUIRED` before
 anything is sent. `restore` and `upgrade check` are offline: they write no
 log record, so they take no `--reason`. Both support `--dry-run`, which
 prints the plan or the result and writes nothing. `cluster init`, `cluster
-join` and `cluster leave` check the reason before they write or send
-anything, and refuse one over 4096 bytes with `BAD_REQUEST`; the record
-that adds or removes the member keeps it, with `unix:uid=<n>` of the user
-who ran the command, and their dry runs print the plan. The leader of shard
-0 refuses a join or leave whose audit has a blank or over-long reason, or a
-token id other than `unix:uid=<n>`, and records nothing for it
+join`, `cluster leave` and `node drain` check the reason before they write or
+send anything, and refuse one over 4096 bytes with `BAD_REQUEST`; the record
+that adds, removes or drains the member keeps it, with `unix:uid=<n>` of the
+user who ran the command, and their dry runs print the plan. The leader of
+shard 0 refuses a join, leave or drain whose audit has a blank or over-long
+reason, or a token id other than `unix:uid=<n>`, and records nothing for it
 ([ADR 0171](../adr/0171-shards-a-node-per-led-shard.md#amendment-2026-12-08-reason-and-dry-run-of-the-membership-commands)).
 
 ## Exit codes and errors
@@ -799,6 +801,79 @@ Nothing was written.
 ```sh
 kronik cluster leave --config /etc/kronik/kronik.toml --reason "decommission" --dry-run
 kronik cluster leave --config /etc/kronik/kronik.toml --reason "decommission"
+```
+
+For a member that comes back, use [kronik node drain](#kronik-node-drain).
+
+## kronik node drain
+
+`kronik node drain <MEMBER_ID> --reason <REASON> [--end] [--config <PATH>] [--dry-run]`
+
+Moves all leadership off a member before its maintenance, such as a reboot
+(M17; [ADR 0201](../adr/0201-drain-a-member-for-maintenance.md)). The member
+keeps its id, its data and its vote. Run the command on any member whose
+daemon runs; `<MEMBER_ID>` is the id in `kronik cluster status`.
+
+The leader of shard 0 records that the member is drained, and the member then
+hands each shard it leads to another member, shard 0 last. Losing shard 0
+restarts its daemon, so it needs a service manager, as every member does. The
+command prints what it waits for, and succeeds once the member leads no shard,
+every shard has another leader, and every member that answers knows of the
+drain. If that takes more than three minutes it fails with `UNAVAILABLE` and
+says what holds it up. The drain stays then: run the command again to go on
+waiting.
+
+A drained member is given no shard until the drain ends, whether or not it
+restarts. If other members fail, it can still be elected. It then leads the
+shard until another member is ready to take it, which is better than a shard
+without a leader.
+
+**`--end`** ends the drain, and only that does: no restart, time or health
+check ends it. Run it when the member is back and has caught up. From then on
+the member may lead shards again: those that prefer it return within seconds,
+one a second from each leader, and shard 0 stays where it is. A drain of a
+drained member only waits for it, and an end of one that is not drained
+succeeds: neither records anything.
+
+The command refuses a drain with `UNAVAILABLE`, and writes nothing, when a
+shard the member leads has nobody to take it over: another voter that answers,
+follows the member, has caught up and is not drained itself. The error names
+the shards and what is wrong with each other member. It also refuses while a
+member that answers runs a version that does not know drains, because that
+member could give the shards back. A member that does not answer and leads no
+shard can be drained: it stays without shards when it returns. Without a leader
+of shard 0 neither a drain nor its end can be recorded: both are refused, and
+the error names the members that do not answer. An id that the cluster does not
+have is `BAD_REQUEST`.
+
+A drain moves leadership, not votes. Before you stop the member, check that
+the others are live, because they need a majority without it: one of three
+members may be away, and none of two. See [Maintenance of one
+member](../guides/operations.md#maintenance-of-one-member).
+
+`--dry-run` makes the same checks, prints the shards the member would hand
+over, and writes nothing:
+
+```text
+Dry run: member 1 of cluster 5a1c0e7d93b2f4a8 would be drained: it would hand over shards 0, 3 and lead none until `kronik node drain 1 --end`.
+Nothing was written.
+```
+
+With `--json`, the command prints one [`DrainOutput`](json.md#drainoutput) in
+place of its text. `led_shards` has the shards the member led when the command
+began:
+
+```json
+{"dry_run":false,"cluster_id":"5a1c0e7d93b2f4a8","member_id":1,"drained":true,"led_shards":[0,3]}
+```
+
+The records keep the reason and `unix:uid=<n>` of the user who ran the command
+(`node.drain` and `node.drain.end` in `kronik audit`).
+
+```sh
+kronik node drain 1 --config /etc/kronik/kronik.toml --reason "kernel update" --dry-run
+kronik node drain 1 --config /etc/kronik/kronik.toml --reason "kernel update"
+kronik node drain 1 --config /etc/kronik/kronik.toml --reason "kernel updated" --end
 ```
 
 ## kronik init
