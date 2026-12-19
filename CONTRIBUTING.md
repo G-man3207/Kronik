@@ -169,13 +169,14 @@ It also runs the regressions of the microVM tool builder
 cancellation of the processes it owns, without fetching or building anything.
 The `examples` step tests the dependency-free standalone `tools/loadgen`.
 The `ts` step reuses its already-built binary for the CLI/API/WIT/error
-documentation-surface gate and the frozen published log and genuine tagged
-component consumers. A newly routed operation or error code requires the
-regenerated reference and usage examples in the same change; results from an
-earlier revision are not evidence for the integrated build. Compatibility
-failures retain their fresh, printed fixture directory; success removes only
-that step's temporary parent directory. The same step runs the TypeScript
-examples through the M1 to M3 acceptance commands that
+documentation-surface gate, the frozen published log and genuine tagged
+component consumers, and the published v0.1.0 node that becomes a cluster's
+first member (`scripts/verify-cluster-migration.py`). A newly routed operation
+or error code requires the regenerated reference and usage examples in the same
+change; results from an earlier revision are not evidence for the integrated
+build. Compatibility failures retain their fresh, printed fixture directory;
+success removes only that step's temporary parent directory. The same step
+runs the TypeScript examples through the M1 to M3 acceptance commands that
 `scripts/acceptance-m15.sh` runs for Python and Go (M4's criterion 2), then
 builds `loadgen` and runs the M24 criteria 2 and 4 acceptance
 (`scripts/acceptance-m24.sh replay`, then `restart`) against `chat-ts`; their

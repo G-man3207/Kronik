@@ -133,10 +133,9 @@ class Daemon:
         self.log = open(log, "ab")
         self.proc = None
 
-    def start(self, env=None):
-        """Starts the daemon, with `env` added to its environment if given;
-        returns (seconds until healthy, applied LSN then)."""
-        started = time.time()
+    def spawn(self, env=None):
+        """Starts the process, with `env` added to its environment if given,
+        without waiting: a follower of a cluster never answers as healthy."""
         args = [self.bin, "serve", "--data-dir", self.data, "--http-listen", f"127.0.0.1:{self.port}",
                 "--api-socket", self.sock]
         if self.config:
@@ -144,6 +143,12 @@ class Daemon:
         self.proc = subprocess.Popen(
             args,
             stdout=self.log, stderr=self.log, start_new_session=True, env={**os.environ, **(env or {})})
+
+    def start(self, env=None):
+        """`spawn`, then waits until the daemon is healthy; returns (seconds
+        until healthy, applied LSN then)."""
+        started = time.time()
+        self.spawn(env)
         while time.time() - started < self.healthy_timeout:
             if self.proc.poll() is not None:
                 raise Violation(f"the daemon exited with {self.proc.returncode} while starting")

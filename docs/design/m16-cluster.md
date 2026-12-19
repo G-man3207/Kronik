@@ -667,3 +667,10 @@ ADR 0171 records the decisions; this is how they run.
   containers on one runner (`scripts/cluster-docker.py`); the run's `cluster`
   artifact keeps each script's output and every member's journal. On real
   machines they run by hand.
+- `scripts/verify-cluster-migration.py`, in `scripts/ci.sh ts`, makes the
+  data that the published v0.1.0 binary wrote into member 1 of three on one
+  machine, with 16 shards. The released log stays an unchanged prefix of
+  shard 0's, its turns read the same under their ids on member 1 and on the
+  member that leads shard 0 after it, and its actors stay on shard 0 (#2005).
+  It passed with a release build of d2927f44 (v0.7.0-dev) on 2026-12-19.
+  Accepting the criterion is the maintainers' decision.

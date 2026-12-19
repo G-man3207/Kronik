@@ -124,6 +124,7 @@ The acceptance runs that the build brief's milestones name.
 | Script | Purpose |
 | --- | --- |
 | `verify-compatibility.py` | Released logs and components through a candidate binary |
+| `verify-cluster-migration.py` | A released v0.1.0 node becomes member 1 of a cluster through a candidate binary: its log stays an unchanged prefix, its turns keep their ids on every member, and its actors stay on shard 0 (M16) |
 | `compatibility-contracts.py` | Backward compatibility of the published JSON contracts |
 | `compatibility-corpus.py`, `promote-compatibility-corpus.py` | Records released data under `tests/compatibility/` |
 
