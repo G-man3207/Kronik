@@ -521,12 +521,21 @@ Checks this binary against a data directory before it replaces the one
 that is running (M6). Offline and read-only apart from the report: the
 old daemon may keep running.
 
-**On a [cluster member](../guides/operations.md#cluster-members)**,
-`kronik upgrade check` replays only this member's copy of shard 0. The
-report is local, not replicated. With several shards the command warns on
-stderr (also with `--json` and `--dry-run`). A pass does not cover the
-other shards. Engine changes on multi-shard clusters are not supported.
-Rolling upgrades (M19) are not supported even with `--shards 1`.
+**On a [cluster member](../guides/operations.md#cluster-members)** of a
+cluster of several shards, `kronik upgrade check` replays this member's
+copy of every shard and writes one report for each: shard 0's as below, and
+`<data-dir>/shards/<shard>/upgrade/<engine>.json` for the others
+([ADR 0203](../adr/0203-each-shard-admits-an-engine-on-its-own-check.md)).
+The text has one line for each shard, and `--json` has `shards`, with each
+shard's report, beside the fields of shard 0; `passed` and `code` are of
+all the shards. The command exits 0 only when no shard has a verified
+difference, and the error names the shards that have one. A shard that has
+no log on this member yet is listed (`shards_without_log`) and gets no
+report. A shard's replay is of its own log: an input that an actor of
+another shard sent starts from its recording and counts among the root
+inputs, and a call to another shard gets its recorded answer. The reports
+are local, not replicated, and each is of one shard and one log.
+`kronik upgrade roll` (M19) is not built.
 
 When run as root against a nonroot installation, the check reads the key
 as root and then drops to the directory's owner, who checks the directory's
@@ -594,7 +603,13 @@ A Wasmtime patch also changes the recorded engine identity: 50.0.0 to
 50.0.1 still requires this check, with no verified difference in both
 replay modes. On a single node the new daemon refuses the old directory
 until the exact pair has a passing report, then writes one `EngineUpgrade`
-before serving. On a cluster only shard 0's leader checks the report.
+before serving. On a cluster every shard's node does so with the report of
+its own shard, when its member comes to lead it, and a member without that
+report does not run the shard. The report names its shard and the record
+it replayed through (`shard`, `checked_through_hash`), and the start
+refuses one of another shard or another log. A report allows one change of
+engines: the start refuses it once the log holds an engine change after
+that record, so going back needs the old binary's own check.
 Do not rewrite recorded engine metadata or relabel precompiled caches.
 
 Right under the verdict, the check counts the turns it could not verify

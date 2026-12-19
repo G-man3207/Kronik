@@ -254,6 +254,23 @@ impl Two {
         hold: Option<TestHold>,
         replication: Option<kronik_log::Replicated>,
     ) -> Two {
+        Two::try_start_holding(dir, segment_max_bytes, hold, replication)
+            .await
+            .unwrap()
+    }
+
+    /// Both nodes on a directory that has served, or why one did not start:
+    /// shard 0's starts first, and stays started only with shard 1's.
+    pub async fn try_start(dir: &Path) -> Result<Two, kronik_sched::StartError> {
+        Two::try_start_holding(dir, None, None, None).await
+    }
+
+    async fn try_start_holding(
+        dir: &Path,
+        segment_max_bytes: Option<u64>,
+        hold: Option<TestHold>,
+        replication: Option<kronik_log::Replicated>,
+    ) -> Result<Two, kronik_sched::StartError> {
         let link = Arc::new(Link::default());
         let keystore = Arc::new(KeystoreSlot::default());
         let config = NodeConfig {
@@ -271,9 +288,7 @@ impl Two {
         // Shard 0's node starts without waiting for a barrier.
         link.shards.store(1, Ordering::SeqCst);
         let env = Env::real(tokio::runtime::Handle::current());
-        let zero = kronik_sched::start_local(env.clone(), dir, config.clone())
-            .await
-            .unwrap();
+        let zero = kronik_sched::start_local(env.clone(), dir, config.clone()).await?;
         link.shards.store(2, Ordering::SeqCst);
         let one = kronik_sched::start_shard(
             env,
@@ -288,15 +303,15 @@ impl Two {
             },
             Some(Arc::new(Sealer::shared(keystore))),
         )
-        .await
-        .unwrap();
+        .await?;
         *link.nodes.lock().unwrap() = vec![Arc::downgrade(&zero), Arc::downgrade(&one)];
-        Two {
+        link.barrier.store(zero.epoch(), Ordering::SeqCst);
+        Ok(Two {
             link,
             zero,
             one,
             config,
-        }
+        })
     }
 
     /// A new node for shard 0, with a log of its own in `dir`.
