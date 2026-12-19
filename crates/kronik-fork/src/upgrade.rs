@@ -15,6 +15,7 @@ use kronik_runtime::{CodeStore, ENGINE_VERSION, PoolSize, build_engine};
 use kronik_sched::upgrade::{REPORT_SCHEMA, UpgradeReport};
 
 use crate::diff::{Diff, DiffOptions, Mode};
+use crate::index::ShardView;
 use crate::{
     BaseError, ProductionIndex, ReplayError, ReplaySetup, config_at, fork_kinds, pick_base,
 };
@@ -63,20 +64,54 @@ impl CheckError {
     }
 }
 
-/// The newest LSN on disk: the records of the last segment.
-async fn head(reader: &LogReader, log_dir: &Path) -> Result<Lsn, LogError> {
+/// The newest LSN on disk, and the hash of its record, which binds the
+/// report to this log (`kronik_sched::upgrade::record_hash`): the records of
+/// the last segment.
+async fn head(reader: &LogReader, log_dir: &Path) -> Result<(Lsn, String), LogError> {
     let starts = kronik_log::segment_starts(log_dir)?;
     let Some(&last) = starts.last() else {
-        return Ok(0);
+        return Ok((0, String::new()));
     };
-    let mut head = last - 1;
+    let mut head = (last - 1, String::new());
+    let newest = |c: kronik_log::Committed| (c.lsn, kronik_sched::upgrade::record_hash(&c.record));
     reader
         .read(last, Lsn::MAX, |c| {
-            head = c.lsn;
+            head = newest(c);
             Ok(())
         })
         .await?;
+    if head.1.is_empty() && head.0 > 0 {
+        let at = head.0;
+        reader
+            .read(at, at, |c| {
+                head = newest(c);
+                Ok(())
+            })
+            .await?;
+    }
     Ok(head)
+}
+
+/// One shard of a cluster of several, for [`check_shard`].
+pub struct Shard<'a> {
+    pub view: ShardView,
+    /// The member's code store, which its shards share ([`member_code`]):
+    /// a shard's data directory holds its log, its snapshots and its blobs
+    /// (docs/design/m16-cluster.md §8).
+    pub code: &'a CodeStore,
+}
+
+/// The code store of a member's data directory with this binary's engine,
+/// for the checks of its shards: each component is compiled once for all
+/// of them.
+pub fn member_code(member: &Path, workers: usize) -> Result<CodeStore, CheckError> {
+    code_store(member, pool(workers))
+}
+
+fn code_store(data: &Path, pool: PoolSize) -> Result<CodeStore, CheckError> {
+    let other = |e: kronik_runtime::CodeError| CheckError::Other(e.to_string());
+    let engine = build_engine(pool).map_err(other)?;
+    CodeStore::new(engine, Some(data.join("code"))).map_err(other)
 }
 
 /// Replays `(fork point, head]` of `data`'s main, where the fork point is
@@ -90,19 +125,45 @@ pub async fn check(
     workers: usize,
     sealer: Option<Arc<kronik_privacy::sealer::Sealer>>,
 ) -> Result<Checked, CheckError> {
-    // Room for each worker's turn and the callees of its calls, which a
-    // replay runs inside the worker. A pool of one instance per worker
-    // failed the first replayed call, as a divergence.
-    let pool = kronik_sched::pool::replay_instances(workers, kronik_sched::pool::available_cpus());
-    check_with_pool(
+    check_with_pool(env, data, window, workers, sealer, pool(workers)).await
+}
+
+/// [`check`] of one shard of a cluster of several, whose data directory is
+/// `data` (ADR 0203). The replay is the shard's own log's: an input that
+/// arrived from another shard starts from its recording, as a root input
+/// does and counted with them; a call to another shard's actor gets its
+/// recorded result; and nothing is delivered to another shard, whose own
+/// check replays it. Continuous mode only: the isolated one pairs turns by
+/// their root input's tree, and a tree that leaves the shard and comes back
+/// is not one tree here.
+pub async fn check_shard(
+    env: &Env,
+    data: &Path,
+    shard: Shard<'_>,
+    window: Duration,
+    workers: usize,
+    sealer: Option<Arc<kronik_privacy::sealer::Sealer>>,
+) -> Result<Checked, CheckError> {
+    run_check(
         env,
         data,
+        Some(shard),
         window,
         workers,
         sealer,
-        PoolSize::instances(pool),
+        pool(workers),
     )
     .await
+}
+
+fn pool(workers: usize) -> PoolSize {
+    // Room for each worker's turn and the callees of its calls, which a
+    // replay runs inside the worker. A pool of one instance per worker
+    // failed the first replayed call, as a divergence.
+    PoolSize::instances(kronik_sched::pool::replay_instances(
+        workers,
+        kronik_sched::pool::available_cpus(),
+    ))
 }
 
 /// [`check`] on an instance pool of `pool`. A turn that finds the pool full
@@ -118,13 +179,34 @@ pub async fn check_with_pool(
     sealer: Option<Arc<kronik_privacy::sealer::Sealer>>,
     pool: PoolSize,
 ) -> Result<Checked, CheckError> {
+    run_check(env, data, None, window, workers, sealer, pool).await
+}
+
+async fn run_check(
+    env: &Env,
+    data: &Path,
+    shard: Option<Shard<'_>>,
+    window: Duration,
+    workers: usize,
+    sealer: Option<Arc<kronik_privacy::sealer::Sealer>>,
+    pool: PoolSize,
+) -> Result<Checked, CheckError> {
     let branch = "main";
     let log_dir = data.join("branches").join(branch).join("log");
     let reader = LogReader::new(env.clone(), log_dir.clone(), branch);
-    let head = head(&reader, &log_dir).await?;
+    let (head, head_hash) = head(&reader, &log_dir).await?;
     if head == 0 {
         return Err(CheckError::NoLog(data.to_path_buf()));
     }
+    let own;
+    let code = match &shard {
+        Some(shard) => shard.code,
+        None => {
+            own = code_store(data, pool)?;
+            &own
+        }
+    };
+    let view = shard.map(|s| s.view);
     // The fork point from segment marks and a short tail read. Offline: the
     // daemon may still be writing, so the segments table can lag the log
     // tail, which the search still reads.
@@ -134,7 +216,15 @@ pub async fn check_with_pool(
     let state_db = data.join("branches").join(branch).join("state.db");
     let segments = crate::window::read_segments(&state_db).unwrap_or_default();
     let window_ms = u64::try_from(window.as_millis()).unwrap_or(u64::MAX);
-    let found = crate::window::discover_window(&reader, &segments, head, window_ms, floor).await?;
+    let found = crate::window::discover_shard_window(
+        &reader,
+        &segments,
+        head,
+        window_ms,
+        floor,
+        view.as_ref(),
+    )
+    .await?;
     let fork_lsn = match found.roots.last() {
         Some(newest) => {
             let since = newest.logical_time_ms.saturating_sub(window_ms);
@@ -148,7 +238,13 @@ pub async fn check_with_pool(
     };
     let from_engine = found.engine.unwrap_or_else(|| ENGINE_VERSION.to_owned());
     let base = pick_base(data, branch, fork_lsn, false, rebase)?;
-    let mut index = ProductionIndex::load_from(&reader, base, fork_lsn, head).await?;
+    let shard_id = view.as_ref().map_or(0, |v| v.shard);
+    let mode = if view.is_some() {
+        Mode::Continuous
+    } else {
+        Mode::Both
+    };
+    let mut index = ProductionIndex::load_shard(&reader, base, fork_lsn, head, view).await?;
     let privacy = sealer.map(|sealer| crate::privacy::ForkPrivacy {
         sealer,
         no_pii: false,
@@ -158,8 +254,6 @@ pub async fn check_with_pool(
     }
     let index = Arc::new(index);
     let other = |e: kronik_runtime::CodeError| CheckError::Other(e.to_string());
-    let engine = build_engine(pool).map_err(other)?;
-    let code = CodeStore::new(engine, Some(data.join("code"))).map_err(other)?;
     let fc = fork_kinds(
         &index,
         fork_lsn,
@@ -214,7 +308,7 @@ pub async fn check_with_pool(
     let blob_space = data.join("branches").join(&setup.fork);
     let setup = Arc::new(setup);
     let options = DiffOptions {
-        mode: Mode::Both,
+        mode,
         fuel_threshold: NO_FUEL_THRESHOLD,
         ..DiffOptions::default()
     };
@@ -251,6 +345,8 @@ pub async fn check_with_pool(
         window_ms,
         fork_lsn,
         checked_through_lsn: head,
+        shard: shard_id,
+        checked_through_hash: head_hash,
         root_inputs: out.diff.summary.root_inputs,
         turns: out.diff.summary.turns_prod,
         diff_hash: out.hash.clone(),

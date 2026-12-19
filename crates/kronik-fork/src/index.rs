@@ -72,6 +72,51 @@ pub fn input_label(input: Option<&pb::Input>) -> String {
     }
 }
 
+/// One shard of a cluster of several, for a replay of that shard's log alone
+/// (`kronik upgrade check`, ADR 0203): which actors are its own. Only a
+/// continuous replay reads it.
+#[derive(Debug, Clone)]
+pub struct ShardView {
+    pub shard: u32,
+    /// The cluster's number of shards.
+    pub count: u32,
+    /// The actors that stay on shard 0 whatever their hash (`ClusterPinned`).
+    pub pinned: std::sync::Arc<BTreeSet<ActorRef>>,
+}
+
+impl ShardView {
+    /// Whether `actor` is this shard's.
+    pub fn holds(&self, actor: &ActorRef) -> bool {
+        let shard = if self.pinned.contains(actor) {
+            0
+        } else {
+            kronik_core::ids::shard_of(actor, self.count)
+        };
+        shard == self.shard
+    }
+
+    /// Whether `turn` ran an input that an actor of another shard sent: a
+    /// message, a call or a compensation. Its sender's turn is in that
+    /// shard's log, so this log's replay starts from the recorded input, as
+    /// from a root input.
+    pub fn arrived(&self, turn: &pb::TurnRecord) -> bool {
+        let Some(pb::input::Kind::Message(m)) = turn.input.as_ref().and_then(|i| i.kind.as_ref())
+        else {
+            return false;
+        };
+        turn.actor.is_some()
+            && m.sender
+                .as_ref()
+                .is_some_and(|sender| !self.holds(&ActorRef::from_pb(sender)))
+    }
+}
+
+/// Whether a replay starts `turn` from its recorded input: a root input, or
+/// with `shard` an input that arrived from another shard.
+pub fn starts_replay(turn: &pb::TurnRecord, shard: Option<&ShardView>) -> bool {
+    causal::is_root_input(turn) || shard.is_some_and(|s| s.arrived(turn))
+}
+
 /// A snapshot a replay starts from instead of LSN 1 (m6-storage §3).
 #[derive(Debug, Clone)]
 pub struct Base {
@@ -171,6 +216,12 @@ pub struct ProductionIndex {
     pub no_pii: bool,
     /// One snapshot image for every cursor of this index (#197).
     pub(crate) snapshot: std::sync::OnceLock<std::sync::Arc<kronik_store::snapshot::SnapshotImage>>,
+    /// Set for the log of one shard of several ([`ProductionIndex::load_shard`]):
+    /// `roots` then holds the inputs that arrived from other shards too, and
+    /// nothing is sent to or run on an actor of another shard.
+    pub shard: Option<ShardView>,
+    /// The causal keys of the roots that arrived from another shard.
+    arrived: BTreeSet<Vec<u8>>,
 }
 
 impl ProductionIndex {
@@ -182,6 +233,17 @@ impl ProductionIndex {
         base: Option<Base>,
         fork_lsn: Lsn,
         to_lsn: Lsn,
+    ) -> Result<ProductionIndex, LogError> {
+        Self::load_shard(reader, base, fork_lsn, to_lsn, None).await
+    }
+
+    /// [`ProductionIndex::load_from`] for the log of `shard`, one of several.
+    pub async fn load_shard(
+        reader: &LogReader,
+        base: Option<Base>,
+        fork_lsn: Lsn,
+        to_lsn: Lsn,
+        shard: Option<ShardView>,
     ) -> Result<ProductionIndex, LogError> {
         let first = base.as_ref().map_or(1, |b| b.lsn + 1);
         // The LSN span is not the record count: reserving it allocates the
@@ -203,9 +265,31 @@ impl ProductionIndex {
                 c.lsn
             )));
         }
-        let mut index = ProductionIndex::from_records(records, fork_lsn, to_lsn);
+        let mut index =
+            ProductionIndex::from_shared(std::sync::Arc::new(records), fork_lsn, to_lsn, shard);
         index.base = base;
         Ok(index)
+    }
+
+    /// Whether `actor` is another shard's: the replay of this shard's log
+    /// neither sends to it nor runs it.
+    pub fn elsewhere(&self, actor: &ActorRef) -> bool {
+        self.shard.as_ref().is_some_and(|s| !s.holds(actor))
+    }
+
+    /// Whether `key` is the turn of an input that arrived from another shard.
+    pub fn arrived(&self, key: &pb::CausalKey) -> bool {
+        !self.arrived.is_empty() && self.arrived.contains(&causal::encode(key))
+    }
+
+    /// What this shard's actors sent that a leader of another shard took,
+    /// after `after`, in log order: the replay's store drops the rows there,
+    /// as production's did.
+    pub fn deliveries(&self, after: Lsn) -> impl Iterator<Item = &Committed> {
+        self.records
+            .iter()
+            .filter(move |c| c.lsn > after && c.lsn <= self.to_lsn)
+            .filter(|c| self.shard.is_some() && matches!(c.record, Record::OutboxDelivered(_)))
     }
 
     /// The first LSN of `records`.
@@ -214,18 +298,20 @@ impl ProductionIndex {
     }
 
     pub fn from_records(records: Vec<Committed>, fork_lsn: Lsn, to_lsn: Lsn) -> ProductionIndex {
-        ProductionIndex::from_shared(std::sync::Arc::new(records), fork_lsn, to_lsn)
+        ProductionIndex::from_shared(std::sync::Arc::new(records), fork_lsn, to_lsn, None)
     }
 
     fn from_shared(
         records: std::sync::Arc<Vec<Committed>>,
         fork_lsn: Lsn,
         to_lsn: Lsn,
+        shard: Option<ShardView>,
     ) -> ProductionIndex {
         let mut turns = BTreeMap::new();
         let mut trees: BTreeMap<String, Vec<Lsn>> = BTreeMap::new();
         let mut roots = Vec::new();
-        let mut begins: BTreeMap<String, Lsn> = BTreeMap::new();
+        let mut arrived = BTreeSet::new();
+        let mut begins: BTreeMap<Vec<u8>, Lsn> = BTreeMap::new();
         let mut erasures = Vec::new();
         for c in records.iter().take_while(|c| c.lsn <= to_lsn) {
             if let Record::Erasure(e) = &c.record {
@@ -233,9 +319,9 @@ impl ProductionIndex {
             }
             if let Record::TurnBegin(b) = &c.record
                 && let Some(key) = &b.causal_key
-                && key.path.is_empty()
+                && (key.path.is_empty() || shard.is_some())
             {
-                begins.entry(key.root.clone()).or_insert(c.lsn);
+                begins.entry(causal::encode(key)).or_insert(c.lsn);
             }
             let Record::TurnRecord(t) = &c.record else {
                 continue;
@@ -243,8 +329,11 @@ impl ProductionIndex {
             let Some(key) = &t.causal_key else { continue };
             turns.insert(causal::encode(key), c.lsn);
             trees.entry(key.root.clone()).or_default().push(c.lsn);
-            if c.lsn <= fork_lsn || !causal::is_root_input(t) {
+            if c.lsn <= fork_lsn || !starts_replay(t, shard.as_ref()) {
                 continue;
+            }
+            if !key.path.is_empty() {
+                arrived.insert(causal::encode(key));
             }
             let input = t.input.clone().unwrap_or_default();
             let Some(actor) = t.actor.as_ref().map(ActorRef::from_pb) else {
@@ -275,7 +364,7 @@ impl ProductionIndex {
                 _ => None,
             };
             let start_lsn = begins
-                .get(&key.root)
+                .get(&causal::encode(key))
                 .map_or(c.lsn, |b| (*b).min(c.lsn))
                 .max(fork_lsn + 1);
             roots.push(RootInput {
@@ -305,6 +394,8 @@ impl ProductionIndex {
             sealer: std::sync::Arc::new(kronik_privacy::sealer::Sealer::plain()),
             no_pii: false,
             snapshot: std::sync::OnceLock::new(),
+            shard,
+            arrived,
         }
     }
 
@@ -432,8 +523,12 @@ impl ProductionIndex {
         // records would avoid it if long windows make the last round slow.
         let mut records = (*self.records).clone();
         records.extend(std::sync::Arc::unwrap_or_clone(tail.records));
-        let mut index =
-            ProductionIndex::from_shared(std::sync::Arc::new(records), self.fork_lsn, to_lsn);
+        let mut index = ProductionIndex::from_shared(
+            std::sync::Arc::new(records),
+            self.fork_lsn,
+            to_lsn,
+            self.shard.clone(),
+        );
         index.base = self.base.clone();
         index.sealer = privacy.sealer.clone();
         index.no_pii = privacy.no_pii;

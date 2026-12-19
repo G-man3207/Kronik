@@ -537,7 +537,7 @@ See also: [`behavior-diff`](concepts/glossary.md#behavior-diff), [`ENGINE_VERSIO
 
 HTTP status 409, milestone M6. The engine version differs from the recorded one.
 
-Default hint: Run the recorded engine version. On a single node, you can verify a new one with `kronik upgrade check`.
+Default hint: Run the recorded engine version, or verify the new one with `kronik upgrade check`.
 
 The engine version, Kronik plus Wasmtime, is part of replay identity and is written in every `TurnBegin` and turn record. This binary's engine version does not match the one that the work at hand was recorded or verified with.
 
@@ -546,11 +546,11 @@ Typical causes:
 - Re-executing or replaying turns that were recorded with another engine version.
 - Running a new binary against a data directory before `kronik upgrade check` has verified the switch and recorded it as an `EngineUpgrade` record.
 
-To fix it, run a binary with the recorded engine version (`kronik --version` prints a binary's Kronik and Wasmtime versions), or, on a single node, verify the new binary first:
+To fix it, run a binary with the recorded engine version (`kronik --version` prints a binary's Kronik and Wasmtime versions), or verify the new binary first:
 
     kronik upgrade check --window 6h
 
-On a cluster member the check covers only this member's copy of shard 0. The report is local. Do not use it to change engines on a multi-shard cluster or to roll out an upgrade one member at a time.
+On a cluster member the check replays this member's copy of every shard, and each shard needs its own passing report. A member logs this code with a shard's number when it leads a shard above 0 without that report: it does not run the shard, and takes the report without a restart once the check has written it. The report is local to the member, and is of one shard and one log.
 
 See also: [`engine`](concepts/glossary.md#engine), [`ENGINE_UPGRADE_DIVERGED`](#engine_upgrade_diverged).
 
@@ -971,7 +971,7 @@ A follower forwards plain HTTP only. A WebSocket upgrade, or a GET that an SSE r
 
 An election takes one to two seconds. If the error persists, run `kronik cluster status` on the members and check that a majority can reach each other on the cluster port. The API socket and the API's TCP listener are served only by the leader of shard 0. A follower under the root service has neither; one under the nonroot service, which binds them when it starts, answers the API socket's clients with this code and closes connections to its API's TCP listener and its admin listener at once. `kronik cluster status` works on every member.
 
-If a shard above 0 has no leader despite a reachable majority, check the members' logs for `starting a shard's node failed`. A member that could not start that shard's node still votes but will not lead the shard until it restarts. Fix the reported problem before restarting the member.
+If a shard above 0 has no leader despite a reachable majority, check the members' logs for `starting a shard's node failed; refusing leadership`. A member that logged it still votes but will not lead the shard until it restarts. Fix the reported problem before restarting the member.
 
 If `kronik dead-letters resend` could not connect to the shard's leader or the member refused the request before it started, retry once the leader is reachable. If the message says the resend may have run, check the `RESENT AS` column in `kronik dead-letters list` before trying again. A dry run never sends the letter and is safe to repeat.
 

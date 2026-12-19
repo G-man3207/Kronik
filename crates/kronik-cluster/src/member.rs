@@ -1429,6 +1429,14 @@ pub fn initial_book(
     .encode_to_vec()
 }
 
+/// The pinned actors that a `members` file holds, for an offline command
+/// that asks which shard an actor is on.
+pub fn pinned_in(book: &[u8]) -> Result<Vec<pb::ActorRef>, String> {
+    BookFile::decode(book)
+        .map(|file| file.pinned)
+        .map_err(|e| format!("the membership book does not decode: {e}"))
+}
+
 async fn load_book(env: &Env, path: &std::path::Path) -> Result<BookFile, String> {
     if !env
         .fs

@@ -23,8 +23,8 @@ use crate::cli::{self, field, next, shell_quote};
 pub enum UpgradeCommand {
     /// Replay recent history with this binary and refuse a behavior change.
     ///
-    /// On a cluster member this checks only its copy of shard 0. The report
-    /// is local. Engine changes on multi-shard clusters are not supported.
+    /// On a cluster member this checks its copy of every shard, and writes
+    /// one report for each. The reports are local to the member.
     Check(CheckArgs),
 }
 
@@ -65,6 +65,9 @@ pub(crate) struct UpgradeCheckOutput {
     window_ms: u64,
     fork_lsn: u64,
     checked_through_lsn: u64,
+    /// The hash of the record at `checked_through_lsn`: the log the report
+    /// is of. A start reads that record again before it takes the report.
+    checked_through_hash: String,
     root_inputs: u64,
     turns: u64,
     /// Turns the identity replay could not verify because they met erased
@@ -75,6 +78,8 @@ pub(crate) struct UpgradeCheckOutput {
     #[serde(default)]
     unverifiable: u64,
     diff_hash: String,
+    /// No shard has a verified difference. With `shards`, the fields beside
+    /// it are shard 0's and this one is of every shard.
     passed: bool,
     checked_wall_ms: u64,
     dry_run: bool,
@@ -87,6 +92,39 @@ pub(crate) struct UpgradeCheckOutput {
     /// `ENGINE_UPGRADE_DIVERGED` when a verified difference remains.
     #[serde(skip_serializing_if = "Option::is_none")]
     code: Option<String>,
+    /// On a member of a cluster of several shards: the check of each shard
+    /// whose log this member holds, shard 0 first. Each has a report of its
+    /// own, which allows the engine for that shard only (ADR 0203).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    shards: Vec<ShardCheck>,
+    /// On such a member: the shards it holds no log of yet. Nothing was
+    /// replayed and no report was written for them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    shards_without_log: Vec<u32>,
+}
+
+/// One shard's check on a member of a cluster of several shards.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub(crate) struct ShardCheck {
+    shard: u32,
+    from_engine: String,
+    to_engine: String,
+    fork_lsn: u64,
+    checked_through_lsn: u64,
+    checked_through_hash: String,
+    /// The inputs the replay started from: the shard's root inputs, and the
+    /// messages and calls that arrived from other shards.
+    root_inputs: u64,
+    turns: u64,
+    unverifiable: u64,
+    diff_hash: String,
+    passed: bool,
+    /// Set when the shard's report file was written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    report_path: Option<String>,
+    /// Set when the shard's diverging diff was written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diff_path: Option<String>,
 }
 
 struct Done {
@@ -184,83 +222,175 @@ fn execute(args: CheckArgs) -> Result<Done, ApiError> {
                 format!("starting the runtime failed: {e}"),
             )
         })?;
-    let checked = rt.block_on(async {
+    let shards = member_shards(&data)?;
+    let window = Duration::from_millis(window_ms);
+    let (checks, without_log) = rt.block_on(async {
         let env = Env::real(tokio::runtime::Handle::current());
         let sealer = offline_sealer(&data, source)?;
-        kronik_fork::upgrade::check(
-            &env,
-            &data,
-            Duration::from_millis(window_ms),
-            workers,
-            sealer,
-        )
-        .await
-        .map_err(check_error)
+        let Some(cluster) = &shards else {
+            let checked = kronik_fork::upgrade::check(&env, &data, window, workers, sealer)
+                .await
+                .map_err(check_error)?;
+            return Ok((vec![(data.clone(), checked)], Vec::new()));
+        };
+        let code = kronik_fork::upgrade::member_code(&data, workers).map_err(check_error)?;
+        let mut checks = Vec::new();
+        let mut without_log = Vec::new();
+        for shard in 0..cluster.count {
+            let dir = crate::cluster::shard_data(&data, shard);
+            let of = kronik_fork::upgrade::Shard {
+                view: kronik_fork::index::ShardView {
+                    shard,
+                    count: cluster.count,
+                    pinned: cluster.pinned.clone(),
+                },
+                code: &code,
+            };
+            let checked =
+                kronik_fork::upgrade::check_shard(&env, &dir, of, window, workers, sealer.clone());
+            match checked.await {
+                Ok(checked) => checks.push((dir, checked)),
+                Err(CheckError::NoLog(_)) if shard > 0 => without_log.push(shard),
+                Err(e) => return Err(of_shard(shard, check_error(e))),
+            }
+        }
+        Ok((checks, without_log))
     })?;
 
-    let report_file = UpgradeReport::path(&data, &checked.report.to_engine);
-    let diff_file = report_file.with_extension("diff.json");
-    let (report_path, diff_path) = if args.dry_run {
-        (None, None)
-    } else {
-        checked.report.write(&data).map_err(|e| {
-            ApiError::new(
-                ErrorCode::BadRequest,
-                format!("could not write the upgrade report: {e}"),
-            )
-            .with_hint(format!("Check that {} is writable.", data.display()))
-        })?;
-        if checked.report.passed {
-            let _ = std::fs::remove_file(&diff_file);
-            (Some(report_file.display().to_string()), None)
+    let mut outputs = Vec::with_capacity(checks.len());
+    for (dir, checked) in &checks {
+        let (report_path, diff_path) = if args.dry_run {
+            (None, None)
         } else {
-            crate::project::build::write_output(&diff_file, &checked.diff_bytes).map_err(|e| {
-                ApiError::new(
-                    ErrorCode::BadRequest,
-                    format!("could not write the diff: {e}"),
-                )
-            })?;
-            (
-                Some(report_file.display().to_string()),
-                Some(diff_file.display().to_string()),
-            )
-        }
+            write_report(dir, checked)?
+        };
+        let r = &checked.report;
+        outputs.push(ShardCheck {
+            shard: r.shard,
+            from_engine: r.from_engine.clone(),
+            to_engine: r.to_engine.clone(),
+            fork_lsn: r.fork_lsn,
+            checked_through_lsn: r.checked_through_lsn,
+            checked_through_hash: r.checked_through_hash.clone(),
+            root_inputs: r.root_inputs,
+            turns: r.turns,
+            unverifiable: r.unverifiable,
+            diff_hash: r.diff_hash.clone(),
+            passed: r.passed,
+            report_path,
+            diff_path,
+        });
+    }
+    let Some(((_, first), zero)) = checks.first().zip(outputs.first().cloned()) else {
+        return Err(ApiError::new(
+            ErrorCode::Internal,
+            "the check replayed nothing",
+        ));
     };
-
+    let passed = outputs.iter().all(|shard| shard.passed);
     let value = UpgradeCheckOutput {
-        schema: checked.report.schema.clone(),
-        from_engine: checked.report.from_engine.clone(),
-        to_engine: checked.report.to_engine.clone(),
-        window_ms: checked.report.window_ms,
-        fork_lsn: checked.report.fork_lsn,
-        checked_through_lsn: checked.report.checked_through_lsn,
-        root_inputs: checked.report.root_inputs,
-        turns: checked.report.turns,
-        unverifiable: checked.report.unverifiable,
-        diff_hash: checked.report.diff_hash.clone(),
-        passed: checked.report.passed,
-        checked_wall_ms: checked.report.checked_wall_ms,
+        schema: first.report.schema.clone(),
+        from_engine: zero.from_engine,
+        to_engine: zero.to_engine,
+        window_ms: first.report.window_ms,
+        fork_lsn: zero.fork_lsn,
+        checked_through_lsn: zero.checked_through_lsn,
+        checked_through_hash: zero.checked_through_hash,
+        root_inputs: zero.root_inputs,
+        turns: zero.turns,
+        unverifiable: zero.unverifiable,
+        diff_hash: zero.diff_hash,
+        passed,
+        checked_wall_ms: first.report.checked_wall_ms,
         dry_run: args.dry_run,
-        report_path: report_path.clone(),
-        diff_path: diff_path.clone(),
-        code: (!checked.report.passed)
-            .then(|| ErrorCode::EngineUpgradeDiverged.as_str().to_owned()),
+        report_path: zero.report_path,
+        diff_path: zero.diff_path,
+        code: (!passed).then(|| ErrorCode::EngineUpgradeDiverged.as_str().to_owned()),
+        shards: if shards.is_some() {
+            outputs
+        } else {
+            Vec::new()
+        },
+        shards_without_log: without_log,
     };
-    let error = (!checked.report.passed).then(|| diverge_error(&value, &args.window));
-    let warning = shard_warning(&data);
-    let text = render(
-        &value,
-        &args,
-        &data,
-        selected_config.as_deref(),
-        warning.is_some(),
-    );
+    let error = (!passed).then(|| diverge_error(&value, &args.window));
+    let text = render(&value, &args, &data, selected_config.as_deref());
     Ok(Done {
         text,
         value,
         error,
-        notes: warning.into_iter().chain(state_note(&plan)).collect(),
+        notes: state_note(&plan).into_iter().collect(),
     })
+}
+
+/// Writes a check's report into the data directory it is of, and the diff
+/// next to it when it diverged: the paths of what was written.
+fn write_report(
+    dir: &Path,
+    checked: &kronik_fork::upgrade::Checked,
+) -> Result<(Option<String>, Option<String>), ApiError> {
+    let report_file = UpgradeReport::path(dir, &checked.report.to_engine);
+    let diff_file = report_file.with_extension("diff.json");
+    checked.report.write(dir).map_err(|e| {
+        ApiError::new(
+            ErrorCode::BadRequest,
+            format!("could not write the upgrade report: {e}"),
+        )
+        .with_hint(format!("Check that {} is writable.", dir.display()))
+    })?;
+    let report = Some(report_file.display().to_string());
+    if checked.report.passed {
+        let _ = std::fs::remove_file(&diff_file);
+        return Ok((report, None));
+    }
+    crate::project::build::write_output(&diff_file, &checked.diff_bytes).map_err(|e| {
+        ApiError::new(
+            ErrorCode::BadRequest,
+            format!("could not write the diff: {e}"),
+        )
+    })?;
+    Ok((report, Some(diff_file.display().to_string())))
+}
+
+/// A cluster of several shards, as an offline check of one of its members
+/// needs it.
+struct MemberShards {
+    count: u32,
+    pinned: std::sync::Arc<std::collections::BTreeSet<kronik_core::ids::ActorRef>>,
+}
+
+/// `Some` for a member of a cluster of several shards. A member whose shard
+/// count or pinned actors cannot be read has no check: a pass of shard 0
+/// alone would allow nothing (ADR 0203).
+fn member_shards(data: &Path) -> Result<Option<MemberShards>, ApiError> {
+    let unreadable = |what: &str, e: &dyn std::fmt::Display| {
+        ApiError::new(
+            ErrorCode::Unavailable,
+            format!("could not read the member's {what}: {e}"),
+        )
+        .with_hint(
+            "Nothing was compared and no report was written. The check of a cluster member \
+             needs its shard count and its pinned actors, from the `cluster` directory of the \
+             data directory.",
+        )
+    };
+    let count = match crate::cluster::member_shards(data) {
+        Ok(Some(count)) if count > 1 => count,
+        Ok(_) => return Ok(None),
+        Err(e) => return Err(unreadable("shard count", &e)),
+    };
+    let pinned =
+        crate::cluster::member_pinned(data).map_err(|e| unreadable("pinned actors", &e))?;
+    Ok(Some(MemberShards {
+        count,
+        pinned: std::sync::Arc::new(pinned),
+    }))
+}
+
+/// `error` of the check of shard `shard`.
+fn of_shard(shard: u32, mut error: ApiError) -> ApiError {
+    error.message = format!("shard {shard}: {}", error.message);
+    error
 }
 
 /// The key of the data directory, as far as it was read before the drop.
@@ -310,23 +440,6 @@ fn ask_state(data: &Path) -> Result<kronik_sched::snapshots::StatePlan, ApiError
         .map_err(|text| ApiError::new(ErrorCode::StorageCorrupt, text))
 }
 
-/// An offline check replays the member's main log, never the logs under
-/// `shards/`. Do not recommend a restart if we cannot establish coverage.
-fn shard_warning(data: &Path) -> Option<String> {
-    match crate::cluster::member_shards(data) {
-        Ok(Some(shards)) if shards > 1 => Some(format!(
-            "warning: upgrade check covers only shard 0 of the cluster's {shards} shards. \
-             The report is local to this member; engine changes are not supported on \
-             multi-shard clusters."
-        )),
-        Ok(_) => None,
-        Err(e) => Some(format!(
-            "warning: could not determine the member's shard count: {e}. Do not use this \
-             check to change the cluster's engine."
-        )),
-    }
-}
-
 /// What the first start does with the databases, when it is not nothing.
 fn state_note(plan: &kronik_sched::snapshots::StatePlan) -> Option<String> {
     let mut parts = Vec::new();
@@ -361,17 +474,31 @@ fn unverifiable_text(turns: u64) -> String {
 }
 
 fn diverge_error(v: &UpgradeCheckOutput, window: &str) -> ApiError {
-    let where_ = v
-        .diff_path
+    let diverged: Vec<&ShardCheck> = v.shards.iter().filter(|s| !s.passed).collect();
+    let (what, root_inputs, diff_hash, diff_path) = match diverged.as_slice() {
+        [] => (String::new(), v.root_inputs, &v.diff_hash, &v.diff_path),
+        [first, rest @ ..] => (
+            format!(
+                " on shard {}{}",
+                first.shard,
+                rest.iter()
+                    .map(|s| format!(", {}", s.shard))
+                    .collect::<String>()
+            ),
+            first.root_inputs,
+            &first.diff_hash,
+            &first.diff_path,
+        ),
+    };
+    let where_ = diff_path
         .as_deref()
         .map(|p| format!(" The diff is {p}."))
         .unwrap_or_else(|| " Re-run without --dry-run to write the diff.".to_owned());
     ApiError::new(
         ErrorCode::EngineUpgradeDiverged,
         format!(
-            "identity replay of the last {window} has a verified difference ({} root inputs, \
-             diff {})",
-            v.root_inputs, v.diff_hash
+            "identity replay of the last {window} has a verified difference{what} \
+             ({root_inputs} root inputs, diff {diff_hash})",
         ),
     )
     .with_hint(format!(
@@ -388,38 +515,58 @@ fn render(
     args: &CheckArgs,
     data: &Path,
     config_path: Option<&Path>,
-    partial: bool,
 ) -> String {
     let window = &args.window;
     let mut out = String::new();
     let verb = if v.passed { "passed" } else { "diverged" };
     let dry = if v.dry_run { "Dry run: " } else { "" };
-    let _ = writeln!(
-        out,
-        "{dry}Upgrade check {verb}: {} -> {}, window {window}, fork lsn {} through {}",
-        v.from_engine, v.to_engine, v.fork_lsn, v.checked_through_lsn
-    );
-    field(
-        &mut out,
-        "Unverifiable",
-        &[unverifiable_text(v.unverifiable)],
-        "",
-    );
-    field(&mut out, "Root inputs", &[v.root_inputs.to_string()], "");
-    field(&mut out, "Turns", &[v.turns.to_string()], "");
-    field(&mut out, "Diff", std::slice::from_ref(&v.diff_hash), "");
-    if let Some(path) = &v.report_path {
-        field(&mut out, "Report", std::slice::from_ref(path), "");
-    }
-    if let Some(path) = &v.diff_path {
-        field(&mut out, "Diff file", std::slice::from_ref(path), "");
+    if v.shards.is_empty() {
+        let _ = writeln!(
+            out,
+            "{dry}Upgrade check {verb}: {} -> {}, window {window}, fork lsn {} through {}",
+            v.from_engine, v.to_engine, v.fork_lsn, v.checked_through_lsn
+        );
+        field(
+            &mut out,
+            "Unverifiable",
+            &[unverifiable_text(v.unverifiable)],
+            "",
+        );
+        field(&mut out, "Root inputs", &[v.root_inputs.to_string()], "");
+        field(&mut out, "Turns", &[v.turns.to_string()], "");
+        field(&mut out, "Diff", std::slice::from_ref(&v.diff_hash), "");
+        if let Some(path) = &v.report_path {
+            field(&mut out, "Report", std::slice::from_ref(path), "");
+        }
+        if let Some(path) = &v.diff_path {
+            field(&mut out, "Diff file", std::slice::from_ref(path), "");
+        }
+    } else {
+        let _ = writeln!(
+            out,
+            "{dry}Upgrade check {verb}: to {}, window {window}, {} shards",
+            v.to_engine,
+            v.shards.len() + v.shards_without_log.len()
+        );
+        for shard in &v.shards {
+            field(
+                &mut out,
+                &format!("Shard {}", shard.shard),
+                &shard_lines(shard),
+                "",
+            );
+        }
+        if !v.shards_without_log.is_empty() {
+            let shards: Vec<String> = v.shards_without_log.iter().map(u32::to_string).collect();
+            let none = format!(
+                "{}: this member holds no log of them yet, and wrote no report",
+                shards.join(", ")
+            );
+            field(&mut out, "Not checked", &[none], "");
+        }
     }
     if v.dry_run {
         let _ = writeln!(out, "Nothing was written.");
-    }
-    if partial && v.passed {
-        out.push_str(&next(&["kronik explain engine".to_owned()]));
-        return out;
     }
     let dir = shell_quote(&data.display().to_string());
     let mut next_cmd = if v.passed && !v.dry_run {
@@ -450,6 +597,35 @@ fn render(
     }
     out.push_str(&next(&[next_cmd]));
     out
+}
+
+/// One shard's check, on a member of a cluster of several shards.
+fn shard_lines(shard: &ShardCheck) -> Vec<String> {
+    let verb = if shard.passed { "passed" } else { "diverged" };
+    let mut lines = vec![format!(
+        "{verb}: from {}, fork lsn {} through {}, {} root inputs, {} turns, {} unverifiable, \
+         diff {}",
+        shard.from_engine,
+        shard.fork_lsn,
+        shard.checked_through_lsn,
+        shard.root_inputs,
+        shard.turns,
+        shard.unverifiable,
+        shard.diff_hash
+    )];
+    lines.extend(
+        shard
+            .report_path
+            .iter()
+            .map(|path| format!("report {path}")),
+    );
+    lines.extend(
+        shard
+            .diff_path
+            .iter()
+            .map(|path| format!("diff file {path}")),
+    );
+    lines
 }
 
 fn default_workers() -> usize {

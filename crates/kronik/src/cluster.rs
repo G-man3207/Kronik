@@ -55,6 +55,11 @@ const MAX_FORWARD_BYTES: usize = 64 << 20;
 /// What a request forwarded to another shard's gateway may take beyond that
 /// gateway's timeout: the trip and the answer's way back.
 const FORWARD_SLACK: Duration = Duration::from_secs(5);
+/// How long a member stays out of a shard's group after it refused to run
+/// the shard on its engine (ADR 0203), before it follows the shard again.
+const ENGINE_REFUSAL_PAUSE: Duration = Duration::from_secs(5);
+/// How often a member repeats in its log that it refuses a shard's engine.
+const ENGINE_REFUSAL_REPEAT: Duration = Duration::from_secs(60);
 /// How long the gateway hop's connect, TLS handshake and HTTP/1 handshake
 /// may take. The cluster port's connect uses the same bound.
 const HOP_TLS_TIMEOUT: Duration = Duration::from_secs(3);
@@ -970,6 +975,29 @@ async fn append_records(
         .await
         .map_err(|e| anyhow!("writing member 1: {e}"))?;
     Ok(())
+}
+
+/// The actors that stay on shard 0 whatever their hash, for an offline
+/// command: those of the membership book that `serve` keeps. A member that
+/// has not served yet has an empty book, and none.
+pub(crate) fn member_pinned(data: &Path) -> std::io::Result<BTreeSet<kronik_core::ids::ActorRef>> {
+    let book = match std::fs::read(data.join(DIR).join("members")) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(e) => return Err(e),
+    };
+    let pinned = kronik_cluster::member::pinned_in(&book).map_err(std::io::Error::other)?;
+    let actors = pinned.iter().map(kronik_core::ids::ActorRef::from_pb);
+    Ok(actors.collect())
+}
+
+/// The data directory of shard `s` of the member whose own is `data`: shard
+/// 0's is the member's.
+pub(crate) fn shard_data(data: &Path, s: u32) -> PathBuf {
+    match s {
+        0 => data.to_path_buf(),
+        s => shard_dir(data, s),
+    }
 }
 
 fn record_of(m: &MemberFile) -> pb::ClusterMember {
@@ -4983,6 +5011,7 @@ impl Ctx {
     async fn supervise(self: Arc<Self>, s: u32) {
         let mut synced = None;
         let mut follower_only = false;
+        let mut refused: Option<(String, std::time::Instant)> = None;
         loop {
             let Some(group) = self.member.group(s) else {
                 return;
@@ -5052,10 +5081,22 @@ impl Ctx {
             let node = match started {
                 Ok(node) => node,
                 Err(e) => {
+                    let engine = matches!(e, kronik_sched::StartError::EngineMismatch(_));
                     group.stop();
                     scope.stop().await;
                     let stopped = group.wait_for(|st| st.fatal.is_some()).await;
-                    if stopped.stopped_while_leading(status.term) {
+                    if engine {
+                        let text = e.to_string();
+                        let said = refused.as_ref().is_some_and(|(last, at)| {
+                            *last == text && at.elapsed() < ENGINE_REFUSAL_REPEAT
+                        });
+                        if said {
+                            tracing::debug!(shard = s, error = %text, "starting a shard's node failed");
+                        } else {
+                            tracing::error!(shard = s, error = %text, "starting a shard's node failed");
+                            refused = Some((text, std::time::Instant::now()));
+                        }
+                    } else if stopped.stopped_while_leading(status.term) {
                         follower_only = true;
                         tracing::error!(
                             shard = s,
@@ -5066,9 +5107,13 @@ impl Ctx {
                         tracing::debug!(shard = s, error = %e, "the group stopped during startup");
                     }
                     self.discard_marked_state(s);
+                    if engine {
+                        tokio::time::sleep(ENGINE_REFUSAL_PAUSE).await;
+                    }
                     continue;
                 }
             };
+            refused = None;
             node.on_segment_rewritten(on_rewritten_segment(self.member.clone(), s));
             let _ = slot.set(node.clone());
             let gateway = Arc::new(Gateway::new(node.clone(), self.gateway.clone()));

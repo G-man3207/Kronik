@@ -6,6 +6,7 @@
 
 mod common;
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -72,6 +73,58 @@ fn two_turns(dir: &Path, history: Option<Duration>) -> (Proc, Lsn) {
 
 fn open_props(p: &Proc, dir: &Path) -> Arc<Proposals> {
     Arc::new(Proposals::open(p.node.clone(), dir.to_path_buf()).unwrap())
+}
+
+#[test]
+fn fork_create_refuses_invalid_names_without_writing() {
+    let dir = tempdir();
+    let data = dir.path().join("data");
+    let p = Proc::start(&data);
+    let props = open_props(&p, &data);
+    let head = p.node.applied_lsn();
+    let create = |name: &str| {
+        p.rt.block_on(props.create_fork(Some(name.into()), head, false, audit(), false, p.owner()))
+    };
+    let entries = || {
+        [dir.path(), &data, &data.join("branches")].map(|path| {
+            std::fs::read_dir(path)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<BTreeSet<_>>()
+        })
+    };
+    let before = entries();
+    for name in [
+        "main",
+        "p-abc123",
+        "v-abc123",
+        "../..",
+        "a/b",
+        "Foo",
+        "a_b",
+        "-lead",
+        &"a".repeat(64),
+    ] {
+        let err = create(name).unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadRequest, "{name:?}: {err}");
+        assert!(
+            err.message
+                .contains(&format!("{name:?} is not a valid fork name")),
+            "{name:?}: {err}"
+        );
+        assert_eq!(
+            entries(),
+            before,
+            "refusing {name:?} changed the directory entries"
+        );
+    }
+    assert!(p.rt.block_on(props.list()).is_empty());
+
+    let (fork, dry_run) = create("abc-1").unwrap();
+    assert!(!dry_run);
+    assert_eq!(fork.id, "abc-1");
+    assert!(data.join("branches/abc-1/proposal.json").is_file());
+    assert!(p.rt.block_on(props.list()).iter().any(|f| f.id == fork.id));
 }
 
 #[test]

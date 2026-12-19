@@ -408,6 +408,10 @@ enum Queued {
     /// Production's `Erasure` of a subject through a key version, at its
     /// place: continuous replay deletes what production deleted there.
     Erasure(String, u32),
+    /// Production's `OutboxDelivered`, at its place, in the replay of one
+    /// shard's log: a leader of another shard took these messages, and their
+    /// rows and pins leave the replay's store as they left production's.
+    Delivered(Box<Record>),
 }
 
 struct Runner {
@@ -658,6 +662,7 @@ impl Runner {
         for queued in lock(&self.queue).values_mut() {
             if let Queued::Turn(p) = queued
                 && !p.key.path.is_empty()
+                && !self.setup.index.arrived(&p.key)
             {
                 tombstone_input(&mut p.input, subject, key_version);
             }
@@ -682,10 +687,22 @@ impl Runner {
                     self.erase(&subject, key_version, order.first().copied().unwrap_or(0))?;
                     continue;
                 }
+                Queued::Delivered(record) => {
+                    self.flush_leaves()?;
+                    self.store.apply(&[Committed {
+                        lsn: self.store.applied.get() + 1,
+                        pos: Position {
+                            segment: 0,
+                            offset: 0,
+                        },
+                        record: *record,
+                    }])?;
+                    continue;
+                }
             };
             self.flush_leaves()?;
             self.catch_up(&mut p)?;
-            let root = p.key.path.is_empty();
+            let root = p.key.path.is_empty() || self.setup.index.arrived(&p.key);
             // A timer fire runs only while the stored due time is still the
             // one that was queued. Cancel, or a later schedule of the same
             // id, skips it; the replacement stays queued.
@@ -837,6 +854,9 @@ impl Runner {
             );
         }
         for (i, mut m) in self.store.db().mailbox()?.into_iter().enumerate() {
+            if self.setup.index.elsewhere(&m.to) {
+                continue;
+            }
             let order = match self.setup.index.turn(&m.causal_key) {
                 Some((lsn, _)) => vec![lsn],
                 None if self.setup.rebase => continue,
@@ -1574,6 +1594,9 @@ impl Runner {
             let Some(to) = m.to.as_ref().map(ActorRef::from_pb) else {
                 continue;
             };
+            if self.setup.index.elsewhere(&to) {
+                continue;
+            }
             let key = causal::child(&p.key, &p.actor, m.ordinal);
             if self.deferred(&key) {
                 continue;
@@ -1619,6 +1642,9 @@ impl Runner {
             let Some(to) = m.to.as_ref().map(ActorRef::from_pb) else {
                 continue;
             };
+            if self.setup.index.elsewhere(&to) {
+                continue;
+            }
             let key = causal::compensation(&p.key, &p.actor, m.ordinal, &to);
             if self.deferred(&key) {
                 continue;
@@ -3540,6 +3566,18 @@ impl ReplayGate {
                     && sealer.fingerprint_matches(msg_subject.as_deref(), &p.fingerprint, &plain)
             })
             .map(|p| p.error.clone());
+        let elsewhere = self.runner.setup.index.elsewhere(&to).then(|| {
+            self.prod_at(ordinal)
+                .filter(|p| {
+                    p.kind == "actor.call"
+                        && sealer.fingerprint_matches(
+                            msg_subject.as_deref(),
+                            &p.fingerprint,
+                            &plain,
+                        )
+                })
+                .cloned()
+        });
         let mut rec = pb::EffectRecord {
             ordinal,
             kind: "actor.call".into(),
@@ -3550,6 +3588,9 @@ impl ReplayGate {
             blobs,
             ..Default::default()
         };
+        if let Some(recorded) = elsewhere {
+            return self.served_elsewhere(ordinal, recorded, &to, compensate);
+        }
         let (outcome, turn_id, callee_lsn) = if to == self.actor || self.call_chain.contains(&to) {
             (CallOutcome::Reentrant, String::new(), None)
         } else if !self.runner.setup.kinds.contains_key(&to.kind) {
@@ -3670,6 +3711,38 @@ impl ReplayGate {
         }
         self.push(rec)?;
         out
+    }
+
+    /// A call to an actor of another shard, in the replay of one shard's
+    /// log: the callee's turn is in that shard's log, where its own replay
+    /// starts from the recorded input, so the caller gets the recorded
+    /// result of the same request, as a recorded effect is served (M3). A
+    /// request production did not make at this place has no result: the
+    /// call is refused, and the turn differs from its recording.
+    fn served_elsewhere(
+        &self,
+        ordinal: u32,
+        recorded: Option<pb::EffectRecord>,
+        to: &ActorRef,
+        compensate: Option<pb::Message>,
+    ) -> Result<CallOutcome, GateError> {
+        let Some(mut recorded) = recorded else {
+            let error = format!(
+                "{}: {to} is on another shard, and the recorded turn made no such call",
+                ErrorCode::Unavailable.as_str()
+            );
+            self.push(self.denied(ordinal, "actor.call", format!("actor:{to}"), error.clone()))?;
+            return Ok(CallOutcome::NotSent(error));
+        };
+        let outcome = kronik_sched::effects::outcome_of_call(&recorded);
+        if recorded.successful_call()
+            && let Some(c) = compensate
+        {
+            self.push_compensation(ordinal, to, c);
+        }
+        recorded.grounding = pb::Grounding::Exact as i32;
+        self.push(recorded)?;
+        outcome
     }
 
     /// A call that timed out in production, met with the same request: the
@@ -4374,6 +4447,10 @@ impl Continuous {
             {
                 lock(&self.runner.queue)
                     .insert(vec![*lsn], Queued::Erasure(subject.clone(), *key_version));
+            }
+            for c in self.setup.index.deliveries(self.replayed_to) {
+                lock(&self.runner.queue)
+                    .insert(vec![c.lsn], Queued::Delivered(Box::new(c.record.clone())));
             }
             self.runner
                 .clone()

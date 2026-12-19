@@ -506,6 +506,16 @@ read:
    (`kronik_fork::upgrade::check` and `kronik_sched::upgrade` hold the two
    halves; the report's fuel threshold is a finite 10^12, since JSON has no
    infinity.)
+4. The report also names what it is of: `shard` (0 on a single node) and
+   `checked_through_hash`, the BLAKE3 of the kind and the encoding of the
+   record at `checked_through_lsn`. The start reads that record again and
+   refuses a report of another shard or of another log, and one after
+   whose `checked_through_lsn` the log holds an `EngineUpgrade`: a report
+   allows one change of engines. In a cluster of
+   several shards every shard has a report and a gate of its own, and its
+   check replays the shard's own log
+   ([ADR 0203](../adr/0203-each-shard-admits-an-engine-on-its-own-check.md),
+   [M16 §8](m16-cluster.md#8-shards) item 15).
 
 ## 8. State hash and integrity
 

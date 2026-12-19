@@ -446,7 +446,8 @@ ADR 0171 records the decisions; this is how they run.
    for those already running, and the group opens again from disk as a
    follower. If `start_shard` fails while the member still leads, it follows
    that shard until the member restarts. It still votes and replicates but
-   neither starts an election nor accepts a leadership transfer (ADR 0203).
+   neither starts an election nor accepts a leadership transfer (ADR 0204).
+   A refusal of the shard's engine is the exception (item 15).
    The member's other shards keep running. Turn ids of shards above 0 are
    `<branch>:<shard>:<lsn>`; shard 0's stay `<branch>:<lsn>`.
 4. **Routing.** Shard 0's gateway matches the route and computes the
@@ -651,6 +652,18 @@ ADR 0171 records the decisions; this is how they run.
     in which no member sees the drained one lead, every member that answers
     has read the drain and every shard has a leader.
 
+15. **Engines** ([ADR 0203](../adr/0203-each-shard-admits-an-engine-on-its-own-check.md)).
+    A shard's node starts on a log that another engine wrote only with the
+    passing report of that shard's own check, in the shard's directory, and
+    then appends `EngineUpgrade` to the shard's log before its first turn
+    (M6 §7). Shard 0's refusal stops the member. Above shard 0 the member
+    gives the shard up, stays out of its group for five seconds and follows
+    it again, and asks again each time it leads it. `kronik upgrade check`
+    replays every shard's log on its own, in continuous mode: an input from
+    another shard starts from its recording, a call to another shard gets
+    its recorded answer, and nothing is delivered to another shard, whose
+    own check replays it.
+
 ## 9. Not covered yet
 
 - `cluster init --shards N` with N above 1 refuses a node whose retention
@@ -698,6 +711,11 @@ ADR 0171 records the decisions; this is how they run.
   shard 0: a follower's gateway forwards neither upgrades nor streams, and a
   change of that leader closes every connection. A foreign actor's `/data`
   stays on the member that ran it.
+- An engine change is admitted shard by shard (item 15), and nothing rolls
+  it over the members: `kronik upgrade roll`, its health checks and its
+  rollback are not built (M19, #2003). Members do not tell each other their
+  engines, so a leader can hand a shard to a member that refuses it, and
+  `kronik cluster status` does not show a shard whose leader refuses it.
 - Placing the votes does not limit storage to the voters: every member
   still replicates every shard.
 - The simulator runs Raft groups (`kronik-sim/tests/cluster.rs`), the

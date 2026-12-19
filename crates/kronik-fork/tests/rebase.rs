@@ -703,6 +703,42 @@ fn is_timer(t: &pb::TurnRecord, key: &str) -> bool {
         )
 }
 
+#[test]
+fn a_message_can_run_on_a_plain_fork_but_not_on_a_rebase() {
+    let dir = tempdir();
+    let s = setup(dir.path(), Duration::from_secs(2));
+    let p = &s.p;
+    let r = rebase(&s);
+    let send = |fork: &str| {
+        let actor = ActorRef::parse("counter/probe").unwrap();
+        let increment = msg("increment", "");
+        p.rt.block_on(s.props.fork_send(fork, actor, increment, p.owner()))
+    };
+    new_fork(p, &s.props, "plain", r.fork_lsn, false, None);
+    assert_eq!(fork_reply(&send("plain").unwrap()), "1");
+
+    let first_turn = r.fork_lsn + 3;
+    let fork_turns = || {
+        (first_turn..)
+            .map_while(|lsn| p.rt.block_on(s.props.fork_turn(&r.id, lsn)).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let replayed = fork_turns();
+    assert_eq!(replayed.len(), 2);
+
+    let err = send(&r.id).unwrap_err();
+    assert_eq!(err.code, ErrorCode::BadRequest, "{err}");
+    assert!(err.message.contains(&r.id), "{err}");
+    assert!(err.message.contains("rollback via replay"), "{err}");
+    assert_eq!(fork_turns(), replayed);
+    assert!(rebased_turns(p, &r.id).is_empty(), "nothing staged");
+
+    let rb = switch(&s, &r.id).rebase.unwrap();
+    assert_eq!(rb.turns, replayed.len() as u64);
+    assert_eq!(rebased_turns(p, &r.id), replayed);
+    assert_eq!(kv(p, "probe", "n"), None);
+}
+
 /// H2: a deployment after the rebase was created makes its promote stale;
 /// the switch would silently revert that code.
 #[test]

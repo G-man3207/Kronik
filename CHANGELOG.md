@@ -35,12 +35,37 @@ until the v1.0 compatibility promise takes effect.
 - **A shard stays on a working leader after a failed start (#2037).** If a
   member cannot start the node of a shard above 0, it logs the failure and
   keeps following that shard instead of repeatedly taking it back. It can
-  lead the shard again after a restart.
+  lead the shard again after a restart. A start that the shard's engine
+  check refuses is not such a failure (#2001).
 
 - **`kronik cluster join` no longer waits indefinitely for a leader
   (#2038).** If shard 0 has no leader ready to add the member, the command
   reports the wait and fails after about three minutes with `UNAVAILABLE`
   and a retry hint. It still follows redirects to a new leader immediately.
+
+- **Every shard of a cluster needs its own engine check (M19, #2001).** On a
+  member of a cluster of several shards, `kronik upgrade check` now replays
+  the member's copy of every shard and writes one report for each
+  (`<data-dir>/shards/<shard>/upgrade/<engine>.json` above shard 0). It
+  exits 0 only when no shard has a verified difference; `--json` has each
+  shard's report in `shards`. Before, it replayed shard 0 only, and a
+  member with another binary ran the other shards' turns without a check or
+  a record. Now a shard's node starts on another engine's history only with
+  that shard's passing report, and writes `EngineUpgrade` into that shard's
+  log first. A member without the report logs `ENGINE_VERSION_MISMATCH`
+  with the shard, gives the shard up and keeps its other shards; it takes
+  the report without a restart once the check has written it. A shard's
+  replay is of its own log: messages and calls from other shards are
+  replayed from their recordings, which the check of shard 0 used to report
+  as a behavior change on a cluster with such traffic. The report gains
+  `shard` and `checked_through_hash`, and the start refuses a report of
+  another shard or another log, also on a single node. A report allows one
+  change of engines: the start refuses it once the log holds an engine
+  change after the record it replayed through, so a report that is left
+  from an earlier change cannot be used again. `kronik upgrade roll` is
+  not built. See [Cluster
+  members](docs/guides/operations.md#cluster-members) and
+  [ADR 0203](docs/adr/0203-each-shard-admits-an-engine-on-its-own-check.md).
 
 - **`kronik node drain` moves all leadership off a cluster member before its
   maintenance (M17, #1999).** `kronik node drain <MEMBER_ID> --reason

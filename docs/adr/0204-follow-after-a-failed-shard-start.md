@@ -1,4 +1,4 @@
-# 0203. Follow a shard whose node could not start
+# 0204. Follow a shard whose node could not start
 
 - **Status:** Proposed. Ships with #2037 and awaits a maintainer's acceptance
   of the rule for returning to leadership.
@@ -20,6 +20,10 @@ This applies to both an election timeout and a leader's `TimeoutNow`. The
 replica continues to vote and replicate. The restriction is local to this
 shard and lasts until the member restarts. It changes no membership, log
 record or message. Losing leadership during startup is not a failed start.
+
+A start that the shard's engine check refuses (`ENGINE_VERSION_MISMATCH`)
+is not one either. That member stays electable and asks again each time it
+leads the shard, as ADR 0203 decides and for the reasons it gives.
 
 ## Alternatives
 

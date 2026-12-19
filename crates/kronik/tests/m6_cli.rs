@@ -269,10 +269,11 @@ fn upgrade_check_writes_a_report_and_rejects_a_bad_window() {
     assert_eq!(file["to_engine"], v["to_engine"]);
 }
 
-/// A pass on a member is not permission to change the engine of the
-/// cluster. Even before a second shard has run, the check leaves it out.
+/// On a member of a cluster of several shards the check is of every shard
+/// (#2001). A shard that has not written on this member yet has nothing to
+/// replay: the check names it, and writes no report for it.
 #[test]
-fn upgrade_check_warns_when_it_covers_only_shard_0() {
+fn upgrade_check_on_a_member_names_the_shards_it_has_no_log_of() {
     for shards in ["1", "2"] {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
@@ -302,28 +303,29 @@ fn upgrade_check_warns_when_it_covers_only_shard_0() {
             "--dry-run",
         ]);
         assert_eq!(dry.code, 0, "{dry:?}");
-        assert_eq!(dry.json()["passed"], true, "{dry:?}");
+        let v = dry.json();
+        assert_eq!(v["passed"], true, "{dry:?}");
         assert!(!data.join("upgrade").exists(), "{dry:?}");
         let ran = kronik(&["upgrade", "check", "--config", config]);
         assert_eq!(ran.code, 0, "{ran:?}");
-        for out in [&dry, &ran] {
-            assert_eq!(
-                out.stderr.contains("covers only shard 0"),
-                shards == "2",
-                "{out:?}"
-            );
-        }
+        assert_eq!((dry.stderr.as_str(), ran.stderr.as_str()), ("", ""));
+        assert!(ran.stdout.contains("Next     kronik serve"), "{ran:?}");
+        assert!(data.join("upgrade").is_dir(), "{ran:?}");
+        assert!(!data.join("shards").exists(), "{ran:?}");
         if shards == "2" {
+            assert_eq!(v["shards"].as_array().unwrap().len(), 1, "{v}");
+            assert_eq!(v["shards"][0]["shard"], 0, "{v}");
+            assert_eq!(v["shards_without_log"], serde_json::json!([1]), "{v}");
             assert!(
-                ran.stderr.contains("engine changes are not supported"),
-                "{ran:?}"
-            );
-            assert!(
-                ran.stdout.ends_with("Next     kronik explain engine\n"),
+                ran.stdout.contains(
+                    "  Not checked   1: this member holds no log of them yet, and wrote no report\n"
+                ),
                 "{ran:?}"
             );
         } else {
-            assert!(ran.stdout.contains("Next     kronik serve"), "{ran:?}");
+            assert!(v.get("shards").is_none(), "{v}");
+            assert!(v.get("shards_without_log").is_none(), "{v}");
+            assert!(ran.stdout.contains("\n  Root inputs   0\n"), "{ran:?}");
         }
     }
 }
