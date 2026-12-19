@@ -23,14 +23,19 @@ fn held(status: &Value) -> Result<u64, String> {
         .ok_or_else(|| status.to_string())
 }
 
-/// How far a member is behind shard 0's commit, as the leader reports it.
-fn lag_of(status: &Value, id: u64) -> Result<u64, String> {
+fn member_by_id(status: &Value, id: u64) -> Result<&Value, String> {
     status["members"]
         .as_array()
         .into_iter()
         .flatten()
         .find(|m| m["member_id"] == id)
-        .and_then(|m| m["metadata_lag"].as_u64())
+        .ok_or_else(|| status.to_string())
+}
+
+/// How far a member is behind shard 0's commit, as the leader reports it.
+fn lag_of(status: &Value, id: u64) -> Result<u64, String> {
+    member_by_id(status, id)?["metadata_lag"]
+        .as_u64()
         .ok_or_else(|| status.to_string())
 }
 
@@ -282,7 +287,9 @@ fn a_member_that_joins_again_from_an_emptied_directory_gets_the_log() {
         "the leader stops hearing member 3",
         |members| {
             let status = members[0].status()?;
-            let third = &status["members"][2];
+            assert_eq!(status["metadata"]["leader_member_id"], 1, "{status}");
+            assert_eq!(status["local_member_id"], 1, "{status}");
+            let third = member_by_id(&status, 3)?;
             assert_eq!(third["persisted_phase"], "ACTIVE", "{status}");
             (third["live"] == false)
                 .then_some(())
@@ -310,17 +317,28 @@ fn a_member_that_joins_again_from_an_emptied_directory_gets_the_log() {
     assert!(leaves.next().is_none());
     let joined = members[2].enter("join", &[token.stdout.trim()]);
     assert!(joined.stdout.contains("as member 4"), "{joined:?}");
-    let status = members[0].status().unwrap();
-    let local = &status["metadata"]["local"];
-    assert_eq!(local["voters"], serde_json::json!([1, 2]), "{status}");
-    assert_eq!(local["learners"], serde_json::json!([4]), "{status}");
-    assert_eq!(status["members"][2]["persisted_phase"], "REMOVED");
+    until(&mut members, "both ids at the same address", |members| {
+        let status = members[0].status()?;
+        let retired = member_by_id(&status, 3)?;
+        let replacement = member_by_id(&status, 4)?;
+        assert_eq!(retired["persisted_phase"], "REMOVED", "{status}");
+        assert_eq!(replacement["persisted_phase"], "JOINING", "{status}");
+        assert_eq!(
+            replacement["advertise"].as_str().unwrap(),
+            retired["advertise"].as_str().unwrap()
+        );
+        let local = &status["metadata"]["local"];
+        assert_eq!(local["voters"], serde_json::json!([1, 2]), "{status}");
+        assert_eq!(local["learners"], serde_json::json!([4]), "{status}");
+        Ok(())
+    });
     members[2].run();
 
     let mut low_lag = 0u32;
     until(&mut members, "member 4 has the log again", |members| {
         let leader = members[0].status()?;
         let third = members[2].status()?;
+        assert_eq!(third["local_member_id"], 4, "{third}");
         let (held_l, held_4) = (held(&leader)?, held(&third)?);
         let commit = leader["metadata"]["local"]["commit_index"]
             .as_u64()
@@ -366,6 +384,8 @@ fn a_member_that_joins_again_from_an_emptied_directory_gets_the_log() {
                         && local["configuration_index"].as_u64().unwrap()
                             <= local["commit_index"].as_u64().unwrap()
                         && shard["under_replicated"] == false;
+                } else {
+                    assert_eq!(shard.get("under_replicated"), Some(&Value::Null), "{shard}");
                 }
             }
         }
