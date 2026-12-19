@@ -8853,6 +8853,90 @@ below it was is unknown, and `frames_written` is null.
 }
 ```
 
+### ShardCheck
+
+```json
+{
+  "description": "One shard's check on a member of a cluster of several shards.",
+  "properties": {
+    "checked_through_hash": {
+      "type": "string"
+    },
+    "checked_through_lsn": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "diff_hash": {
+      "type": "string"
+    },
+    "diff_path": {
+      "description": "Set when the shard's diverging diff was written.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "fork_lsn": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "from_engine": {
+      "type": "string"
+    },
+    "passed": {
+      "type": "boolean"
+    },
+    "report_path": {
+      "description": "Set when the shard's report file was written.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "root_inputs": {
+      "description": "The inputs the replay started from: the shard's root inputs, and the\nmessages and calls that arrived from other shards.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "shard": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "to_engine": {
+      "type": "string"
+    },
+    "turns": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "unverifiable": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "shard",
+    "from_engine",
+    "to_engine",
+    "fork_lsn",
+    "checked_through_lsn",
+    "checked_through_hash",
+    "root_inputs",
+    "turns",
+    "unverifiable",
+    "diff_hash",
+    "passed"
+  ],
+  "type": "object"
+}
+```
+
 ### SimulatorInfo
 
 ```json
@@ -9837,6 +9921,10 @@ below it was is unknown, and `frames_written` is null.
 {
   "description": "What `kronik upgrade check --json` prints: the report, plus the diff\npath when one was written. `code` is set when the process exits 1.",
   "properties": {
+    "checked_through_hash": {
+      "description": "The hash of the record at `checked_through_lsn`: the log the report\nis of. A start reads that record again before it takes the report.",
+      "type": "string"
+    },
     "checked_through_lsn": {
       "format": "uint64",
       "minimum": 0,
@@ -9876,6 +9964,7 @@ below it was is unknown, and `frames_written` is null.
       "type": "string"
     },
     "passed": {
+      "description": "No shard has a verified difference. With `shards`, the fields beside\nit are shard 0's and this one is of every shard.",
       "type": "boolean"
     },
     "report_path": {
@@ -9892,6 +9981,22 @@ below it was is unknown, and `frames_written` is null.
     },
     "schema": {
       "type": "string"
+    },
+    "shards": {
+      "description": "On a member of a cluster of several shards: the check of each shard\nwhose log this member holds, shard 0 first. Each has a report of its\nown, which allows the engine for that shard only (ADR 0203).",
+      "items": {
+        "$ref": "#/components/schemas/ShardCheck"
+      },
+      "type": "array"
+    },
+    "shards_without_log": {
+      "description": "On such a member: the shards it holds no log of yet. Nothing was\nreplayed and no report was written for them.",
+      "items": {
+        "format": "uint32",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "type": "array"
     },
     "to_engine": {
       "type": "string"
@@ -9921,12 +10026,15 @@ below it was is unknown, and `frames_written` is null.
     "window_ms",
     "fork_lsn",
     "checked_through_lsn",
+    "checked_through_hash",
     "root_inputs",
     "turns",
     "diff_hash",
     "passed",
     "checked_wall_ms",
-    "dry_run"
+    "dry_run",
+    "shards",
+    "shards_without_log"
   ],
   "type": "object"
 }

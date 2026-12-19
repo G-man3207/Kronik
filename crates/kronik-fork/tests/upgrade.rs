@@ -227,12 +227,39 @@ fn another_engine_needs_a_passing_report_and_records_the_upgrade() {
         window_ms: 6 * 3_600_000,
         fork_lsn: 1,
         checked_through_lsn: head,
+        shard: 0,
+        checked_through_hash: String::new(),
         root_inputs: 40,
         turns: 40,
         diff_hash: "b3:00".into(),
         unverifiable: 0,
         passed: true,
         checked_wall_ms: 0,
+    };
+    report.write(dir.path()).unwrap();
+    let err = start(&rt, dir.path()).err().unwrap();
+    assert!(
+        err.to_string().contains("does not name the log it checked"),
+        "{err}"
+    );
+    let other = UpgradeReport {
+        checked_through_hash: format!("b3:{}", blake3::hash(b"another log").to_hex()),
+        ..report.clone()
+    };
+    other.write(dir.path()).unwrap();
+    let err = start(&rt, dir.path()).err().unwrap();
+    assert!(matches!(err, StartError::EngineMismatch(_)), "{err}");
+    assert!(
+        err.to_string()
+            .contains("checked another log than this one"),
+        "{err}"
+    );
+    let log = dir.path().join("branches/main/log");
+    let reader = kronik_log::LogReader::new(Env::real(rt.handle().clone()), log, "main");
+    let hash = rt.block_on(kronik_sched::upgrade::hash_at(&reader, head));
+    let report = UpgradeReport {
+        checked_through_hash: hash.unwrap().unwrap(),
+        ..report
     };
     let path = report.write(dir.path()).unwrap();
     let node = start_when_released(&rt, dir.path());
@@ -281,6 +308,29 @@ fn another_engine_needs_a_passing_report_and_records_the_upgrade() {
     // From now on the data is this engine's: no second record.
     let node = start_when_released(&rt, dir.path());
     assert_eq!(node.applied_lsn(), head + 1);
+    drop(node);
+    {
+        let db = rusqlite::Connection::open(dir.path().join("branches/main/state.db")).unwrap();
+        db.execute("UPDATE meta SET v = ?1 WHERE k = 'engine_version'", [old])
+            .unwrap();
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let err = loop {
+        match start(&rt, dir.path()) {
+            Err(error @ StartError::KeySource(_)) if std::time::Instant::now() < deadline => {
+                drop(error);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(error) => break error,
+            Ok(_) => panic!("the report allowed a second change of engines"),
+        }
+    };
+    assert!(matches!(err, StartError::EngineMismatch(_)), "{err}");
+    let said = format!(
+        "and the engine changed after that, at lsn {}: a check allows one change of engines",
+        head + 1
+    );
+    assert!(err.to_string().contains(&said), "{err}");
 }
 
 #[test]

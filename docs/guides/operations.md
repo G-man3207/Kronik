@@ -1476,8 +1476,8 @@ durability and failover without more throughput.
 
 Each member needs:
 
-- the same engine as the other members (see [Cluster members](#cluster-members)
-  for the limits of `kronik upgrade check`);
+- the same engine as the other members, except while its binary changes
+  (see [Cluster members](#cluster-members));
 - the same `kronik.toml` apart from its addresses, with
   `[keys] source = "file"` (a joiner receives the master key and writes it
   to `master_key_file`) and the gateway listening on an address the others
@@ -1921,8 +1921,8 @@ with `UNAVAILABLE` when a shard would have nobody to take it over. It names
 the shards and what is wrong with each other member, and writes nothing.
 
 Every member must run a version that knows drains. The command refuses a
-drain while one that answers does not. A drain does not make a rolling upgrade
-of Kronik possible: see [Cluster members](#cluster-members).
+drain while one that answers does not. A drain is the first step of changing
+one member's binary: see [Cluster members](#cluster-members).
 
 `kronik cluster status` shows `drained: true` for the member until the drain
 ends, so look there for one that was forgotten. If other members fail, a
@@ -3377,22 +3377,85 @@ Each release has its own engine version, `kronik-<version>+wasmtime-<version>`
 
 ### Cluster members
 
-**There is no supported engine change for a cluster with more than one
-shard.** Keep every member on the same engine. Do not use the single-node
-steps below as a rolling upgrade. Rolling upgrades (M19) are not supported,
-even with `--shards 1`.
+**Kronik has no command that rolls an engine change over a cluster.**
+`kronik upgrade roll` (M19), with its health checks and its rollback, is
+not built ([#2003](https://github.com/G-man3207/Kronik/issues/2003)). What
+exists is the admission of an engine by each shard
+([ADR 0203](../adr/0203-each-shard-admits-an-engine-on-its-own-check.md)),
+and the steps below use it by hand.
 
-`kronik upgrade check` replays only this member's copy of shard 0. Running
-it on every member checks the same shard repeatedly, not the other shards.
-With several shards the command warns on stderr, even with `--json`.
+On a member of a cluster of several shards, `kronik upgrade check` replays
+the member's copy of every shard and writes one report for each:
+`<data-dir>/upgrade/<engine>.json` for shard 0 and
+`<data-dir>/shards/<shard>/upgrade/<engine>.json` for the others. It prints
+one line for each shard, and `--json` has them in `shards`. The command
+exits 0 only when no shard has a verified difference. A shard whose check
+cannot run fails the command. A shard that has no log on this member yet is
+listed as not checked (`shards_without_log`) and gets no report.
 
-The report, `<data-dir>/upgrade/<engine>.json`, is local to the member that
-ran the check. It is not replicated. Do not copy it between members. When a
-member starts as leader of shard 0 and the recorded engine differs, it needs
-a passing local report for that exact pair of engines or the start fails
-with `ENGINE_VERSION_MISMATCH`. Shards above 0 do not consult the report.
-A member can run their turns while it follows shard 0. With `--shards 1`
-there are no other shards, but the report is still local.
+A shard's check replays that shard's own log. A message or a call that an
+actor of another shard sent is replayed from its recording, and counts
+among the root inputs. A call to an actor of another shard gets its
+recorded answer. The other shard's own check replays the turn it ran.
+
+A report is local to the member that ran the check, and is of one shard
+and one log: it names the shard, and the record that it replayed through.
+It is not replicated. Do not copy it to another member or another shard:
+the start refuses a report of another shard or of another log.
+
+Each shard's node starts on its own report. When a member comes to lead a
+shard whose history another engine wrote, it needs the passing report of
+that shard for that pair of engines. It then writes an `EngineUpgrade`
+record into that shard's log, before the shard's first turn on the new
+engine. Without the report:
+
+- on shard 0 the member stops with `ENGINE_VERSION_MISMATCH`, as a single
+  node does;
+- on another shard the member logs `ENGINE_VERSION_MISMATCH` with the
+  shard and the command to run, gives the shard's leadership up and goes
+  on with its other shards. It asks again each time it leads the shard. Run
+  the check, which may run while the daemon does, and the member takes the
+  report then, without a restart. Until a member leads the shard on its
+  engine, requests for the shard's actors answer 503.
+
+A shard that has switched can be led only by members on the new engine. A
+member on the old binary refuses it in the same way, and one that is
+elected to a switched shard 0 stops. So until every member runs the new
+binary, a switched shard has fewer members that can lead it.
+
+A report allows one change of engines. Once a shard's log holds an engine
+change after the record that a report replayed through, the start refuses
+that report. So going back needs the old binary's own check of every
+shard, run after the change, and a report that is left from an earlier
+change allows nothing.
+
+To change one member's binary, take one member at a time, and the member
+that leads shard 0 (`metadata.leader_member_id` in `kronik cluster status`)
+last, so that shard 0 stays on the old engine while a member on the old
+binary could be elected to it:
+
+1. `kronik node drain <member> --reason "..."`: a drained member is given no
+   shard, so it refuses none while its binary changes (see [Maintenance of
+   one member](#maintenance-of-one-member)).
+2. Install the new binary and run `sudo kronik upgrade check --window 6h
+   --config /etc/kronik/kronik.toml` on that member. Go on only if it
+   passes for every shard.
+3. Restart the member, and end its drain with `kronik node drain <member>
+   --end --reason "..."` once it follows every shard.
+4. `kronik cluster status` shows who leads each shard. A shard that comes to
+   the member is switched there: its log says `engine upgrade` with the two
+   engines.
+
+The check covers the log through the record it names. The turns that the
+old engine runs between the check and the switch are not replayed, as on
+a single node; the `EngineUpgrade` record names where the check ended
+(`checked_through_lsn`). A report stops being its log's when that record
+changes or goes: an erasure or `kronik privacy reseal` rewrote it,
+retention deleted it, or a new leader replaced the end of this member's
+copy. The refusal says which, and the check has to run again.
+
+With `--shards 1` the cluster has one shard, and the check and the start
+are a single node's, on shard 0's leader.
 
 ### Single node
 
@@ -3992,8 +4055,8 @@ operator meets:
 | `TURN_TOO_LARGE` | In `history` or a dead letter: a turn needed more than one log record (128 MiB) for its effects, writes, messages, SQL changes and output, or buffered more host data (guest logs, stdout/stderr, state writes, messages, timers) than the kind's memory limit allows, so it failed instead of committing; an HTTP client got `TURN_FAILED` | Split the work over several turns; see [record size](#record-size). The record limit is fixed, but `kronik limits set <kind> --memory <size>` raises the host-buffer budget (ADR 0149) |
 | `ERASURE_BLOCKED` | `kronik privacy erase` would delete a row that another subject's row references, or a turn that runs changes such rows | Nothing was erased. Remove the reference, or let the turn end, and erase again: see [An erasure that a row blocks](#an-erasure-that-a-row-blocks) |
 | `REASON_REQUIRED` | A change without `--reason` | Every mutation is audited and needs a reason. `restore` and `upgrade check` write no log record, so they take no `--reason` |
-| `ENGINE_UPGRADE_DIVERGED` | `kronik upgrade check` found a behavior change | Keep the current binary. The diff is next to the report in `<data-dir>/upgrade/` |
-| `ENGINE_VERSION_MISMATCH` | A new binary started against data written by another engine, without a passing check | Start the recorded engine version. On a single node you can instead run `kronik upgrade check --window 6h`; see [Cluster members](#cluster-members) for its limits. For data from v0.3.0 or older read [Upgrading from v0.3.0 or older](#upgrading-from-v030-or-older) first |
+| `ENGINE_UPGRADE_DIVERGED` | `kronik upgrade check` found a behavior change | Keep the current binary. The diff is next to the report in `<data-dir>/upgrade/`, or in `<data-dir>/shards/<shard>/upgrade/` for a shard above 0, which the message names |
+| `ENGINE_VERSION_MISMATCH` | A new binary started against data written by another engine, without a passing check; in a member's log, for a shard it does not run for that reason | Start the recorded engine version, or run `kronik upgrade check --window 6h` with the new binary; on a cluster member see [Cluster members](#cluster-members). For data from v0.3.0 or older read [Upgrading from v0.3.0 or older](#upgrading-from-v030-or-older) first |
 | `UNAUTHENTICATED`, `SCOPE_MISSING`, `TOKEN_NOT_FOUND` | A bearer token is missing, lacks the scope, or was revoked | `kronik token list`, `kronik token create --name <name> --scopes <scope>,... --reason ...`, on the socket as root or a member of `kronik` |
 | `SECRET_NOT_FOUND` | An effect uses a secret that isn't set, or was deleted | `kronik secret set <name> --reason ...` |
 | `SECRET_UNAVAILABLE` | A read answered 503 while the secret inventory was needed, or an effect failed inside a turn because its secret could not be fetched | For a read after a restart: the provider no longer serves a version that Kronik recorded and holds no copy of, or a name with a `secret-reveal` grant whose provider does not answer, see [Secrets that an external backend no longer serves](#secrets-that-an-external-backend-no-longer-serves). For data written by v0.3.0 or older whose log no longer starts at LSN 1: see [Upgrading from v0.3.0 or older](#upgrading-from-v030-or-older). Or the rebuild of the inventory takes longer than `[secrets] refresh` and the daemon logs that it did not install its certificate: raise `refresh` above the `elapsed_ms` of the `secret inventory certified` line ([`[secrets]`](#secrets)). For an effect: the backend did not answer in time or refused, see [A turn whose effect cannot get its secret](#a-turn-whose-effect-cannot-get-its-secret) |

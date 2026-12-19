@@ -1206,7 +1206,7 @@ fn an_erasure_reaches_what_an_older_release_wrote_in_between() {
     const OLDER: &str = "kronik-0.5.0+wasmtime-50.0.1";
     const MARKER: &[u8] = b"PLAIN-older-timer";
     let dir = tempfile::tempdir().unwrap();
-    let (state, notes) = fk_runtime().block_on(async {
+    let (state, notes, head, head_hash) = fk_runtime().block_on(async {
         let node = counter_node(dir.path()).await;
         let authority = node.local_operator_authority().unwrap();
         load_fk(
@@ -1234,7 +1234,9 @@ fn an_erasure_reaches_what_an_older_release_wrote_in_between() {
             let actor = db.lock().unwrap();
             actor.conn.path().unwrap().to_owned()
         };
-        (state, notes)
+        let head = node.applied_lsn();
+        let hash = crate::upgrade::hash_at(node.reader(), head).await;
+        (state, notes, head, hash.unwrap().unwrap())
     });
     // What the older release left: a row of user:1 in notes/n, which had
     // none, so no `sql_subjects` row; the timer without `subject`, as its
@@ -1260,7 +1262,9 @@ fn an_erasure_reaches_what_an_older_release_wrote_in_between() {
         to_engine: kronik_runtime::ENGINE_VERSION.into(),
         window_ms: 3_600_000,
         fork_lsn: 0,
-        checked_through_lsn: 0,
+        checked_through_lsn: head,
+        shard: 0,
+        checked_through_hash: head_hash,
         root_inputs: 0,
         turns: 0,
         diff_hash: "b3:00".into(),

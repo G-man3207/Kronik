@@ -1020,7 +1020,7 @@ impl Node {
         }
         // Data written by another engine needs a passing `kronik upgrade
         // check` first (docs/design/m6-storage.md §7).
-        let upgrade = Self::upgrade_at_start(&env, &config, &store)?;
+        let upgrade = Self::upgrade_at_start(&env, &config, &store, &reader).await?;
         if upgrade.is_some() {
             // Another engine served this data last; it may have written rows
             // the subject indexes do not have, which an erasure would miss.
@@ -1537,32 +1537,35 @@ impl Node {
 
     /// The engine upgrade this start records: `Some` when another engine
     /// wrote the data and a passing `kronik upgrade check` allows this one;
-    /// an error when it does not. Shard 0's start decides for the member: the
-    /// check's report is in its data directory.
-    fn upgrade_at_start(
+    /// an error when it does not. Every shard's start decides for its own
+    /// log, from the report in its own data directory (ADR 0203).
+    async fn upgrade_at_start(
         env: &Env,
         config: &NodeConfig,
         store: &Store,
+        reader: &LogReader,
     ) -> Result<Option<pb::EngineUpgrade>, StartError> {
         let (recorded, epoch_now) = {
             let db = store.db();
             (db.engine_version()?, db.config_epoch()?)
         };
-        let storage = config.storage.as_ref().filter(|_| config.shard == 0);
-        Ok(match storage {
-            Some(s) => match crate::upgrade::gate(
-                &s.data_dir,
-                recorded.as_deref(),
-                kronik_runtime::ENGINE_VERSION,
-                epoch_now,
-                env.clock.wall_ms(),
-            ) {
-                crate::upgrade::Gate::Same => None,
-                crate::upgrade::Gate::Upgrade(u) => Some(u),
-                crate::upgrade::Gate::Refuse(m) => return Err(StartError::EngineMismatch(m)),
-            },
-            None => None,
-        })
+        let Some(storage) = &config.storage else {
+            return Ok(None);
+        };
+        let gate = crate::upgrade::gate(
+            &storage.data_dir,
+            recorded.as_deref(),
+            kronik_runtime::ENGINE_VERSION,
+            epoch_now,
+            env.clock.wall_ms(),
+            config.shard,
+            reader,
+        );
+        match gate.await {
+            crate::upgrade::Gate::Same => Ok(None),
+            crate::upgrade::Gate::Upgrade(u) => Ok(Some(u)),
+            crate::upgrade::Gate::Refuse(m) => Err(StartError::EngineMismatch(m)),
+        }
     }
 
     /// The erasure marks at start: the recorded erasures and those the

@@ -15,6 +15,8 @@ use kronik_core::ids::Lsn;
 use kronik_log::{LogError, LogReader};
 use kronik_proto::Record;
 
+use crate::index::{ShardView, starts_replay};
+
 /// A root input inside the discovered window.
 pub struct FoundRoot {
     pub lsn: Lsn,
@@ -53,6 +55,20 @@ pub async fn discover_window(
     window_ms: u64,
     floor_lsn: Lsn,
 ) -> Result<WindowFound, LogError> {
+    discover_shard_window(reader, segments, head, window_ms, floor_lsn, None).await
+}
+
+/// [`discover_window`] in the log of `shard`, one of several: an input that
+/// arrived from another shard counts as a root, as the replay starts from it
+/// ([`crate::index::starts_replay`]).
+pub async fn discover_shard_window(
+    reader: &LogReader,
+    segments: &[(Lsn, Lsn, u64)],
+    head: Lsn,
+    window_ms: u64,
+    floor_lsn: Lsn,
+    shard: Option<&ShardView>,
+) -> Result<WindowFound, LogError> {
     if head == 0 {
         return Ok(WindowFound {
             roots: Vec::new(),
@@ -60,7 +76,7 @@ pub async fn discover_window(
         });
     }
     let starts = reader.starts().await?;
-    let (newest, engine) = newest_root(reader, &starts, head).await?;
+    let (newest, engine) = newest_root(reader, &starts, head, shard).await?;
     let Some((_, newest_time, newest_segment)) = newest else {
         return Ok(WindowFound {
             roots: Vec::new(),
@@ -69,7 +85,7 @@ pub async fn discover_window(
     };
     let start_time = newest_time.saturating_sub(window_ms);
     let jump = jump_lsn(segments, start_time, newest_segment, &starts);
-    let roots = roots_from(reader, jump, head, start_time, floor_lsn).await?;
+    let roots = roots_from(reader, jump, head, start_time, floor_lsn, shard).await?;
     Ok(WindowFound { roots, engine })
 }
 
@@ -193,6 +209,7 @@ async fn newest_root(
     reader: &LogReader,
     starts: &[Lsn],
     head: Lsn,
+    shard: Option<&ShardView>,
 ) -> Result<(Option<(Lsn, u64, Lsn)>, Option<String>), LogError> {
     let mut engine = None;
     for (i, &start) in starts.iter().enumerate().rev() {
@@ -213,7 +230,7 @@ async fn newest_root(
         reader
             .read(start, upto, |c| {
                 match &c.record {
-                    Record::TurnRecord(t) if causal::is_root_input(t) => {
+                    Record::TurnRecord(t) if starts_replay(t, shard) => {
                         found = Some((c.lsn, t.logical_time_ms));
                         seg_engine = Some(t.engine_version.clone());
                     }
@@ -243,8 +260,9 @@ async fn roots_from(
     head: Lsn,
     start_time: u64,
     floor_lsn: Lsn,
+    shard: Option<&ShardView>,
 ) -> Result<Vec<FoundRoot>, LogError> {
-    let mut begins: HashMap<String, Lsn> = HashMap::new();
+    let mut begins: HashMap<Vec<u8>, Lsn> = HashMap::new();
     let mut roots = Vec::new();
     if from > head {
         return Ok(roots);
@@ -254,18 +272,18 @@ async fn roots_from(
             match &c.record {
                 Record::TurnBegin(t) => {
                     if let Some(key) = &t.causal_key
-                        && key.path.is_empty()
+                        && (key.path.is_empty() || shard.is_some())
                     {
-                        begins.entry(key.root.clone()).or_insert(c.lsn);
+                        begins.entry(causal::encode(key)).or_insert(c.lsn);
                     }
                 }
                 Record::TurnRecord(t)
-                    if causal::is_root_input(t) && t.logical_time_ms >= start_time =>
+                    if starts_replay(t, shard) && t.logical_time_ms >= start_time =>
                 {
                     let begin = t
                         .causal_key
                         .as_ref()
-                        .and_then(|key| begins.get(&key.root).copied());
+                        .and_then(|key| begins.get(&causal::encode(key)).copied());
                     // A begin at or before the snapshot was not in the old
                     // load, which started after it. Ignore that begin.
                     let start_lsn = match begin {
