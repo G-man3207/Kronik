@@ -801,6 +801,12 @@
     return list;
   }
 
+  const finalProposalNotices = {
+    promoted: "This proposal has already been promoted.",
+    stale: "This proposal is stale. Create a new proposal against the current deployment.",
+    rejected: "Policy rejected this proposal. Review the rules above before proposing again.",
+  };
+
   async function proposalView(id, signal) {
     if (!id) {
       const data = await request("/v1/proposals", { signal });
@@ -815,16 +821,25 @@
     if (proposal.error) detail.append(fields({ error: proposal.error }));
     if (proposal.rebase) raw(detail, "Rollback via replay", proposal.rebase);
     raw(detail, "Approval requests", proposal.approval_requests);
-    table(detail, "Completed approvals", [["Authenticated principal", (approval) => approval.token_id], ["Historical verified OIDC identity (pii:read)", (approval) => approval.verified_identity || "Not disclosed or not recorded"], ["Reason", (approval) => approval.reason], ["Diff hash", (approval) => approval.diff_hash], ["Verified through LSN", (approval) => approval.verified_through_lsn], ["Approval LSN", (approval) => approval.lsn], ["Time", (approval) => new Date(approval.wall_time_ms).toLocaleString()]], proposal.approvals || []);
+    const approvals = proposal.approvals || [];
+    table(detail, "Completed approvals", [["Authenticated principal", (approval) => approval.token_id], ["Historical verified OIDC identity (pii:read)", (approval) => approval.verified_identity || "Not disclosed or not recorded"], ["Reason", (approval) => approval.reason], ["Diff hash", (approval) => approval.diff_hash], ["Verified through LSN", (approval) => approval.verified_through_lsn], ["Approval LSN", (approval) => approval.lsn], ["Time", (approval) => new Date(approval.wall_time_ms).toLocaleString()]], approvals);
     if (!has("pii:read")) notice(detail, "No pii:read scope: values are displayed exactly as redacted by the server. Redacted does not mean verified.");
     // A running or failed proposal has no diff to approve or promote, and
     // the daemon refuses both: neither form is offered (#1624).
     if (proposal.status === "running" || proposal.status === "failed") {
       notice(content, proposal.status === "running" ? "Replay is running. Refresh to read progress and the completed diff. Promotion is not available until replay finishes." : "Replay failed. Read the recorded error; no completed diff is available. Promotion is not available.");
-    } else {
-      const diff = await request(`/v1/proposals/${encodeURIComponent(id)}/diff`, { signal });
-      renderDiff(content, diff);
-      const refresh = "Refresh this proposal to see its status.";
+      return;
+    }
+    const closed = Object.hasOwn(finalProposalNotices, proposal.status);
+    if (closed) notice(content, finalProposalNotices[proposal.status]);
+    const diff = await request(`/v1/proposals/${encodeURIComponent(id)}/diff`, { signal });
+    renderDiff(content, diff);
+    if (closed) return;
+
+    const refresh = "Refresh this proposal to see its status.";
+    const approved = approvals.some((approval) => approval.diff_hash === proposal.diff_hash);
+    const outcome = proposal.policy?.outcome;
+    if (outcome === "require_approval" && !approved) {
       // An approval is for the diff this page rendered (#1187). The proposal
       // that names it is read before the diff, so the name cannot belong to a
       // later diff: refused then, and the page reloads to the current one.
@@ -834,29 +849,23 @@
         refresh,
         onError: (error) => { if (error.code === "APPROVAL_DIFF_MISMATCH") return reloadProposal(); },
       });
-      mutation(content, "promote", "Promote proposal", "promote", `/v1/proposals/${encodeURIComponent(id)}/promote`, "Promotion catches up to main and atomically switches code. The server enforces policy, approval and freshness; a real promotion changes production.", undefined, `Promote ${proposal.id}: production will change`, {
-        done: "This proposal has been promoted.",
-        refresh,
-        // Catch-up saves the diff it built before either refusal, so the
-        // diff on screen is no longer the proposal's: show the one it holds.
-        onError: (error) => { if (error.code === "APPROVAL_REQUIRED" || error.code === "POLICY_DENIED") return reloadProposal(); },
-      });
+    } else if (proposal.rebase && outcome === "allow" && !approved) {
+      notice(content, "Rollback via replay requires approval even when policy allows it. Review the diff and use kronik approve with --diff-hash before promoting.");
     }
+    mutation(content, "promote", "Promote proposal", "promote", `/v1/proposals/${encodeURIComponent(id)}/promote`, "Promotion catches up to main and atomically switches code. The server enforces policy, approval and freshness; a real promotion changes production.", undefined, `Promote ${proposal.id}: production will change`, {
+      done: "This proposal has been promoted.",
+      refresh,
+      onError: (error) => { if (["APPROVAL_REQUIRED", "POLICY_DENIED", "PROPOSAL_STALE"].includes(error.code)) return reloadProposal(); },
+    });
     notice(content, "Refresh this proposal after a real mutation to read its current status and any catch-up diff changes.");
   }
 
-  // Reloads the proposal on screen after a real answer replaced its diff
-  // (#1187), so the page shows the diff the daemon holds and the approve
-  // form names that one. The refusal is shown after it, on the reloaded page.
-  // What was typed in the reason fields stays. A reload that fails says so:
-  // nothing of the proposal is on screen then, so nothing stale can be
-  // approved from it.
   async function reloadProposal() {
     const typed = ["approve", "promote"].map((name) => [`${name}-reason`, $(`${name}-reason`)?.value ?? ""]);
     try {
       await navigate();
     } catch {
-      notice(content, "This proposal could not be reloaded after the answer that changed its diff. Refresh this view before you approve it.");
+      notice(content, "This proposal could not be reloaded. Refresh this view to see its current status and diff.");
     }
     for (const [field, value] of typed) if (value && $(field)) $(field).value = value;
   }

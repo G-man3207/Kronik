@@ -69,7 +69,8 @@ function proposal(status) {
     status: 200,
     body: {
       id: 'p-1', status, fork: 'f-1', fork_lsn: 1, verified_through_lsn: 1,
-      diff_hash: 'abc', kinds: [], unchanged: false, policy: 'open', approvals: [], approval_requests: [],
+      diff_hash: 'abc', kinds: [], unchanged: false, approvals: [], approval_requests: [],
+      policy: status === 'running' || status === 'failed' ? null : { outcome: 'require_approval', fired: [], errors: [] },
       error: status === 'failed' ? 'Synthetic replay failure.' : undefined,
     },
   };
@@ -131,7 +132,8 @@ const cases = [
   { name: 'promote-hash-failed', recipe: 'refresh-mutation', hash: '#proposals/p-1', hold: true, settle: 'after', outcome: 'failed', leave: 'hash', session: () => okSession(), proposal: () => okProposal(), actors: () => okActors(), promote: () => fail(500, 'UNAVAILABLE', 'Synthetic promote failure.') },
   { name: 'promote-refresh-lost', recipe: 'refresh-mutation', hash: '#proposals/p-1', hold: true, settle: 'during', outcome: 'lost', leave: 'refresh', session: () => okSession(), proposal: () => okProposal(), promote: () => ({ status: 200, body: { dry_run: false } }) },
   { name: 'promote-dry-refresh', recipe: 'refresh-mutation', hash: '#proposals/p-1', hold: true, settle: 'after', outcome: 'dry', leave: 'refresh', session: () => okSession(), proposal: () => okProposal(), promote: () => ({ status: 200, body: { dry_run: true } }) },
-  { name: 'promote-real-failed', recipe: 'real-failed', hash: '#proposals/p-1', session: () => okSession(), proposal: () => okProposal(), promote: () => fail(500, 'UNAVAILABLE', 'Synthetic real failure.') },
+  { name: 'promote-real-failed', recipe: 'real-failed', hash: '#proposals/p-1', code: 'UNAVAILABLE', session: () => okSession(), proposal: () => okProposal(), promote: () => fail(500, 'UNAVAILABLE', 'Synthetic real failure.') },
+  { name: 'promote-real-stale', recipe: 'real-failed', hash: '#proposals/p-1', code: 'PROPOSAL_STALE', session: () => okSession(), proposal: (n) => n === 1 ? okProposal() : proposal('stale'), promote: () => fail(409, 'PROPOSAL_STALE', 'The deployed code changed.') },
   { name: 'promote-unreadable-answer', recipe: 'lost-answer', hash: '#proposals/p-1', hold: true, outcome: 'unreadable', form: 'promote', label: 'Promote proposal', view: 'this proposal', session: () => okSession(), proposal: () => okProposal(), promote: () => invalid(200) },
   { name: 'approve-unreadable-answer', recipe: 'lost-answer', hash: '#proposals/p-1', hold: true, outcome: 'unreadable', form: 'approve', label: 'Approve proposal', view: 'this proposal', session: () => okSession(), proposal: () => okProposal(), promote: () => invalid(200) },
   { name: 'promote-dry-unreadable-answer', recipe: 'lost-answer', hash: '#proposals/p-1', hold: true, outcome: 'unreadable', form: 'promote', dry: true, session: () => okSession(), proposal: () => okProposal(), promote: () => invalid(200) },
@@ -461,10 +463,15 @@ async function run() {
     dry.dispatchEvent(new Event('change'));
     document.getElementById('promote-reason').value = 'Synthetic real failure';
     document.getElementById('promote-form').requestSubmit();
-    await waitFor(() => document.activeElement === errorBox() && errorBox().textContent.includes('UNAVAILABLE'), 'focused error');
+    await waitFor(() => document.activeElement === errorBox() && errorBox().textContent.includes(expected), 'focused error');
     assert(document.getElementById('status').textContent.includes('failed'), 'failure not announced');
-    assert(document.getElementById('promote-form'), 'form gone');
-    assert(!document.getElementById('promote-button').disabled, 'button stayed disabled');
+    if (expected === 'PROPOSAL_STALE') {
+      assert(document.getElementById('diff-responses'), 'stale proposal lost its diff');
+      assert(!document.querySelector('#approve-form, #promote-form'), 'stale proposal still offers a mutation');
+    } else {
+      assert(document.getElementById('promote-form'), 'form gone');
+      assert(!document.getElementById('promote-button').disabled, 'button stayed disabled');
+    }
   } else throw new Error('unknown recipe');
   assert(performance.getEntriesByType('navigation').length === 1, 'page reloaded');
 }
@@ -512,7 +519,8 @@ function expects(item, seen) {
   }
   if (item.recipe === 'real-failed') {
     const body = seen.promoteBodies && seen.promoteBodies[0];
-    return none && seen.promote === 1 && seen.proposal === 1 && seen.pages === 1 && body
+    const reads = item.code === 'PROPOSAL_STALE' ? 2 : 1;
+    return none && seen.promote === 1 && seen.proposal === reads && seen.pages === 1 && body
       && body.dry_run === false && body.reason === 'Synthetic real failure';
   }
   if (item.recipe === 'lost-answer') {

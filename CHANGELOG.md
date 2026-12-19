@@ -32,6 +32,11 @@ until the v1.0 compatibility promise takes effect.
   that needed more than that fails its replay, and the upgrade check reports
   it when the turn is in its window.
 
+- **The admin UI shows which proposals still need approval (#2044).** A
+  promoted, stale or rejected proposal shows its diff and a notice instead
+  of Approve and Promote. Approve appears only when policy requires it and
+  the current diff has no approval.
+
 - **A shard stays on a working leader after a failed start (#2037).** If a
   member cannot start the node of a shard above 0, it logs the failure and
   keeps following that shard instead of repeatedly taking it back. It can
