@@ -3056,9 +3056,14 @@ way when the backend no longer serves it (see [Secrets that an external
 backend no longer serves](#secrets-that-an-external-backend-no-longer-serves)).
 Recording such a version takes no snapshot, so its copy reaches the bucket
 with the next one. In a checkout,
-`demo/vps-restore.sh` does this with two data directories and one bucket
-(`scripts/s3.sh demo/vps-restore.sh` uses a local S3 server, moto's, in
-Docker).
+`demo/vps-restore.sh` does this with two directories of one machine and one
+bucket (`scripts/s3.sh demo/vps-restore.sh` uses a local S3 server, moto's,
+in Docker). With `--hosts SOURCE RESTORED` it does it on two machines that
+it reaches by SSH, with a bucket that both reach: it keeps the source's
+hashes and its master key, kills the source's daemon and deletes its
+directory, restores on the other machine, and compares the state, the log
+and reads of the history that replace a secret's values
+(`demo/vps-restore.sh --help`).
 
 **Starts that replay a long stretch of the log, up to v0.0.8.** A start
 that replays 8,192 or more records in one

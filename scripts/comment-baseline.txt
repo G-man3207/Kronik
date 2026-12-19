@@ -429,7 +429,7 @@
 10 062e6bf88ced73f87937 demo/payments-platform-reorder.sh
 23 79069b628c7785c50efc demo/verify-change.sh
 23 c92779878b737f20ac81 demo/vps-otel.sh
-22 dd116e2a2826f83a1a8a demo/vps-restore.sh
+7 c1cb21352463177d1585 demo/vps-restore.sh
 2 e76b00ce8f2e68771a5f examples/billing-ts/src/actor.ts
 36 9debc3607179ce132b00 examples/billing-ts/src/billing.ts
 6 3c86c0138a00f7bcabc4 examples/billing-ts/src/eu-vat.ts

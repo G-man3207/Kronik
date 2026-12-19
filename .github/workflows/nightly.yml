@@ -15,6 +15,8 @@ name: nightly
 # - scripts/e2e-acme-pebble.sh (ACME and DNS-01 against Pebble).
 # - scripts/acceptance-m3.sh (M3: fork, replay and behavior diff, with the
 #   10,000-request identity replay).
+# - scripts/s3.sh demo/vps-restore.sh (M6: a node that ships is lost and
+#   restored from an S3 bucket, both as directories of the runner).
 # - scripts/acceptance-m10-hold.sh (M10 criterion 2: a replay held for 30
 #   minutes with `kronik proposal wait` attached).
 # - scripts/s3.sh scripts/jaeger.sh demo/vps-otel.sh (M28: a call through
@@ -135,6 +137,11 @@ jobs:
             --revision "$(git rev-parse HEAD)" \
             --workdir "$RUNNER_TEMP/runbook-drills" \
             --port 47832
+      # moto's S3 server is pinned by digest in scripts/s3.sh and listens on
+      # 127.0.0.1 only. The source and the restored node are directories of
+      # the runner: the flow through an S3 bucket, not a lost machine.
+      - name: A lost source restored from an S3 bucket
+        run: scripts/s3.sh demo/vps-restore.sh "$RUNNER_TEMP/vps-restore"
       - name: Keep the drill proof
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
