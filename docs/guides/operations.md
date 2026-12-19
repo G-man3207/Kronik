@@ -2041,11 +2041,13 @@ What a cluster does not do yet (the features refused above) is listed in the
 design's §9.
 
 The scripts `scripts/cluster-*.py` check a running cluster: partitions, a
-slow call, failover, the lists, secrets, connections, retention, privacy, and
-a member that leaves or is drained under load. Each takes the members as
+slow call, failover, the lists, secrets, connections, retention, privacy, a
+member that leaves or is drained under load, and a member that joins uneven
+work and gets its share (`cluster-balance.py`, which also takes the machine
+that joins). Each takes the members as
 `--hosts`, SSH targets, or `docker:CONTAINER` for a member in a container on
 the machine that runs it. The `cluster` job of the `nightly` workflow runs each
-of the ten against a cluster of its own, three members in containers on one
+of the eleven against a cluster of its own, three members in containers on one
 runner (`scripts/cluster-docker.py`); each run
 keeps their output and every member's configuration, cluster status and
 journal as its `cluster` artifact, for 30 days (`docs/perf.md`, "Nightly

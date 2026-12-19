@@ -33,7 +33,7 @@ name: nightly
 # - scripts/e2e-ui-oidc-sandbox.sh (M27: the admin UI in Chrome with the
 #   synthetic OIDC provider, in a transient systemd service, up to the
 #   cluster gate, which needs M16).
-# - scripts/cluster-docker.py (M16 and M17: the checks of the ten
+# - scripts/cluster-docker.py (M16 and M17: the checks of the eleven
 #   scripts/cluster-*.py, each against a cluster of three members in
 #   containers on the runner).
 # Each also runs locally with the same command. Start this workflow by hand;

@@ -35,8 +35,10 @@ of them must refuse a shard with `ENGINE_VERSION_MISMATCH`. The test fails
 when
 
 - a command fails, or a check does not pass or does not cover every shard,
-- within --wait seconds a member has not caught up, or the shards are not
-  back with their preferred leaders,
+- within --wait seconds a member has not caught up, or a shard is not back
+  with its preferred leader while that member leads no shard (one that
+  leads can carry more than the shard's leader, and then the shard stays,
+  ADR 0206),
 - no member refused a switched shard while the first member was stopped,
 - a request has no answer within --patience seconds,
 - a counter's answers are not 1, 2, ... up to its requests, each once, or a
@@ -184,7 +186,9 @@ def request(gateway, method, path, body=b"", key=None, timeout=10.0):
 
 def wrong(statuses, node, drained):
     """What in the members' statuses is not as it has to be while `node` is
-    `drained`, or after the end of its drain; empty once nothing is."""
+    `drained`, or after the end of its drain; empty once nothing is. After
+    the end a shard is with its preferred leader, or that member leads
+    another: then it can carry more than the shard's leader (ADR 0206)."""
     out = []
     for n, s in statuses.items():
         if s is None:
@@ -193,12 +197,14 @@ def wrong(statuses, node, drained):
         book = [(m["persisted_phase"], m["drained"]) for m in s["members"] if m["member_id"] == node]
         if book != [("ACTIVE", drained)]:
             out.append(f"member {n} has member {node} as {book}")
+        leading = {g["leader_member_id"] for g in s["shards"]}
         for g in s["shards"]:
             shard, leader = g["shard_id"], g["leader_member_id"]
             voters = sorted(g["local"]["voters"])
             if drained and leader == node:
                 out.append(f"member {n} sees member {node} lead shard {shard}")
-            if not drained and shard and (not voters or leader != voters[shard % len(voters)]):
+            prefers = voters[shard % len(voters)] if voters else None
+            if not drained and shard and leader != prefers and prefers not in leading:
                 out.append(f"member {n} sees member {leader} lead shard {shard}")
             if leader is None:
                 out.append(f"member {n} sees no leader of shard {shard}")

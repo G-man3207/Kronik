@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Three members of a cluster in containers on this machine, and the checks of
-the ten cluster scripts against them (#1108).
+the eleven cluster scripts against them (#1108).
 
 Usage: sudo python3 scripts/cluster-docker.py --bin KRONIK --out DIR [--only NAME...]
 
@@ -21,8 +21,9 @@ counter, media and room deployed, and the settings that the scripts' usage
 lines ask for, and removed after the script. The script starts once every
 shard has the leader the cluster moves it to on its own, so that no
 leadership moves in the middle of it. cluster-connections.py runs
-without --foreign: the members have no runsc. Every script runs, also after
-one failed. --out gets a directory per script with its output, the
+without --foreign: the members have no runsc. cluster-balance.py gets a
+fourth container that is no member yet, for its join. Every script runs,
+also after one failed. --out gets a directory per script with its output, the
 partition's attempts, and every member's configuration, cluster status and
 journal. Exits 1 when a script failed.
 """
@@ -41,6 +42,7 @@ BASE = "debian@sha256:f6b08b09a05725f9431502d3b5714f5c4576e82c1a84fa1debe0c24a7e
 IMAGE = "kronik-cluster-member"
 NETWORK = "kronik-cluster"
 MEMBERS = ["kronik-m1", "kronik-m2", "kronik-m3"]
+SPARE = "kronik-m4"
 CONFIG = "/etc/kronik/kronik.toml"
 REASON = "--reason 'cluster-docker.py'"
 # systemd, the system's root certificates (an actor's fetch loads them, also
@@ -57,7 +59,7 @@ CMD ["/sbin/init"]
 CHECKS = ["cluster-partition.py", "cluster-slow-call.py", "cluster-failover.py",
           "cluster-lists.py", "cluster-secrets.py", "cluster-connections.py",
           "cluster-retention.py", "cluster-privacy.py", "cluster-leave.py",
-          "cluster-drain.py"]
+          "cluster-drain.py", "cluster-balance.py"]
 
 
 def run(cmd, stdin=None, check=True, timeout=300):
@@ -156,18 +158,29 @@ def boot(member, wait=120.0):
         time.sleep(1)
 
 
+def machine(m, binary, proxy):
+    """Starts the container `m` with the service installed; its address."""
+    run(["docker", "run", "-d", "--name", m, "--hostname", m, "--network", NETWORK,
+         "--privileged", "--cgroupns=private", IMAGE])
+    run(["docker", "cp", binary, f"{m}:/usr/local/bin/kronik"])
+    boot(m)
+    on(m, f"mkdir -p /etc/kronik && cat > {CONFIG}", stdin=config(proxy))
+    on(m, "kronik serve --init --root")
+    return run(["docker", "inspect", "-f",
+                f'{{{{(index .NetworkSettings.Networks "{NETWORK}").IPAddress}}}}', m]).strip()
+
+
+def spare(binary, proxy):
+    """Starts a machine as it is before `kronik cluster join`; its address."""
+    address = machine(SPARE, binary, proxy)
+    on(SPARE, "systemctl stop kronik && find /var/lib/kronik -mindepth 1 -delete && "
+              "rm /etc/kronik/master.key")
+    return address
+
+
 def form(binary, proxy):
     """Starts the members and forms the cluster."""
-    address = {}
-    for m in MEMBERS:
-        run(["docker", "run", "-d", "--name", m, "--hostname", m, "--network", NETWORK,
-             "--privileged", "--cgroupns=private", IMAGE])
-        run(["docker", "cp", binary, f"{m}:/usr/local/bin/kronik"])
-        boot(m)
-        on(m, f"mkdir -p /etc/kronik && cat > {CONFIG}", stdin=config(proxy))
-        on(m, "kronik serve --init --root")
-        address[m] = run(["docker", "inspect", "-f",
-                          f'{{{{(index .NetworkSettings.Networks "{NETWORK}").IPAddress}}}}', m]).strip()
+    address = {m: machine(m, binary, proxy) for m in MEMBERS}
     first, *others = MEMBERS
     at = f"{address[first]}:7480"
     on(first, f"systemctl stop kronik && kronik cluster init --config {CONFIG} "
@@ -208,14 +221,16 @@ def deploy(serve_host):
 
 def remove(image=False):
     """The containers and their network, also of a run that was stopped."""
-    subprocess.run(["docker", "rm", "-f", *MEMBERS], capture_output=True)
+    subprocess.run(["docker", "rm", "-f", *MEMBERS, SPARE], capture_output=True)
     subprocess.run(["docker", "network", "rm", NETWORK], capture_output=True)
     if image:
         subprocess.run(["docker", "image", "rm", IMAGE], capture_output=True)
 
 
 def collect(out):
-    for m in MEMBERS:
+    for m in [*MEMBERS, SPARE]:
+        if subprocess.run(["docker", "inspect", m], capture_output=True).returncode != 0:
+            continue
         d = out / m
         d.mkdir(exist_ok=True)
         for name, line in [("kronik.toml", f"cat {CONFIG}"),
@@ -239,6 +254,8 @@ def check(name, binary, d, timeout):
         deploy(proxy)
         args = {"cluster-partition.py": ["--out", str(d / "partition-attempts.jsonl")],
                 "cluster-slow-call.py": ["--serve-host", proxy]}.get(name, [])
+        if name == "cluster-balance.py":
+            args = ["--join", f"docker:{SPARE}", "--advertise", f"{spare(binary, proxy)}:7480"]
         with open(d / "output.log", "w") as log:
             return subprocess.run(
                 [sys.executable, str(ROOT / "scripts" / name),

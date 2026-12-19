@@ -15,7 +15,8 @@ until the v1.0 compatibility promise takes effect.
   second to a voter that carries over 10 % less. A member that joins gets
   shards on its own until the members are within 20 % of each other; an idle
   cluster keeps the placement it had. The new gauge
-  `kronik_cluster_member_load` shows each member's load.
+  `kronik_cluster_member_load` shows each member's load, and
+  `scripts/cluster-balance.py` checks a join and a leave under uneven work.
   `kronik cluster status` is unchanged ([ADR 0206](docs/adr/0206-balance-leadership-by-committed-records.md)).
 
 - **SQL end of a turn that reveals a new secret reads each table once per
