@@ -311,6 +311,10 @@ step_ts() {
         --index tests/compatibility/releases.json --binary "$kronik" \
         --revision "$(git rev-parse HEAD)" \
         --workdir "$compatibility_root/corpus" --port 47831 || return
+    python3 -B scripts/verify-cluster-migration.py \
+        --index tests/compatibility/releases.json --binary "$kronik" \
+        --revision "$(git rev-parse HEAD)" \
+        --workdir "$compatibility_root/cluster-migration" || return
     rm -rf -- "$compatibility_root"
     cargo run --quiet --locked -p kronik-runtime --example check_imports -- examples/dist/*-ts*.wasm
     (cd examples && KRONIK_BIN="$kronik" npm test --workspaces)
