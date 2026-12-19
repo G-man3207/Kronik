@@ -630,7 +630,7 @@ One object per line, UTF-8, `\n`-terminated, keys in this order:
 | SimulatorConfig | `simulators.set` | `target`, `stubs` (a count), `contract` (a flag: whether one is set), `neighbor`, `model` |
 | GuardTriggered | `watch.guard` | `watch_id`, `guard`, `action`, `outcome`, `deployment_epoch`, `rollback_epoch` |
 | StateRebase (switch) | `rollback.rebase` | `rebase_id`, `rolled_back_epoch`, `base_lsn`, `turns`, `diff_hash`, `irreversible_effects` |
-| ClusterMeta (member, kind `cluster_member`) | `cluster.leave` when it marks the member removed, otherwise `cluster.init` for member 1 (the member `init` makes) and `cluster.join` for any other | `node`, `address`, `gateway` |
+| ClusterMeta (member, kind `cluster_member`) | `cluster.leave` when it marks the member removed, `node.drain` or `node.drain.end` when it drains the member or ends its drain, otherwise `cluster.init` for member 1 (the member `init` makes) and `cluster.join` for any other | `node`, `address`, `gateway` |
 | AuditEvent | its `action` | `target` and `details` |
 | operator send / resend | `send` or `resend` | `actor` (per §3.5), `message` (the name; never the body), `resend_of` |
 | connection frame or close resend | `resend` | `actor` (per §3.5), `resend_of`; never the frame, the close reason or the connection id |

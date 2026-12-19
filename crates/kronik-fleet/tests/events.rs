@@ -480,6 +480,21 @@ fn fixtures() -> Vec<(Record, &'static str, &'static str, Option<u64>)> {
             "cluster.join",
             None,
         ),
+        (
+            Record::ClusterMeta(pb::ClusterMeta {
+                change: Some(pb::cluster_meta::Change::Member(pb::ClusterMember {
+                    node: 2,
+                    address: "192.0.2.2:7480".into(),
+                    gateway: "192.0.2.2:80".into(),
+                    audit: audit(),
+                    drained: Some(true),
+                    ..Default::default()
+                })),
+            }),
+            "cluster_member",
+            "node.drain",
+            None,
+        ),
     ]
 }
 

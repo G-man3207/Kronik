@@ -859,12 +859,12 @@ fn projected_lines(
         Record::ClusterMeta(pb::ClusterMeta {
             change: Some(pb::cluster_meta::Change::Member(m)),
         }) if m.audit.is_some() => {
-            let action = if m.removed {
-                "cluster.leave"
-            } else if m.node == 1 {
-                "cluster.init"
-            } else {
-                "cluster.join"
+            let action = match m.drained {
+                _ if m.removed => "cluster.leave",
+                Some(true) => "node.drain",
+                Some(false) => "node.drain.end",
+                None if m.node == 1 => "cluster.init",
+                None => "cluster.join",
             };
             let details =
                 obj(json!({"node": m.node, "address": m.address, "gateway": m.gateway}));

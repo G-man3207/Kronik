@@ -194,3 +194,4 @@
 - [ADR 0198: Check the keystore once a second](adr/0198-check-the-keystore-once-a-second.md)
 - [ADR 0199: A listener's budget of request bodies](adr/0199-request-body-budget.md)
 - [ADR 0200: Index a fork's turns beside its files](adr/0200-index-a-forks-turns.md)
+- [ADR 0201: Drain a member for maintenance](adr/0201-drain-a-member-for-maintenance.md)

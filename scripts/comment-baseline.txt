@@ -45,7 +45,7 @@
 4 79dfe55dbb4fa339e918 crates/kronik-api/tests/simulators.rs
 34 6bf9c653394c751c67b7 crates/kronik-cluster/src/group.rs
 62 413ee1dc767c11fdb2b6 crates/kronik-cluster/src/group/tests.rs
-76 b0c6bb3585621ab9d7d7 crates/kronik-cluster/src/member.rs
+75 e22fd7664974ec98f5b0 crates/kronik-cluster/src/member.rs
 63 52dab8a92fd7345c03a9 crates/kronik-cluster/src/raft.rs
 65 a95ff95b0935cbcd0154 crates/kronik-cluster/src/raft/tests.rs
 3 211cefbd6ef83ecb9065 crates/kronik-cluster/src/scope.rs
