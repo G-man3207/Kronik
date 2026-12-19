@@ -7,14 +7,23 @@
 
 mod common;
 
-use common::start_node;
+use common::{start_node, wasm};
 use kronik_api::auth::Scope;
 use kronik_api::tokens::{Change, TokenStore};
 use kronik_api::{Api, ApiRequest};
 use kronik_proto::Record;
 use serde_json::{Value, json};
+use std::path::Path;
+use std::sync::Arc;
 
-async fn call(api: &Api, method: &str, path: &str, bearer: &str, body: Value) -> (u16, Value) {
+async fn assert_scope_missing(
+    api: &Api,
+    bearer: &str,
+    scope: &str,
+    method: &str,
+    path: &str,
+    body: Value,
+) {
     let response = api
         .handle(ApiRequest {
             method: method.into(),
@@ -26,19 +35,14 @@ async fn call(api: &Api, method: &str, path: &str, bearer: &str, body: Value) ->
             bearer: Some(bearer.into()),
         })
         .await;
-    (
-        response.status,
-        serde_json::from_slice(&response.body).unwrap(),
-    )
-}
-
-fn assert_admin_missing(status: u16, body: &Value, what: &str) {
-    assert_eq!(status, 403, "{what}: {body}");
+    let body: Value = serde_json::from_slice(&response.body).unwrap();
+    let what = format!("{method} {path}");
+    assert_eq!(response.status, 403, "{what}: {body}");
     assert_eq!(body["error"]["code"], "SCOPE_MISSING", "{what}: {body}");
     let message = body["error"]["message"].as_str().unwrap_or("");
     assert!(
-        message.contains("lacks scope admin"),
-        "{what} message does not name admin: {body}"
+        message.contains(&format!("lacks scope {scope}")),
+        "{what} message does not name {scope}: {body}"
     );
 }
 
@@ -67,15 +71,13 @@ async fn key_write_records(node: &kronik_sched::Node) -> Vec<String> {
     found
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_operate_token_cannot_rewrap_keys_or_link_a_secret() {
-    let dir = tempfile::tempdir().unwrap();
-    let node = start_node(dir.path()).await;
-    let mut tokens = TokenStore::open_file(&dir.path().join("tokens.db")).unwrap();
+async fn api_with_operate_token(dir: &Path) -> (Arc<kronik_sched::Node>, Api, String) {
+    let node = start_node(dir).await;
+    let mut tokens = TokenStore::open_file(&dir.join("tokens.db")).unwrap();
     tokens
         .bind_before_any_issuer(node.publication_domain())
         .unwrap();
-    let tokens = std::sync::Arc::new(tokens);
+    let tokens = Arc::new(tokens);
     let api = Api::new(node.clone()).with_tokens(tokens.clone()).unwrap();
     let (_, secret) = tokens
         .create(
@@ -90,31 +92,67 @@ async fn an_operate_token_cannot_rewrap_keys_or_link_a_secret() {
             false,
         )
         .unwrap();
-    let secret = secret.unwrap();
+    (node, api, secret.unwrap())
+}
 
-    let (status, body) = call(
-        &api,
-        "POST",
-        "/v1/keys/rewrap",
-        &secret,
-        json!({"reason": "rotate"}),
-    )
-    .await;
-    assert_admin_missing(status, &body, "POST /v1/keys/rewrap");
-
-    let (status, body) = call(
-        &api,
-        "PUT",
-        "/v1/secrets/stripe/link",
-        &secret,
-        json!({"backend": "vault", "ref": "secret/stripe#api_key", "reason": "point stripe at vault"}),
-    )
-    .await;
-    assert_admin_missing(status, &body, "PUT /v1/secrets/stripe/link");
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_operate_token_cannot_make_admin_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (node, api, secret) = api_with_operate_token(dir.path()).await;
+    for (method, path, body) in [
+        ("POST", "/v1/keys/rewrap", json!({"reason": "rotate"})),
+        (
+            "PUT",
+            "/v1/secrets/stripe/link",
+            json!({
+                "backend": "vault",
+                "ref": "secret/stripe#api_key",
+                "reason": "point stripe at vault",
+            }),
+        ),
+        ("DELETE", "/v1/secrets/x/link", json!({"reason": "unlink"})),
+        ("POST", "/v1/fleet/revoke", json!({"reason": "revoke"})),
+        (
+            "POST",
+            "/v1/events/webhooks/x/replay",
+            json!({
+                "reason": "replay",
+                "cursor": {
+                    "schema": "kronik.events-cursor/v1",
+                    "identity": {"installation": "events", "branch": "main"},
+                    "streams": {},
+                },
+            }),
+        ),
+    ] {
+        assert_scope_missing(&api, &secret, "admin", method, path, body).await;
+    }
 
     assert_eq!(
         key_write_records(&node).await,
         Vec::<String>::new(),
         "a refused key write recorded keys.rewrap or a secret link"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_operate_token_cannot_deploy_roll_back_or_start_a_watch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (node, api, secret) = api_with_operate_token(dir.path()).await;
+    let before = node.committed_head();
+    for (path, body) in [
+        (
+            "/v1/deployments",
+            json!({"wasm_base64": wasm("counter"), "reason": "deploy"}),
+        ),
+        ("/v1/deployments/1/rollback", json!({"reason": "roll back"})),
+        (
+            "/v1/deployments/1/watch",
+            json!({"reason": "watch", "for_ms": 1000, "async": true}),
+        ),
+    ] {
+        assert_scope_missing(&api, &secret, "promote", "POST", path, body).await;
+        assert_eq!(node.committed_head(), before, "{path} wrote to the log");
+    }
+    assert!(node.store().db().deployments().unwrap().is_empty());
 }
