@@ -73,6 +73,9 @@ pub struct GroupStatus {
     pub peers: Vec<PeerStatus>,
     /// A leader whose first entry of its term committed.
     pub ready: bool,
+    /// A leader that hands its leadership over, and takes no entries until
+    /// that is done or given up.
+    pub transferring: bool,
     /// A node's writer owns the log.
     pub writer: bool,
     /// Why the group stopped, if it did.
@@ -80,6 +83,11 @@ pub struct GroupStatus {
 }
 
 impl GroupStatus {
+    /// A group that stopped while it led still has the role.
+    pub fn leads(&self) -> bool {
+        self.role == Some(Role::Leader) && self.fatal.is_none()
+    }
+
     /// It stopped because it lost a leadership while a node's writer owned
     /// its log, or was told to stop ([`Stop::LostLeadership`]): opening it
     /// again from disk is the restart of a follower.
@@ -333,6 +341,7 @@ impl Group {
             inputs: tx.downgrade(),
             pending: Vec::new(),
             promotion: None,
+            waiting: None,
             was_leader: false,
             dropped: BTreeMap::new(),
             fenced: Vec::new(),
@@ -467,6 +476,10 @@ impl Group {
         rx.await.map_err(|_| "the group stopped".to_owned())?
     }
 
+    /// Hands the leadership to `to` once its log has caught up. A batch that
+    /// a node's writer reserves meanwhile waits: it is refused when the
+    /// leadership goes, and goes on when the leader gives the transfer up, an
+    /// election timeout after it began. Until then another call does nothing.
     pub fn transfer_leadership(&self, to: NodeId) {
         self.send(Input::Transfer(to));
     }
@@ -654,6 +667,11 @@ struct Driver {
     /// Proposals waiting for their commit.
     pending: Vec<(Lsn, oneshot::Sender<Result<Lsn, String>>)>,
     promotion: Option<Promotion>,
+    /// A writer's [`Input::Reserve`] that came during a transfer. A refused
+    /// writer stops, and its group with it: the target would not get the end
+    /// of the log, and a transfer given up would still cost the leader its
+    /// node (#1999).
+    waiting: Option<Input>,
     was_leader: bool,
     /// The first entry of the append last reported as dropped, by follower:
     /// a follower that waits at one entry is reported once.
@@ -665,7 +683,7 @@ struct Driver {
 
 impl Driver {
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Input>) {
-        while let Some(input) = rx.recv().await {
+        while let Some(input) = self.next(&mut rx).await {
             let result = match self.handle(input).await {
                 Ok(()) => self.flush().await,
                 Err(e) => Err(e),
@@ -687,8 +705,17 @@ impl Driver {
         }
     }
 
+    /// What waited for a transfer goes first once that is given up.
+    async fn next(&mut self, rx: &mut mpsc::UnboundedReceiver<Input>) -> Option<Input> {
+        match self.waiting.take_if(|_| !self.raft.transferring()) {
+            Some(reserve) => Some(reserve),
+            None => rx.recv().await,
+        }
+    }
+
     async fn handle(&mut self, input: Input) -> Result<(), Stop> {
         match input {
+            Input::Reserve { .. } if self.raft.transferring() => self.waiting = Some(input),
             Input::Tick => {
                 let transferring = self.raft.transferring();
                 self.raft.tick();
@@ -774,8 +801,7 @@ impl Driver {
                     // The writer stops; this log's writer is gone. Refused
                     // because the leadership goes, the member follows on,
                     // and the writer stops with the same class.
-                    let going = self.raft.role() != Role::Leader || self.raft.transferring();
-                    let (writer, group) = if going {
+                    let (writer, group) = if self.raft.role() != Role::Leader {
                         (
                             Stop::LostLeadership(e.clone()),
                             Stop::LostLeadership(format!(
@@ -814,6 +840,7 @@ impl Driver {
                 });
                 self.propose(record, done).await?;
             }
+            Input::Transfer(_) if self.raft.transferring() => {}
             Input::Transfer(to) => {
                 if let Err(e) = self.raft.transfer_leadership(to) {
                     tracing::warn!(group = self.id, error = %e, "leadership transfer refused");
@@ -1537,6 +1564,7 @@ impl Driver {
             membership_index: self.raft.membership_index(),
             peers: self.raft.peers(),
             ready: self.raft.leader_ready(),
+            transferring: self.raft.transferring(),
             writer: self.writer.is_some(),
             fatal: None,
         }

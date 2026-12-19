@@ -8,7 +8,8 @@
   2026-12-07 (a reseal's new envelopes), 2026-12-08 (membership changes in
   the simulation; the group simulation's seeds, a planted bug and failing
   fetches), 2026-12-09 (what a heartbeat commits; a reseal's old
-  envelopes on their way) and 2026-12-15 (the full fault grid)
+  envelopes on their way), 2026-12-15 (the full fault grid) and 2026-12-19
+  (a transfer holds the writer's batch)
 
 ## Context
 
@@ -380,3 +381,40 @@ Each membership simulation also requires a sole voter to promote a second
 voter ([ADR 0189](0189-a-sole-voter-waits-for-the-second.md))
 before the faults stop. A reservation counts only if the committed entry at
 its index matches it. A timeout can leave another entry at that index.
+
+## Amendment 2026-12-19: a transfer holds the writer's batch
+
+A leader takes no new entries during a transfer, and goes on if it gives the
+transfer up ("a TimeoutNow is for its transfer only", above). With a node
+running it could not go on: the group refused the writer's next batch, a
+refused writer stops, and the group stops with it (ADR 0169). On a busy shard
+that batch comes within milliseconds, often before the target has the last
+entries, its `TimeoutNow` or the leader's vote. The shard then had no leader
+until an election, and a transfer that came to nothing cost the leader its
+node, on shard 0 its process. The members avoided it by asking for a transfer
+only while the target had the leader's whole log, which a look once a second
+rarely finds under load (#1999). A drain of two shards at about 330 turns a
+second (a debug build, three members on one machine) took 19 seconds: ten
+until the first handover began, and three without a leader after it.
+
+1. The group driver holds a batch that the writer reserves during a transfer.
+   The batch is refused when the leadership goes, and reserved when the
+   leader gives the transfer up. What the writer wrote before commits
+   meanwhile. It applies and answers that while its batch waits, so a turn
+   that has committed is not in doubt when the batch is refused. A proposal
+   that does not go through a writer is refused and fails alone, as before.
+2. A transfer that is asked for while one is under way is ignored. Starting
+   over each time would hold the batch for as long as the target lags.
+3. A member asks for a transfer once the target has every committed entry.
+   The transfer waits for the entries in flight.
+4. A voter that was asked and did not take the shard over is passed over for
+   ten seconds. Each try can hold the shard's appends for an election timeout,
+   and a member looks once a second: a target that cannot take over would
+   stop a busy shard for most of the time. A member that has to give the
+   shard up asks another voter meanwhile.
+
+The same drain now takes 3.2 seconds, and each of its handovers 20 to 50
+milliseconds. `a_leader_hands_over_while_its_writer_appends` hands a batch to
+a leader whose target lacks an entry, while time stands still.
+`a_writers_batch_goes_on_once_the_transfer_is_given_up` asks for the transfer
+at every tick.

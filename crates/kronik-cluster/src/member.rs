@@ -31,6 +31,9 @@ const COVERAGE_FILE: &str = "members-lsn";
 const COVERAGE_MAGIC: [u8; 4] = *b"KMLS";
 const COVERAGE_VERSION: u32 = 1;
 const COVERAGE_LEN: usize = 20;
+/// How long a leader passes over a voter that it has asked to take a shard
+/// over, and that did not (#1999).
+const ASK_AGAIN: Duration = Duration::from_secs(10);
 
 /// How a member reaches the others.
 pub trait Network: Send + Sync + 'static {
@@ -997,8 +1000,12 @@ impl Member {
     /// The upkeep of the shards this member leads, every second: members the
     /// book names join as learners and become voters once they have caught
     /// up, removed members leave, and a shard moves to its preferred leader.
+    /// A transfer holds the shard's appends until it is done or given up, so a
+    /// voter that did not take the shard over is passed over for
+    /// [`ASK_AGAIN`].
     async fn manage(&self) {
         let mut moved_at = Duration::ZERO;
+        let mut asked = BTreeMap::<(GroupId, NodeId), Duration>::new();
         loop {
             self.env.clock.sleep(Duration::from_secs(1)).await;
             let book: Vec<pb::ClusterMember> =
@@ -1007,14 +1014,25 @@ impl Member {
             for s in 0..self.shards() {
                 let Some(g) = self.group(s) else { continue };
                 let status = g.status();
-                if status.role != Some(Role::Leader) || !status.ready || status.fatal.is_some() {
+                if !status.leads() {
+                    asked.retain(|(shard, _), _| *shard != s);
                     continue;
                 }
+                if !status.ready || status.transferring {
+                    continue;
+                }
+                let now = self.env.clock.monotonic();
+                let mut able = status.clone();
+                able.peers.retain(|p| {
+                    let at = asked.get(&(s, p.id));
+                    at.is_none_or(|at| now >= *at + ASK_AGAIN)
+                });
                 // Until a voter that is staying can take over, we must still
                 // remove other departing members and bring learners to a
                 // vote. Only the new leader can remove us (#1739, #1827).
-                if leaving && let Some(to) = handover_target(&status, &book) {
+                if leaving && let Some(to) = handover_target(&able, &book) {
                     g.transfer_leadership(to);
+                    asked.insert((s, to), now);
                     continue;
                 }
                 if let Some(next) = next_membership(self.id, &status, &book) {
@@ -1034,15 +1052,15 @@ impl Member {
                 }
                 // One move a second at most: a node starts on the member
                 // that takes a shard.
-                let now = self.env.clock.monotonic();
                 if leaving || now < moved_at + Duration::from_secs(1) {
                     continue;
                 }
-                if let Some(to) = preferred_leader(s, &status)
+                if let Some(to) = preferred_leader(s, &able)
                     && to != self.id
                 {
                     tracing::info!(shard = s, to, "moving the shard to its preferred leader");
                     g.transfer_leadership(to);
+                    asked.insert((s, to), now);
                     moved_at = now;
                 }
             }
@@ -1050,15 +1068,16 @@ impl Member {
     }
 }
 
-/// Two departing voters must not hand the shard back and forth. Keep the
-/// old tie-break (last peer) among voters that can take over immediately.
+/// A voter that stays and has every committed entry. Two departing voters
+/// must not hand the shard back and forth. Keep the old tie-break (last
+/// peer).
 fn handover_target(status: &GroupStatus, book: &[pb::ClusterMember]) -> Option<NodeId> {
     status
         .peers
         .iter()
         .rfind(|p| {
             p.active
-                && p.matched >= status.last
+                && p.matched >= status.commit
                 && status.membership.voters.contains(&p.id)
                 && book.iter().any(|m| m.node == p.id && !m.removed)
         })
@@ -1066,7 +1085,7 @@ fn handover_target(status: &GroupStatus, book: &[pb::ClusterMember]) -> Option<N
 }
 
 /// A shard's preferred leader: the `shard mod n`-th of its voters, when it is
-/// active and has every entry the leader has. Shard 0 stays where it is: a
+/// active and has every committed entry. Shard 0 stays where it is: a
 /// member that loses it restarts.
 fn preferred_leader(shard: GroupId, status: &GroupStatus) -> Option<NodeId> {
     if shard == SHARD_0 {
@@ -1081,7 +1100,7 @@ fn preferred_leader(shard: GroupId, status: &GroupStatus) -> Option<NodeId> {
         return None;
     }
     let peer = status.peers.iter().find(|p| p.id == want)?;
-    (peer.active && peer.matched >= status.last).then_some(want)
+    (peer.active && peer.matched >= status.commit).then_some(want)
 }
 
 /// The next membership change a leader makes so its shard matches the book:
@@ -1306,7 +1325,7 @@ async fn covered_through(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{OnceLock, Weak};
+    use std::sync::Weak;
 
     use super::*;
     use crate::raft::PeerStatus;
@@ -1502,7 +1521,8 @@ mod tests {
     }
 
     /// #1827: the highest id is leaving too. The voter that stays must
-    /// have the leader's whole log, even the entries yet to commit.
+    /// have every entry that has committed. The transfer waits for those in
+    /// flight, which a busy shard is never without (#1999).
     #[test]
     fn a_departing_leader_hands_over_only_to_a_ready_voter_that_stays() {
         let book = [member(1, false), member(2, true), member(3, true)];
@@ -1513,6 +1533,8 @@ mod tests {
         assert_eq!(handover_target(&s, &book), None);
         s.peers[0].active = true;
         s.last = 101;
+        assert_eq!(handover_target(&s, &book), Some(1));
+        s.commit = 101;
         assert_eq!(handover_target(&s, &book), None);
     }
 
@@ -1534,24 +1556,35 @@ mod tests {
         assert_eq!(next_membership(3, &s, &book).unwrap().voters, [3].into());
     }
 
-    /// A member alone until connected to its peer.
+    /// A member alone until connected to its peers.
     struct Link {
         from: NodeId,
-        peer: OnceLock<Weak<Member>>,
+        peers: Mutex<Vec<Weak<Member>>>,
+        /// A shard, and the member to which its `TimeoutNow` (kind 9) is lost.
+        lost: Mutex<Option<(GroupId, NodeId)>>,
     }
 
     impl Link {
         fn new(from: NodeId) -> Arc<Self> {
             Arc::new(Self {
                 from,
-                peer: OnceLock::new(),
+                peers: Mutex::default(),
+                lost: Mutex::default(),
             })
+        }
+
+        fn connect(&self, peer: &Arc<Member>) {
+            lock(&self.peers).push(Arc::downgrade(peer));
         }
     }
 
     impl Network for Link {
-        fn send(&self, _to: NodeId, msg: WireMessage) {
-            if let Some(peer) = self.peer.get().and_then(Weak::upgrade) {
+        fn send(&self, to: NodeId, msg: WireMessage) {
+            if msg.kind == 9 && *lock(&self.lost) == Some((msg.group, to)) {
+                return;
+            }
+            let peers = lock(&self.peers).clone();
+            if let Some(peer) = peers.iter().filter_map(Weak::upgrade).find(|p| p.id == to) {
                 peer.receive(self.from, vec![msg]);
             }
         }
@@ -1587,6 +1620,12 @@ mod tests {
         voters: &[NodeId],
         shards: u32,
     ) -> Result<Arc<Member>, String> {
+        write_states(&env, dir, voters, shards).await;
+        let cfg = member_config(1, dir, shards, Duration::from_millis(10), None);
+        Member::start(&env, cfg, Link::new(1)).await
+    }
+
+    async fn write_states(env: &Env, dir: &std::path::Path, voters: &[NodeId], shards: u32) {
         std::fs::create_dir_all(dir).unwrap();
         for s in 0..shards {
             let state = state_file(dir, s);
@@ -1595,11 +1634,33 @@ mod tests {
                     configs: vec![(0, Membership::voters(voters.iter().copied()))],
                     ..Default::default()
                 };
-                wire::save_state(&env, &state, &p).await.unwrap();
+                wire::save_state(env, &state, &p).await.unwrap();
             }
         }
-        let cfg = member_config(1, dir, shards, Duration::from_millis(10), None);
-        Member::start(&env, cfg, Link::new(1)).await
+    }
+
+    /// Members 1 to 3 of `shards` shards, connected, each a voter on all.
+    async fn three_connected(
+        dir: &std::path::Path,
+        shards: u32,
+    ) -> (Vec<Arc<Member>>, Vec<Arc<Link>>) {
+        let env = Env::real(tokio::runtime::Handle::current());
+        let ids = [1, 2, 3];
+        let book = initial_book(ids.map(|id| member(id, false)).to_vec(), shards, Vec::new());
+        let (mut links, mut members) = (Vec::new(), Vec::new());
+        for id in ids {
+            let dir = dir.join(id.to_string());
+            write_states(&env, &dir, &ids, shards).await;
+            std::fs::write(dir.join("members"), &book).unwrap();
+            let cfg = member_config(id, &dir, shards, Duration::from_millis(100), None);
+            let link = Link::new(id);
+            members.push(Member::start(&env, cfg, link.clone()).await.unwrap());
+            links.push(link);
+        }
+        for link in &links {
+            members.iter().for_each(|m| link.connect(m));
+        }
+        (members, links)
     }
 
     fn member_config(
@@ -1773,8 +1834,8 @@ mod tests {
         });
         let cfg = member_config(2, two.path(), 1, tick, Some(fetch));
         let learner = Member::start(&env, cfg, back.clone()).await.unwrap();
-        back.peer.set(Arc::downgrade(&leader)).unwrap();
-        out.peer.set(Arc::downgrade(&learner)).unwrap();
+        back.connect(&leader);
+        out.connect(&learner);
 
         let both = Membership::voters([1, 2]);
         let promoted = |s: &GroupStatus| s.membership == both && s.commit >= s.membership_index;
@@ -2103,12 +2164,75 @@ mod tests {
 
     #[test]
     fn shards_spread_over_their_voters() {
-        let s = status(&[1, 2, 3], &[], &[(2, 100), (3, 100)]);
+        let mut s = status(&[1, 2, 3], &[], &[(2, 100), (3, 100)]);
+        s.last = 101;
         assert_eq!(preferred_leader(0, &s), None);
         assert_eq!(preferred_leader(1, &s), Some(2));
         assert_eq!(preferred_leader(5, &s), Some(3));
         let s = status(&[1, 2, 3], &[], &[(2, 99), (3, 100)]);
         assert_eq!(preferred_leader(1, &s), None);
+    }
+
+    /// The shards that each of `members` leads.
+    fn shards_led(members: &[Arc<Member>]) -> Vec<Vec<GroupId>> {
+        let leads = |m: &Member, s| m.group(s).unwrap().status().leads();
+        let led = |m: &Arc<Member>| (0..m.shards()).filter(|s| leads(m, *s)).collect();
+        members.iter().map(led).collect()
+    }
+
+    /// Waits until `done` holds for the shards that each of `members` leads.
+    async fn until_led(
+        members: &[Arc<Member>],
+        what: &str,
+        done: impl Fn(&[Vec<GroupId>]) -> bool,
+    ) {
+        for _ in 0..1500 {
+            if done(&shards_led(members)) {
+                return;
+            }
+            let clock = &members[0].env.clock;
+            clock.sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{what}: {:?}", shards_led(members));
+    }
+
+    /// Every shard has a leader, and each of three members leads those above 0
+    /// that prefer it.
+    fn balanced(shards: GroupId) -> impl Fn(&[Vec<GroupId>]) -> bool {
+        move |led| {
+            led.iter().flatten().count() == shards as usize
+                && (0..3).zip(led).all(|(i, led)| {
+                    let own = (1..shards).filter(|s| s % 3 == i);
+                    led.iter().copied().filter(|s| *s != SHARD_0).eq(own)
+                })
+        }
+    }
+
+    /// The place of shard 0's leader in `members`, whose ids start at 1.
+    fn first(members: &[Arc<Member>]) -> usize {
+        members[0].leader().unwrap().node as usize - 1
+    }
+
+    /// #1999: a member that leaves for good asks another voter when one does
+    /// not take a shard over.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_member_that_leaves_hands_over_to_a_voter_that_can_lead() {
+        let dir = tempfile::tempdir().unwrap();
+        let (members, links) = three_connected(dir.path(), 4).await;
+        until_led(&members, "each leads its shards", balanced(4)).await;
+        let gone = first(&members);
+        let id = gone as NodeId + 1;
+        let others: Vec<NodeId> = (1..=3).filter(|m| *m != id).collect();
+        let shard = shards_led(&members)[gone][1];
+        *lock(&links[gone].lost) = Some((shard, others[1]));
+        members[gone].remove(id, None).await.unwrap();
+        until_led(&members, "the others lead", |led| {
+            led[gone].is_empty() && led.iter().flatten().count() == 4
+        })
+        .await;
+        for (id, member) in (1..).zip(&members) {
+            settled(member, &dir.path().join(format!("{id}"))).await;
+        }
     }
 
     #[test]

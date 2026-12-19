@@ -31,6 +31,8 @@ struct Hook {
     reserved: StdMutex<Vec<(Lsn, u64, Bytes)>>,
     persisted: StdMutex<Lsn>,
     refuse: std::sync::atomic::AtomicBool,
+    /// The next batch waits for this outcome.
+    outcome: StdMutex<Option<oneshot::Receiver<Stop>>>,
 }
 
 impl Replication for Hook {
@@ -44,8 +46,11 @@ impl Replication for Hook {
         if !refuse {
             self.reserved.lock().unwrap().push((first, count, entries));
         }
+        let outcome = self.outcome.lock().unwrap().take();
         Box::pin(async move {
-            if refuse {
+            if let Some(outcome) = outcome {
+                Err(outcome.await.unwrap())
+            } else if refuse {
                 Err(Stop::LostLeadership("not the leader".into()))
             } else {
                 Ok(Reservation::Append)
@@ -185,6 +190,56 @@ async fn a_writer_that_may_not_reserve_writes_nothing() {
     );
     let (replica, opened) = Replica::open(&env, c).await.unwrap();
     assert_eq!((replica.next_lsn(), opened.next_lsn), (1, 1));
+}
+
+/// #1999: a batch can wait for the end of a leadership transfer. What was
+/// written before it and commits meanwhile is applied and answered at once,
+/// and is not in doubt when the batch is refused, even in the same moment.
+#[tokio::test]
+async fn what_commits_while_the_next_batch_waits_is_answered() {
+    for in_one_moment in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env::real(tokio::runtime::Handle::current());
+        let hook = Arc::new(Hook::default());
+        let (commit_tx, commit_rx) = mpsc::unbounded_channel();
+        let mut c = cfg(dir.path(), 64 << 20);
+        c.replication = Some(Replicated::new(hook.clone(), commit_rx));
+        let (tx, mut applied) = mpsc::unbounded_channel::<Committed>();
+        let (log, _) = Log::open(&env, c, tx, oneshot::channel().0).await.unwrap();
+        let append = |n| {
+            let log = log.clone();
+            tokio::spawn(async move { log.append(policy(n)).await })
+        };
+        let written = append(1);
+        while *hook.persisted.lock().unwrap() < 1 {
+            tokio::task::yield_now().await;
+        }
+        let (lost, outcome) = oneshot::channel();
+        *hook.outcome.lock().unwrap() = Some(outcome);
+        let waiting = append(2);
+        while hook.reserved.lock().unwrap().len() < 2 {
+            tokio::task::yield_now().await;
+        }
+        commit_tx.send(Ok(1)).unwrap();
+        let mut written = std::pin::pin!(tokio::time::timeout(Duration::from_secs(5), written));
+        if !in_one_moment {
+            let answer = written
+                .as_mut()
+                .await
+                .expect("an answer while a batch waits");
+            assert_eq!(answer.unwrap().unwrap(), 1);
+            assert_eq!(log.committed_head(), 1);
+            assert!(!waiting.is_finished());
+        }
+        lost.send(Stop::LostLeadership("it went".into())).unwrap();
+        if in_one_moment {
+            assert_eq!(written.await.unwrap().unwrap().unwrap(), 1);
+        }
+        assert_eq!(applied.recv().await.unwrap().record, policy(1));
+        let refused = waiting.await.unwrap().unwrap_err();
+        assert!(refused.stop().is_lost_leadership(), "{refused}");
+        assert!(applied.recv().await.is_none());
+    }
 }
 
 #[tokio::test]

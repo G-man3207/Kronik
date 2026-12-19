@@ -116,13 +116,17 @@ voter starts a new term in its place
 ([ADR 0189](../adr/0189-a-sole-voter-waits-for-the-second.md)).
 
 A leadership transfer waits until the target has the leader's whole log,
-sends it `TimeoutNow` with the leader's last index, and refuses new entries
+sends it `TimeoutNow` with the leader's last index, and takes no new entries
 for an election timeout; then the leader gives it up and goes on. The target
 campaigns only while its log still ends at that index, and the leader hears
 the forced vote only from the target of the transfer it makes now. A given-up
 transfer's `TimeoutNow` that still waits on the member's link is dropped, and
 a `TimeoutNow` goes in a frame of its own, so a large frame does not carry it
-past the transfer and depose a leader that went on (#1416).
+past the transfer and depose a leader that went on (#1416). A batch that a
+node's log writer reserves during a transfer waits for its outcome, while the
+writer goes on answering what it wrote before. A refusal would stop the
+writer, and the leader with it, before the target has the end of the log
+(#1999).
 
 ## 3. Commit
 
@@ -403,7 +407,8 @@ ADR 0171 records the decisions; this is how they run.
    shard's preferred leader is the `s mod n`-th voter; a leader whose
    preferred successor is active and caught up hands the shard over, at
    most one move a second, so leaderships spread over members. Shard 0 is
-   never moved this way.
+   never moved this way. A voter that was asked and did not take a shard over
+   is passed over for ten seconds, since each try holds the shard's appends.
 3. **A node per led shard.** A supervisor per shard waits until the member
    leads it with its log caught up, attaches the node's writer to the group
    (as phase A does for shard 0) and starts a `kronik_sched::Node` on the
@@ -586,8 +591,8 @@ ADR 0171 records the decisions; this is how they run.
    node of a shard above 0 starts once shard 0's leader has confirmed that the
    member's copy has every key granted.
 13. **`kronik cluster leave`** marks the member removed on shard 0. The
-    member hands each shard it leads to an active voter that has the
-    leader's whole log and is staying in the cluster. If none can take
+    member hands each shard it leads to an active voter that has every
+    committed entry and is staying in the cluster. If none can take
     over, the leader keeps changing membership one member at a time.
     It removes other departing members first, so two leaving voters
     cannot keep handing the shard to each other (#1827). Even as the

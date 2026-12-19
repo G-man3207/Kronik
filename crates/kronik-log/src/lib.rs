@@ -1467,10 +1467,13 @@ async fn writer(
     let mut batch = Vec::new();
     // A cluster leader holds what it wrote until a majority has it: the
     // commit index arrives on `commits`.
-    let mut replicated = cfg
-        .replication
-        .as_ref()
-        .map(|r| (r.take_commits(), Pending::new(next_lsn.saturating_sub(1))));
+    let mut replicated = cfg.replication.as_ref().map(|r| {
+        let commit = next_lsn.saturating_sub(1);
+        (
+            r.take_commits(),
+            Pending::new(commit, committed_head.clone()),
+        )
+    });
     // A promotion may wait for a remote fsync, then give its LSN to a
     // new term. Finish the preceding entries first and reserve no suffix.
     let configuration = |a: &Append| {
@@ -1488,7 +1491,6 @@ async fn writer(
                         match update {
                             Ok(commit) => {
                                 pending.settle(commit, &committed);
-                                committed_head.store(pending.commit, Ordering::Release);
                                 continue;
                             }
                             Err(msg) => {
@@ -1532,17 +1534,12 @@ async fn writer(
             &mut next_lsn,
             &mut batch,
             &committed,
-            replicated.as_mut().map(|(_, p)| p),
+            replicated.as_mut(),
         )
         .await;
-        match replicated.as_mut() {
+        match &cfg.replication {
             None => committed_head.store(next_lsn.saturating_sub(1), Ordering::Release),
-            Some((_, pending)) => {
-                if let Some(r) = &cfg.replication {
-                    r.hook.persisted(next_lsn.saturating_sub(1));
-                }
-                committed_head.store(pending.commit, Ordering::Release);
-            }
+            Some(r) => r.hook.persisted(next_lsn.saturating_sub(1)),
         }
         if let Err(msg) = result {
             rx.close_for(&msg);
@@ -1576,6 +1573,8 @@ async fn recv_commit(commits: &mut Option<replica::Commits>) -> Result<Lsn, Stop
 /// yet, in LSN order: records with their waiters, and barriers.
 struct Pending {
     commit: Lsn,
+    /// Where others read `commit` ([`Log::committed_head`]).
+    head: Arc<AtomicU64>,
     queue: std::collections::VecDeque<PendingWrite>,
 }
 
@@ -1588,9 +1587,10 @@ struct PendingWrite {
 }
 
 impl Pending {
-    fn new(commit: Lsn) -> Pending {
+    fn new(commit: Lsn, head: Arc<AtomicU64>) -> Pending {
         Pending {
             commit,
+            head,
             queue: std::collections::VecDeque::new(),
         }
     }
@@ -1623,6 +1623,7 @@ impl Pending {
             };
             let _ = w.append.done.send(result);
         }
+        self.head.store(self.commit, Ordering::Release);
     }
 
     fn fail(&mut self, msg: &Stop) {
@@ -1645,7 +1646,9 @@ async fn write_footer(seg: &Segment) -> Result<(), LogError> {
 
 /// Writes and fsyncs `batch`'s records and answers its barriers with the last
 /// LSN written before each, which leaves `batch` empty. On an error every
-/// append still in the batch is answered with it.
+/// append still in the batch is answered with it. The reservation of a batch
+/// can wait for the end of a leadership transfer: what commits meanwhile is
+/// applied and answered, and is not in doubt if the leadership goes (#1999).
 async fn write_batch(
     env: &Env,
     cfg: &LogConfig,
@@ -1653,19 +1656,19 @@ async fn write_batch(
     next_lsn: &mut Lsn,
     batch: &mut Vec<Append>,
     committed: &mpsc::UnboundedSender<Committed>,
-    mut pending: Option<&mut Pending>,
+    mut replicated: Option<&mut (Option<replica::Commits>, Pending)>,
 ) -> Result<(), Stop> {
     if !batch.iter().any(|a| a.record.is_some()) {
         let head = next_lsn.saturating_sub(1);
         for a in batch.drain(..) {
-            match pending.as_mut() {
-                Some(p) => p.barrier(head, a),
+            match replicated.as_mut() {
+                Some((_, p)) => p.barrier(head, a),
                 None => {
                     let _ = a.done.send(Ok(head));
                 }
             }
         }
-        if let Some(p) = pending {
+        if let Some((_, p)) = replicated {
             p.settle(p.commit, committed);
         }
         return Ok(());
@@ -1712,8 +1715,19 @@ async fn write_batch(
     let written = records.len() as u64;
     let mut buf = Bytes::from(buf);
     let mut replaced = false;
-    if let Some(r) = &cfg.replication {
-        match r.hook.reserve(first_lsn, written, buf.clone()).await {
+    if let (Some(r), Some((commits, pending))) = (&cfg.replication, replicated.as_mut()) {
+        let mut reservation = r.hook.reserve(first_lsn, written, buf.clone());
+        let reserved = loop {
+            tokio::select! {
+                biased;
+                update = recv_commit(commits) => match update {
+                    Ok(commit) => pending.settle(commit, committed),
+                    Err(e) => break Err(e),
+                },
+                reserved = &mut reservation => break reserved,
+            }
+        };
+        match reserved {
             Ok(Reservation::Append) => {}
             Ok(Reservation::ReplacePromotion(term)) => {
                 let [a] = records.as_mut_slice() else {
@@ -1746,7 +1760,7 @@ async fn write_batch(
     }
     let len = buf.len() as u64;
     let mut res = seg.file.write_at(seg.offset, buf).await;
-    if cfg.mutation == Some(Mutation::AckBeforeFsync) && pending.is_none() && res.is_ok() {
+    if cfg.mutation == Some(Mutation::AckBeforeFsync) && replicated.is_none() && res.is_ok() {
         deliver(
             seg.start_lsn,
             first_lsn,
@@ -1777,7 +1791,7 @@ async fn write_batch(
     seg.offset += len;
     *next_lsn += written;
     kronik_metrics::add("kronik_log_records_appended_total", &[], written);
-    if let Some(p) = pending {
+    if let Some((_, p)) = replicated {
         // Held until a majority has it (M16). Barriers wait for the records
         // queued before them.
         for (i, mut a) in records.into_iter().enumerate() {
