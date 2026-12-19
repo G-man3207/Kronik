@@ -1465,8 +1465,8 @@ cached wildcard certificate's expiry like `tls` does for the main one
 M16 (design: [m16-cluster](../design/m16-cluster.md)) replicates the node's
 log to two or more other members over Raft, split into shards (256 by
 default): actors are placed by a hash of `kind/key`, every member keeps a
-copy of every shard that a majority has fsynced before any turn is
-acknowledged, and the member that leads a shard runs its turns. The
+copy of every shard, and a majority of that shard's voters must fsync each
+turn before it is acknowledged. The member that leads a shard runs its turns. The
 leaderships spread over the members, and another member takes a shard over
 within a few seconds when its leader fails. Messages between actors of
 different shards arrive once, and a grant's `--rate` holds for the whole
@@ -1521,6 +1521,9 @@ directory with a log: stop its daemon, empty the data directory and remove
 the key before `join`. Members can join at the same time, with one token:
 the leader of shard 0 takes one join at a time and gives each address a
 member id of its own.
+
+To place votes in separate failure zones, include `--zone` from the first
+`init` and on each `join` (see [Placing voters across failure zones](#placing-voters-across-failure-zones)).
 
 Before promoting a learner, each shard's leader waits for an acknowledgement
 in its current term. The learner must have the log through the latest
@@ -1832,15 +1835,53 @@ says that reading them failed, with the error. A checksum failure or a hole
 in that range is `STORAGE_CORRUPT` on that line, not the dropped-append
 line: the entries are in the file and do not check.
 
+### Placing voters across failure zones
+
+Use the same placement-aware build on every member. Give each a label for
+its actual failure zone, for example `--zone a` on `cluster init`, then
+`--zone b`, `--zone c` and `--zone a` on three `cluster join` commands.
+Names take 1 to 63 lowercase ASCII letters, digits or internal hyphens.
+Kronik cannot check that the zones fail independently. A label stays with
+its member id; to change it, join a replacement and retire the old id.
+Older leaders may ignore a joiner's zone; check the recorded labels.
+
+With fewer than three distinct zones, all members are eligible to vote,
+as in an unlabeled cluster. There is **no three-zone protection**. With at
+least three, every shard selects three voters, one per zone. In the example
+above, after convergence, even shards vote with members 1, 2 and 3, odd
+shards with 2, 3 and 4. Every other member, including any without a zone,
+keeps that shard as a nonvoting learner. This changes neither the shard
+count nor the storage needed. A drain does not change the selection.
+
+After a join or leave, wait for the configurations to settle before the
+next change. A replacement catches up and takes a vote before the old voter
+steps down, so a shard may have extra voters temporarily. A handover of
+shard 0 restarts the old leader. Check `kronik cluster status --json` on
+the members:
+
+1. For **each** `shard_id`, find its leader's entry in `shards[]`:
+   `local.role` is `LEADER` and `leader_member_id` is `local_member_id`.
+   Wait for `local.configuration_index <= local.commit_index`; an appended
+   configuration alone is not proof.
+2. Look up each of the three ids in `local.voters` by `members[].member_id`.
+   Check three different `labels.zone` values on members that are not
+   `REMOVED`. Do not count `local.learners` or infer placement from leaders.
+3. Check `under_replicated: false` on each leader. An offline voter still
+   counts toward its shard's majority; silence does not change placement.
+
+Without `--json`, status warns on stderr about too few labeled zones or
+shards whose local view does not yet show three committed voting zones.
+An entirely unlabeled cluster keeps its previous behavior without warnings.
+
 ### Maintenance of one member
 
 Drain a member before you reboot or repair its host (M17). Stopping a member
 that leads leaves each of its shards without a leader for an election. A
-drain hands them over first, and the member keeps its id, data and vote: do
+drain hands them over first, and the member keeps its id, data and votes: do
 not use `kronik cluster leave` for it, which retires the id for good.
 
 1. Check that the cluster can do without the member. Each shard needs a
-   majority of its voters: one of three members may be away, and none of two.
+   majority of its voters: one of three voters may be away, and none of two.
    In `kronik cluster status` on the leader of shard 0, every other member
    must be `live`, and no member may show a shard that it leads as
    `under_replicated`.
@@ -1902,12 +1943,15 @@ disk can look like an ordinary restart; the daemon cannot tell them apart.
    of shard 0. Do not start the old daemon to complete a removal.
 3. After success, use a current token and `kronik cluster join` as above
    with an **empty data directory**. The address can be the same; the id
-   must be new. Start the new daemon. It joins each shard as a learner.
+   must be new. Supply its `--zone` if using zones. Start the new daemon.
+   It joins each shard as a learner.
 4. Check `kronik cluster status` on **each shard's leader**. Look for the
-   new id in `shards[].local.voters`, `commit_index` at least
-   `configuration_index` and `under_replicated: false` on that shard.
-   `metadata_lag` on shard 0's leader counts entries the member has not
-   acknowledged on shard 0 only. It cannot confirm another shard's recovery.
+   new id in `shards[].local.voters` or, on a shard that does not select it,
+   `local.learners`. Check `commit_index` at least `configuration_index`,
+   `under_replicated: false` and, with zones, [the placement](#placing-voters-across-failure-zones).
+   `under_replicated` covers voters only. Check the replacement's own
+   `local.persisted_index` against a commit index observed on each leader.
+   `metadata_lag` on shard 0's leader covers shard 0 only.
 
 What a cluster does not do yet (the features refused above) is listed in the
 design's §9.

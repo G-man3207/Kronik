@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use kronik_proto::Record;
 use kronik_proto::log::v1::cluster_meta::Change;
-use members::{Member, init, three_members, until};
+use members::{Member, init, init_with, three_members, until};
 use serde_json::{Value, json};
 
 const COUNTER: &str = concat!(
@@ -50,10 +50,14 @@ fn drain(member: &Member, args: &[&str]) -> Command {
     command
 }
 
-fn succeeds(mut command: Command) -> Value {
+fn run(mut command: Command) -> common::Out {
     let out = common::Out::from(command.output().unwrap());
     assert_eq!(out.code, 0, "{out:?}");
-    out.json()
+    out
+}
+
+fn succeeds(command: Command) -> Value {
+    run(command).json()
 }
 
 fn refused(mut command: Command) -> (String, String) {
@@ -186,6 +190,16 @@ impl Traffic {
         }
     }
 
+    fn cover_all_shards(&self, members: &mut [Member]) {
+        self.shards.lock().unwrap().clear();
+        until(members, "every shard has traffic", |_| {
+            let shards = self.shards.lock().unwrap();
+            (*shards == BTreeSet::from([0, 1, 2, 3]))
+                .then_some(())
+                .ok_or(format!("{shards:?}"))
+        });
+    }
+
     /// Ends the traffic once every increment has its answer. Each client
     /// got 1, 2, 3 and so on, each from one committed turn: an increment that
     /// was lost or ran twice would repeat a value, skip one or add a turn.
@@ -219,6 +233,112 @@ fn committed_turns(api: &Path, key: &str) -> u64 {
     }
 }
 
+fn deploy_counter(member: &Member) {
+    let wasm = base64::engine::general_purpose::STANDARD.encode(std::fs::read(COUNTER).unwrap());
+    let deployed = common::try_api(
+        &member.dir.join("api.sock"),
+        "POST",
+        "/v1/deployments",
+        &json!({"wasm_base64": wasm, "reason": "test"}),
+        None,
+    );
+    assert_eq!(deployed.as_ref().unwrap().0, 200, "{deployed:?}");
+}
+
+fn zone_placement(members: &mut [Member], zones: &[&str]) -> u64 {
+    until(members, "the committed voters of every shard", |members| {
+        let mut leaders = [0; 4];
+        for (i, member) in members.iter().enumerate() {
+            let status = member.status()?;
+            let shards = status["shards"].as_array().unwrap();
+            let me = status["local_member_id"].as_u64().unwrap();
+            if me != (i + 1) as u64 || shards.len() != 4 {
+                return Err(status.to_string());
+            }
+            for (j, &zone) in zones.iter().enumerate() {
+                let entry = &status["members"][j];
+                if entry["member_id"] != j + 1
+                    || entry["labels"]["zone"] != zone
+                    || entry["persisted_phase"]
+                        != if j >= members.len() {
+                            "REMOVED"
+                        } else {
+                            "ACTIVE"
+                        }
+                {
+                    return Err(status["members"].to_string());
+                }
+            }
+            for (s, shard) in shards.iter().enumerate() {
+                let (voters, learners): (&[u64], &[u64]) = match (members.len(), s % 2) {
+                    (2, _) => (&[1, 2], &[]),
+                    (4, 0) => (&[1, 2, 3], &[4]),
+                    (4, _) => (&[2, 3, 4], &[1]),
+                    _ => (&[1, 2, 3], &[]),
+                };
+                let local = &shard["local"];
+                let leader = shard["leader_member_id"].as_u64().unwrap_or(0);
+                let index = local["configuration_index"].as_u64().unwrap();
+                let committed = index > 0
+                    && index <= local["commit_index"].as_u64().unwrap()
+                    && index <= local["persisted_index"].as_u64().unwrap();
+                if !committed
+                    || shard["shard_id"] != s
+                    || local["voters"] != json!(voters)
+                    || local["learners"] != json!(learners)
+                    || !voters.contains(&leader)
+                    || (s != 0 && leader != voters[s % voters.len()])
+                    || (local["role"] == "LEADER") != (leader == me)
+                    || (i > 0 && leader != leaders[s])
+                {
+                    return Err(format!("member {me}: {shard}"));
+                }
+                leaders[s] = leader;
+            }
+        }
+        Ok(leaders[0])
+    })
+}
+
+#[test]
+fn shard_voters_span_zones_before_and_after_a_member_leaves() {
+    let root = root();
+    let mut members = ["one", "two", "three", "four"].map(|name| Member::new(root.path(), name));
+    let zones = ["a", "b", "c", "a"];
+    let args = ["--shards", "4", "--zone", zones[0]];
+    let plan = members[0].enter("init", &[&args[..], &["--dry-run"]].concat());
+    assert!(plan.stdout.contains(", zone a\n"), "{plan:?}");
+    init_with(&mut members, &args);
+    deploy_counter(&members[0]);
+    for (i, &zone) in zones.iter().enumerate().skip(1) {
+        let token = run(members[0].cluster(&["token"]));
+        let args = [token.stdout.trim(), "--zone", zone];
+        let plan = members[i].enter("join", &[&args[..], &["--dry-run"]].concat());
+        assert!(
+            plan.stdout.contains(&format!(", zone {zone}\n")),
+            "{plan:?}"
+        );
+        members[i].enter("join", &args);
+        members[i].run();
+        zone_placement(&mut members[..=i], &zones[..=i]);
+        let status = run(members[0].cluster(&["status"]));
+        assert_eq!(status.stderr.contains("zone"), i == 1, "{status:?}");
+        let json = run(members[0].cluster(&["status", "--json"]));
+        assert!(!json.stderr.contains("zone"), "{json:?}");
+    }
+
+    let traffic = Traffic::start(&members[..3], 12);
+    traffic.cover_all_shards(&mut members);
+    let plan = run(members[3].cluster(&["leave", "--reason", "plan", "--dry-run"]));
+    assert!(plan.stdout.contains("4 shards: 0-3"), "{plan:?}");
+    let left = run(members[3].cluster(&["leave", "--reason", "retire member 4"]));
+    assert!(left.stdout.contains("member 4 left cluster"), "{left:?}");
+    members[3].kill();
+    let leader = zone_placement(&mut members[..3], &zones);
+    traffic.cover_all_shards(&mut members[..3]);
+    traffic.finish(&members[leader as usize - 1].dir.join("api.sock"));
+}
+
 #[test]
 fn a_drained_member_leads_nothing_until_the_end_and_no_increment_is_lost() {
     let root = root();
@@ -228,22 +348,9 @@ fn a_drained_member_leads_nothing_until_the_end_and_no_increment_is_lost() {
         let settled = leaders == [Some(1), Some(2), Some(3), Some(1)];
         settled.then_some(()).ok_or(format!("{leaders:?}"))
     });
-    let wasm = base64::engine::general_purpose::STANDARD.encode(std::fs::read(COUNTER).unwrap());
-    let deployed = common::try_api(
-        &members[0].dir.join("api.sock"),
-        "POST",
-        "/v1/deployments",
-        &json!({"wasm_base64": wasm, "reason": "test"}),
-        None,
-    );
-    assert_eq!(deployed.as_ref().unwrap().0, 200, "{deployed:?}");
+    deploy_counter(&members[0]);
     let traffic = Traffic::start(&members, 12);
-    until(&mut members, "every shard has traffic", |_| {
-        let shards = traffic.shards.lock().unwrap();
-        (*shards == BTreeSet::from([0, 1, 2, 3]))
-            .then_some(())
-            .ok_or(format!("{shards:?}"))
-    });
+    traffic.cover_all_shards(&mut members);
 
     let plan = succeeds(drain(
         &members[1],

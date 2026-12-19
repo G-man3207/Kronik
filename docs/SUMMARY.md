@@ -195,3 +195,4 @@
 - [ADR 0199: A listener's budget of request bodies](adr/0199-request-body-budget.md)
 - [ADR 0200: Index a fork's turns beside its files](adr/0200-index-a-forks-turns.md)
 - [ADR 0201: Drain a member for maintenance](adr/0201-drain-a-member-for-maintenance.md)
+- [ADR 0202: Place voters across failure zones](adr/0202-place-voters-across-zones.md)

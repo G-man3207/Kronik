@@ -619,7 +619,7 @@ Next     kronik serve --data-dir /var/lib/kronik
 
 ## kronik cluster init
 
-`kronik cluster init --advertise <HOST:PORT> --reason <REASON> [--listen <ADDR:PORT>] [--gateway <HOST:PORT>] [--shards <N>] [--config <PATH>] [--dry-run]`
+`kronik cluster init --advertise <HOST:PORT> --reason <REASON> [--listen <ADDR:PORT>] [--gateway <HOST:PORT>] [--zone <ZONE>] [--shards <N>] [--config <PATH>] [--dry-run]`
 
 Makes this node the first member of a new cluster (M16:
 [docs/design/m16-cluster.md](../design/m16-cluster.md)). The daemon must be
@@ -636,6 +636,14 @@ shards, fixed for the cluster's life: actors are placed by a hash of
 history (ADR 0171). A cluster of more than one shard refuses state rebases
 with `NOT_IMPLEMENTED`; `--shards 1` keeps the whole node on one replicated
 log with them.
+
+`--zone` records this member's failure zone in `labels.zone`. Use 1 to 63
+lowercase ASCII letters, digits or hyphens, with no leading or trailing
+hyphen. With at least three distinct zones among members that have not
+left, each shard, including shard 0, selects three voters in different
+zones. Other members keep copies as learners. With fewer zones, all members
+are eligible to vote and there is no three-zone guarantee. See
+[Placing voters across failure zones](../guides/operations.md#placing-voters-across-failure-zones).
 
 It appends member 1's record to the node's log, with the reason and
 `unix:uid=<n>` of the user who ran the command (with more than one shard,
@@ -698,15 +706,17 @@ kronik cluster token --config /etc/kronik/kronik.toml
 
 ## kronik cluster join
 
-`kronik cluster join --advertise <HOST:PORT> --reason <REASON> [--listen <ADDR:PORT>] [--gateway <HOST:PORT>] [--config <PATH>] [--dry-run] <TOKEN>`
+`kronik cluster join --advertise <HOST:PORT> --reason <REASON> [--listen <ADDR:PORT>] [--gateway <HOST:PORT>] [--zone <ZONE>] [--config <PATH>] [--dry-run] <TOKEN>`
 
 Joins a cluster with a token. The daemon must be stopped and the data
 directory must hold no log. The command checks the cluster's CA against the
 token, asks the leader for a member id and a certificate, and writes
 `<data>/cluster/`, and the cluster's master key to `[keys] master_key_file`
 when that file does not exist yet (a different key there is refused). Start
-the daemon afterwards: the member catches up as a learner and becomes a
-voter once it has. Nodes can join at the same time, with one token or with
+the daemon afterwards: the member catches up as a learner on each shard
+and becomes a voter only where selected. `--zone` has the same rules as on
+[init](#kronik-cluster-init). Both dry runs show the zone when supplied.
+Nodes can join at the same time, with one token or with
 several: the leader takes one join at a time, and each address gets a member
 id of its own. A join at an address still in use is refused, even if the
 member is down. If an interrupted join left no usable identity, retire its
@@ -735,7 +745,7 @@ kronik cluster join --config /etc/kronik/kronik.toml --advertise 192.0.2.2:7480 
 
 ## kronik cluster status
 
-`kronik cluster status [--config <PATH>]`
+`kronik cluster status [--config <PATH>] [--json]`
 
 Prints this member's view of the cluster as JSON, the shape of
 `GET /v1/cluster/status` ([cluster-status.schema.json](cluster-status.schema.json)):
@@ -751,6 +761,14 @@ same object is one line, and a failure is the error JSON on stdout. Without
 hint. If the daemon is not reachable, that error is `UNAVAILABLE` and names
 the address.
 
+With zone labels, the command warns on stderr if there are fewer than
+three zones or this member cannot yet confirm three voters in three zones
+on every shard. `--json` suppresses these warnings. Check that
+`local.configuration_index <= local.commit_index` on each shard's leader,
+then look up its three `local.voters` by `members[].member_id` and compare
+`labels.zone`. A leader alone does not show placement. A permanent learner
+on shard 0 can be `ACTIVE`; the phase does not prove catch-up.
+
 For a [lost disk](../guides/operations.md#replacing-a-lost-disk),
 `metadata.leader_member_id` names the leader of shard 0. On that leader,
 look up `live` in `members[]` by `member_id`, not `advertise`: the old id
@@ -760,9 +778,10 @@ address. `live: false` does not prove that the member is fenced.
 
 Check each shard on its own leader (`local.role: LEADER` in `shards[]`).
 Only there does `local.backfilling` show a snapshot transfer. Wait for the
-replacement in `local.voters`, `local.commit_index` at least
-`local.configuration_index` and `under_replicated: false`. A follower
-reports `null` for `under_replicated`, which does not confirm recovery.
+replacement in `local.voters` or, where not selected, `local.learners`,
+`local.commit_index` at least `local.configuration_index` and
+`under_replicated: false`. That flag covers voters only. A follower reports
+`null`, which does not confirm recovery.
 
 ```sh
 kronik cluster status --config /etc/kronik/kronik.toml
@@ -863,8 +882,8 @@ the error names the members that do not answer. An id that the cluster does not
 have is `BAD_REQUEST`.
 
 A drain moves leadership, not votes. Before you stop the member, check that
-the others are live, because they need a majority without it: one of three
-members may be away, and none of two. See [Maintenance of one
+the others are live, because each shard needs a majority without it: one
+of three voters may be away, and none of two. See [Maintenance of one
 member](../guides/operations.md#maintenance-of-one-member).
 
 `--dry-run` makes the same checks, prints the shards the member would hand
