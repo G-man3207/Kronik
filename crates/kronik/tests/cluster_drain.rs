@@ -215,12 +215,18 @@ impl Traffic {
     }
 }
 
-/// The committed turns in the history of `counter/<key>`.
+/// The committed turns in the history of `counter/<key>`. A shard whose
+/// leadership is moving answers 503 and is asked again (#2002).
 fn committed_turns(api: &Path, key: &str) -> u64 {
     let (mut turns, mut before) = (0, String::new());
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let path = format!("/v1/actors/counter/{key}/history?limit=1000{before}");
         let (status, page) = common::try_api(api, "GET", &path, &Value::Null, None).unwrap();
+        if status == 503 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        }
         assert_eq!(status, 200, "{page}");
         let page_turns = page["turns"].as_array().unwrap().iter();
         turns += page_turns
@@ -245,7 +251,10 @@ fn deploy_counter(member: &Member) {
     assert_eq!(deployed.as_ref().unwrap().0, 200, "{deployed:?}");
 }
 
-fn zone_placement(members: &mut [Member], zones: &[&str]) -> u64 {
+/// Shard 0's leader, once every member has the voters that the zones select.
+/// Without `traffic` every other shard is with the leader it prefers; with
+/// it, a shard can be with a voter that carries less (#2002).
+fn zone_placement(members: &mut [Member], zones: &[&str], traffic: bool) -> u64 {
     until(members, "the committed voters of every shard", |members| {
         let mut leaders = [0; 4];
         for (i, member) in members.iter().enumerate() {
@@ -287,7 +296,7 @@ fn zone_placement(members: &mut [Member], zones: &[&str]) -> u64 {
                     || local["voters"] != json!(voters)
                     || local["learners"] != json!(learners)
                     || !voters.contains(&leader)
-                    || (s != 0 && leader != voters[s % voters.len()])
+                    || (s != 0 && !traffic && leader != voters[s % voters.len()])
                     || (local["role"] == "LEADER") != (leader == me)
                     || (i > 0 && leader != leaders[s])
                 {
@@ -320,7 +329,7 @@ fn shard_voters_span_zones_before_and_after_a_member_leaves() {
         );
         members[i].enter("join", &args);
         members[i].run();
-        zone_placement(&mut members[..=i], &zones[..=i]);
+        zone_placement(&mut members[..=i], &zones[..=i], false);
         let status = run(members[0].cluster(&["status"]));
         assert_eq!(status.stderr.contains("zone"), i == 1, "{status:?}");
         let json = run(members[0].cluster(&["status", "--json"]));
@@ -334,7 +343,7 @@ fn shard_voters_span_zones_before_and_after_a_member_leaves() {
     let left = run(members[3].cluster(&["leave", "--reason", "retire member 4"]));
     assert!(left.stdout.contains("member 4 left cluster"), "{left:?}");
     members[3].kill();
-    let leader = zone_placement(&mut members[..3], &zones);
+    let leader = zone_placement(&mut members[..3], &zones, true);
     traffic.cover_all_shards(&mut members[..3]);
     traffic.finish(&members[leader as usize - 1].dir.join("api.sock"));
 }
@@ -352,17 +361,21 @@ fn a_drained_member_leads_nothing_until_the_end_and_no_increment_is_lost() {
     let traffic = Traffic::start(&members, 12);
     traffic.cover_all_shards(&mut members);
 
-    let plan = succeeds(drain(
-        &members[1],
-        &["1", "--dry-run", "--reason", "a plan"],
-    ));
-    assert_eq!(plan["dry_run"], true, "{plan}");
-    assert_eq!(plan["led_shards"], json!([0, 3]), "{plan}");
-    for member in &members {
-        let (leaders, first) = seen_by(member).unwrap();
-        assert_eq!(leaders, [Some(1), Some(2), Some(3), Some(1)]);
-        assert_eq!(first["drained"], false, "{first}");
-    }
+    let led = until(&mut members, "a plan of what member 1 leads", |m| {
+        let plan = succeeds(drain(&m[1], &["1", "--dry-run", "--reason", "a plan"]));
+        assert_eq!(plan["dry_run"], true, "{plan}");
+        let mut led = Vec::new();
+        for member in m {
+            let (leaders, first) = seen_by(member)?;
+            assert_eq!(first["drained"], false, "{first}");
+            led = (0..4).filter(|s| leaders[*s] == Some(1)).collect();
+            if plan["led_shards"] != json!(led) {
+                return Err(format!("{plan}: {leaders:?}"));
+            }
+        }
+        Ok(led)
+    });
+    assert_eq!(led[0], 0, "member 1 led shard 0: {led:?}");
 
     let drain_1 = drain(&members[1], &["1", "--reason", "a kernel update"]);
     let draining = std::thread::spawn(move || succeeds(drain_1));
@@ -377,7 +390,7 @@ fn a_drained_member_leads_nothing_until_the_end_and_no_increment_is_lost() {
             &drained["drained"],
             &drained["led_shards"]
         ),
-        (&json!(1), &json!(true), &json!([0, 3])),
+        (&json!(1), &json!(true), &json!(led)),
         "{drained}"
     );
     member_1_leads_nothing(&mut members, Duration::from_secs(3));
@@ -398,7 +411,7 @@ fn a_drained_member_leads_nothing_until_the_end_and_no_increment_is_lost() {
     let leader = until(&mut members, "member 1 leads shard 3 again", |m| {
         let (leaders, first) = seen_by(&m[0])?;
         assert_ne!(leaders[0], Some(1), "shard 0 moved without need");
-        let back = leaders[1..] == [Some(2), Some(3), Some(1)] && first["drained"] == false;
+        let back = leaders[3] == Some(1) && !leaders.contains(&None) && first["drained"] == false;
         leaders[0].filter(|_| back).ok_or(format!("{leaders:?}"))
     });
     traffic.finish(&members[leader as usize - 1].dir.join("api.sock"));

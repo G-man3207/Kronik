@@ -437,6 +437,10 @@ ADR 0171 records the decisions; this is how they run.
    most one move a second, so leaderships spread over members. Shard 0 is
    never moved this way. A voter that was asked and did not take a shard over
    is passed over for ten seconds, since each try holds the shard's appends.
+   A shard that commits a record a second or more stays where it is while
+   its preferred leader would carry more with it, and the most loaded
+   member hands such a shard to a less loaded voter: a shard's load is the
+   records it committed in the last minute (ADR 0206).
 3. **A node per led shard.** A supervisor per shard waits until the member
    leads it with its log caught up, attaches the node's writer to the group
    (as phase A does for shard 0) and starts a `kronik_sched::Node` on the

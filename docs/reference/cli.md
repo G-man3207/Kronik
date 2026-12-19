@@ -262,6 +262,7 @@ $ curl -s http://127.0.0.1:9464/healthz
 | `kronik_foreign_cpu_seconds` | gauge | CPU time a started foreign actor's sandbox has used since it started, by isolation and name. |
 | `kronik_foreign_memory_bytes` | gauge | Memory of a started foreign actor's sandbox, by isolation and name. |
 | `kronik_foreign_pids` | gauge | Processes and threads of a started foreign actor's sandbox, by isolation and name. |
+| `kronik_cluster_member_load` | gauge | Log records that the shards a cluster member leads committed in the last 60 seconds, by member, as this member's replicas saw them. |
 
 `kronik serve --init [--root | --rootless] [--domain <NAME>]... [--acme-email <EMAIL>] [--master-key-file <PATH>] [--dry-run] [--json]`
 sets a host up, as root (M6, M21). By default, since 0.7.0, it installs the

@@ -1990,6 +1990,7 @@ dependencies = [
  "hyper-util",
  "kronik-core",
  "kronik-log",
+ "kronik-metrics",
  "kronik-proto",
  "prost",
  "rcgen",

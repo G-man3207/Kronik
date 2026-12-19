@@ -292,6 +292,11 @@ pub const METRICS: &[Def] = &[
         help: "Processes and threads of a started foreign actor's sandbox, by isolation and name.",
         kind: Type::Gauge,
     },
+    Def {
+        name: "kronik_cluster_member_load",
+        help: "Log records that the shards a cluster member leads committed in the last 60 seconds, by member, as this member's replicas saw them.",
+        kind: Type::Gauge,
+    },
 ];
 
 /// Histogram bucket bounds, in seconds.
