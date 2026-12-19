@@ -96,6 +96,7 @@ impl Membership {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub id: NodeId,
+    pub follower_only: bool,
     /// A follower that hears nothing from a leader for between this and
     /// twice this many ticks starts an election.
     pub election_ticks: u32,
@@ -113,6 +114,7 @@ impl Config {
     pub fn new(id: NodeId, seed: u64) -> Config {
         Config {
             id,
+            follower_only: false,
             election_ticks: 10,
             heartbeat_ticks: 1,
             max_append_entries: 512,
@@ -506,8 +508,8 @@ impl Raft {
         self.voters().len() / 2 + 1
     }
 
-    fn is_voter(&self) -> bool {
-        self.voters().contains(&self.cfg.id)
+    fn can_campaign(&self) -> bool {
+        !self.cfg.follower_only && self.voters().contains(&self.cfg.id)
     }
 
     fn next_random(&mut self) -> u64 {
@@ -604,7 +606,7 @@ impl Raft {
             }
             _ => {
                 self.elapsed += 1;
-                if self.elapsed >= self.timeout && self.is_voter() {
+                if self.elapsed >= self.timeout && self.can_campaign() {
                     self.campaign(true, false);
                 }
             }
@@ -1198,7 +1200,7 @@ impl Raft {
                 // elsewhere has had entries since, which a leader appends only
                 // after it gave the transfer up (#1416).
                 let current = last_index == self.last || last_index == 0;
-                if current && self.is_voter() && self.role != Role::Leader {
+                if current && self.can_campaign() && self.role != Role::Leader {
                     self.campaign(false, true);
                 }
             }

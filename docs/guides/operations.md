@@ -1841,6 +1841,15 @@ says that reading them failed, with the error. A checksum failure or a hole
 in that range is `STORAGE_CORRUPT` on that line, not the dropped-append
 line: the entries are in the file and do not check.
 
+If the journal says `starting a shard's node failed; refusing leadership`,
+check the `shard` and `error` on that line. The member still replicates and
+votes for that shard but will not lead it until the daemon restarts. Other
+shards are unaffected. Check `shards[].leader_member_id` in `kronik cluster
+status` for a new leader. Even with a majority online, the shard needs a
+voter that can run its node. Fix the reported problem before restarting the
+member. If its disk is lost, [replace the member](#replacing-a-lost-disk)
+rather than starting it from an older copy.
+
 ### Placing voters across failure zones
 
 Use the same placement-aware build on every member. Give each a label for

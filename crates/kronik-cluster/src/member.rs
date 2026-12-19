@@ -448,6 +448,7 @@ impl Member {
                 s,
                 (cfg.shard)(s),
                 (s == SHARD_0).then_some(covered),
+                false,
                 outbox.clone(),
             )
             .await?;
@@ -543,7 +544,7 @@ impl Member {
     /// Opens shard `shard`'s group again from disk, as a restarted member
     /// would, once it stopped ([`GroupStatus::restartable`]) and nothing
     /// writes its log any more. Not shard 0: its records feed the book.
-    pub async fn restart(&self, shard: GroupId) -> Result<(), String> {
+    pub async fn restart(&self, shard: GroupId, follower_only: bool) -> Result<(), String> {
         if shard == SHARD_0 || shard >= self.shards() {
             return Err(format!("shard {shard} cannot restart in place"));
         }
@@ -555,6 +556,7 @@ impl Member {
             shard,
             (self.setup)(shard),
             None,
+            follower_only,
             self.outbox.clone(),
         )
         .await?;
@@ -1364,10 +1366,12 @@ async fn open_group(
     s: GroupId,
     setup: ShardSetup,
     deliver_from: Option<Lsn>,
+    follower_only: bool,
     outbox: Arc<dyn Outbox>,
 ) -> Result<Group, String> {
     let mut rc = raft::Config::new(id, env.clock.wall_ms() ^ id ^ u64::from(s));
     rc.election_ticks = 10;
+    rc.follower_only = follower_only;
     Group::open(
         env,
         GroupConfig {
@@ -2070,11 +2074,13 @@ mod tests {
         let env = Env::real(tokio::runtime::Handle::current());
         let member = open_shards(env, dir.path(), &[1], 2).await.unwrap();
         let shard_1 = member.group(1).unwrap();
-        shard_1.wait_for(|s| s.role == Some(Role::Leader)).await;
+        let leader = shard_1.wait_for(GroupStatus::leads).await;
         shard_1.stop();
-        assert!(shard_1.wait_for(|s| s.fatal.is_some()).await.restartable());
+        let stopped = shard_1.wait_for(|s| s.fatal.is_some()).await;
+        assert!(stopped.stopped_while_leading(leader.term));
+        assert_eq!(stopped.live_leader, None);
         assert_eq!(member.fatal(), None);
-        member.restart(1).await.unwrap();
+        member.restart(1, false).await.unwrap();
         let reopened = member.group(1).unwrap();
         assert!(reopened.status().fatal.is_none());
         reopened.wait_for(|s| s.role == Some(Role::Leader)).await;
@@ -2085,7 +2091,35 @@ mod tests {
         assert!(shard_0.wait_for(|s| s.fatal.is_some()).await.restartable());
         let why = member.fatal().expect("shard 0's stop ends the member");
         assert!(why.starts_with("shard 0: "), "{why}");
-        assert!(member.restart(SHARD_0).await.is_err());
+        assert!(member.restart(SHARD_0, false).await.is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reopening_as_follower_only_leaves_other_shards_eligible() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env::real(tokio::runtime::Handle::current());
+        let member = open_shards(env, dir.path(), &[1], 3).await.unwrap();
+        let shard = member.group(1).unwrap();
+        let leader = shard.wait_for(GroupStatus::leads).await;
+        shard.stop();
+        let stopped = shard.wait_for(|s| s.fatal.is_some()).await;
+        let state = state_file(dir.path(), 1);
+        let saved = std::fs::read(&state).unwrap();
+        std::fs::write(&state, []).unwrap();
+        assert!(member.restart(1, true).await.is_err());
+        assert_eq!(member.group(1).unwrap().status(), stopped);
+        assert_eq!(member.fatal(), None);
+
+        std::fs::write(state, saved).unwrap();
+        member.restart(1, true).await.unwrap();
+        let follower = member.group(1).unwrap();
+        for _ in 0..30 {
+            follower.tick();
+        }
+        follower.stop();
+        let end = follower.wait_for(|s| s.fatal.is_some()).await;
+        assert_eq!((end.role, end.term), (Some(Role::Follower), leader.term));
+        member.group(2).unwrap().wait_for(GroupStatus::leads).await;
     }
 
     async fn saved_through(dir: &std::path::Path, lsn: Lsn) -> BookFile {

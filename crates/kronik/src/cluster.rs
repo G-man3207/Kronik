@@ -4982,6 +4982,7 @@ impl Ctx {
     /// the node stops as a crash would and the group opens again from disk.
     async fn supervise(self: Arc<Self>, s: u32) {
         let mut synced = None;
+        let mut follower_only = false;
         loop {
             let Some(group) = self.member.group(s) else {
                 return;
@@ -4997,7 +4998,7 @@ impl Ctx {
                     // Member::fatal ends the process.
                     return;
                 }
-                if let Err(e) = self.member.restart(s).await {
+                if let Err(e) = self.member.restart(s, follower_only).await {
                     tracing::error!(shard = s, error = %e, "reopening a shard's group failed");
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
@@ -5051,13 +5052,20 @@ impl Ctx {
             let node = match started {
                 Ok(node) => node,
                 Err(e) => {
-                    tracing::error!(shard = s, error = %e, "starting a shard's node failed");
                     group.stop();
                     scope.stop().await;
-                    group.wait_for(|st| st.fatal.is_some()).await;
+                    let stopped = group.wait_for(|st| st.fatal.is_some()).await;
+                    if stopped.stopped_while_leading(status.term) {
+                        follower_only = true;
+                        tracing::error!(
+                            shard = s,
+                            error = %e,
+                            "starting a shard's node failed; refusing leadership of this shard until the member restarts"
+                        );
+                    } else {
+                        tracing::debug!(shard = s, error = %e, "the group stopped during startup");
+                    }
                     self.discard_marked_state(s);
-                    let _ = self.member.restart(s).await;
-                    tokio::time::sleep(Duration::from_secs(1)).await;
                     continue;
                 }
             };
@@ -5095,10 +5103,6 @@ impl Ctx {
             group.wait_for(|st| st.fatal.is_some()).await;
             self.discard_marked_state(s);
             tracing::info!(shard = s, "the shard's node stopped; following it");
-            if let Err(e) = self.member.restart(s).await {
-                tracing::error!(shard = s, error = %e, "reopening a shard's group failed");
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
         }
     }
 

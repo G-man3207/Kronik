@@ -94,6 +94,10 @@ impl GroupStatus {
     pub fn restartable(&self) -> bool {
         self.fatal.as_ref().is_some_and(Stop::is_lost_leadership)
     }
+
+    pub fn stopped_while_leading(&self, term: u64) -> bool {
+        self.restartable() && self.role == Some(Role::Leader) && self.term == term
+    }
 }
 
 /// The text a group's stop by a lost leadership starts with.
@@ -697,6 +701,7 @@ impl Driver {
                     let _ = done.send(Err(e.to_string()));
                 }
                 let mut status = self.status();
+                status.live_leader = None;
                 status.fatal = Some(e);
                 *lock(&self.shared.status) = status;
                 self.shared.changed.notify_waiters();

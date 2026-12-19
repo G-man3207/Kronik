@@ -1168,6 +1168,49 @@ fn a_single_voter_leads_and_commits_alone() {
 }
 
 #[test]
+fn a_follower_only_voter_votes_but_never_campaigns() {
+    let saved = Persistent {
+        configs: vec![(0, Membership::voters([1, 2, 3]))],
+        ..Persistent::default()
+    };
+    let mut config = cfg(2, 7);
+    config.follower_only = true;
+    let mut raft = Raft::new(config, saved, 0, 0);
+    raft.step(heartbeat(1, 1)).unwrap();
+    raft.take_messages();
+    raft.step(Envelope {
+        from: 1,
+        to: 2,
+        term: 1,
+        msg: Msg::TimeoutNow { last_index: 0 },
+    })
+    .unwrap();
+    assert_eq!(raft.live_leader(), Some(1));
+    for _ in 0..3 * raft.cfg.election_ticks {
+        raft.tick();
+    }
+    assert_eq!(raft.live_leader(), None);
+    assert_eq!((raft.role(), raft.term()), (Role::Follower, 1));
+    assert!(raft.take_messages().is_empty());
+    raft.step(Envelope {
+        from: 3,
+        to: 2,
+        term: 2,
+        msg: Msg::Vote {
+            last_index: 0,
+            last_term: 0,
+            force: false,
+        },
+    })
+    .unwrap();
+    assert_eq!(raft.take_persistent().unwrap().vote, Some(3));
+    assert_eq!(
+        raft.take_messages()[0].msg,
+        Msg::VoteReply { granted: true }
+    );
+}
+
+#[test]
 fn an_isolated_follower_does_not_disrupt_the_leader() {
     let mut sim = Sim::new(11, &[1, 2, 3]);
     sim.drop_per_mille = 0;
