@@ -44,8 +44,8 @@ class ActionStep(unittest.TestCase):
         self.env.update(HOME=str(self.tmp), GIT_CONFIG_NOSYSTEM="1")
 
     def git(self, cwd, *args):
-        subprocess.run(["git", "-c", "user.name=Kronik Maintainers",
-                        "-c", "user.email=maintainers@users.noreply.github.com",
+        subprocess.run(["git", "-c", "user.name=Test Contributor",
+                        "-c", "user.email=contributor@example.invalid",
                         "-c", "commit.gpgsign=false", *args],
                        cwd=cwd, env=self.env, check=True, capture_output=True, timeout=60)
 

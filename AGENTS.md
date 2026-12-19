@@ -32,61 +32,17 @@ proceeding.
 
 ## Public repository
 
-Kronik's repository is public. Everything that is committed
-stays in the project history and is visible to everyone, so the project never
-commits personal or environment-specific information: no names, email
-addresses, usernames, hostnames, private network addresses, home-directory or
-absolute local paths, private repository or branch references, internal
-receipts, credentials, or other details about a development environment.
+Contributors can use their own Git identities for commits and merges.
 
-Use the project identity (`Kronik Maintainers
-<maintainers@users.noreply.github.com>`) for commits, keep project-management
-documents on the [wiki](https://github.com/G-man3207/Kronik/wiki), and report
-anything sensitive to the maintainers privately instead of committing it. The
-rule covers code, comments, documentation, tests, fixtures, scripts, workflow
-files and commit messages. If personal information does reach a commit, rewrite
-the history before publishing it.
+Kronik's repository is public. Keep personal and environment-specific
+information out of repository files and commit messages. This includes names,
+email addresses, usernames, hostnames, private network addresses, home-directory
+or absolute local paths, private repository or branch references, internal
+receipts and credentials.
 
-### Commit identity and history
-
-Every commit is authored and committed as the project, never as an individual:
-`Kronik Maintainers <maintainers@users.noreply.github.com>`. The repository sets
-this identity locally (`git config user.name` / `user.email`), so ordinary
-commits inherit it; never override it, even temporarily, because the author and
-committer fields are permanent parts of every commit object.
-Merge pull requests locally as well: GitHub's merge button and `gh pr merge`
-author the merge as the person who merges. `scripts/ci.sh hygiene` fails on any
-commit in the history that is not the project's.
-
-If a personal identity or other personal information has already been committed,
-rewrite the history before it is published. A `.mailmap` only changes how an
-identity is displayed; it does not change the stored commit data or the commit
-SHA. Set both the author and committer identity on every commit, then force-push
-and re-point every release tag:
-
-```sh
-# Recommended: git filter-repo
-git filter-repo --force --commit-callback '
-    commit.author_name = b"Kronik Maintainers"
-    commit.author_email = b"maintainers@users.noreply.github.com"
-    commit.committer_name = b"Kronik Maintainers"
-    commit.committer_email = b"maintainers@users.noreply.github.com"
-'
-
-# Equivalent with git filter-branch
-git filter-branch --env-filter '
-    export GIT_AUTHOR_NAME="Kronik Maintainers"
-    export GIT_AUTHOR_EMAIL="maintainers@users.noreply.github.com"
-    export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME"
-    export GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
-' --tag-name-filter cat -- --all
-```
-
-Rewriting gives every commit a new SHA: update commit references in docs,
-workflow pins and release notes, recreate annotated tags with the neutral
-tagger, force-push `main` and the tags, and tell collaborators to re-clone (or
-hard-reset) because their old objects are unchanged. Keep a backup bundle
-before rewriting.
+Keep project-management documents on the [wiki](https://github.com/G-man3207/Kronik/wiki).
+If you find sensitive information in the repository or its history, report it
+privately to the maintainers.
 
 ## Conventions
 

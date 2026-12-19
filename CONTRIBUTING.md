@@ -186,9 +186,7 @@ must be free, so two `ts` runs on one machine collide. See
 for the historical results and remaining physical gates.
 `hygiene` checks every argument of literal workflow `ci.sh` calls against
 the default step inventory; missing, unknown, duplicate or reordered steps
-fail. It also fails on any commit in the history that is not
-authored and committed as the project, or whose `*-by:` trailer names anyone
-else. A change must keep it green; GitHub does not start CI on the pull request.
+fail. A change must keep it green; GitHub does not start CI on the pull request.
 
 The HTTP listeners in `kronik-api` and `kronik-gateway` keep their runtime
 dependencies behind the `server` feature, which the `kronik` binary enables.
@@ -324,22 +322,16 @@ inline comment on a `mixed` line does not save a line when removed.
 
 - **English only.** Code, comments, docs, commit messages, error messages and
   all user-facing text are in English.
-- **Public information only.** The repository is public and everything that is
-  committed is permanent. Do not commit personal or environment-specific
-  information: names, email addresses, usernames, hostnames, private network
-  addresses, home-directory or absolute local paths, private repository or
-  branch references, internal receipts, credentials, or other details about a
-  development environment. This covers code, comments, docs, tests, fixtures,
-  scripts, workflow files and commit messages. Use the project identity for
-  commits and keep project-management documents on the wiki. If personal
-  information does reach a commit, rewrite the history before publishing it.
+- **Public information only.** Keep personal and environment-specific
+  information out of repository files and commit messages. This includes names,
+  email addresses, usernames, hostnames, private network addresses, home-directory
+  or absolute local paths, private repository or branch references, internal
+  receipts and credentials. Keep project-management documents on the wiki.
+  Report sensitive information to the maintainers privately.
+- **Git identity.** You can use your own Git identity for commits and merges.
 - **Small commits** with descriptive messages.
-- **Commit messages.** Commit as the project identity (`Kronik Maintainers
-  <maintainers@users.noreply.github.com>`), never as an individual, and merge
-  pull requests locally as the project too: GitHub's merge button and
-  `gh pr merge` record the person who merges. The subject
-  is `area: summary` in the imperative, at most 72 characters and with no
-  final period, for example
+- **Commit messages.** The subject is `area: summary` in the imperative,
+  at most 72 characters and with no final period, for example
   `CI: run the foreign step as root with gVisor installed`. A squashed
   milestone or release is `Kronik M28: OpenTelemetry and audit export`.
   The body, wrapped at 72 columns, says why when the diff does not. A
