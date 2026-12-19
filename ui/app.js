@@ -1020,6 +1020,10 @@
   $("token-form").addEventListener("submit", (event) => {
     event.preventDefault();
     const supplied = $("bearer-token").value;
+    if (!/^[!-~]+$/.test(supplied)) {
+      report(new Error("The token has a space, control character or non-ASCII character. Copy it again from the output of kronik token create."), "Token not sent.");
+      return;
+    }
     clearAuth();
     authCleared = false; // dropping the previous session is not a rejected sign-in
     token = supplied;
