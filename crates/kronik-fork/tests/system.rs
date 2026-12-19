@@ -278,6 +278,40 @@ fn promote_refuses_when_a_skipped_kind_changed_code() {
     assert_eq!(http_body(&p.http("a", "increment", "")), "5");
 }
 
+#[test]
+fn promote_refuses_when_a_kind_was_added_after_the_proposal() {
+    let dir = tempdir();
+    let p = Proc::start(dir.path());
+    p.http("a", "increment", "");
+    let props = Arc::new(Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap());
+    let prop = try_propose(&p, &props, &["counter-step2", "notes"]).unwrap();
+    assert_eq!(
+        kind(&diff_json(&p, &props, &prop.id), "notes")["code"],
+        "new"
+    );
+    p.deploy("notes-tally");
+    let deployments = p.node.store().db().deployments().unwrap();
+
+    for (dry_run, status) in [(true, "evaluated"), (false, "stale")] {
+        let err =
+            p.rt.block_on(props.promote(&prop.id, audit(), dry_run, p.owner()))
+                .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ProposalStale, "{err}");
+        assert!(
+            err.message
+                .contains("\"notes\" did not exist when the proposal was made"),
+            "{err}"
+        );
+        assert_eq!(p.rt.block_on(props.get(&prop.id)).unwrap().status, status);
+        assert_eq!(p.node.store().db().deployments().unwrap(), deployments);
+        assert_eq!(
+            p.node.deployed("notes").unwrap().code_hash,
+            hash("notes-tally")
+        );
+    }
+    assert_eq!(http_body(&p.http("a", "increment", "")), "2");
+}
+
 /// Review A1: a changed kind is pinned to main's code for it when the
 /// proposal was made. Two proposals change counter from the same code;
 /// once one is promoted, the other would overwrite it with code built on
