@@ -24,6 +24,33 @@ until the v1.0 compatibility promise takes effect.
   that needed more than that fails its replay, and the upgrade check reports
   it when the turn is in its window.
 
+- **`kronik node drain` moves all leadership off a cluster member before its
+  maintenance (M17, #1999).** `kronik node drain <MEMBER_ID> --reason
+  <REASON>` hands every shard the member leads to another member, shard 0
+  last, and succeeds once it leads none. The member keeps its id, its data
+  and its vote, and gets no shard back until the same command with `--end`,
+  however often it restarts. `--dry-run` shows what would move, and `--json`
+  prints the result as an object. A drain that would leave a shard with
+  nobody to take it over is refused with `UNAVAILABLE` and writes nothing: the
+  error names the shards and what is wrong with each other member. `kronik
+  cluster status` shows `drained` for each member, and `kronik audit` has the
+  records as `node.drain` and `node.drain.end`. Every member must run a
+  version that knows drains. See [Maintenance of one
+  member](docs/guides/operations.md#maintenance-of-one-member) and
+  [ADR 0201](docs/adr/0201-drain-a-member-for-maintenance.md).
+
+- **A busy shard is handed over at once, without an election (#1999).** A
+  leader that handed its shard to another member stopped at its next append,
+  often before that member had the end of the log. The shard then waited for
+  an election, and a handover that failed cost the leader its node, or on
+  shard 0 its process. Members therefore waited for a moment with no append on
+  its way, which took ten seconds at 330 turns a second. The next append now
+  waits for the handover, for a second at most, and goes on if it fails. A
+  member that did not take a shard over is not asked again for ten seconds.
+  `kronik cluster leave` and the moves of shards to their preferred members
+  gain from this as well. See
+  [ADR 0168](docs/adr/0168-raft-of-our-own-on-kroniks-log.md).
+
 - **A message that had not begun when its shard's leader lost the shard is no
   longer reported as one that may have run (#2029).** When a shard's leader
   stops with a `kronik send` from another shard still in its queue, the
