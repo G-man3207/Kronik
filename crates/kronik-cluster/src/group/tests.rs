@@ -1389,6 +1389,108 @@ async fn withdrawn_timeout_now() {
     assert_eq!((s.role, s.term), (Some(Role::Leader), term));
 }
 
+/// A leader whose node's writer hands it a batch while it makes a transfer,
+/// and whose target has not been sent the entry before. Time stands still.
+struct Handover {
+    c: Cluster,
+    leader: NodeId,
+    target: NodeId,
+    writer: kronik_log::Replicated,
+    in_flight: Lsn,
+    waiting: BoxFuture<'static, Result<Reservation, Stop>>,
+}
+
+async fn handover(third_away: bool) -> Handover {
+    let c = Cluster::start(3).await;
+    let leader = c.leader().await;
+    let mut others = (1..=3).filter(|id| *id != leader);
+    let (target, third) = (others.next().unwrap(), others.next().unwrap());
+    let g = c.group(leader);
+    let append: AppendFn = Arc::new(|_| Box::pin(async { Err("unused".to_owned()) }));
+    let writer = g.attach_writer(append).await.unwrap();
+    let in_flight = g.status().last + 1;
+    committed_until(&c.group(target), in_flight - 1).await;
+    c.net.still.store(true, Ordering::Relaxed);
+    c.net.hold.lock().unwrap().insert(target);
+    if third_away {
+        c.net.cut.lock().unwrap().insert(third);
+    }
+    let batch = |lsn: Lsn| {
+        let mut bytes = Vec::new();
+        kronik_log::encode_entry(lsn, &policy(lsn as u32), &mut bytes);
+        Bytes::from(bytes)
+    };
+    let reserved = writer.hook.reserve(in_flight, 1, batch(in_flight)).await;
+    assert!(matches!(reserved, Ok(Reservation::Append)));
+    writer.hook.persisted(in_flight);
+    if !third_away {
+        committed_until(&g, in_flight).await;
+    }
+    g.transfer_leadership(target);
+    let next = in_flight + 1;
+    let waiting = writer.hook.reserve(next, 1, batch(next));
+    Handover {
+        c,
+        leader,
+        target,
+        writer,
+        in_flight,
+        waiting,
+    }
+}
+
+/// #1999: the batch does not stop the group before the target has the entry,
+/// its `TimeoutNow` and, with the third voter away, the old leader's vote.
+/// The target leads without an election timeout, and has no such batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leader_hands_over_while_its_writer_appends() {
+    for third_away in [false, true] {
+        within(handed_over(third_away)).await.expect("in time");
+    }
+}
+
+async fn handed_over(third_away: bool) {
+    let h = handover(third_away).await;
+    h.c.net.release(h.target);
+    let new = h.c.group(h.target);
+    new.wait_for(|s| s.role == Some(Role::Leader)).await;
+    let old = h.c.group(h.leader);
+    let status = old.wait_for(|s| s.fatal.is_some()).await;
+    assert!(status.restartable(), "{status:?}");
+    let refused = h.waiting.await.map(|_| ()).unwrap_err();
+    assert_eq!(Some(refused), status.fatal);
+    let records = h.c.records(h.target).await;
+    let (lsn, last) = &records[h.in_flight as usize - 1];
+    assert_eq!((*lsn, last), (h.in_flight, &policy(h.in_flight as u32)));
+    assert!(matches!(
+        records.get(h.in_flight as usize),
+        None | Some((_, Record::ClusterTerm(_)))
+    ));
+}
+
+/// #1999: a target that never answers costs the leader one election timeout,
+/// however often the transfer is asked for meanwhile, and not its node: the
+/// batch goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_writers_batch_goes_on_once_the_transfer_is_given_up() {
+    within(given_up()).await.expect("in time");
+}
+
+async fn given_up() {
+    let h = handover(false).await;
+    let g = h.c.group(h.leader);
+    let term = g.status().term;
+    for _ in 0..10 {
+        g.transfer_leadership(h.target);
+        g.tick();
+    }
+    assert!(matches!(h.waiting.await, Ok(Reservation::Append)));
+    h.writer.hook.persisted(h.in_flight + 1);
+    committed_until(&g, h.in_flight + 1).await;
+    let s = g.status();
+    assert_eq!((s.role, s.term, s.fatal), (Some(Role::Leader), term, None));
+}
+
 /// A replacement dropped before its install, as a reseal whose caller went
 /// away, leaves no fence behind: the segment goes to followers again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

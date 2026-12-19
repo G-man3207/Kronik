@@ -1098,6 +1098,10 @@
           "committed_engine_version": {
             "type": "string"
           },
+          "drained": {
+            "description": "Given no shard to lead until `kronik node drain --end`; it still votes and replicates.",
+            "type": "boolean"
+          },
           "engine_version": {
             "type": [
               "string",
@@ -1177,6 +1181,7 @@
           "advertise",
           "labels",
           "persisted_phase",
+          "drained",
           "committed_engine_version",
           "engine_version",
           "registered_boot_id",

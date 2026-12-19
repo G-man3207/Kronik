@@ -47,6 +47,7 @@ message ClusterMember {
   // 4096 bytes, or a token id other than `unix:uid=<n>` or over 1024 bytes
   // (#1559).
   Audit audit = 6;
+  optional bool drained = 7;
 }
 
 // A change to the metadata group's state. The metadata group is shard 0's

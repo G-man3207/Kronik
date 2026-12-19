@@ -1425,6 +1425,7 @@ fn cluster_records_v1() {
                 removed: false,
                 gateway: "192.0.2.2:80".into(),
                 audit: None,
+                drained: None,
             })),
         }),
     );
@@ -1445,6 +1446,28 @@ fn cluster_records_v1() {
             })),
         }),
     );
+    for (name, drained) in [
+        ("cluster-meta-member-drained-v1", true),
+        ("cluster-meta-member-drain-ended-v1", false),
+    ] {
+        decoded(
+            name,
+            &Record::ClusterMeta(pb::ClusterMeta {
+                change: Some(pb::cluster_meta::Change::Member(pb::ClusterMember {
+                    node: 2,
+                    address: "192.0.2.2:7480".into(),
+                    gateway: "192.0.2.2:80".into(),
+                    audit: Some(pb::Audit {
+                        token_id: "unix:uid=0".into(),
+                        reason: "maintenance".into(),
+                        wall_time_ms: 1_797_000_000_000,
+                    }),
+                    drained: Some(drained),
+                    ..Default::default()
+                })),
+            }),
+        );
+    }
     decoded(
         "cluster-meta-shards-v1",
         &Record::ClusterMeta(pb::ClusterMeta {

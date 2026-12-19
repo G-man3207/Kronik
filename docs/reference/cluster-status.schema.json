@@ -49,13 +49,14 @@
     },
     "ClusterMemberObservation": {
       "type":"object","additionalProperties":false,
-      "required":["member_id","name","advertise","labels","persisted_phase","committed_engine_version","engine_version","registered_boot_id","registered_incarnation","registration_metadata_index","observed_boot_id","observed_incarnation","metadata_recovery_admitted","execution_admitted","live","fresh","observation_age_ms","free_disk_bytes","clock_unix_ms","metadata_lag","groups","ready"],
+      "required":["member_id","name","advertise","labels","persisted_phase","drained","committed_engine_version","engine_version","registered_boot_id","registered_incarnation","registration_metadata_index","observed_boot_id","observed_incarnation","metadata_recovery_admitted","execution_admitted","live","fresh","observation_age_ms","free_disk_bytes","clock_unix_ms","metadata_lag","groups","ready"],
       "properties":{
         "member_id":{"type":"integer","minimum":1},
         "name":{"type":"string"},
         "advertise":{"type":"string"},
         "labels":{"type":"object","additionalProperties":{"type":"string"}},
         "persisted_phase":{"enum":["JOINING","ACTIVE","LEAVING","REMOVED"]},
+        "drained":{"type":"boolean","description":"Given no shard to lead until `kronik node drain --end`; it still votes and replicates."},
         "committed_engine_version":{"type":"string"},
         "engine_version":{"type":["string","null"]},
         "registered_boot_id":{"$ref":"#/$defs/ClusterNullableBoot"},

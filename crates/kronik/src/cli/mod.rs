@@ -71,10 +71,11 @@ pub struct Global {
     #[arg(long, global = true, value_name = "TOKEN")]
     pub token: Option<String>,
     /// Print JSON: the API's response unchanged for a client command, the
-    /// result of init, build, doctor, restore, upgrade check and explain,
-    /// and the error JSON on failure (docs/reference/json.md has every
-    /// schema). Not for daemon `serve` (accepted by `serve --init`), nor
-    /// for `cluster init`, `token`, `join` and `leave`, which refuse it.
+    /// result of init, build, doctor, restore, upgrade check, node drain
+    /// and explain, and the error JSON on failure (docs/reference/json.md
+    /// has every schema). Not for daemon `serve` (accepted by `serve
+    /// --init`), nor for `cluster init`, `token`, `join` and `leave`, which
+    /// refuse it.
     #[arg(long, global = true)]
     pub json: bool,
 }

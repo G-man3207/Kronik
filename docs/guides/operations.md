@@ -1619,7 +1619,8 @@ leader may have committed the turn although its answer was lost: run
 message, not a retry of the first.
 
 To take a member out, run `kronik cluster leave --reason <REASON>` on it
-while its daemon runs. Stop the daemon only after the command succeeds.
+while its daemon runs. Stop the daemon only after the command succeeds. A
+member that comes back does not leave: [drain it](#maintenance-of-one-member).
 Each shard's leader must confirm that its committed voters and learners
 no longer include the member. An empty or lagging replica can omit a
 member the shard still needs. A leader can also show a removal before a
@@ -1831,6 +1832,56 @@ says that reading them failed, with the error. A checksum failure or a hole
 in that range is `STORAGE_CORRUPT` on that line, not the dropped-append
 line: the entries are in the file and do not check.
 
+### Maintenance of one member
+
+Drain a member before you reboot or repair its host (M17). Stopping a member
+that leads leaves each of its shards without a leader for an election. A
+drain hands them over first, and the member keeps its id, data and vote: do
+not use `kronik cluster leave` for it, which retires the id for good.
+
+1. Check that the cluster can do without the member. Each shard needs a
+   majority of its voters: one of three members may be away, and none of two.
+   In `kronik cluster status` on the leader of shard 0, every other member
+   must be `live`, and no member may show a shard that it leads as
+   `under_replicated`.
+2. Drain the member, from any member whose daemon runs. `--dry-run` shows
+   what would move:
+
+   ```sh
+   kronik node drain 2 --reason "kernel update" --dry-run
+   kronik node drain 2 --reason "kernel update"
+   ```
+
+   The command succeeds once member 2 leads no shard. Its daemon restarts
+   when it hands over shard 0. A request in progress on a shard that moves
+   can fail or get no answer: send it again with the same `Idempotency-Key`,
+   as after a failover.
+3. Stop the daemon, do the work and start the daemon again, as often as it
+   takes. The drain outlives restarts, and the member gets no shard back.
+4. Wait until the member has caught up. The leader of shard 0 shows it as
+   `live` with `metadata_lag: 0`, and no leader shows a shard as
+   `under_replicated`.
+5. End the drain. The member may lead shards from then on, and those that
+   prefer it return within seconds:
+
+   ```sh
+   kronik node drain 2 --reason "kernel updated" --end
+   ```
+
+Take one member at a time, and end its drain before you drain the next. A
+drained member takes no shard from another, so the command refuses a drain
+with `UNAVAILABLE` when a shard would have nobody to take it over. It names
+the shards and what is wrong with each other member, and writes nothing.
+
+Every member must run a version that knows drains. The command refuses a
+drain while one that answers does not. A drain does not make a rolling upgrade
+of Kronik possible: see [Cluster members](#cluster-members).
+
+`kronik cluster status` shows `drained: true` for the member until the drain
+ends, so look there for one that was forgotten. If other members fail, a
+drained member can still be elected, so that the shard has a leader. It
+hands the shard over again when another member is ready.
+
 ### Replacing a lost disk
 
 Restart a member only on its **intact, current disk**. Never start a member
@@ -1862,11 +1913,11 @@ What a cluster does not do yet (the features refused above) is listed in the
 design's §9.
 
 The scripts `scripts/cluster-*.py` check a running cluster: partitions, a
-slow call, failover, the lists, secrets, connections, retention, privacy and
-a member that leaves under load. Each takes the members as `--hosts`, SSH
-targets, or `docker:CONTAINER` for a member in a container on the machine
-that runs it. The `cluster` job of the `nightly` workflow runs each of the
-nine against a cluster of its own, three members in containers on one
+slow call, failover, the lists, secrets, connections, retention, privacy, and
+a member that leaves or is drained under load. Each takes the members as
+`--hosts`, SSH targets, or `docker:CONTAINER` for a member in a container on
+the machine that runs it. The `cluster` job of the `nightly` workflow runs each
+of the ten against a cluster of its own, three members in containers on one
 runner (`scripts/cluster-docker.py`); each run
 keeps their output and every member's configuration, cluster status and
 journal as its `cluster` artifact, for 30 days (`docs/perf.md`, "Nightly
@@ -2127,7 +2178,8 @@ changes, operator sends and resends (of a message, or of a connection's
 frame or close), each `secret.reveal`, guards that
 fired (`watch.guard`), the switch of a rollback via replay
 (`rollback.rebase`), the membership commands of a cluster (`cluster.init`,
-`cluster.join` and `cluster.leave`), and the mutations recorded as
+`cluster.join` and `cluster.leave`), the drain of a member and its end
+(`node.drain` and `node.drain.end`), and the mutations recorded as
 `AuditEvent`s
 (secrets, tokens, forks, proposals, a rollback via replay's proposal
 (`rebase.create`), watch start and stop, preview create and delete,

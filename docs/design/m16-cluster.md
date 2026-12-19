@@ -116,13 +116,17 @@ voter starts a new term in its place
 ([ADR 0189](../adr/0189-a-sole-voter-waits-for-the-second.md)).
 
 A leadership transfer waits until the target has the leader's whole log,
-sends it `TimeoutNow` with the leader's last index, and refuses new entries
+sends it `TimeoutNow` with the leader's last index, and takes no new entries
 for an election timeout; then the leader gives it up and goes on. The target
 campaigns only while its log still ends at that index, and the leader hears
 the forced vote only from the target of the transfer it makes now. A given-up
 transfer's `TimeoutNow` that still waits on the member's link is dropped, and
 a `TimeoutNow` goes in a frame of its own, so a large frame does not carry it
-past the transfer and depose a leader that went on (#1416).
+past the transfer and depose a leader that went on (#1416). A batch that a
+node's log writer reserves during a transfer waits for its outcome, while the
+writer goes on answering what it wrote before. A refusal would stop the
+writer, and the leader with it, before the target has the end of the log
+(#1999).
 
 ## 3. Commit
 
@@ -327,17 +331,25 @@ asks for `/snapshots/<s>`, per shard
   leads and takes it out of every shard's group (§8, item 13). For a fenced
   member with a lost or rolled-back disk, `leave --lost <MEMBER_ID>` on
   shard 0's leader asks for the same removal without the lost daemon (ADR 0194).
-- `init`, `join` and `leave` require `--reason` and support `--dry-run` (I12;
-  ADR 0171, amendment of 2026-12-08). The member's record keeps the
-  command's `Audit` (`ClusterMember.audit`): `init` appends member 1's to
-  the node's log next to the shard map, the leader of shard 0 writes a
+- `kronik node drain <MEMBER_ID>` has shard 0 record that a member is drained
+  (`ClusterMember.drained`) and waits until it leads no shard; `--end` records
+  that its maintenance is over (§8, item 14;
+  [ADR 0201](../adr/0201-drain-a-member-for-maintenance.md)). It runs on any
+  member, and asks the leader of shard 0 for the record (`/drain/<id>`,
+  `/undrain/<id>`) and every member for its `/status`.
+- `init`, `join`, `leave` and `node drain` require `--reason` and support
+  `--dry-run` (I12; ADR 0171, amendment of 2026-12-08). The member's record
+  keeps the command's `Audit` (`ClusterMember.audit`): `init` appends member
+  1's to the node's log next to the shard map, the leader of shard 0 writes a
   joiner's with the audit in its `/join` request, and the record that marks
   a member removed takes the one that `/leave`, `/leave-lost/<id>` or
-  `/remove` carries. Each is
-  a line of the audit export (`cluster.init`, `cluster.join`,
-  `cluster.leave`). A dry run writes and asks nothing: `init` prints the
-  plan, `join` checks the token and makes a TLS handshake with its member
-  without presenting it, and `leave` prints the shards its daemon reports.
+  `/remove` carries, as a drain's takes that of `/drain/<id>` or
+  `/undrain/<id>`. Each is a line of the audit export (`cluster.init`,
+  `cluster.join`, `cluster.leave`, `node.drain`, `node.drain.end`). A dry run
+  writes nothing and asks for no change: `init` prints the plan, `join` checks
+  the token and makes a TLS handshake with its member without presenting it,
+  `leave` prints the shards its daemon reports, and `node drain` those it
+  would move.
 
 ## 7. Transport
 
@@ -400,10 +412,12 @@ ADR 0171 records the decisions; this is how they run.
    data in `<data>/shards/<s>/`, a data directory of its own, and its Raft
    state in `<data>/cluster/shard-<s>.state`. Each group's leader keeps its
    membership in step with the member book (§6), one change at a time. A
-   shard's preferred leader is the `s mod n`-th voter; a leader whose
-   preferred successor is active and caught up hands the shard over, at
+   shard's preferred leader is the `s mod n`-th voter, or a stand-in while
+   that one leaves or is drained (item 14); a leader whose preferred
+   successor is active and has every committed entry hands the shard over, at
    most one move a second, so leaderships spread over members. Shard 0 is
-   never moved this way.
+   never moved this way. A voter that was asked and did not take a shard over
+   is passed over for ten seconds, since each try holds the shard's appends.
 3. **A node per led shard.** A supervisor per shard waits until the member
    leads it with its log caught up, attaches the node's writer to the group
    (as phase A does for shard 0) and starts a `kronik_sched::Node` on the
@@ -586,9 +600,10 @@ ADR 0171 records the decisions; this is how they run.
    node of a shard above 0 starts once shard 0's leader has confirmed that the
    member's copy has every key granted.
 13. **`kronik cluster leave`** marks the member removed on shard 0. The
-    member hands each shard it leads to an active voter that has the
-    leader's whole log and is staying in the cluster. If none can take
-    over, the leader keeps changing membership one member at a time.
+    member hands each shard it leads to an active voter that has every
+    committed entry and is staying in the cluster, if possible one that is
+    not drained. If none can take over, the leader keeps changing membership
+    one member at a time.
     It removes other departing members first, so two leaving voters
     cannot keep handing the shard to each other (#1827). Even as the
     sole voter it adds learners from the book and promotes a learner
@@ -604,6 +619,17 @@ ADR 0171 records the decisions; this is how they run.
     answer, an empty group or a follower's older copy on the leader of
     shard 0 cannot confirm a removal. Each poll starts with every shard
     unconfirmed.
+14. **`kronik node drain`** ([ADR 0201](../adr/0201-drain-a-member-for-maintenance.md))
+    moves the leaderships off a member that comes back with the same id. The
+    drained member goes on voting and replicating. Once a second it hands
+    each shard it leads to an active voter that has every committed entry and
+    neither leaves nor is drained, shard 0 last. The shards that prefer it as
+    their leader are shared among the voters that stay, by shard id, until
+    the drain ends. It declines a shard from a member that stays, which has
+    not read the drain yet. The command is refused when a shard would have
+    nobody to take it over. It succeeds after two rounds of `/status` in a row
+    in which no member sees the drained one lead, every member that answers
+    has read the drain and every shard has a leader.
 
 ## 9. Not covered yet
 

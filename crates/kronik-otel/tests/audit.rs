@@ -345,11 +345,22 @@ fn samples() -> Vec<Record> {
         cluster_member(1, false, audit("first member")),
         cluster_member(2, false, audit("second member")),
         cluster_member(2, true, audit("decommission")),
+        member_record(2, false, Some(true), audit("maintenance")),
+        member_record(2, false, Some(false), audit("maintenance is over")),
     ]
 }
 
 /// A member's record of shard 0's log (#1196).
 fn cluster_member(node: u64, removed: bool, audit: Option<pb::Audit>) -> Record {
+    member_record(node, removed, None, audit)
+}
+
+fn member_record(
+    node: u64,
+    removed: bool,
+    drained: Option<bool>,
+    audit: Option<pb::Audit>,
+) -> Record {
     Record::ClusterMeta(pb::ClusterMeta {
         change: Some(pb::cluster_meta::Change::Member(pb::ClusterMember {
             node,
@@ -357,15 +368,16 @@ fn cluster_member(node: u64, removed: bool, audit: Option<pb::Audit>) -> Record 
             gateway: format!("192.0.2.{node}:80"),
             removed,
             audit,
+            drained,
             ..Default::default()
         })),
     })
 }
 
-/// #1196: `cluster init`, `join` and `leave` each have a line, with the
-/// member and its addresses. A member's record without an audit, written
-/// before there was one, has no line, and nor do the cluster's other
-/// records.
+/// #1196: `cluster init`, `join` and `leave`, and `node drain` (#1999), each
+/// have a line, with the member and its addresses. A member's record without
+/// an audit, written before there was one, has no line, and nor do the
+/// cluster's other records.
 #[test]
 fn membership_records_have_a_line_each() {
     for (record, action) in [
@@ -373,6 +385,18 @@ fn membership_records_have_a_line_each() {
         (cluster_member(3, false, audit("third")), "cluster.join"),
         (cluster_member(3, true, audit("gone")), "cluster.leave"),
         (cluster_member(1, true, audit("gone")), "cluster.leave"),
+        (
+            member_record(1, false, Some(true), audit("new disk")),
+            "node.drain",
+        ),
+        (
+            member_record(3, false, Some(false), audit("back")),
+            "node.drain.end",
+        ),
+        (
+            member_record(3, true, Some(true), audit("gone")),
+            "cluster.leave",
+        ),
     ] {
         let lines = export(9, &record);
         assert_eq!(lines.len(), 1);

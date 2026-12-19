@@ -9,10 +9,10 @@ never parses the human output. A client command prints the JSON API's
 response body unchanged, so its schema is that of the operation it calls,
 as in [openapi.json](openapi.json), the OpenAPI 3.1 description that
 `GET /v1/openapi.json` serves. `explain`, `doctor`, `init`, `build`,
-`restore`, `upgrade check` and `audit verify` answer themselves. A
-command that fails prints the [`Error`](#error) object instead and exits 1.
-These commands also exit 1 for an outcome that is not an error, and then
-print their own object, not `Error`:
+`restore`, `upgrade check`, `node drain` and `audit verify` answer
+themselves. A command that fails prints the [`Error`](#error) object
+instead and exits 1. These commands also exit 1 for an outcome that is
+not an error, and then print their own object, not `Error`:
 
 - `upgrade check`: its report, when a verified difference remains (`code`
   is `ENGINE_UPGRADE_DIVERGED`);
@@ -61,6 +61,7 @@ below it was is unknown, and `frames_written` is null.
 | `kronik cluster join` | no JSON: it prints the member id it joined as and refuses --json |
 | `kronik cluster status` | [`ClusterStatusResponse`](#clusterstatusresponse) (`GET /v1/cluster/status`) |
 | `kronik cluster leave` | no JSON: it prints the member that left and refuses --json |
+| `kronik node drain` | [`DrainOutput`](#drainoutput), from the CLI itself |
 | `kronik init` | [`Created`](#created), from the CLI itself |
 | `kronik build` | [`BuildOutput`](#buildoutput), from the CLI itself |
 | `kronik deploy` | [`DeployResponse`](#deployresponse) (`POST /v1/deployments`) |
@@ -1397,6 +1398,10 @@ below it was is unknown, and `frames_written` is null.
     "committed_engine_version": {
       "type": "string"
     },
+    "drained": {
+      "description": "Given no shard to lead until `kronik node drain --end`; it still votes and replicates.",
+      "type": "boolean"
+    },
     "engine_version": {
       "type": [
         "string",
@@ -1476,6 +1481,7 @@ below it was is unknown, and `frames_written` is null.
     "advertise",
     "labels",
     "persisted_phase",
+    "drained",
     "committed_engine_version",
     "engine_version",
     "registered_boot_id",
@@ -4479,6 +4485,49 @@ below it was is unknown, and `frames_written` is null.
   "required": [
     "check",
     "message"
+  ],
+  "type": "object"
+}
+```
+
+### DrainOutput
+
+```json
+{
+  "description": "`kronik node drain`'s `--json` output.",
+  "properties": {
+    "cluster_id": {
+      "type": "string"
+    },
+    "drained": {
+      "description": "Whether the command leaves the member drained: `false` with `--end`. Of\na dry run, whether it would.",
+      "type": "boolean"
+    },
+    "dry_run": {
+      "description": "Whether this was a dry run, which wrote nothing.",
+      "type": "boolean"
+    },
+    "led_shards": {
+      "description": "The shards the member led when the command began. A drain that has\nsucceeded has moved them all.",
+      "items": {
+        "format": "uint64",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "type": "array"
+    },
+    "member_id": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "dry_run",
+    "cluster_id",
+    "member_id",
+    "drained",
+    "led_shards"
   ],
   "type": "object"
 }

@@ -31,6 +31,9 @@ const COVERAGE_FILE: &str = "members-lsn";
 const COVERAGE_MAGIC: [u8; 4] = *b"KMLS";
 const COVERAGE_VERSION: u32 = 1;
 const COVERAGE_LEN: usize = 20;
+/// How long a leader passes over a voter that it has asked to take a shard
+/// over, and that did not (#1999).
+const ASK_AGAIN: Duration = Duration::from_secs(10);
 
 /// How a member reaches the others.
 pub trait Network: Send + Sync + 'static {
@@ -503,6 +506,12 @@ impl Member {
                 continue;
             }
             match wire::decode(from, w) {
+                Some((group, env, _))
+                    if matches!(env.msg, raft::Msg::TimeoutNow { .. })
+                        && !self.takes_over_from(from) =>
+                {
+                    tracing::info!(shard = group, from, "drained: the shard stays there");
+                }
                 Some((group, env, entries)) => match self.group(group) {
                     Some(g) => g.deliver(env, entries),
                     None => tracing::debug!(group, from, "a message for a shard that is not here"),
@@ -510,6 +519,14 @@ impl Member {
                 None => tracing::debug!(from, "an unknown Raft message"),
             }
         }
+    }
+
+    /// A drained member takes a shard only from one that leaves for good. Any
+    /// other that hands it one has not read the drain yet (#1999).
+    fn takes_over_from(&self, from: NodeId) -> bool {
+        let members = self.members();
+        let is = |id, f: fn(&pb::ClusterMember) -> bool| members.get(&id).is_some_and(f);
+        !is(self.id, |m| m.drained()) || is(from, |m| m.removed)
     }
 
     /// The metadata group: shard 0's.
@@ -668,17 +685,7 @@ impl Member {
         // One at a time, from the choice of the id to its record and the
         // learner: joins that overlap do not choose the same id (#1172).
         let _one = self.changes.lock().await;
-        let term = self.leading()?.term;
-        // The members recorded so far have all committed: those of earlier
-        // terms because this leader is ready, those of its own because each
-        // was awaited under this lock. The book reads them afterwards.
-        self.read_through(self.meta().commit()).await;
-        // That was said of one term: a leader between would have recorded
-        // members of its own.
-        let status = self.leading()?;
-        if status.term != term {
-            return Err(AddError::Failed("shard 0's leadership changed".into()));
-        }
+        let status = self.read_members().await?;
         let members = status.membership.members();
         let node = {
             let book = current_book(&self.book);
@@ -714,6 +721,23 @@ impl Member {
         let status = self.status();
         if status.role != Some(Role::Leader) || !status.ready {
             return Err("this member does not lead shard 0".into());
+        }
+        Ok(status)
+    }
+
+    /// Waits until the book has every member recorded so far, and returns
+    /// shard 0's status. Under the `changes` lock, on shard 0's ready leader.
+    async fn read_members(&self) -> Result<GroupStatus, String> {
+        let term = self.leading()?.term;
+        // The members recorded so far have all committed: those of earlier
+        // terms because this leader is ready, those of its own because each
+        // was awaited under this lock. The book reads them afterwards.
+        self.read_through(self.meta().commit()).await;
+        // That was said of one term: a leader between would have recorded
+        // members of its own.
+        let status = self.leading()?;
+        if status.term != term {
+            return Err("shard 0's leadership changed".into());
         }
         Ok(status)
     }
@@ -761,6 +785,28 @@ impl Member {
             .propose(Record::ClusterMeta(pb::ClusterMeta {
                 change: Some(pb::cluster_meta::Change::Member(member)),
             }))
+            .await
+            .map(|_| ())
+    }
+
+    /// Drains `node`, so that it leads no shard another voter can lead, or
+    /// ends its drain. The record keeps `audit`, the command's. A member that
+    /// is so already is not recorded again. Only on the leader of shard 0.
+    pub async fn drain(&self, node: NodeId, drained: bool, audit: pb::Audit) -> Result<(), String> {
+        check_audit(&audit)?;
+        let _one = self.changes.lock().await;
+        self.read_members().await?;
+        let mut member = self
+            .members()
+            .remove(&node)
+            .filter(|m| !m.removed)
+            .ok_or_else(|| format!("member {node} is not in the cluster"))?;
+        if member.drained() == drained {
+            return Ok(());
+        }
+        member.drained = Some(drained);
+        member.audit = Some(audit);
+        self.record(pb::cluster_meta::Change::Member(member))
             .await
             .map(|_| ())
     }
@@ -991,30 +1037,63 @@ impl Member {
         if m.node != self.id && !m.removed {
             self.net.set_address(m.node, m.address.clone());
         }
-        tracing::info!(member = m.node, address = %m.address, removed = m.removed, "cluster member");
+        tracing::info!(
+            member = m.node,
+            address = %m.address,
+            removed = m.removed,
+            drained = m.drained(),
+            "cluster member"
+        );
+    }
+
+    fn leads(&self, shard: GroupId) -> bool {
+        self.group(shard).is_some_and(|g| g.status().leads())
     }
 
     /// The upkeep of the shards this member leads, every second: members the
     /// book names join as learners and become voters once they have caught
     /// up, removed members leave, and a shard moves to its preferred leader.
+    /// A member that leaves or is drained hands its shards over, a drained one
+    /// shard 0 last: losing it restarts the member (ADR 0201). A transfer
+    /// holds the shard's appends until it is done or given up, so a voter that
+    /// did not take the shard over is passed over for [`ASK_AGAIN`].
     async fn manage(&self) {
         let mut moved_at = Duration::ZERO;
+        let mut asked = BTreeMap::<(GroupId, NodeId), Duration>::new();
         loop {
             self.env.clock.sleep(Duration::from_secs(1)).await;
-            let book: Vec<pb::ClusterMember> =
-                current_book(&self.book).members.values().cloned().collect();
-            let leaving = book.iter().any(|m| m.node == self.id && m.removed);
             for s in 0..self.shards() {
                 let Some(g) = self.group(s) else { continue };
                 let status = g.status();
-                if status.role != Some(Role::Leader) || !status.ready || status.fatal.is_some() {
+                if !status.leads() {
+                    asked.retain(|(shard, _), _| *shard != s);
                     continue;
                 }
+                if !status.ready || status.transferring {
+                    continue;
+                }
+                let now = self.env.clock.monotonic();
+                let mut able = status.clone();
+                able.peers.retain(|p| {
+                    let at = asked.get(&(s, p.id));
+                    at.is_none_or(|at| now >= *at + ASK_AGAIN)
+                });
+                let book: Vec<pb::ClusterMember> =
+                    current_book(&self.book).members.values().cloned().collect();
+                let me = book.iter().find(|m| m.node == self.id);
+                let leaving = me.is_some_and(|m| m.removed);
+                let drained = me.is_some_and(|m| m.drained());
+                let others_first =
+                    drained && s == SHARD_0 && (1..self.shards()).any(|s| self.leads(s));
                 // Until a voter that is staying can take over, we must still
                 // remove other departing members and bring learners to a
                 // vote. Only the new leader can remove us (#1739, #1827).
-                if leaving && let Some(to) = handover_target(&status, &book) {
+                if (leaving || drained && !others_first)
+                    && let Some(to) = handover_target(s, &able, &book, leaving)
+                {
+                    tracing::info!(shard = s, to, leaving, "handing over the shard");
                     g.transfer_leadership(to);
+                    asked.insert((s, to), now);
                     continue;
                 }
                 if let Some(next) = next_membership(self.id, &status, &book) {
@@ -1034,15 +1113,15 @@ impl Member {
                 }
                 // One move a second at most: a node starts on the member
                 // that takes a shard.
-                let now = self.env.clock.monotonic();
                 if leaving || now < moved_at + Duration::from_secs(1) {
                     continue;
                 }
-                if let Some(to) = preferred_leader(s, &status)
+                if let Some(to) = preferred_leader(s, &able, &book)
                     && to != self.id
                 {
                     tracing::info!(shard = s, to, "moving the shard to its preferred leader");
                     g.transfer_leadership(to);
+                    asked.insert((s, to), now);
                     moved_at = now;
                 }
             }
@@ -1050,38 +1129,66 @@ impl Member {
     }
 }
 
-/// Two departing voters must not hand the shard back and forth. Keep the
-/// old tie-break (last peer) among voters that can take over immediately.
-fn handover_target(status: &GroupStatus, book: &[pb::ClusterMember]) -> Option<NodeId> {
-    status
-        .peers
-        .iter()
-        .rfind(|p| {
-            p.active
-                && p.matched >= status.last
-                && status.membership.voters.contains(&p.id)
-                && book.iter().any(|m| m.node == p.id && !m.removed)
-        })
-        .map(|p| p.id)
+/// Who takes over a shard of a member that is `leaving`, or else drained: a
+/// voter that stays, is not drained and has every committed entry. Two
+/// departing voters must not hand the shard back and forth. A drained member
+/// asks the voter that is to keep the shard first (#1999). Keep the old
+/// tie-break (last peer) otherwise. A member that leaves for good hands over
+/// to a drained voter when no other is ready.
+fn handover_target(
+    shard: GroupId,
+    status: &GroupStatus,
+    book: &[pb::ClusterMember],
+    leaving: bool,
+) -> Option<NodeId> {
+    let ready = |drained| {
+        status
+            .peers
+            .iter()
+            .rfind(|p| {
+                p.active
+                    && p.matched >= status.commit
+                    && status.membership.voters.contains(&p.id)
+                    && book
+                        .iter()
+                        .any(|m| m.node == p.id && !m.removed && m.drained() == drained)
+            })
+            .map(|p| p.id)
+    };
+    if leaving {
+        return ready(false).or_else(|| ready(true));
+    }
+    preferred_leader(shard, status, book).or_else(|| ready(false))
 }
 
 /// A shard's preferred leader: the `shard mod n`-th of its voters, when it is
-/// active and has every entry the leader has. Shard 0 stays where it is: a
-/// member that loses it restarts.
-fn preferred_leader(shard: GroupId, status: &GroupStatus) -> Option<NodeId> {
+/// active and has every committed entry. The others share the shards of a
+/// voter that is drained or leaves, and keep their own. Shard 0 stays where
+/// it is: a member that loses it restarts.
+fn preferred_leader(
+    shard: GroupId,
+    status: &GroupStatus,
+    book: &[pb::ClusterMember],
+) -> Option<NodeId> {
     if shard == SHARD_0 {
         return None;
     }
     let voters: Vec<NodeId> = status.membership.voters.iter().copied().collect();
-    if voters.is_empty() {
-        return None;
+    let (shard, n) = (shard as usize, voters.len());
+    let goes = |id: &NodeId| {
+        book.iter()
+            .any(|m| m.node == *id && (m.removed || m.drained()))
+    };
+    let mut want = *voters.get(shard.checked_rem(n)?)?;
+    if goes(&want) {
+        let stay: Vec<NodeId> = voters.into_iter().filter(|id| !goes(id)).collect();
+        want = *stay.get((shard / n).checked_rem(stay.len())?)?;
     }
-    let want = voters[shard as usize % voters.len()];
     if status.leader == Some(want) {
         return None;
     }
     let peer = status.peers.iter().find(|p| p.id == want)?;
-    (peer.active && peer.matched >= status.last).then_some(want)
+    (peer.active && peer.matched >= status.commit).then_some(want)
 }
 
 /// The next membership change a leader makes so its shard matches the book:
@@ -1306,7 +1413,7 @@ async fn covered_through(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{OnceLock, Weak};
+    use std::sync::Weak;
 
     use super::*;
     use crate::raft::PeerStatus;
@@ -1340,6 +1447,13 @@ mod tests {
             node,
             removed,
             ..Default::default()
+        }
+    }
+
+    fn drained(node: NodeId) -> pb::ClusterMember {
+        pb::ClusterMember {
+            drained: Some(true),
+            ..member(node, false)
         }
     }
 
@@ -1413,6 +1527,7 @@ mod tests {
             removed: true,
             gateway: "192.0.2.7:7600".into(),
             audit: None,
+            drained: None,
         };
         assert_eq!(book.members, [(7, member)].into());
         assert_eq!(
@@ -1502,18 +1617,69 @@ mod tests {
     }
 
     /// #1827: the highest id is leaving too. The voter that stays must
-    /// have the leader's whole log, even the entries yet to commit.
+    /// have every entry that has committed. The transfer waits for those in
+    /// flight, which a busy shard is never without (#1999).
     #[test]
     fn a_departing_leader_hands_over_only_to_a_ready_voter_that_stays() {
         let book = [member(1, false), member(2, true), member(3, true)];
         let mut s = status(&[1, 2, 3], &[], &[(1, 100), (3, 100)]);
         s.leader = Some(2);
-        assert_eq!(handover_target(&s, &book), Some(1));
+        assert_eq!(handover_target(1, &s, &book, true), Some(1));
         s.peers[0].active = false;
-        assert_eq!(handover_target(&s, &book), None);
+        assert_eq!(handover_target(1, &s, &book, true), None);
         s.peers[0].active = true;
         s.last = 101;
-        assert_eq!(handover_target(&s, &book), None);
+        assert_eq!(handover_target(1, &s, &book, true), Some(1));
+        s.commit = 101;
+        assert_eq!(handover_target(1, &s, &book, true), None);
+    }
+
+    /// #1999: a drained leader hands over to a ready voter that is not
+    /// drained, and otherwise keeps the shard. A member that leaves for
+    /// good prefers such a voter, but a drained one is better than none.
+    #[test]
+    fn only_a_member_that_leaves_hands_over_to_a_drained_voter() {
+        let book = [member(1, false), drained(2), drained(3)];
+        let mut s = status(&[1, 2, 3], &[], &[(1, 100), (3, 100)]);
+        s.leader = Some(2);
+        for shard in 0..6 {
+            assert_eq!(handover_target(shard, &s, &book, false), Some(1));
+            assert_eq!(handover_target(shard, &s, &book, true), Some(1));
+        }
+        s.peers[0].active = false;
+        for shard in 0..6 {
+            assert_eq!(handover_target(shard, &s, &book, false), None);
+            assert_eq!(handover_target(shard, &s, &book, true), Some(3));
+        }
+    }
+
+    /// #1999: a drained leader spreads its shards as they stay: the voter
+    /// that is to keep a shard gets it at once, if it is ready.
+    #[test]
+    fn a_drained_leader_hands_over_to_the_voter_that_keeps_the_shard() {
+        let book = [member(1, false), drained(2), member(3, false)];
+        let mut s = status(&[1, 2, 3], &[], &[(1, 100), (3, 100)]);
+        s.leader = Some(2);
+        assert_eq!(handover_target(1, &s, &book, false), Some(1));
+        assert_eq!(handover_target(4, &s, &book, false), Some(3));
+        s.peers[0].matched = 99;
+        assert_eq!(handover_target(1, &s, &book, false), Some(3));
+        assert_eq!(handover_target(SHARD_0, &s, &book, false), Some(3));
+    }
+
+    /// #1999: nor does it hand a shard to a voter that is leaving, which
+    /// could only hand it on, or back.
+    #[test]
+    fn a_drained_leader_hands_no_shard_to_a_voter_that_leaves() {
+        let book = [drained(1), member(2, true), member(3, false)];
+        let mut s = status(&[1, 2, 3], &[], &[(2, 100), (3, 100)]);
+        for shard in 0..6 {
+            assert_eq!(handover_target(shard, &s, &book, false), Some(3));
+        }
+        s.peers[1].active = false;
+        for shard in 0..6 {
+            assert_eq!(handover_target(shard, &s, &book, false), None);
+        }
     }
 
     /// #1827: neither voter is staying. The leader can remove the other
@@ -1522,36 +1688,47 @@ mod tests {
     fn two_departing_voters_make_way_for_a_learner() {
         let book = [member(1, true), member(2, true), member(3, false)];
         let mut s = status(&[1, 2], &[3], &[(2, 100), (3, 100)]);
-        assert_eq!(handover_target(&s, &book), None);
+        assert_eq!(handover_target(1, &s, &book, true), None);
         s.membership = next_membership(1, &s, &book).unwrap();
         assert_eq!(s.membership.voters, [1].into());
         assert_eq!(s.membership.learners, [3].into());
-        assert_eq!(handover_target(&s, &book), None);
+        assert_eq!(handover_target(1, &s, &book, true), None);
         s.membership = next_membership(1, &s, &book).unwrap();
         assert_eq!(s.membership.voters, [1, 3].into());
-        assert_eq!(handover_target(&s, &book), Some(3));
+        assert_eq!(handover_target(1, &s, &book, true), Some(3));
         assert_eq!(next_membership(1, &s, &book), None);
         assert_eq!(next_membership(3, &s, &book).unwrap().voters, [3].into());
     }
 
-    /// A member alone until connected to its peer.
+    /// A member alone until connected to its peers.
     struct Link {
         from: NodeId,
-        peer: OnceLock<Weak<Member>>,
+        peers: Mutex<Vec<Weak<Member>>>,
+        /// A shard, and the member to which its `TimeoutNow` (kind 9) is lost.
+        lost: Mutex<Option<(GroupId, NodeId)>>,
     }
 
     impl Link {
         fn new(from: NodeId) -> Arc<Self> {
             Arc::new(Self {
                 from,
-                peer: OnceLock::new(),
+                peers: Mutex::default(),
+                lost: Mutex::default(),
             })
+        }
+
+        fn connect(&self, peer: &Arc<Member>) {
+            lock(&self.peers).push(Arc::downgrade(peer));
         }
     }
 
     impl Network for Link {
-        fn send(&self, _to: NodeId, msg: WireMessage) {
-            if let Some(peer) = self.peer.get().and_then(Weak::upgrade) {
+        fn send(&self, to: NodeId, msg: WireMessage) {
+            if msg.kind == 9 && *lock(&self.lost) == Some((msg.group, to)) {
+                return;
+            }
+            let peers = lock(&self.peers).clone();
+            if let Some(peer) = peers.iter().filter_map(Weak::upgrade).find(|p| p.id == to) {
                 peer.receive(self.from, vec![msg]);
             }
         }
@@ -1587,6 +1764,12 @@ mod tests {
         voters: &[NodeId],
         shards: u32,
     ) -> Result<Arc<Member>, String> {
+        write_states(&env, dir, voters, shards).await;
+        let cfg = member_config(1, dir, shards, Duration::from_millis(10), None);
+        Member::start(&env, cfg, Link::new(1)).await
+    }
+
+    async fn write_states(env: &Env, dir: &std::path::Path, voters: &[NodeId], shards: u32) {
         std::fs::create_dir_all(dir).unwrap();
         for s in 0..shards {
             let state = state_file(dir, s);
@@ -1595,11 +1778,33 @@ mod tests {
                     configs: vec![(0, Membership::voters(voters.iter().copied()))],
                     ..Default::default()
                 };
-                wire::save_state(&env, &state, &p).await.unwrap();
+                wire::save_state(env, &state, &p).await.unwrap();
             }
         }
-        let cfg = member_config(1, dir, shards, Duration::from_millis(10), None);
-        Member::start(&env, cfg, Link::new(1)).await
+    }
+
+    /// Members 1 to 3 of `shards` shards, connected, each a voter on all.
+    async fn three_connected(
+        dir: &std::path::Path,
+        shards: u32,
+    ) -> (Vec<Arc<Member>>, Vec<Arc<Link>>) {
+        let env = Env::real(tokio::runtime::Handle::current());
+        let ids = [1, 2, 3];
+        let book = initial_book(ids.map(|id| member(id, false)).to_vec(), shards, Vec::new());
+        let (mut links, mut members) = (Vec::new(), Vec::new());
+        for id in ids {
+            let dir = dir.join(id.to_string());
+            write_states(&env, &dir, &ids, shards).await;
+            std::fs::write(dir.join("members"), &book).unwrap();
+            let cfg = member_config(id, &dir, shards, Duration::from_millis(100), None);
+            let link = Link::new(id);
+            members.push(Member::start(&env, cfg, link.clone()).await.unwrap());
+            links.push(link);
+        }
+        for link in &links {
+            members.iter().for_each(|m| link.connect(m));
+        }
+        (members, links)
     }
 
     fn member_config(
@@ -1773,8 +1978,8 @@ mod tests {
         });
         let cfg = member_config(2, two.path(), 1, tick, Some(fetch));
         let learner = Member::start(&env, cfg, back.clone()).await.unwrap();
-        back.peer.set(Arc::downgrade(&leader)).unwrap();
-        out.peer.set(Arc::downgrade(&learner)).unwrap();
+        back.connect(&leader);
+        out.connect(&learner);
 
         let both = Membership::voters([1, 2]);
         let promoted = |s: &GroupStatus| s.membership == both && s.commit >= s.membership_index;
@@ -1951,6 +2156,72 @@ mod tests {
         );
     }
 
+    /// #1999: a drain reads the book through what has committed, and it and
+    /// its end are recorded once each, however often they are asked for. A
+    /// member that left, and one that never was, have none.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_drain_and_its_end_are_recorded_once_each() {
+        let dir = tempfile::tempdir().unwrap();
+        let (leader, behind) = with_its_book_behind(dir.path()).await;
+        let audit = |reason: &str| pb::Audit {
+            token_id: "unix:uid=1000".into(),
+            reason: reason.into(),
+            ..Default::default()
+        };
+        let joined = leader.add("two:7480".to_owned(), "two:80".to_owned(), None);
+        assert_eq!(joined.await, Ok(2));
+        let (done, ()) = tokio::join!(leader.drain(2, true, audit("disk")), async { drop(behind) });
+        done.unwrap();
+        leader.drain(2, true, audit("again")).await.unwrap();
+        leader.drain(2, false, audit("new disk")).await.unwrap();
+        leader.drain(2, false, audit("again")).await.unwrap();
+        let joined = leader.add("three:7480".to_owned(), String::new(), None);
+        assert_eq!(joined.await, Ok(3));
+        leader
+            .drain(3, false, audit("nothing to end"))
+            .await
+            .unwrap();
+        leader.remove(3, None).await.unwrap();
+        for id in [3, 4] {
+            let refused = leader.drain(id, true, audit("not a member")).await;
+            assert_eq!(refused, Err(format!("member {id} is not in the cluster")));
+        }
+        let blank = leader.drain(2, true, audit(" ")).await;
+        assert!(blank.unwrap_err().contains("needs a reason"));
+        settled(&leader, dir.path()).await;
+        let env = Env::real(tokio::runtime::Handle::current());
+        let mut records = Vec::new();
+        kronik_log::LogReader::new(env, dir.path().join("log"), "main")
+            .read(1, u64::MAX, |c| {
+                if let Record::ClusterMeta(pb::ClusterMeta {
+                    change: Some(pb::cluster_meta::Change::Member(m)),
+                }) = &c.record
+                    && m.node == 2
+                {
+                    records.push(m.clone());
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let record = |drained, audit| pb::ClusterMember {
+            node: 2,
+            address: "two:7480".into(),
+            gateway: "two:80".into(),
+            audit,
+            drained,
+            ..Default::default()
+        };
+        assert_eq!(
+            records,
+            [
+                record(None, None),
+                record(Some(true), Some(audit("disk"))),
+                record(Some(false), Some(audit("new disk"))),
+            ]
+        );
+    }
+
     /// #1559: a join or leave whose audit `kronik cluster` would not have
     /// sent is refused before shard 0 records anything. One with no audit,
     /// from a member of an earlier version, is still recorded.
@@ -2026,18 +2297,15 @@ mod tests {
         );
     }
 
-    /// #1172: a join that waits for the book into another term of shard 0
-    /// chooses no id there: a leader between may have recorded members that
-    /// this one has not committed.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_join_that_waits_into_another_term_adds_none() {
+    /// The error of `change`, which waits for the book of shard 0's leader
+    /// until the leader is one of a later term. The book has member 2.
+    async fn in_another_term(change: impl AsyncFnOnce(&Member) -> String) -> String {
         let dir = tempfile::tempdir().unwrap();
         let (leader, behind) = with_its_book_behind(dir.path()).await;
-        // A join commits, so the next one waits for the book.
-        let join = |address: &str| leader.add(address.to_owned(), String::new(), None);
-        assert_eq!(join("two:7480").await, Ok(2));
+        let joined = leader.add("two:7480".to_owned(), String::new(), None);
+        assert_eq!(joined.await, Ok(2));
         let term = leader.status().term;
-        let (late, ()) = tokio::join!(join("three:7480"), async {
+        let (error, ()) = tokio::join!(change(&leader), async {
             let later = Envelope {
                 from: 2,
                 to: 1,
@@ -2049,12 +2317,43 @@ mod tests {
             leader.meta().wait_for(|s| led(s) && s.ready).await;
             drop(behind);
         });
-        assert_eq!(
-            late.unwrap_err().to_string(),
-            "shard 0's leadership changed"
-        );
-        assert_eq!(leader.members().into_keys().collect::<Vec<_>>(), [2]);
+        assert_eq!(leader.members(), [(2, two())].into());
         settled(&leader, dir.path()).await;
+        error
+    }
+
+    fn two() -> pb::ClusterMember {
+        pb::ClusterMember {
+            address: "two:7480".into(),
+            ..member(2, false)
+        }
+    }
+
+    /// #1172: a join that waits for the book into another term of shard 0
+    /// chooses no id there: a leader between may have recorded members that
+    /// this one has not committed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_join_that_waits_into_another_term_adds_none() {
+        let error = in_another_term(async |leader| {
+            let join = leader.add("three:7480".to_owned(), String::new(), None);
+            join.await.unwrap_err().to_string()
+        });
+        assert_eq!(error.await, "shard 0's leadership changed");
+    }
+
+    /// #1999: nor does a drain write the member back there: a leader
+    /// between may have removed it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_drain_that_waits_into_another_term_records_nothing() {
+        let error = in_another_term(async |leader| {
+            let audit = pb::Audit {
+                token_id: "unix:uid=0".into(),
+                reason: "maintenance".into(),
+                ..Default::default()
+            };
+            leader.drain(2, true, audit).await.unwrap_err()
+        });
+        assert_eq!(error.await, "shard 0's leadership changed");
     }
 
     /// The real clock, but for sleeps of a second or more, which never end:
@@ -2103,12 +2402,186 @@ mod tests {
 
     #[test]
     fn shards_spread_over_their_voters() {
-        let s = status(&[1, 2, 3], &[], &[(2, 100), (3, 100)]);
-        assert_eq!(preferred_leader(0, &s), None);
-        assert_eq!(preferred_leader(1, &s), Some(2));
-        assert_eq!(preferred_leader(5, &s), Some(3));
+        let book = [member(1, false), member(2, false), member(3, false)];
+        let mut s = status(&[1, 2, 3], &[], &[(2, 100), (3, 100)]);
+        s.last = 101;
+        assert_eq!(preferred_leader(0, &s, &book), None);
+        assert_eq!(preferred_leader(1, &s, &book), Some(2));
+        assert_eq!(preferred_leader(5, &s, &book), Some(3));
         let s = status(&[1, 2, 3], &[], &[(2, 99), (3, 100)]);
-        assert_eq!(preferred_leader(1, &s), None);
+        assert_eq!(preferred_leader(1, &s, &book), None);
+    }
+
+    /// #1999: no shard prefers a drained voter. The others share its shards
+    /// and keep their own, so a drain moves only the shards it has to.
+    #[test]
+    fn the_other_voters_share_a_drained_ones_shards() {
+        let leaders = |book: &[pb::ClusterMember]| {
+            let mut s = status(&[1, 2, 3], &[], &[(1, 100), (2, 100), (3, 100)]);
+            s.leader = None;
+            [0, 1, 2, 3, 4, 5, 6].map(|shard| preferred_leader(shard, &s, book).unwrap_or(0))
+        };
+        let all = [member(1, false), member(2, false), member(3, false)];
+        assert_eq!(leaders(&all), [0, 2, 3, 1, 2, 3, 1]);
+        let without_2 = [member(1, false), drained(2), member(3, false)];
+        assert_eq!(leaders(&without_2), [0, 1, 3, 1, 3, 3, 1]);
+        let only_1 = [member(1, false), drained(2), drained(3)];
+        assert_eq!(leaders(&only_1), [0, 1, 1, 1, 1, 1, 1]);
+        assert_eq!(leaders(&[drained(1), drained(2), drained(3)]), [0; 7]);
+        let back = pb::ClusterMember {
+            drained: Some(false),
+            ..member(2, false)
+        };
+        assert_eq!(
+            leaders(&[member(1, false), back, member(3, false)]),
+            leaders(&all)
+        );
+    }
+
+    /// The shards that each of `members` leads.
+    fn shards_led(members: &[Arc<Member>]) -> Vec<Vec<GroupId>> {
+        let leads = |m: &Member, s| m.group(s).unwrap().status().leads();
+        let led = |m: &Arc<Member>| (0..m.shards()).filter(|s| leads(m, *s)).collect();
+        members.iter().map(led).collect()
+    }
+
+    /// Waits until `done` holds for the shards that each of `members` leads.
+    async fn until_led(
+        members: &[Arc<Member>],
+        what: &str,
+        done: impl Fn(&[Vec<GroupId>]) -> bool,
+    ) {
+        for _ in 0..1500 {
+            if done(&shards_led(members)) {
+                return;
+            }
+            let clock = &members[0].env.clock;
+            clock.sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{what}: {:?}", shards_led(members));
+    }
+
+    /// Every shard has a leader, and each of three members leads those above 0
+    /// that prefer it.
+    fn balanced(shards: GroupId) -> impl Fn(&[Vec<GroupId>]) -> bool {
+        move |led| {
+            led.iter().flatten().count() == shards as usize
+                && (0..3).zip(led).all(|(i, led)| {
+                    let own = (1..shards).filter(|s| s % 3 == i);
+                    led.iter().copied().filter(|s| *s != SHARD_0).eq(own)
+                })
+        }
+    }
+
+    /// The place of shard 0's leader in `members`, whose ids start at 1.
+    fn first(members: &[Arc<Member>]) -> usize {
+        members[0].leader().unwrap().node as usize - 1
+    }
+
+    fn audit(reason: &str) -> pb::Audit {
+        pb::Audit {
+            token_id: "unix:uid=0".into(),
+            reason: reason.into(),
+            wall_time_ms: 1,
+        }
+    }
+
+    /// #1999: a drained member hands over every shard it leads, shard 0
+    /// last, since losing it restarts the member. The voter that is to keep
+    /// one of them never hears of it, so another takes that shard. The member
+    /// gets none back, also from a leader that has not read the drain. The end
+    /// of the drain returns the shards that prefer it, but not shard 0.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_drained_member_leads_no_shard_until_its_drain_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let (members, links) = three_connected(dir.path(), 7).await;
+        until_led(&members, "each leads its shards", balanced(7)).await;
+        let gone = first(&members);
+        let id = gone as NodeId + 1;
+        let shard = shards_led(&members)[gone][1];
+        let stay: Vec<NodeId> = (1..=3).filter(|m| *m != id).collect();
+        *lock(&links[gone].lost) = Some((shard, stay[shard as usize / 3 % 2]));
+        let drained = members[gone].drain(id, true, audit("maintenance"));
+        drained.await.unwrap();
+        until_led(&members, "the drained member leads nothing", |led| {
+            let led = &led[gone];
+            assert!(led.is_empty() || led[0] == SHARD_0, "shard 0 left {led:?}");
+            led.is_empty()
+        })
+        .await;
+        until_led(&members, "the others share its shards", |led| {
+            let mut counts: Vec<usize> = led.iter().map(Vec::len).collect();
+            counts.sort_unstable();
+            counts == [0, 3, 4]
+        })
+        .await;
+        for member in &members {
+            for s in 0..member.shards() {
+                member.group(s).unwrap().transfer_leadership(id);
+            }
+        }
+        for _ in 0..125 {
+            let led = shards_led(&members);
+            assert!(led[gone].is_empty(), "the drained member got {led:?}");
+            let clock = &members[0].env.clock;
+            clock.sleep(Duration::from_millis(20)).await;
+        }
+
+        let second = first(&members);
+        assert_ne!(second, gone);
+        let ended = members[second].drain(id, false, audit("the maintenance is over"));
+        ended.await.unwrap();
+        until_led(&members, "the shards that prefer it return", balanced(7)).await;
+        assert_eq!(first(&members), second);
+        for (id, member) in (1..).zip(&members) {
+            settled(member, &dir.path().join(format!("{id}"))).await;
+        }
+    }
+
+    /// #1999: a member leads no shard whose group has stopped, so shard 0
+    /// does not wait for one that its member cannot open again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stopped_group_does_not_keep_shard_0_on_a_drained_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let (members, _) = three_connected(dir.path(), 4).await;
+        until_led(&members, "each leads its shards", balanced(4)).await;
+        let gone = first(&members);
+        let other = members[gone].group(shards_led(&members)[gone][1]).unwrap();
+        other.stop();
+        let stopped = other.wait_for(|s| s.fatal.is_some()).await;
+        assert_eq!(stopped.role, Some(Role::Leader));
+        let drained = members[gone].drain(gone as NodeId + 1, true, audit("a new disk"));
+        drained.await.unwrap();
+        until_led(&members, "shard 0 has moved", |led| led[gone].is_empty()).await;
+        for (id, member) in (1..).zip(&members) {
+            settled(member, &dir.path().join(format!("{id}"))).await;
+        }
+    }
+
+    /// #1999: a member that leaves for good asks another voter when one does
+    /// not take a shard over. A drained voter takes it when no other can.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_member_that_leaves_hands_over_to_a_voter_that_can_lead() {
+        let dir = tempfile::tempdir().unwrap();
+        let (members, links) = three_connected(dir.path(), 4).await;
+        until_led(&members, "each leads its shards", balanced(4)).await;
+        let gone = first(&members);
+        let id = gone as NodeId + 1;
+        let others: Vec<NodeId> = (1..=3).filter(|m| *m != id).collect();
+        for other in &others {
+            let drained = members[gone].drain(*other, true, audit("maintenance"));
+            drained.await.unwrap();
+        }
+        until_led(&members, "nobody else leads", |led| led[gone].len() == 4).await;
+        *lock(&links[gone].lost) = Some((1, others[1]));
+        members[gone].remove(id, None).await.unwrap();
+        until_led(&members, "the others lead", |led| {
+            led[gone].is_empty() && led.iter().flatten().count() == 4
+        })
+        .await;
+        for (id, member) in (1..).zip(&members) {
+            settled(member, &dir.path().join(format!("{id}"))).await;
+        }
     }
 
     #[test]
