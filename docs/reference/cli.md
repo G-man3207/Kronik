@@ -739,14 +739,30 @@ kronik cluster join --config /etc/kronik/kronik.toml --advertise 192.0.2.2:7480 
 
 Prints this member's view of the cluster as JSON, the shape of
 `GET /v1/cluster/status` ([cluster-status.schema.json](cluster-status.schema.json)):
-each shard's term, leader, commit and persisted indexes, voters and
-learners, the configuration epoch every shard has (`configuration_epoch`)
-and one being copied (`active_barrier`), and the members with their
-addresses. It asks the local member over the cluster port with the member's
-certificate, so it works on followers too. With `--json` the same object is
-one line, and a failure is the error JSON on stdout. Without `--json`, a
-failure is the error text on standard error, with a code and a hint. If the
-daemon is not reachable, that error is `UNAVAILABLE` and names the address.
+the reporting member (`local_member_id`), the configuration epoch every
+shard has (`configuration_epoch`) and one being copied (`active_barrier`),
+and the members with their addresses. Each entry in `shards[]` names the
+`shard_id` and `leader_member_id`. Its `local` object gives this replica's
+`term`, `commit_index`, `applied_index`, `persisted_index`, `voters` and
+`learners`. The command asks the local member over the cluster port with
+the member's certificate, so it works on followers too. With `--json` the
+same object is one line, and a failure is the error JSON on stdout. Without
+`--json`, a failure is the error text on standard error, with a code and a
+hint. If the daemon is not reachable, that error is `UNAVAILABLE` and names
+the address.
+
+For a [lost disk](../guides/operations.md#replacing-a-lost-disk),
+`metadata.leader_member_id` names the leader of shard 0. On that leader,
+look up `live` in `members[]` by `member_id`, not `advertise`: the old id
+stays with `persisted_phase: REMOVED` even when a replacement uses the same
+address. `live: false` does not prove that the member is fenced.
+`metadata_lag` covers shard 0 only.
+
+Check each shard on its own leader (`local.role: LEADER` in `shards[]`).
+Only there does `local.backfilling` show a snapshot transfer. Wait for the
+replacement in `local.voters`, `local.commit_index` at least
+`local.configuration_index` and `under_replicated: false`. A follower
+reports `null` for `under_replicated`, which does not confirm recovery.
 
 ```sh
 kronik cluster status --config /etc/kronik/kronik.toml
