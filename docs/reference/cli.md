@@ -724,6 +724,13 @@ id with `cluster leave --lost` before retrying. The record that adds the
 member keeps the reason and `unix:uid=<n>` of the user who ran the
 command (`cluster.join` in `kronik audit`).
 
+The command follows redirects to a new leader of shard 0 immediately. If a
+member knows no leader or names itself but is not ready, `join` reports the
+wait on standard error and asks again once a second. After about three
+minutes without a ready leader it fails with `UNAVAILABLE`. Check `kronik
+cluster status` on a member and retry with a valid token once a majority of
+shard 0's voters can elect a leader.
+
 `--dry-run` checks the token's form and expiry, that the data directory holds
 no log, and that `[keys] master_key_file` is set, then makes a TLS handshake
 with the member in the token against the token's CA. It does not ask the
