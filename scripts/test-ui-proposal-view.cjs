@@ -30,13 +30,23 @@ const policy = {
   errors: [{ name: 'broken-rule', message: 'no such key: foo' }],
 };
 const proposal = {
-  id: 'p-1', status: 'evaluated', fork: 'p-1', fork_lsn: 9, verified_through_lsn: 300, diff_hash: 'b3:00',
+  id: 'p-1', status: 'rejected', fork: 'p-1', fork_lsn: 9, verified_through_lsn: 300, diff_hash: 'b3:00',
   kinds: [{ kind: 'orders', code_hash: 'b3:01', schema_version: 1 }], unchanged: [], policy, approvals: [], approval_requests: [],
 };
+const allowed = { ...proposal, status: 'evaluated', policy: { outcome: 'allow', fired: [], errors: [] } };
+const review = { ...proposal, status: 'evaluated', policy: { outcome: 'require_approval', fired: [], errors: [] } };
+const approval = { diff_hash: review.diff_hash, token_id: 'reviewer', reason: 'Reviewed', verified_through_lsn: 300, lsn: 301, wall_time_ms: 1000 };
+const previous = { ...approval, diff_hash: 'b3:02', verified_through_lsn: 290, lsn: 291 };
 const proposals = [
   proposal,
   { ...proposal, id: 'p-2', status: 'running', policy: null },
-  { ...proposal, id: 'p-3', policy: { outcome: 'allow', fired: [], errors: [] } },
+  { ...allowed, id: 'p-3' },
+  { ...review, id: 'p-4' },
+  { ...review, id: 'p-5', status: 'approved', approvals: [previous, approval] },
+  { ...review, id: 'p-6', status: 'approved', approvals: [previous] },
+  { ...review, id: 'p-7', status: 'promoted' },
+  { ...review, id: 'p-8', status: 'stale' },
+  { ...allowed, id: 'r-1', rebase: { rolled_back_epoch: 2, base_lsn: 9, irreversible_effects: 0 } },
 ];
 
 function response(n, body, status = { prod: 200, fork: 200 }, headers = []) {
@@ -158,12 +168,12 @@ async function main() {
   const server = http.createServer((req, res) => {
     if (serveUi(req, res, '')) return;
     const url = new URL(req.url, 'http://127.0.0.1');
-    const body = url.pathname === '/v1/auth/session' ? { authenticated: true, oidc_enabled: false, scopes: ['read'], principal: 'fixture-reviewer', csrf_token: null, expires_at_ms: null }
+    const item = proposals.find((entry) => url.pathname === `/v1/proposals/${entry.id}`);
+    const changes = proposals.find((entry) => url.pathname === `/v1/proposals/${entry.id}/diff`);
+    const body = url.pathname === '/v1/auth/session' ? { authenticated: true, oidc_enabled: false, scopes: ['read', 'approve', 'promote'], principal: 'fixture-reviewer', csrf_token: null, expires_at_ms: null }
       : url.pathname === '/v1/proposals' ? { proposals }
-        : url.pathname === '/v1/proposals/p-1' ? proposal
-          : url.pathname === '/v1/proposals/p-1/diff' ? diff
-            : url.pathname === '/v1/proposals/p-3' ? proposals[2]
-              : url.pathname === '/v1/proposals/p-3/diff' ? { ...diff, frames: undefined } : null;
+        : changes === proposal ? diff
+          : changes ? { ...diff, frames: undefined } : item;
     res.writeHead(body ? 200 : 404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
     res.end(JSON.stringify(body || { error: { code: 'NOT_FOUND', message: url.pathname } }));
   });
@@ -185,13 +195,25 @@ async function main() {
     }
     throw new Error(`timeout: ${await evaluate(`document.getElementById('status')?.textContent + ' ' + document.getElementById('error')?.textContent`)}`);
   }
+  async function openProposal(id) {
+    await evaluate(`location.hash = '#proposals/${id}'`);
+    await loaded(id);
+    assert.ok(await evaluate(`!!document.getElementById('diff-responses')`), `${id} lost its diff`);
+    return evaluate(`[...document.querySelectorAll('#view-content form')].map((form) => form.id)`);
+  }
+  async function readOnly(id, status) {
+    assert.deepEqual(await openProposal(id), [], `${status} proposal offers a mutation`);
+    const notices = await evaluate(`[...document.querySelectorAll('#view-content > .notice')].map((note) => note.textContent)`);
+    assert.equal(notices.length, 1);
+    assert.ok(notices[0].includes(status), `notice does not explain the ${status} status`);
+  }
   try {
     await width(1280);
     await loaded(null);
-    assert.deepEqual(await evaluate(READ_LIST), ['Deny: no-new-errors, broken-rule, pii-masked-needs-approval', '—', 'Allow']);
+    assert.deepEqual(await evaluate(READ_LIST), ['Deny: no-new-errors, broken-rule, pii-masked-needs-approval', '—', 'Allow',
+      ...Array(5).fill('Approval required'), 'Allow']);
 
-    await evaluate(`location.hash = '#proposals/p-1'`);
-    await loaded('p-1');
+    await readOnly('p-1', 'rejected');
     assert.deepEqual(await evaluate(READ_POLICY), { first: 'Deny', rules: [
       'no-new-errors → Deny', 'broken-rule → Approval required',
       'pii-masked-needs-approval → Approval required: 3 turns could not be verified without personal data',
@@ -263,9 +285,15 @@ async function main() {
     assert.ok(await evaluate(`document.documentElement.scrollWidth <= innerWidth`), 'horizontal overflow at 375 px with every group open');
 
     await width(1280);
-    await evaluate(`location.hash = '#proposals/p-3'`);
-    await loaded('p-3');
+    assert.deepEqual(await openProposal('p-3'), ['promote-form'], 'allow needs no approval');
     assert.ok(await evaluate(`!document.getElementById('diff-frames') && !!document.getElementById('diff-effects')`), 'no frames section without frames');
+    assert.deepEqual(await openProposal('p-4'), ['approve-form', 'promote-form'], 'the current diff needs approval');
+    assert.deepEqual(await openProposal('p-5'), ['promote-form'], 'the current diff already has approval');
+    assert.deepEqual(await openProposal('p-6'), ['approve-form', 'promote-form'], 'only the old diff has approval');
+    await readOnly('p-7', 'promoted');
+    await readOnly('p-8', 'stale');
+    assert.deepEqual(await openProposal('r-1'), ['promote-form']);
+    assert.match(await evaluate(`document.querySelector('#view-content > .notice').textContent`), /kronik approve.*--diff-hash/);
   } finally {
     page.close();
     try { process.kill(-child.pid, 'SIGKILL'); } catch {}

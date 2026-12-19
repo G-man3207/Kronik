@@ -912,12 +912,25 @@ async function main() {
     await page.locator('#causal-tree').count() === 1, 'skip-link-preserves-selected-turn-and-focuses-main');
   check((await page.locator('#view-content').textContent()).includes('m27-child'), 'causal-child-rendered');
   await accessibility('selected-turn-causal-tree');
-  await navigate('#nav-proposals', '/v1/proposals', 'proposal-list');
-  const proposalWait = page.waitForResponse(reply => new URL(reply.url()).pathname === proposalRoute + '/diff');
-  await page.getByTestId('proposal-open').filter({hasText: proposal.id}).focus();
-  await page.keyboard.press('Enter');
-  check((await proposalWait).status() === 200, 'proposal-diff-real-response');
-  await page.locator('#approve-form').waitFor({state: 'attached'});
+  async function openProposal(label) {
+    await navigate('#nav-proposals', '/v1/proposals', label);
+    const response = page.waitForResponse(reply => new URL(reply.url()).pathname === proposalRoute + '/diff');
+    await page.getByTestId('proposal-open').filter({hasText: proposal.id}).focus();
+    await page.keyboard.press('Enter');
+    check((await response).status() === 200, label + '-diff-real-response');
+    await page.locator('#diff-responses').waitFor({state: 'attached'});
+  }
+  const policyRefusal = await api('POST', proposalRoute + '/promote', {reason: 'Synthetic unapproved policy refusal', dry_run: false}, {}, 403);
+  check(policyRefusal.error?.code === 'APPROVAL_REQUIRED', 'policy-prevents-unapproved-real-promotion');
+  denyPII = true;
+  await login('reader');
+  await openProposal('reader-pending-proposals');
+  check(await page.locator('#approve-button').isDisabled() && await page.locator('#promote-button').isDisabled(), 'scope-gates-disable-approve-promote');
+  await accessibility('reader-pending-diff');
+  await logout();
+  denyPII = false;
+  check((await login('valid')).principal === approvalIdentity, 'fresh-ON-session-has-stable-opaque-principal');
+  await openProposal('proposal-list');
   check(await page.locator('#view-title').evaluate(element => document.activeElement === element), 'keyboard-proposal-selection-focus');
   for (const heading of ['Responses', 'Effects', 'State', 'Grounding']) check((await page.locator('#view-content').textContent()).toLowerCase().includes(heading.toLowerCase()), 'diff-section-' + heading);
   check(diff.responses.items.length > 0 && await page.locator('#diff-responses article').count() === diff.responses.items.length, 'actual-response-differences-rendered');
@@ -931,8 +944,6 @@ async function main() {
   // checks cover the cards too.
   await page.evaluate(() => document.querySelectorAll('.change-group details').forEach(group => { group.open = true; }));
   await accessibility('proposal-diff');
-  const policyRefusal = await api('POST', proposalRoute + '/promote', {reason: 'Synthetic unapproved policy refusal', dry_run: false}, {}, 403);
-  check(policyRefusal.error?.code === 'APPROVAL_REQUIRED', 'policy-prevents-unapproved-real-promotion');
   await submitMutation('approve', proposalRoute + '/approve', true);
   check((await api('GET', proposalRoute)).approvals.length === 0, 'approval-dry-run-does-not-persist');
   for (const [field, value] of [
@@ -942,6 +953,7 @@ async function main() {
     ['protected_payload', {subject: approvalIdentity, plain: 'spoof-payload'}],
   ]) await api('POST', proposalRoute + '/approve', {reason: 'Synthetic rejected identity body', dry_run: false, [field]: value}, {}, 400);
   check((await api('GET', proposalRoute)).approvals.length === 0, 'spoofed-body-never-creates-approval-authority');
+  const realApproval = await submitMutation('approve', proposalRoute + '/approve', false);
   async function privacyMode(value) {
     const reply = await transport('http://localhost/v1/privacy/mode', {socketPath: config.socket, method: 'POST',
       headers: {'Content-Type': 'application/json'}, data: {mode: value, reason: 'Synthetic approval protection ' + value, dry_run: false}});
@@ -956,16 +968,11 @@ async function main() {
     'X-Kronik-Verified-Identity': JSON.stringify({issuer: issuer + '/spoof', subject: 'spoof-subject'}),
     'X-Kronik-Protected-Payload': 'spoof-payload'});
   await privacyMode('on');
-  check((await login('valid')).principal === approvalIdentity, 'fresh-ON-session-has-stable-opaque-principal');
-  await navigate('#nav-proposals', '/v1/proposals', 'fresh-ON-approval-proposals');
-  const freshDiff = page.waitForResponse(reply => new URL(reply.url()).pathname === proposalRoute + '/diff');
-  await page.getByTestId('proposal-open').filter({hasText: proposal.id}).focus();
-  await page.keyboard.press('Enter');
-  check((await freshDiff).status() === 200, 'fresh-ON-approval-uses-real-proposal-diff');
-  await page.locator('#approve-form').waitFor({state: 'attached'});
-  const realApproval = await submitMutation('approve', proposalRoute + '/approve', false);
+  check((await login('valid')).principal === approvalIdentity, 'restored-ON-session-has-stable-opaque-principal');
+  await openProposal('approved-proposals');
+  check(await page.locator('#approve-form').count() === 0 && await page.locator('#promote-button').isEnabled(), 'approved-diff-only-offers-promotion');
   const approved = await api('GET', proposalRoute);
-  const historicalApprovals = [offApproval.approval, realApproval.approval];
+  const historicalApprovals = [realApproval.approval, offApproval.approval];
   function verifiedHistorical(value) {
     return historicalApprovals.every(expected => {
       const actual = value.approvals.find(item => item.lsn === expected.lsn);
@@ -989,10 +996,9 @@ async function main() {
     approvalLine.details.proposal_id === proposal.id && approvalLine.details.diff_hash === storedApproval.diff_hash &&
     approvalLine.details.verified_through_lsn === storedApproval.verified_through_lsn &&
     typeof approvalLine.record_hash === 'string' && approvalLine.record_hash.length > 0, 'ordinary-audit-matches-real-Approval-log-projection');
-  const offAudit = await api('GET', '/v1/audit?from=' + offApproval.approval.lsn + '&limit=50');
-  const oidcAudit = offAudit.lines.filter(line => line.token_id?.startsWith('oidc:'));
+  const oidcAudit = audit.lines.filter(line => line.token_id?.startsWith('oidc:'));
   check(oidcAudit.length >= 2 && oidcAudit.every(line => /^oidc:[a-f0-9]{64}$/.test(line.token_id)) &&
-    offAudit.lines.some(line => line.lsn === offApproval.approval.lsn && line.token_id === approvalIdentity),
+    oidcAudit.some(line => line.lsn === offApproval.approval.lsn && line.token_id === approvalIdentity),
     'all-observed-normal-OIDC-audit-origins-are-opaque-including-OFF-approval');
   await page.locator('#refresh-button').click();
   await page.getByRole('table', {name: 'Completed approvals', exact: true}).getByRole('cell', {name: approvalIdentity, exact: true}).first().waitFor({state: 'visible'});
@@ -1111,19 +1117,14 @@ async function main() {
   await accessibility('PII-denied-actor');
   await openTurn(privateTurn.turn_id, 'PII-denied-turn');
   await accessibility('PII-denied-selected-turn');
-  await navigate('#nav-proposals', '/v1/proposals', 'reader-proposals');
-  const readerDiffWait = page.waitForResponse(reply => new URL(reply.url()).pathname === proposalRoute + '/diff');
-  await page.getByTestId('proposal-open').filter({hasText: proposal.id}).focus();
-  await page.keyboard.press('Enter');
-  await readerDiffWait;
-  await page.locator('#approve-form').waitFor({state: 'attached'});
+  await openProposal('reader-proposals');
+  check(await page.locator('#approve-form, #promote-form').count() === 0, 'promoted-proposal-has-no-mutations');
   check((await page.locator('#diff-responses').textContent()).includes('[redacted]') &&
     await page.locator('#diff-responses article').count() === readerDiff.responses.items.length,
     'actual-server-redacted-changed-response-rendered-for-reader');
   check(await page.getByRole('table', {name: 'External target grounding', exact: true})
     .getByRole('cell', {name: `${recordedGrounding.kind}: ${recordedGrounding.method} ${recordedGrounding.host}${recordedGrounding.route}`, exact: true}).count() === 1,
     'reader-renders-real-recorded-target-grounding');
-  check(await page.locator('#approve-button').isDisabled() && await page.locator('#promote-button').isDisabled(), 'scope-gates-disable-approve-promote');
   await api('PUT', '/v1/auth/config', {config: null, reason: 'Synthetic denied Admin scope', dry_run: true}, {}, 403);
   const deniedApproval = await api('GET', proposalRoute);
   check(historicalApprovals.every(expected => {

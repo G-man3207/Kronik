@@ -55,7 +55,7 @@ function letters(after) {
 }
 const proposal = {
   id: 'p-1', status: 'evaluated', fork: 'f-1', fork_lsn: 1, verified_through_lsn: 1, diff_hash: 'abc',
-  kinds: [], unchanged: [], policy: null, approvals: [], approval_requests: [],
+  kinds: [], unchanged: [], policy: { outcome: 'require_approval', fired: [], errors: [] }, approvals: [], approval_requests: [],
 };
 const band = { p50: 0, p95: 0, p99: 0 };
 const diff = {

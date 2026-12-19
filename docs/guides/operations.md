@@ -498,18 +498,28 @@ run's result is shown, focus is back on the button, so the next Enter acts
 on the form. A real approve, promote or resend that succeeds leaves its
 form done: the button stays disabled, the note under it says what was done,
 and focus moves to the result's heading, so the next Enter does not send it
-again. A refused one is not done: the refusal is shown, and the form can be
-submitted again. A resend that succeeds also reloads the Dead letters list,
+again. After a refusal, you can retry if the action is still available.
+A resend that succeeds also reloads the Dead letters list,
 which then shows its new turn. When that reload fails, its error is shown and
 takes focus, and the resend stays done: its result, its note and the status
 line still say that it completed, and nothing says that it failed or may have
 been sent. Refresh during that reload cancels it and shows no error. A real
 promotion's button names the proposal and says production will change, and
-that warning is part of the button's description. Neither Approve nor Promote
-is offered while the proposal is running or has failed: there is no diff to
-approve, and the daemon refuses both. A dry-run promote that policy denies
-still returns `POLICY_DENIED` and leaves the proposal and its fork as they
-were.
+that warning is part of the button's description.
+
+The UI offers neither Approve nor Promote while replay is running or after
+it fails: there is no completed diff. A promoted, stale or rejected proposal
+shows its diff and approval history with a notice instead of the two forms.
+If a real promotion marks the proposal stale or rejected, the UI reloads it
+and removes both forms. A dry-run promote that policy denies still returns
+`POLICY_DENIED` and leaves the proposal and its fork as they were.
+
+For an evaluated or approved proposal, the UI offers Promote. It also offers
+Approve if the policy requires approval and no recorded approval matches
+the current diff hash. An approval of an earlier diff does not hide Approve
+after catch-up changes the diff. A rollback via replay needs approval even
+when policy says `allow`; in that case, review the diff and use
+`kronik approve <proposal> --diff-hash <hash> --reason "..."`.
 
 A real approve, promote, or resend is not cancelled by Refresh or a view
 change. The status line says Working… while that POST is in flight. If the
