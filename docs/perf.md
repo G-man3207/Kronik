@@ -1056,6 +1056,15 @@ acceptance scripts at the end of the list with the commands below. It does not r
   writes `WORKDIR/proof.json`, which the job keeps as an artifact. The file
   target proves the format flow, not off-host availability, cross-node
   revocation or cluster node loss; the proof records those limits.
+- **A lost source and an S3 bucket:** the same job then runs
+  `scripts/s3.sh demo/vps-restore.sh WORKDIR`: a node ships to moto's S3
+  server, is killed and deleted, and a second directory of the runner
+  restores it from the bucket with the master key that was kept. The state
+  hash, the log through the source's applied LSN with one `restore` audit
+  event after it, and reads of the history that replace a secret's values
+  must match the source's ([m6-storage.md](design/m6-storage.md) §8). Both
+  are directories of one runner: `demo/vps-restore.sh --hosts` on two
+  machines is run by hand (`CONTRIBUTING.md`).
 - **ACME against Pebble:** the `acme-pebble` job runs
   `scripts/e2e-acme-pebble.sh target/release/kronik` with
   `KRONIK_PEBBLE_CACHE` in the runner's temporary directory. The gateway
