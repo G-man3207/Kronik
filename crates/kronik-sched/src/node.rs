@@ -273,6 +273,14 @@ enum StateJob<'a> {
 }
 
 impl Job {
+    /// Answers for a queued job that this node will not run, as it gave up
+    /// the shard: a first run has not begun (#1427).
+    fn refuse(self) {
+        if let (Some(reply), None) = (self.reply, self.rerun) {
+            let _ = reply.send(Err(not_begun()));
+        }
+    }
+
     /// The callee turn of a `call` whose caller still waits for it: it runs
     /// while the turn gate drains so that the calling turn can finish (ADR
     /// 0018). One whose caller gave up waits for the drain to end.
@@ -328,7 +336,15 @@ struct BlobRetry {
 }
 
 /// The worker keeps this across attempts of one job, including blob retries.
-struct JobProgress {
+struct JobProgress<'a> {
+    node: &'a Node,
+    /// Who waits for the job's result, until it is answered.
+    reply: Option<Reply>,
+    /// The log can have a record of the input: its own turn's guest started,
+    /// not only the migration it needs first; the input is recorded as one
+    /// that cannot run; or this is a re-run. A turn that waits for room in the
+    /// blob store has one only once it wrote its `TurnBegin`.
+    may_have_run: bool,
     /// The current turn has a durable `TurnBegin`. On error it is still open.
     begun: bool,
     /// Only a full blob store needs the begin and the last result's LSN
@@ -336,10 +352,35 @@ struct JobProgress {
     blob_wait: Option<Box<(pb::TurnBegin, u64)>>,
 }
 
-impl JobProgress {
+impl JobProgress<'_> {
     fn stash_blob_wait(&mut self, begin: &pb::TurnBegin, last_result_lsn: u64) {
+        self.may_have_run &= self.begun;
         if self.begun {
             self.blob_wait = Some(Box::new((begin.clone(), last_result_lsn)));
+        }
+    }
+
+    /// The node stopped before the input's turn began, so it never runs here,
+    /// whichever check or wait found that (#2029).
+    fn never_began(&self) -> bool {
+        !self.may_have_run && self.node.gave_up_shard()
+    }
+
+    fn answer(&mut self, mut result: Result<TurnResult, ApiError>) {
+        if result.is_err() && self.never_began() {
+            result = Err(not_begun());
+        }
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.send(result);
+        }
+    }
+}
+
+/// A member that gives up the shard drops its node's workers at their next await.
+impl Drop for JobProgress<'_> {
+    fn drop(&mut self) {
+        if self.never_began() {
+            self.answer(Err(not_begun()));
         }
     }
 }
@@ -436,25 +477,31 @@ struct Fatal {
     notify: Notify,
     publication: Arc<Mutex<()>>,
     lifecycle: Arc<crate::native_execution::Lifecycle>,
+    writer: Arc<kronik_log::NativeWriterState>,
 }
 
 impl Fatal {
     fn new(
         publication: Arc<Mutex<()>>,
         lifecycle: Arc<crate::native_execution::Lifecycle>,
+        writer: Arc<kronik_log::NativeWriterState>,
     ) -> Self {
         Self {
             msg: Mutex::new(None),
             notify: Notify::new(),
             publication,
             lifecycle,
+            writer,
         }
     }
 
+    /// Stores the reason before it ends the node's lifetime, so that whoever
+    /// finds the lifetime over can tell why (#2029).
     fn set(&self, msg: impl Into<Stop>) {
         let msg = msg.into();
         {
             let _publication = lock(&self.publication);
+            lock(&self.msg).get_or_insert_with(|| self.writer.stop().unwrap_or(&msg).clone());
             self.lifecycle.stop_under_publication();
         }
         if msg.is_lost_leadership() {
@@ -464,19 +511,23 @@ impl Fatal {
         } else {
             tracing::error!(error = %msg, "fatal storage failure; the daemon must restart");
         }
-        lock(&self.msg).get_or_insert(msg);
         self.notify.notify_waiters();
     }
 
+    /// Why the node stopped. A log writer that closed ends the node's
+    /// lifetime before its reason gets here.
+    fn stop(&self) -> Option<Stop> {
+        let set = lock(&self.msg).clone();
+        set.or_else(|| self.writer.stop().cloned())
+    }
+
     fn get(&self) -> Option<String> {
-        lock(&self.msg).as_ref().map(Stop::to_string)
+        self.stop().map(|stop| stop.to_string())
     }
 
     /// The node stopped because its log's leadership went.
     fn lost_leadership(&self) -> bool {
-        lock(&self.msg)
-            .as_ref()
-            .is_some_and(Stop::is_lost_leadership)
+        self.stop().is_some_and(|stop| stop.is_lost_leadership())
     }
 
     async fn wait(&self) -> String {
@@ -908,7 +959,7 @@ impl Node {
         let native_execution = crate::native_execution::NativeExecution::new(
             publication.clone(),
             lifecycle.clone(),
-            writer,
+            writer.clone(),
             opened.first_lsn,
         );
         let native_recovery = native_execution
@@ -1074,7 +1125,7 @@ impl Node {
         } else {
             u64::MAX
         };
-        let fatal = Arc::new(Fatal::new(publication.clone(), lifecycle.clone()));
+        let fatal = Arc::new(Fatal::new(publication.clone(), lifecycle.clone(), writer));
         let applied_cut = Arc::new(records::AppliedCut::default());
         if last > 0 {
             match opened.last_record {
@@ -1646,11 +1697,15 @@ impl Node {
             .values_mut()
             .flat_map(|slot| slot.queue.drain(..))
             .collect();
-        for job in dropped {
-            if let (Some(reply), None) = (job.reply, job.rerun) {
-                let _ = reply.send(Err(not_begun()));
-            }
-        }
+        dropped.into_iter().for_each(Job::refuse);
+    }
+
+    /// The node stopped, and the shard's next leader runs what did not begin
+    /// here: its log's leadership went, or it failed, after which a cluster's
+    /// member does not lead the shard any more (#2029).
+    fn gave_up_shard(&self) -> bool {
+        let stop = self.fatal.stop();
+        stop.is_some_and(|stop| stop.is_lost_leadership() || self.is_cluster_member())
     }
 
     /// Resolves when a fatal storage failure happens.
@@ -1732,10 +1787,14 @@ impl Node {
         self.enqueue_local(actor, job);
     }
 
-    /// Queues a job for an actor of this node's shard.
+    /// Queues a job for an actor of this node's shard. Once [`Node::halt`] can
+    /// have emptied the queues no worker comes for it, and it is refused.
     fn enqueue_local(&self, actor: ActorRef, job: Job) {
         let Some(me) = self.me() else { return };
         let mut actors = lock(&self.actors);
+        if self.gave_up_shard() {
+            return job.refuse();
+        }
         let slot = actors.entry(actor.clone()).or_default();
         let call = job.is_call();
         slot.queue.push_back(job);
@@ -1830,6 +1889,9 @@ impl Node {
                     )
             );
             let mut progress = JobProgress {
+                node: &self,
+                reply: job.reply,
+                may_have_run: job.rerun.is_some(),
                 begun: job.rerun.is_some(),
                 blob_wait: None,
             };
@@ -2001,9 +2063,7 @@ impl Node {
                 // No other open turn can close this connection (#1747).
                 self.close_unrecorded(&conn, counts);
             }
-            if let Some(reply) = job.reply {
-                let _ = reply.send(result);
-            }
+            progress.answer(result);
             self.gate.turn_ended();
             if hold {
                 return;
@@ -2030,7 +2090,7 @@ impl Node {
         mut result: Result<TurnResult, ApiError>,
         again: BlobRetry,
         parent_time: u64,
-        progress: &mut JobProgress,
+        progress: &mut JobProgress<'_>,
     ) -> Result<TurnResult, ApiError> {
         const FIRST: Duration = Duration::from_millis(100);
         const MAX: Duration = Duration::from_secs(30);
@@ -2042,9 +2102,7 @@ impl Node {
         let mut attempts = 0u32;
         let mut own_full = 0u32;
         while matches!(&result, Err(e) if e.code == ErrorCode::BlobStoreFull) {
-            if self.fatal().is_some() {
-                break;
-            }
+            self.check_alive()?;
             if attempts.is_multiple_of(20) {
                 tracing::warn!(
                     actor = %actor,
@@ -2240,6 +2298,7 @@ impl Node {
                     .into(),
                 OperationOrigin::Internal,
                 Born::Lsn(call.caller_lsn),
+                &mut false,
             )
             .await?;
         }
@@ -2617,18 +2676,14 @@ impl Node {
         mut rerun: Option<Rerun>,
         origin: OperationOrigin,
         born: Born,
-        progress: &mut JobProgress,
+        progress: &mut JobProgress<'_>,
     ) -> Result<TurnResult, ApiError> {
+        // A first run has nothing in the log yet; a re-run's turn began
+        // before, and a full blob store's retry is a re-run once it
+        // wrote its `TurnBegin`.
+        progress.may_have_run = rerun.is_some();
         origin.check()?;
-        if let Some(f) = self.fatal() {
-            // A first run has nothing in the log yet; a re-run's turn began
-            // before, and a full blob store's retry is a re-run once it
-            // wrote its `TurnBegin`.
-            if rerun.is_none() && self.fatal.lost_leadership() {
-                return Err(not_begun());
-            }
-            return Err(ApiError::new(ErrorCode::Unavailable, f));
-        }
+        self.check_alive()?;
         if let Some(answered) = self.check_new_input(actor, &input, rerun.as_ref())? {
             return Ok(answered);
         }
@@ -2668,6 +2723,7 @@ impl Node {
                         message,
                         origin.clone(),
                         born,
+                        &mut progress.may_have_run,
                     )
                     .await
                 }
@@ -2704,6 +2760,7 @@ impl Node {
                         message,
                         origin.clone(),
                         born,
+                        &mut progress.may_have_run,
                     )
                     .await
                 }
@@ -2797,6 +2854,7 @@ impl Node {
                         ),
                         origin.clone(),
                         born,
+                        &mut progress.may_have_run,
                     )
                     .await;
             }
@@ -3026,7 +3084,7 @@ impl Node {
         rerun: Option<Rerun>,
         origin: OperationOrigin,
         born: Born,
-        progress: &mut JobProgress,
+        progress: &mut JobProgress<'_>,
     ) -> Result<TurnResult, ApiError> {
         origin.check()?;
         let original_execution = match &origin {
@@ -3230,6 +3288,8 @@ impl Node {
             permit = self.permits.acquire() => permit.map_err(|_| ApiError::new(ErrorCode::Unavailable, "the node is stopping"))?,
         };
         origin.check()?;
+        self.check_alive()?;
+        progress.may_have_run |= !migrate;
         self.probe.turns_run.fetch_add(1, Ordering::Relaxed);
         // The turn's blob host (M25), when the node runs with blobs. It and
         // its lease live until the turn's record is applied.
@@ -4085,6 +4145,8 @@ impl Node {
     /// kind, failed migration), so messages leave the mailbox and appear in
     /// the dead letters and the history. A new input only: an open turn is
     /// closed under its own execution id ([`Node::close_open_turn`]).
+    /// `may_have_run` is set before the record can be in the log
+    /// ([`JobProgress::may_have_run`]).
     #[allow(clippy::too_many_arguments)]
     async fn record_unrun(
         &self,
@@ -4098,6 +4160,7 @@ impl Node {
         message: String,
         origin: OperationOrigin,
         born: Born,
+        may_have_run: &mut bool,
     ) -> Result<TurnResult, ApiError> {
         origin.check()?;
         let time = self.logical_time(parent_time);
@@ -4122,6 +4185,8 @@ impl Node {
         let authorized = matches!(&origin, OperationOrigin::Request(_));
         let mut record = Record::TurnRecord(record);
         let fence = self.seal_born(&mut record, born).await?;
+        self.check_alive()?;
+        *may_have_run = true;
         let lsn = self.commit_origin(record, origin).await;
         drop(fence);
         let lsn = lsn?;
@@ -4599,6 +4664,9 @@ impl Node {
                     });
                 }
                 if removed {
+                    if self.gave_up_shard() {
+                        return Err(not_begun());
+                    }
                     return Err(ApiError::new(ErrorCode::Unauthenticated, "queued request revoked"));
                 }
                 // A worker already owns it; its final append either refuses or completes an admitted operation.

@@ -5,6 +5,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
+#[path = "common/leader.rs"]
+mod leader;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -610,34 +612,6 @@ fn an_invalid_secrets_setting_names_a_catalog_code() {
     assert!(message.contains("refresh"), "{shown}");
 }
 
-/// A cluster leader's side of a node's log (M16) that the test drives: it
-/// commits what the writer fsynced until `hold` is set, and refuses every
-/// reserve with `refuse` once that is set.
-struct Leader {
-    commits: tokio::sync::mpsc::UnboundedSender<Result<u64, kronik_log::Stop>>,
-    hold: std::sync::atomic::AtomicBool,
-    refuse: std::sync::Mutex<Option<kronik_log::Stop>>,
-}
-
-impl kronik_log::Replication for Leader {
-    fn reserve(
-        &self,
-        _first: u64,
-        _count: u64,
-        _entries: bytes::Bytes,
-    ) -> kronik_core::env::BoxFuture<'static, Result<kronik_log::Reservation, kronik_log::Stop>>
-    {
-        let refused = self.refuse.lock().unwrap().clone();
-        Box::pin(async move { refused.map_or(Ok(kronik_log::Reservation::Append), Err) })
-    }
-
-    fn persisted(&self, last: u64) {
-        if !self.hold.load(std::sync::atomic::Ordering::SeqCst) {
-            let _ = self.commits.send(Ok(last));
-        }
-    }
-}
-
 /// #1179: a node whose replicated log stops answers what it holds by the
 /// class of the stop, whatever its words: `NOT_LEADER` for a lost
 /// leadership, whether the commits end or a reserve is refused, so that the
@@ -671,14 +645,9 @@ fn a_held_request_answers_by_the_class_of_the_logs_stop() {
         ),
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let (commits, rx) = tokio::sync::mpsc::unbounded_channel();
-        let leader = Arc::new(Leader {
-            commits,
-            hold: false.into(),
-            refuse: Default::default(),
-        });
+        let (leader, replication) = leader::Leader::new();
         let config = NodeConfig {
-            replication: Some(kronik_log::Replicated::new(leader.clone(), rx)),
+            replication: Some(replication),
             ..NodeConfig::default()
         };
         let p = start_proc(dir.path(), config);

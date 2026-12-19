@@ -244,14 +244,15 @@ impl Two {
 
     /// Logs with segments of this size.
     pub async fn start_with(dir: &Path, segment_max_bytes: Option<u64>) -> Two {
-        Two::start_holding(dir, segment_max_bytes, None).await
+        Two::start_holding(dir, segment_max_bytes, None, None).await
     }
 
-    /// With `hold` on shard 1's node.
+    /// With `hold` on shard 1's node, and `replication` of its log.
     pub async fn start_holding(
         dir: &Path,
         segment_max_bytes: Option<u64>,
         hold: Option<TestHold>,
+        replication: Option<kronik_log::Replicated>,
     ) -> Two {
         let link = Arc::new(Link::default());
         let keystore = Arc::new(KeystoreSlot::default());
@@ -282,6 +283,7 @@ impl Two {
                 storage: Some(StorageConfig::new(dir.join("shards/1"))),
                 test_hold: hold,
                 test_fail_closes: Some(link.fail_closes.clone()),
+                replication,
                 ..config.clone()
             },
             Some(Arc::new(Sealer::shared(keystore))),

@@ -160,6 +160,8 @@ async fn a_leader_acknowledges_and_applies_only_what_committed() {
     commit_tx.send(Err(lost.clone())).unwrap();
     let held = held.await.unwrap().unwrap_err();
     assert!(held.stop().is_lost_leadership(), "{held}");
+    let late = log.append(policy(4)).await.unwrap_err();
+    assert!(late.stop().is_lost_leadership(), "{late}");
     assert_eq!(frx.await.unwrap(), lost);
 }
 

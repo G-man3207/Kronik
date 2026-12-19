@@ -1319,6 +1319,13 @@ impl Log {
         ))
     }
 
+    /// What an append gets once the writer takes none: why it stopped, so a
+    /// lost leadership does not read as a storage failure (#2029).
+    fn ended(&self) -> LogError {
+        let stop = self.native_writer.stop().cloned();
+        LogError::Stopped(stop.unwrap_or_else(|| "writer task ended".into()))
+    }
+
     /// Appends records in order; resolves with the last LSN once all are
     /// fsynced. Records queued together share writes and fsyncs. One record
     /// over the limit refuses them all ([`LogError::TooLarge`]): none is
@@ -1336,14 +1343,12 @@ impl Log {
                     done,
                     _admission: AppendAdmission::System,
                 })
-                .map_err(|_| LogError::Stopped("writer task ended".into()))?;
+                .map_err(|_| self.ended())?;
             waiting.push(rx);
         }
         let mut last = None;
         for rx in waiting {
-            let lsn = rx
-                .await
-                .map_err(|_| LogError::Stopped("writer task ended".into()))??;
+            let lsn = rx.await.map_err(|_| self.ended())??;
             last = Some(lsn);
         }
         Ok(last)
@@ -1360,9 +1365,8 @@ impl Log {
                 done,
                 _admission: AppendAdmission::System,
             })
-            .map_err(|_| LogError::Stopped("writer task ended".into()))?;
-        rx.await
-            .map_err(|_| LogError::Stopped("writer task ended".into()))?
+            .map_err(|_| self.ended())?;
+        rx.await.map_err(|_| self.ended())?
     }
 
     /// Waits for every append queued before it and resolves with the log's
@@ -1376,9 +1380,8 @@ impl Log {
                 done,
                 _admission: AppendAdmission::System,
             })
-            .map_err(|_| LogError::Stopped("writer task ended".into()))?;
-        rx.await
-            .map_err(|_| LogError::Stopped("writer task ended".into()))?
+            .map_err(|_| self.ended())?;
+        rx.await.map_err(|_| self.ended())?
     }
 
     /// Capacity waits precede the revocation fence; an admitted writer owns the effect.
@@ -1390,9 +1393,11 @@ impl Log {
         self.admit_record(&record)?;
         let slot = tokio::select! {
             biased;
-            () = authority.cancelled() => return Err(AuthorizedAppendError::Authority(ApiError::new(
-                ErrorCode::Unauthenticated, "Mutation authority was revoked while waiting for log capacity",
-            ))),
+            () = authority.cancelled() => return Err(AuthorizedAppendError::Authority(
+                authority.check().err().unwrap_or_else(|| ApiError::new(
+                    ErrorCode::Unauthenticated, "Mutation authority was revoked while waiting for log capacity",
+                )),
+            )),
             slot = self.authorized_slots.clone().acquire_owned() => slot
                 .map_err(|_| LogError::Stopped("writer admission closed".into()))?,
         };
@@ -1424,7 +1429,7 @@ impl Log {
             })
             .map_err(|error| {
                 if stopped {
-                    AuthorizedAppendError::Storage(LogError::Stopped("writer task ended".into()))
+                    AuthorizedAppendError::Storage(self.ended())
                 } else {
                     AuthorizedAppendError::Authority(error)
                 }
@@ -1437,7 +1442,7 @@ impl Log {
         }
         receive
             .await
-            .map_err(|_| LogError::Stopped("writer task ended".into()))?
+            .map_err(|_| self.ended())?
             .map_err(AuthorizedAppendError::Storage)
     }
 }
@@ -1489,7 +1494,7 @@ async fn writer(
                             Err(msg) => {
                                 // Leadership is gone: what is not committed
                                 // is in doubt. Stop like after a failed fsync.
-                                rx.close();
+                                rx.close_for(&msg);
                                 pending.fail(&msg);
                                 while let Ok(a) = rx.try_recv() {
                                     let _ = a.done.send(Err(LogError::Stopped(msg.clone())));
@@ -1540,7 +1545,7 @@ async fn writer(
             }
         }
         if let Err(msg) = result {
-            rx.close();
+            rx.close_for(&msg);
             // Never retry a failed write or fsync: fail every waiter and stop.
             for a in batch.drain(..).chain(next.take()) {
                 let _ = a.done.send(Err(LogError::Stopped(msg.clone())));
