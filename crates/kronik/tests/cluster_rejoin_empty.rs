@@ -14,8 +14,9 @@ mod members;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use kronik_core::ids::{ActorRef, TurnId, shard_of};
 use members::{Member, init, three_members, until};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 fn held(status: &Value) -> Result<u64, String> {
     status["metadata_durable_index"]
@@ -121,6 +122,104 @@ fn four_shards(root: &Path) -> [Member; 3] {
         },
     );
     members
+}
+
+#[test]
+fn a_member_whose_node_cannot_start_follows_that_shard_until_restart() {
+    let root = root();
+    let mut members = four_shards(root.path());
+    let socket = members[0].dir.join("api.sock");
+    let counter = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/guests/counter.wasm");
+    let deployed = common::command()
+        .arg("--socket")
+        .arg(&socket)
+        .arg("deploy")
+        .arg(counter)
+        .args(["--reason", "test"])
+        .output()
+        .unwrap();
+    assert!(deployed.status.success(), "{deployed:?}");
+    let actor = (0..64)
+        .map(|i| ActorRef::new("counter", format!("k{i}")).unwrap())
+        .find(|a| shard_of(a, 4) == 1)
+        .unwrap();
+    let path = format!("/v1/actors/counter/{}/messages", actor.key);
+    let send = || {
+        let body = json!({"name": "increment", "reason": "test"});
+        match common::try_api(&socket, "POST", &path, &body, None) {
+            Some((200, reply)) => {
+                let turn = TurnId::parse(reply["turn_id"].as_str().unwrap()).unwrap();
+                assert_eq!(turn.shard, 1);
+                Ok(turn.lsn)
+            }
+            other => Err(format!("send: {other:?}")),
+        }
+    };
+    until(&mut members, "the preferred leader runs a turn", |_| send());
+    members[1].kill();
+    let branch = members[1].dir.join("data/shards/1/branches/main");
+    for name in ["state.db-wal", "state.db-shm"] {
+        let file = branch.join(name);
+        if file.exists() {
+            std::fs::remove_file(file).unwrap();
+        }
+    }
+    let state = branch.join("state.db");
+    assert!(state.is_file());
+    std::fs::write(&state, [0xff; 4096]).unwrap();
+    members[1].run();
+    let log = members[1].dir.join("serve.log");
+    let failure = "starting a shard's node failed";
+    until(&mut members, "shard 1 fails to start on member 2", |_| {
+        let text = std::fs::read_to_string(&log).unwrap();
+        text.lines()
+            .any(|l| l.contains(failure) && l.contains("shard=1") && l.contains("state.db"))
+            .then_some(())
+            .ok_or(text)
+    });
+    let failed = Instant::now();
+    let (leader, term, lsn) = until(&mut members, "another member runs shard 1", |m| {
+        let local = &m[1].status()?["shards"][1]["local"];
+        let leader = local["leader_member_id"].as_u64().unwrap_or(0);
+        if !matches!(leader, 1 | 3) || local["role"] != "FOLLOWER" {
+            return Err(local.to_string());
+        }
+        Ok((leader, local["term"].as_u64().unwrap(), send()?))
+    });
+    let recovery = failed.elapsed();
+    assert!(
+        recovery < Duration::from_secs(15),
+        "recovery took {recovery:?}"
+    );
+    until(&mut members, "member 2 replicates the turn", |m| {
+        let local = &m[1].status()?["shards"][1]["local"];
+        (local["commit_index"].as_u64().unwrap_or(0) >= lsn)
+            .then_some(())
+            .ok_or_else(|| local.to_string())
+    });
+    std::thread::sleep(Duration::from_secs(3));
+    until(&mut members, "all members report the same leader", |m| {
+        for member in m {
+            let local = &member.status()?["shards"][1]["local"];
+            assert_eq!(local["leader_member_id"], leader, "{local}");
+            assert_eq!(local["term"], term, "{local}");
+            assert_eq!(local["voters"], json!([1, 2, 3]), "{local}");
+        }
+        Ok(())
+    });
+    let text = std::fs::read_to_string(log).unwrap();
+    assert_eq!(text.matches(failure).count(), 1, "{text}");
+    assert!(text.contains("refusing leadership of this shard"), "{text}");
+    members[1].kill();
+    std::fs::remove_file(state).unwrap();
+    members[1].run();
+    until(&mut members, "the repaired member runs shard 1", |m| {
+        let local = &m[1].status()?["shards"][1]["local"];
+        if local["role"] != "LEADER" {
+            return Err(local.to_string());
+        }
+        send()
+    });
 }
 
 /// #1827: with every voter caught up, members 2 and 3 used to hand their

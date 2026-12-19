@@ -971,6 +971,8 @@ A follower forwards plain HTTP only. A WebSocket upgrade, or a GET that an SSE r
 
 An election takes one to two seconds. If the error persists, run `kronik cluster status` on the members and check that a majority can reach each other on the cluster port. The API socket and the API's TCP listener are served only by the leader of shard 0. A follower under the root service has neither; one under the nonroot service, which binds them when it starts, answers the API socket's clients with this code and closes connections to its API's TCP listener and its admin listener at once. `kronik cluster status` works on every member.
 
+If a shard above 0 has no leader despite a reachable majority, check the members' logs for `starting a shard's node failed; refusing leadership`. A member that logged it still votes but will not lead the shard until it restarts. Fix the reported problem before restarting the member.
+
 If `kronik dead-letters resend` could not connect to the shard's leader or the member refused the request before it started, retry once the leader is reachable. If the message says the resend may have run, check the `RESENT AS` column in `kronik dead-letters list` before trying again. A dry run never sends the letter and is safe to repeat.
 
 ## PAYLOAD_TOO_LARGE

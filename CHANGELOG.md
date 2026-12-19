@@ -32,6 +32,12 @@ until the v1.0 compatibility promise takes effect.
   that needed more than that fails its replay, and the upgrade check reports
   it when the turn is in its window.
 
+- **A shard stays on a working leader after a failed start (#2037).** If a
+  member cannot start the node of a shard above 0, it logs the failure and
+  keeps following that shard instead of repeatedly taking it back. It can
+  lead the shard again after a restart. A start that the shard's engine
+  check refuses is not such a failure (#2001).
+
 - **`kronik cluster join` no longer waits indefinitely for a leader
   (#2038).** If shard 0 has no leader ready to add the member, the command
   reports the wait and fails after about three minutes with `UNAVAILABLE`

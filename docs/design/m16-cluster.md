@@ -444,8 +444,12 @@ ADR 0171 records the decisions; this is how they run.
    loses the shard, the group stops, the scope drops every task the node
    started, fails its later file operations and blocking jobs, and waits
    for those already running, and the group opens again from disk as a
-   follower. The member's other shards keep running. Turn ids of shards
-   above 0 are `<branch>:<shard>:<lsn>`; shard 0's stay `<branch>:<lsn>`.
+   follower. If `start_shard` fails while the member still leads, it follows
+   that shard until the member restarts. It still votes and replicates but
+   neither starts an election nor accepts a leadership transfer (ADR 0204).
+   A refusal of the shard's engine is the exception (item 15).
+   The member's other shards keep running. Turn ids of shards above 0 are
+   `<branch>:<shard>:<lsn>`; shard 0's stay `<branch>:<lsn>`.
 4. **Routing.** Shard 0's gateway matches the route and computes the
    actor's shard; a request for another shard's actor goes to the local
    node of that shard, or over the cluster port (`/gateway/<s>`) to the

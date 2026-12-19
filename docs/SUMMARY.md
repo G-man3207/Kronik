@@ -197,3 +197,4 @@
 - [ADR 0201: Drain a member for maintenance](adr/0201-drain-a-member-for-maintenance.md)
 - [ADR 0202: Place voters across failure zones](adr/0202-place-voters-across-zones.md)
 - [ADR 0203: Each shard admits an engine on its own check](adr/0203-each-shard-admits-an-engine-on-its-own-check.md)
+- [ADR 0204: Follow a shard whose node could not start](adr/0204-follow-after-a-failed-shard-start.md)

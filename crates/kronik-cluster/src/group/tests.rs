@@ -499,15 +499,19 @@ fn a_new_term_under_a_nodes_writer_is_a_lost_leadership() {
     let stop = new_term_under_a_writer();
     assert!(stop.is_lost_leadership(), "{stop}");
     let status = GroupStatus {
+        term: 2,
+        role: Some(Role::Leader),
         fatal: Some(stop),
         ..GroupStatus::default()
     };
     assert!(status.restartable());
+    assert!(!status.stopped_while_leading(1));
     let failed = GroupStatus {
         fatal: Some(Stop::Failed("leadership in the words".into())),
-        ..GroupStatus::default()
+        ..status
     };
     assert!(!failed.restartable());
+    assert!(!failed.stopped_while_leading(2));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1451,12 +1455,14 @@ async fn a_leader_hands_over_while_its_writer_appends() {
 
 async fn handed_over(third_away: bool) {
     let h = handover(third_away).await;
+    let old = h.c.group(h.leader);
+    let term = old.status().term;
     h.c.net.release(h.target);
     let new = h.c.group(h.target);
     new.wait_for(|s| s.role == Some(Role::Leader)).await;
-    let old = h.c.group(h.leader);
     let status = old.wait_for(|s| s.fatal.is_some()).await;
     assert!(status.restartable(), "{status:?}");
+    assert!(!status.stopped_while_leading(term), "{status:?}");
     let refused = h.waiting.await.map(|_| ()).unwrap_err();
     assert_eq!(Some(refused), status.fatal);
     let records = h.c.records(h.target).await;
