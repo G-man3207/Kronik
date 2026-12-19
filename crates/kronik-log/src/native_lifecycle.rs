@@ -1,7 +1,7 @@
 //! Native writer liveness is published synchronously in the physical admission domain.
 use super::*;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use kronik_core::sync::lock;
 use tokio::sync::Notify;
@@ -14,6 +14,9 @@ struct Binding {
 
 pub struct NativeWriterState {
     open: AtomicBool,
+    /// Why the writer closed, set before `open` is false. A writer that was
+    /// dropped leaves none.
+    stop: OnceLock<Stop>,
     changed: Notify,
     binding: Mutex<Option<Binding>>,
 }
@@ -22,12 +25,18 @@ impl NativeWriterState {
     pub(super) fn new() -> Self {
         Self {
             open: AtomicBool::new(true),
+            stop: OnceLock::new(),
             changed: Notify::new(),
             binding: Mutex::new(None),
         }
     }
     pub fn is_open(&self) -> bool {
         self.open.load(Ordering::Acquire)
+    }
+    /// Why the writer closed: known as soon as it is closed, before the
+    /// `fatal` of [`Log::open`] gets it (#2029).
+    pub fn stop(&self) -> Option<&Stop> {
+        self.stop.get()
     }
     pub async fn closed(&self) {
         loop {
@@ -108,7 +117,11 @@ impl<T> NativeInbox<T> {
     pub(super) fn try_recv(&mut self) -> Result<T, mpsc::error::TryRecvError> {
         self.receiver.try_recv()
     }
-    pub(super) fn close(&mut self) {
+    pub(super) fn close_for(&mut self, stop: &Stop) {
+        let _ = self.life.stop.set(stop.clone());
+        self.close();
+    }
+    fn close(&mut self) {
         if self.closed {
             return;
         }
