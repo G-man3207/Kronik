@@ -480,6 +480,11 @@ A current session is not historical proof. Native approvals keep this field abse
 
 Bearer tokens keep working. The optional password field holds a bearer only in
 memory and sends Authorization without cookies; clearing it does not revoke it.
+Paste just the token from `kronik token create`. A trailing newline is fine.
+If the field contains a space, a control character or a non-ASCII character,
+the UI asks you to copy the token again. It sends no request and leaves your
+current session in place.
+
 A first load or token connect that fails for any reason other than an
 authentication failure keeps the session and the typed bearer, so the page can
 be retried without a reload. HTTP 401, an unreadable 401 or 403, and

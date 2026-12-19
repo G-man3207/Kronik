@@ -116,6 +116,7 @@ const cases = [
   { name: 'bearer-session-network', recipe: 'keep-connect', network: 'session-after-1', session: (n) => n === 1 ? anonSession() : okSession(), actors: () => okActors() },
   { name: 'bearer-actors-500', recipe: 'keep-bearer-load', session: (n) => n === 1 ? anonSession() : okSession(), actors: (n) => n === 1 ? unavailable() : okActors() },
   { name: 'bearer-success', recipe: 'connect-ok', session: (n) => n === 1 ? anonSession() : okSession(), actors: () => okActors() },
+  { name: 'bearer-bad-character', recipe: 'correct-token', session: () => okSession(), actors: () => okActors() },
   { name: 'bearer-401', recipe: 'clear-connect', session: (n) => n === 1 ? anonSession() : denied(), actors: () => okActors() },
   { name: 'bearer-403', recipe: 'clear-connect', session: (n) => n === 1 ? anonSession() : invalid(403), actors: () => okActors() },
   { name: 'promote-approval-required', recipe: 'keep-policy', hash: '#proposals/p-1', code: 'APPROVAL_REQUIRED', session: () => okSession(), proposal: () => okProposal(), promote: () => policy('APPROVAL_REQUIRED') },
@@ -273,6 +274,18 @@ async function run() {
     await waitFor(() => status().includes('Bearer token'), 'bearer');
     await loaded();
     assert(field().value === '' && !signedOut() && refresh(), 'successful connect kept the typed token');
+  } else if (recipe === 'correct-token') {
+    await loaded();
+    submit(TOKEN + '\\u200b');
+    await shownError();
+    const message = errorBox().textContent;
+    assert(message.includes('The token') && message.includes('kronik token create') && !message.includes('connection'), 'wrong token error: ' + message);
+    assert(!message.includes(TOKEN) && document.activeElement === errorBox(), 'token exposed or error not focused');
+    assert(status().includes('OIDC: ' + PRINCIPAL) && refresh(), 'bad token cleared the current session');
+    submit(TOKEN + '\\n');
+    await waitFor(() => status().includes('Bearer token'), 'corrected bearer');
+    await loaded();
+    assert(errorBox().hidden && field().value === '', 'successful retry kept the error or token');
   } else if (recipe === 'clear-connect') {
     await waitFor(() => signedOut(), 'initial');
     submit(TOKEN);
@@ -491,6 +504,8 @@ function expects(item, seen) {
   if (item.recipe === 'keep-connect') return seen.session === 3 && bearer(seen.authorization[1]) && bearer(seen.authorization[2]) && seen.actors === 1 && bearer(seen.actorAuth[0]);
   if (item.recipe === 'keep-bearer-load') return seen.actors === 2 && bearer(seen.actorAuth[0]) && bearer(seen.actorAuth[1]);
   if (item.recipe === 'connect-ok') return seen.session === 2 && bearer(seen.authorization[1]) && seen.actors === 1 && bearer(seen.actorAuth[0]);
+  if (item.recipe === 'correct-token') return seen.session === 2 && seen.actors === 2
+    && seen.authorization.every((value, i) => i < 2 ? !value : bearer(value));
   if (item.recipe === 'clear-connect') return seen.actors === 0 && seen.session === 2 && bearer(seen.authorization[1]);
   if (item.recipe === 'keep-policy' || item.recipe === 'clear-policy') {
     return none && seen.proposal === 1 && seen.promote === 1 && seen.pages === 1 && seen.session >= 1;
