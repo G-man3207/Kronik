@@ -145,4 +145,14 @@ missing. So even shard 0's check read a busy cluster as a behavior change.
 - Verified by `kronik-fork/tests/upgrade_shards.rs` (the replay across two
   shards, and each refusal of the gate), `kronik/tests/cluster_upgrade.rs`
   (the real binary on a member of two shards) and the unit tests of
-  `kronik_sched::upgrade`.
+  `kronik_sched::upgrade`. `scripts/cluster-engine.py` changes the binary
+  of every member of a real cluster by the operations guide's steps, under
+  load with messages and calls between shards. On three machines and 16
+  shards (2026-12-19) it passed from one engine to another and back: every
+  member's check passed for every shard, the members on the other engine
+  refused exactly the shards that had switched, no acknowledged request
+  was lost or ran twice, and every member's copy of every shard's log had
+  one `EngineUpgrade` between the turns of the two engines. On the way
+  back the refusals were of the reports left from the first change. The
+  script needs two binaries, so it does not run in
+  `scripts/cluster-docker.py`'s containers or in a workflow.
