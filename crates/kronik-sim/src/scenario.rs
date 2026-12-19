@@ -1792,7 +1792,7 @@ impl World {
                 "reading the log through lsn {applied} to rebuild the live state: {e}"
             ));
         }
-        type Turn = (Lsn, String, u64, Option<String>);
+        type Turn = (Lsn, String, u64, Option<String>, bool);
         let mut keys: BTreeMap<(String, String), Turn> = BTreeMap::new();
         let mut times: BTreeMap<ActorRef, u64> = BTreeMap::new();
         let mut erased: BTreeMap<String, Lsn> = BTreeMap::new();
@@ -1836,7 +1836,7 @@ impl World {
                                 .blobs
                                 .subject_requests
                                 .get(&h.request_hash)
-                                .cloned();
+                                .map(|r| r.key.clone());
                             let Some(key) = key else {
                                 return self
                                     .violation(format!("unknown erased request at lsn {}", c.lsn));
@@ -1867,8 +1867,14 @@ impl World {
                     }
                     .or_else(|| h.sealed_path.as_ref().and_then(|p| p.subject.clone()))
                     .or_else(|| tagged(h.body.as_ref(), &h.headers));
-                    let turn = (c.lsn, t.execution_id.clone(), t.logical_time_ms, subject);
-                    if let Some((first, execution, time, subject)) =
+                    let turn = (
+                        c.lsn,
+                        t.execution_id.clone(),
+                        t.logical_time_ms,
+                        subject,
+                        self.erased_in_flight(h),
+                    );
+                    if let Some((first, execution, time, subject, in_flight)) =
                         keys.insert((actor.to_string(), key.clone()), turn)
                     {
                         // An erasure deletes its subject's saved responses
@@ -1877,7 +1883,7 @@ impl World {
                         let forgotten = subject
                             .as_ref()
                             .and_then(|s| erased.get(s))
-                            .is_some_and(|at| *at > first);
+                            .is_some_and(|at| *at > first || in_flight);
                         if forgotten {
                             self.event(format!(
                                 "{actor} key {key} ran again at lsn {} after its subject's erasure",

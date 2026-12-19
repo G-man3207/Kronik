@@ -19,7 +19,7 @@ use kronik_core::env::Env;
 use kronik_core::env::test_fs::{FsCall, Then, hooked};
 use kronik_core::ids::ActorRef;
 use kronik_proto::log::v1 as pb;
-use kronik_sched::{BlobsConfig, NodeConfig, TurnResult};
+use kronik_sched::{BlobsConfig, INGRESS_HASH_VERSION, Ingress, NodeConfig, TurnResult};
 
 const MEDIA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/guests/media.wasm");
 
@@ -313,6 +313,107 @@ fn a_turn_across_its_subjects_erasure_writes_no_blob_of_it() {
         "the writer answered erased: {:?}",
         r.outcome
     );
+}
+
+/// m8-privacy §14: a request that its subject's erasure finds in flight is
+/// recorded without its Idempotency-Key. `running` waits for its fetch and
+/// `queued` waits behind it when user:1 is erased. The first commits and the
+/// second is refused before its guest runs. Neither record has a key to save
+/// its answer under, so a repeat of either runs anew, once: the repeats are
+/// requests from after the erasure, with a key each, and the next one gets
+/// their answer, also after a restart.
+#[test]
+fn a_key_in_flight_at_its_subjects_erasure_runs_again_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = start(dir.path());
+    let owner = p.node.local_operator_authority().unwrap();
+    p.rt.block_on(p.node.grant(
+        "media",
+        "http:127.0.0.1",
+        None,
+        None,
+        kronik_effects::InForks::Recorded,
+        audit(),
+        false,
+        owner.clone(),
+    ))
+    .unwrap();
+    let (addr, arrived, release) = gated_server();
+    let ask = |p: &Proc, key: &str, op: &str, body: &str| {
+        let sealable = |text: &str| pb::Sealable::new_plain(Some("user:1".into()), text);
+        let input = pb::HttpInput {
+            method: "POST".into(),
+            path: format!("/media/a/{op}"),
+            headers: vec![pb::Header {
+                name: "Idempotency-Key".into(),
+                value: Some(sealable(key)),
+            }],
+            idempotency_header: Some(0),
+            request_hash: [&[INGRESS_HASH_VERSION][..], &[key.len() as u8; 32]].concat(),
+            body: Some(pb::Body {
+                value: Some(pb::body::Value::Inline(sealable(body))),
+            }),
+            ..Default::default()
+        };
+        let _rt = p.rt.enter();
+        p.node
+            .ingress(
+                ActorRef::parse("media/a").unwrap(),
+                input,
+                Some("user:1".into()),
+            )
+            .unwrap()
+    };
+    let url = format!("http://{addr}/doc");
+    let fetch = |p: &Proc| ask(p, "running", "fetch-sum", &url);
+    let write = |p: &Proc| ask(p, "queued", "open-writer", "");
+    let arrives = || {
+        arrived
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+    };
+    let running = fetch(&p);
+    arrives();
+    let queued = write(&p);
+    let erased =
+        p.rt.block_on(p.node.erase_subject("user:1", audit(), false, owner))
+            .unwrap();
+    let joined = fetch(&p);
+    assert!(
+        matches!(joined, Ingress::Joined(_)),
+        "a repeat joins the running turn"
+    );
+    release.send(()).unwrap();
+    let wait = |p: &Proc, ingress| p.rt.block_on(wait_turn(ingress)).unwrap();
+    let ran = wait(&p, running);
+    assert!(ran.committed(), "{ran:?}");
+    assert!(ran.turn_id.lsn > erased.lsn.unwrap(), "across the erasure");
+    assert_eq!(wait(&p, joined).turn_id, ran.turn_id);
+    let refused = wait(&p, queued);
+    assert_eq!(refused.outcome.error_code, "SUBJECT_ERASED", "{refused:?}");
+
+    let again = write(&p);
+    assert!(matches!(again, Ingress::Started(_)), "no answer was saved");
+    let again = wait(&p, again);
+    assert!(again.committed(), "{again:?}");
+    let rerun = fetch(&p);
+    assert!(matches!(rerun, Ingress::Started(_)), "no answer was saved");
+    arrives();
+    release.send(()).unwrap();
+    let rerun = wait(&p, rerun);
+    assert!(rerun.committed(), "{rerun:?}");
+
+    let saved = |p: &Proc| {
+        for (ingress, turn) in [(fetch(p), &rerun), (write(p), &again)] {
+            let Ingress::Done(saved) = ingress else {
+                panic!("a repeat after {} ran again", turn.turn_id)
+            };
+            assert_eq!(saved.turn_id, turn.turn_id);
+        }
+    };
+    saved(&p);
+    drop(p);
+    saved(&start(dir.path()));
 }
 
 /// A blob of the subject stored before its erasure but first referenced by

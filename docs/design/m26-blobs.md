@@ -787,9 +787,13 @@ row marked erased, or an erased version a record references), with the
 collector done with every erasure after the last two passes. E2, a read of the strict actor's held blob asked after the
 erasure returned never sees the bytes (`erased`, or no reference, never
 the bytes). A request of the racy actor that ran across the erasure may be
-refused new blobs of the subject, have its saved response tombstoned, or
-run again after the erasure deleted its saved response: E1 is what holds
-for it. B2 skips erased blobs, whose rows the collector may forget, and B3
+refused new blobs of the subject, be refused with `SUBJECT_ERASED` before
+its guest runs, have its saved response tombstoned, or run again because
+the erasure deleted its saved response or left its record without the key
+to save one under (m8-privacy §14): E1 is what holds for it. The log check
+accepts the refusal and the second run only for a request that was sent
+before the erasure was done and whose record holds the tombstone instead of
+the key. B2 skips erased blobs, whose rows the collector may forget, and B3
 compares the index without its erased rows for the same reason.
 
 Holds and edges (B14) on 60 % of the seeds: two or three actors that pass

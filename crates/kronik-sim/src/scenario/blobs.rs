@@ -441,14 +441,23 @@ fn answer_text(r: &TurnResult) -> Result<String, String> {
     }
 }
 
+/// What the client knows of a request with a subject.
+pub(super) struct SubjectRequest {
+    /// Its Idempotency-Key.
+    pub(super) key: String,
+    /// Whether its subject's erasure was done before it was first sent.
+    after_erasure: bool,
+}
+
 /// The blob workload's state.
 #[derive(Default)]
 pub(super) struct BlobState {
     /// The blob store of the node that runs now.
     pub(super) store: Option<Arc<BlobStore>>,
-    /// The client's record of subject requests. The log check still needs
-    /// to count them after erasure, when it can no longer read the header.
-    pub(super) subject_requests: BTreeMap<Vec<u8>, String>,
+    /// The client's record of subject requests, by request hash. The log
+    /// check still needs to count them after erasure, when it can no longer
+    /// read the header.
+    pub(super) subject_requests: BTreeMap<Vec<u8>, SubjectRequest>,
     /// The first answer to each request.
     answers: BTreeMap<String, String>,
     /// The workload's collector passes, and the checks after them.
@@ -555,9 +564,26 @@ impl World {
         Ok(())
     }
 
+    /// Whether its subject's erasure found this request in flight: the client
+    /// sent it before the erasure was done, and its record holds the
+    /// erasure's tombstone in place of its Idempotency-Key (ADR 0123). The
+    /// node then has no key to save the answer under, so a retry runs the
+    /// request again (docs/design/m8-privacy.md §14). A request sent after
+    /// the erasure has a key of its own: a tombstone there is a bug.
+    pub(super) fn erased_in_flight(&self, h: &pb::HttpInput) -> bool {
+        h.ingress_header()
+            .is_some_and(kronik_privacy::sealer::is_erased)
+            && self
+                .st()
+                .blobs
+                .subject_requests
+                .get(&h.request_hash)
+                .is_some_and(|r| !r.after_erasure)
+    }
+
     /// A failed turn the workload asked for: `fail-after-write`, and a
     /// read of a held reference that is not there or whose subject was
-    /// erased.
+    /// erased; or one that its subject's erasure found in the queue.
     pub(super) fn expected_blob_failure(&self, turn: &pb::TurnRecord) -> bool {
         let message = turn.outcome.as_ref().map_or("", |o| o.message.as_str());
         let code = turn.outcome.as_ref().map_or("", |o| o.error_code.as_str());
@@ -588,7 +614,10 @@ impl World {
                     && (message == "no ref" || message == "get: erased"))
                 // A write of a subject's blob in a turn that ran across the
                 // subject's erasure (its path is sealed with the subject).
-                || message == "write: erased")
+                || message == "write: erased"
+                || (code == "SUBJECT_ERASED"
+                    && message == "the input belongs to an erased subject"
+                    && self.erased_in_flight(h)))
     }
 
     fn draw_op(&self) -> Op {
@@ -758,11 +787,16 @@ impl World {
             input.idempotency_key = idem.to_owned();
         }
         input.request_hash = request_hash(&input);
-        if subject.is_some() {
-            self.st()
-                .blobs
-                .subject_requests
-                .insert(input.request_hash.clone(), idem.to_owned());
+        if let Some(subject) = subject {
+            let blobs = &mut self.st().blobs;
+            let after_erasure = blobs.erased.iter().any(|i| subject_name(*i) == subject);
+            blobs.subject_requests.insert(
+                input.request_hash.clone(),
+                SubjectRequest {
+                    key: idem.to_owned(),
+                    after_erasure,
+                },
+            );
         }
         self.st().requests += 1;
         let mut attempt = 0u32;

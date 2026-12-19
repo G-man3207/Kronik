@@ -598,6 +598,14 @@ Where the code differs from the sections above:
   if needed. A tombstone supplies no key. Without a subject the plain
   string still supplies the key.
 
+  A request that its subject's erasure finds in flight is recorded with the
+  tombstone in place of its key (§6.8), whether its turn commits or is
+  refused with `SUBJECT_ERASED`. Nothing saves its answer, so a repeat of
+  the key after that turn ended runs anew, as it does when the turn was
+  recorded before the erasure. The repeat is a new request of the subject:
+  its answer is saved under the key, and later repeats get it. While the
+  turn still runs, a repeat joins it, but not after a restart.
+
   Older records with both copies still decode; only new appends refuse
   them. `privacy reseal` selects closed segments with the old plain string
   even if every header is already sealed. It clears the string and, for
