@@ -27,7 +27,7 @@ use kronik_cluster::member::{AddError, Member, MemberConfig, Network};
 use kronik_cluster::raft::{NodeId, Role};
 use kronik_cluster::transport::{self, Handler, Identity, Links, REQUEST_TIMEOUT};
 use kronik_cluster::wire::WireMessage;
-use kronik_core::env::real::{create_private_file, write_private_file as write_private};
+use kronik_core::env::real::{RealClock, create_private_file, write_private_file as write_private};
 use kronik_core::env::{BoxFuture, Env, HttpRequest, HttpResponse, NetError};
 use kronik_core::error::{ApiError, ErrorCode};
 use kronik_core::ids::Lsn;
@@ -64,6 +64,7 @@ const BODY_IDLE: Duration = Duration::from_secs(10);
 /// How many times `leave` asks the member's daemon, one second apart: three
 /// minutes. A daemon that has not answered once fails on the first attempt.
 const LEAVE_ATTEMPTS: u32 = 180;
+const JOIN_LEADER_WAIT: Duration = Duration::from_secs(180);
 
 #[derive(Debug, clap::Subcommand)]
 pub enum ClusterCommand {
@@ -1245,23 +1246,47 @@ fn join_plan(
 /// Asks the member in the token, and then the leader it names, to add this
 /// one.
 async fn ask_to_join(
-    mut addr: String,
+    addr: String,
     tls: Arc<rustls::ClientConfig>,
     body: Bytes,
 ) -> anyhow::Result<JoinResponse> {
+    join_via(addr, &RealClock::default(), async |addr| {
+        transport::call(addr, tls.clone(), "/join", body.clone()).await
+    })
+    .await
+}
+
+async fn join_via(
+    mut addr: String,
+    clock: &dyn kronik_core::env::Clock,
+    mut ask: impl AsyncFnMut(&str) -> Result<(u16, Bytes), transport::TransportError>,
+) -> anyhow::Result<JoinResponse> {
+    let mut deadline = None;
+    let minutes = JOIN_LEADER_WAIT.as_secs() / 60;
     loop {
-        let (status, reply) = transport::call(&addr, tls.clone(), "/join", body.clone())
+        let (status, reply) = ask(&addr)
             .await
             .map_err(|e| coded(daemon_unreachable(&addr, &e)))?;
         match status {
             200 => return serde_json::from_slice(&reply).context("join reply"),
             409 => {
                 let nl: NotLeader = serde_json::from_slice(&reply).context("join reply")?;
-                match nl.leader {
-                    Some(l) if l != addr => addr = l,
-                    _ => {
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                    }
+                if let Some(leader) = nl.leader
+                    && leader != addr
+                {
+                    addr = leader;
+                    continue;
+                }
+                let until = *deadline.get_or_insert_with(|| {
+                    eprintln!(
+                        "waiting up to {minutes} minutes for a leader of shard 0 to accept the join"
+                    );
+                    clock.monotonic() + JOIN_LEADER_WAIT
+                });
+                let left = until.saturating_sub(clock.monotonic());
+                clock.sleep(left.min(Duration::from_secs(1))).await;
+                if clock.monotonic() >= until {
+                    break;
                 }
             }
             _ => {
@@ -1280,6 +1305,16 @@ async fn ask_to_join(
             }
         }
     }
+    Err(coded(
+        ApiError::new(
+            ErrorCode::Unavailable,
+            format!("shard 0 has no leader ready to accept the join after {minutes} minutes"),
+        )
+        .with_hint(
+            "Check `kronik cluster status` on a running member. Once shard 0 has a leader, \
+             retry `kronik cluster join` with a valid token.",
+        ),
+    ))
 }
 
 /// `0.0.0.0` and `[::]` are how a member listens on every interface. The
@@ -6521,6 +6556,72 @@ mod tests {
         use rustls::pki_types::pem::PemObject as _;
         let der = rustls::pki_types::CertificateDer::from_pem_slice(answer.cert.as_bytes());
         transport::node_of(&der.unwrap())
+    }
+
+    async fn join_with_replies(
+        mut reply: impl FnMut(&str, &kronik_testhost::ManualClock) -> (u16, Bytes),
+    ) -> (anyhow::Result<JoinResponse>, u64) {
+        let clock = kronik_testhost::ManualClock::new(0);
+        let join = join_via("one.test:7480".into(), clock.as_ref(), async |addr| {
+            Ok(reply(addr, &clock))
+        });
+        tokio::pin!(join);
+        for _ in 0..=180 {
+            tokio::select! {
+                biased;
+                result = &mut join => return (result, clock.monotonic().as_secs()),
+                () = std::future::ready(()) => clock.advance(Duration::from_secs(1)),
+            }
+        }
+        panic!("join still waiting after three minutes");
+    }
+
+    #[tokio::test]
+    async fn join_gives_up_when_shard_zero_has_no_ready_leader() {
+        for body in [r#"{"leader":null}"#, r#"{"leader":"one.test:7480"}"#] {
+            let mut asks = 0;
+            let (result, seconds) = join_with_replies(|addr, _| {
+                assert_eq!(addr, "one.test:7480");
+                asks += 1;
+                assert!(asks <= 180, "join kept asking after three minutes");
+                (409, Bytes::from_static(body.as_bytes()))
+            })
+            .await;
+            assert_eq!((seconds, asks), (180, 180));
+            let err = cluster_error(result.err().unwrap());
+            assert_eq!(err.code, ErrorCode::Unavailable);
+            assert!(err.message.contains("shard 0 has no leader"), "{err:?}");
+            let hint = err.hint.unwrap();
+            assert!(hint.contains("kronik cluster status"), "{hint}");
+            assert!(hint.contains("kronik cluster join"), "{hint}");
+        }
+    }
+
+    #[tokio::test]
+    async fn join_follows_new_leaders_even_after_waiting_for_an_election() {
+        let joined = serde_json::json!({
+            "node": 4, "cluster_id": "c1a57e25", "members": [],
+            "ca": "", "ca_key": "", "cert": "", "key": "", "cluster_key": "",
+        });
+        let mut asks = 0;
+        let (result, seconds) = join_with_replies(|addr, clock| {
+            asks += 1;
+            match (addr, asks) {
+                ("one.test:7480", 1..=179) => (409, Bytes::from_static(br#"{"leader":null}"#)),
+                ("one.test:7480", 180) => {
+                    clock.advance(Duration::from_secs(2));
+                    (409, Bytes::from_static(br#"{"leader":"two.test:7480"}"#))
+                }
+                ("two.test:7480", 181) => {
+                    (409, Bytes::from_static(br#"{"leader":"three.test:7480"}"#))
+                }
+                ("three.test:7480", 182) => (200, Bytes::from(joined.to_string())),
+                _ => panic!("unexpected join request {asks} to {addr}"),
+            }
+        })
+        .await;
+        assert_eq!(result.unwrap().node, 4);
+        assert_eq!(seconds, 181);
     }
 
     /// #1879: `/join` needs no member certificate. A refused token must

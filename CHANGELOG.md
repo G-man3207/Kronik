@@ -24,6 +24,11 @@ until the v1.0 compatibility promise takes effect.
   that needed more than that fails its replay, and the upgrade check reports
   it when the turn is in its window.
 
+- **`kronik cluster join` no longer waits indefinitely for a leader
+  (#2038).** If shard 0 has no leader ready to add the member, the command
+  reports the wait and fails after about three minutes with `UNAVAILABLE`
+  and a retry hint. It still follows redirects to a new leader immediately.
+
 - **`kronik node drain` moves all leadership off a cluster member before its
   maintenance (M17, #1999).** `kronik node drain <MEMBER_ID> --reason
   <REASON>` hands every shard the member leads to another member, shard 0

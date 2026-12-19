@@ -1509,6 +1509,12 @@ systemctl start kronik
 kronik cluster status --config /etc/kronik/kronik.toml
 ```
 
+If `join` reports that shard 0 has no leader ready to add the member after
+three minutes (`UNAVAILABLE`), check `kronik cluster status` on a running
+member. Restore communication between a majority of shard 0's voters. Once
+they elect a leader, retry `join` with a valid token. This timeout does not
+reserve the joining member's address.
+
 `init`, `join` and `leave` require `--reason`: the record that adds or
 removes the member keeps it, with `unix:uid=<n>` of the user who ran the
 command, and `kronik audit` shows it as a `cluster.init`, `cluster.join` or

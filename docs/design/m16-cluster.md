@@ -301,8 +301,11 @@ asks for `/snapshots/<s>`, per shard
   hash under the token key.
 - `kronik cluster join <token>` dials the address in the token, checks the
   member's certificate against the token's CA hash, and presents the token.
-  A follower answers with the leader's address. The leader gives the joiner
-  the next member id, records it (`ClusterMeta`), adds it as a learner,
+  The joiner follows a redirect to another member immediately. If the reply
+  names no leader or points back to the same member, the joiner waits a
+  second between requests and gives up after three minutes with `UNAVAILABLE`.
+  A ready leader of shard 0 gives the joiner the next member id,
+  records it (`ClusterMeta`), adds it as a learner,
   signs its certificate and sends it the CA, the token key and the master
   key (only a `[keys] source = "file"` master key can be sent). When a
   learner has caught up, the leader promotes it to voter, one at a time.
