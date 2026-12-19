@@ -24,6 +24,21 @@ until the v1.0 compatibility promise takes effect.
   that needed more than that fails its replay, and the upgrade check reports
   it when the turn is in its window.
 
+- **A message that had not begun when its shard's leader lost the shard is no
+  longer reported as one that may have run (#2029).** When a shard's leader
+  stops with a `kronik send` from another shard still in its queue, the
+  message goes to the next leader (#1427). In the moment between the loss of
+  the shard and that stop, or while the message waited for a code switch, for
+  another actor's turn to end or for room in the blob store, the command could
+  still answer that the message may have run, or that its request was revoked,
+  and the message was not sent again. It now goes to the next leader in these
+  cases too, also when the leader's node failed, and runs there once. A
+  message whose token was revoked is still refused, and a turn that had begun
+  still gets the answer that it may have run. As before, a sender on another
+  member than the old leader can give the request up before the answer
+  arrives. See
+  [ADR 0173](docs/adr/0173-inputs-for-another-shard-wait-for-their-turns.md).
+
 - **A deploy on a busy cluster no longer stops shard 0's leader (#1993).**
   The member that leads another shard copies each deployment and compiles
   its code, and it did so on a thread that also runs its Raft groups. When

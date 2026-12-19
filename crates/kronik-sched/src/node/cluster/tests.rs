@@ -1,32 +1,52 @@
-//! #1427: once a node lost its shard's leadership, an input another shard
-//! sent that it dequeues and then stops at `run_job`'s entry did not begin:
-//! it is answered as not queued, so its sender sends it to the next leader.
-//! A re-run's turn began before: its answer leaves `not_queued` unset.
+//! #1427, #2029: an input whose turn had not begun when the node lost its
+//! shard's leadership did not run here, wherever the stop found it: it is
+//! answered as not queued, so its sender sends it to the next leader. One
+//! that can have a record in the log leaves `not_queued` unset, and so does a
+//! re-run, whose turn began before.
 //!
 //! #1646: an outbox's batches fit the cluster port.
+
+#![allow(clippy::disallowed_methods)]
 
 use std::sync::atomic::AtomicBool;
 
 use kronik_core::env::Env;
 
 use super::*;
-use crate::start_local;
+use crate::test_support::{COUNTER, audit, env};
+use crate::{BlobsConfig, SwitchHold, start_local};
 
-/// An operator's message for `counter/a`, queued as `run_remote` queues it.
-fn queue(node: &Node, rerun: Option<Rerun>) -> oneshot::Receiver<Result<TurnResult, ApiError>> {
-    let (tx, rx) = oneshot::channel();
-    let input = pb::Input {
+#[path = "../../../tests/common/leader.rs"]
+mod leader;
+
+const MEDIA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/guests/media.wasm");
+/// Counter with a later schema version: an actor's first turn migrates it.
+const COUNTER_SCHEMA1: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../tests/guests/counter-schema1.wasm"
+);
+
+/// An operator's message.
+fn operator_message(name: &str) -> pb::Input {
+    pb::Input {
         kind: Some(pb::input::Kind::Message(pb::MessageInput {
             source: pb::MessageSource::Operator as i32,
             msg: Some(pb::Message {
-                name: "increment".into(),
+                name: name.into(),
+                body: Some(pb::Sealable::new_plain(None, Vec::new())),
                 ..Default::default()
             }),
             ..Default::default()
         })),
-    };
+    }
+}
+
+/// An input for `counter/a` that no lease holds, past the checks before its
+/// queue.
+fn queue(node: &Node, rerun: Option<Rerun>) -> oneshot::Receiver<Result<TurnResult, ApiError>> {
+    let (tx, rx) = oneshot::channel();
     let job = Job {
-        input,
+        input: operator_message("increment"),
         causal_key: kronik_core::causal::root("r".into()),
         parent_time: 0,
         subject: None,
@@ -63,6 +83,365 @@ async fn a_turn_the_halt_kept_from_beginning_is_answered_not_queued() {
         .await;
     assert!(!done.not_queued, "{done:?}");
     assert_eq!(done.error_code, "UNAVAILABLE", "{done:?}");
+}
+
+/// The spawner of a shard's node. Closing `stopped` drops the actors'
+/// workers, as the end of the node's scope does (kronik-cluster's `scoped`).
+/// The node never hears why its log writer closed.
+struct Tasks {
+    real: Arc<dyn kronik_core::env::Spawner>,
+    stopped: Arc<Semaphore>,
+}
+
+impl kronik_core::env::Spawner for Tasks {
+    fn spawn(&self, name: &'static str, task: BoxFuture<'static, ()>) {
+        let stopped = self.stopped.clone();
+        let task: BoxFuture<'static, ()> = match name {
+            "actor" => Box::pin(async move {
+                tokio::select! {
+                    biased;
+                    _ = stopped.acquire() => {}
+                    () = task => {}
+                }
+            }),
+            "log-fatal" => Box::pin(std::future::pending()),
+            _ => task,
+        };
+        self.real.spawn(name, task);
+    }
+
+    fn spawn_blocking(&self, name: &'static str, job: Box<dyn FnOnce() + Send + 'static>) {
+        self.real.spawn_blocking(name, job);
+    }
+}
+
+/// A shard's leader that loses the shard step by step. The tests run on one
+/// thread, so nothing happens between two steps without an await.
+struct Shard {
+    node: Arc<Node>,
+    hold: Arc<SwitchHold>,
+    leader: Arc<leader::Leader>,
+    tasks: Arc<Tasks>,
+    _dir: tempfile::TempDir,
+}
+
+const WENT: &str = "the shard's leadership went";
+
+impl Shard {
+    /// With counter deployed, and room for one turn at a time.
+    async fn start() -> Shard {
+        let dir = tempfile::tempdir().unwrap();
+        let real = env();
+        let tasks = Arc::new(Tasks {
+            real: real.spawner.clone(),
+            stopped: Arc::new(Semaphore::new(0)),
+        });
+        let (leader, replication) = leader::Leader::new();
+        let hold = Arc::new(SwitchHold::default());
+        let config = NodeConfig {
+            concurrency: 1,
+            replication: Some(replication),
+            test_hold_switch: Some(hold.clone()),
+            blobs: Some(BlobsConfig::default()),
+            ..NodeConfig::default()
+        };
+        let env = Env {
+            spawner: tasks.clone(),
+            ..real
+        };
+        let node = start_local(env, dir.path(), config).await.unwrap();
+        let shard = Shard {
+            node,
+            hold,
+            leader,
+            tasks,
+            _dir: dir,
+        };
+        shard.deploy(COUNTER).await;
+        shard
+    }
+
+    async fn deploy(&self, guest: &str) {
+        let code = std::fs::read(guest).unwrap();
+        self.hold.release.add_permits(1);
+        let authority = self.node.local_operator_authority().unwrap();
+        let deployed = self.node.deploy(&code, audit(), false, authority).await;
+        deployed.unwrap();
+    }
+
+    /// An operator's message for `actor` that another shard's node sends,
+    /// and its answer.
+    fn send(&self, actor: &str, name: &str) -> tokio::task::JoinHandle<RemoteDone> {
+        let job = RemoteJob {
+            to: Some(ActorRef::parse(actor).unwrap().to_pb()),
+            input: Some(operator_message(name)),
+            causal_key: Some(kronik_core::causal::root("r".into())),
+            ..RemoteJob::default()
+        };
+        let node = self.node.clone();
+        tokio::spawn(async move { node.run_remote(vec![job]).await.remove(0) })
+    }
+
+    /// Waits until a message for `counter/a` is in its queue.
+    async fn queued(&self) {
+        let actor = ActorRef::parse("counter/a").unwrap();
+        until(|| self.node.queued_jobs(&actor) == 1).await;
+    }
+
+    /// The majority follows another leader: the log writer closes.
+    async fn lose(&self) {
+        self.stop_log(Stop::LostLeadership(WENT.into())).await;
+    }
+
+    async fn stop_log(&self, why: Stop) {
+        self.leader.commits.send(Err(why)).unwrap();
+        until(|| self.node.local_operator_authority().is_err()).await;
+    }
+
+    /// The last LSN in the log.
+    fn persisted(&self) -> u64 {
+        self.leader.persisted.load(Ordering::SeqCst)
+    }
+
+    /// The answer to a message for `actor`, when the leadership goes with the
+    /// first record the message makes in the log and not on a majority.
+    async fn lose_with_a_record_in_doubt(&self, actor: &str) -> RemoteDone {
+        self.leader.hold.store(true, Ordering::SeqCst);
+        let before = self.persisted();
+        let message = self.send(actor, "increment");
+        until(|| self.persisted() > before).await;
+        self.lose().await;
+        answer(message).await.unwrap()
+    }
+}
+
+async fn until(happened: impl Fn() -> bool) {
+    let wait = async {
+        while !happened() {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), wait)
+        .await
+        .expect("it did not happen");
+}
+
+/// The answer, which a test must not wait for without end.
+async fn answer<T>(waiting: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(20), waiting)
+        .await
+        .expect("no answer")
+}
+
+/// The sender sends the input to the shard's next leader.
+fn did_not_run_here(done: &RemoteDone) {
+    assert!(done.not_queued, "{done:?}");
+    assert_eq!(done.error_code, "NOT_LEADER", "{done:?}");
+    assert_eq!(done.error_message, NOT_BEGUN, "{done:?}");
+}
+
+/// The sender does not send the input again, and says that it may have run.
+fn may_have_run(done: &RemoteDone) {
+    assert!(!done.not_queued, "{done:?}");
+    assert_eq!(done.error_code, "UNAVAILABLE", "{done:?}");
+}
+
+/// #2029: the log writer closed, and the node has not heard why.
+#[tokio::test]
+async fn a_message_taken_once_the_log_writer_closed_did_not_run_here() {
+    let shard = Shard::start().await;
+    let drain = shard.node.drain(Duration::from_secs(20)).await.unwrap();
+    let message = shard.send("counter/a", "increment");
+    shard.queued().await;
+    shard.lose().await;
+    assert!(lock(&shard.node.fatal.msg).is_none());
+    drop(drain);
+    did_not_run_here(&answer(message).await.unwrap());
+}
+
+/// #2029: `Node::halt` has stopped the node and not emptied its queues yet.
+#[tokio::test]
+async fn a_message_taken_before_the_halt_empties_its_queue_did_not_run_here() {
+    let shard = Shard::start().await;
+    let drain = shard.node.drain(Duration::from_secs(20)).await.unwrap();
+    let message = shard.send("counter/a", "increment");
+    shard.queued().await;
+    shard.node.fatal.set(Stop::LostLeadership(WENT.into()));
+    drop(drain);
+    did_not_run_here(&answer(message).await.unwrap());
+}
+
+/// Woken when the node's lifetime ends: whether the node can tell why.
+struct Reason {
+    node: Arc<Node>,
+    known: AtomicBool,
+}
+
+impl std::task::Wake for Reason {
+    fn wake(self: Arc<Self>) {
+        let known = self.node.fatal().is_some();
+        self.known.store(known, Ordering::SeqCst);
+    }
+}
+
+/// #2029: whoever finds the node's lifetime over can tell why.
+#[tokio::test]
+async fn a_halt_does_not_end_the_lifetime_before_its_reason_is_known() {
+    let shard = Shard::start().await;
+    let reason = Arc::new(Reason {
+        node: shard.node.clone(),
+        known: AtomicBool::new(false),
+    });
+    let waker = reason.clone().into();
+    let mut over = shard.node.local_operator_authority().unwrap().cancelled();
+    let mut context = std::task::Context::from_waker(&waker);
+    assert!(over.as_mut().poll(&mut context).is_pending());
+    shard.node.halt(WENT.into());
+    assert!(over.as_mut().poll(&mut context).is_ready());
+    assert!(reason.known.load(Ordering::SeqCst));
+}
+
+/// #2029: the log's storage failed, and the member halts the node before the
+/// node has heard so. The failure is still why it stopped.
+#[tokio::test]
+async fn a_halt_does_not_hide_that_the_storage_failed() {
+    let shard = Shard::start().await;
+    shard.stop_log(Stop::Failed("the disk failed".into())).await;
+    shard.node.halt(WENT.into());
+    assert_eq!(shard.node.fatal().as_deref(), Some("the disk failed"));
+}
+
+/// #2029: a worker took the message, and it waits for a code switch.
+#[tokio::test]
+async fn a_message_halted_at_the_switch_gate_did_not_run_here() {
+    let shard = Shard::start().await;
+    let switch = shard.node.gate.switch().await;
+    let message = shard.send("counter/a", "increment");
+    until(|| shard.hold.arrived.load(Ordering::SeqCst) == 1).await;
+    shard.node.halt(WENT.into());
+    did_not_run_here(&answer(message).await.unwrap());
+    drop(switch);
+}
+
+/// #2029: a worker took the message, and it waits for another turn's permit.
+#[tokio::test]
+async fn a_message_halted_while_it_waits_for_a_permit_did_not_run_here() {
+    let shard = Shard::start().await;
+    let permit = shard.node.permits.acquire().await.unwrap();
+    let message = shard.send("counter/a", "increment");
+    until(|| shard.node.running_turns() == 1).await;
+    shard.node.halt(WENT.into());
+    did_not_run_here(&answer(message).await.unwrap());
+    drop(permit);
+}
+
+/// #2029: the end of the node's scope drops the worker before it can answer.
+#[tokio::test]
+async fn a_message_whose_worker_is_dropped_by_the_halt_did_not_run_here() {
+    let shard = Shard::start().await;
+    let permit = shard.node.permits.acquire().await.unwrap();
+    let message = shard.send("counter/a", "increment");
+    until(|| shard.node.running_turns() == 1).await;
+    shard.node.halt(WENT.into());
+    shard.tasks.stopped.close();
+    did_not_run_here(&answer(message).await.unwrap());
+    drop(permit);
+}
+
+/// #2029: the turn's guest ran and met a full blob store, so nothing of it is
+/// in the log. It waits for room to run again (ADR 0117 §9).
+#[tokio::test]
+async fn a_message_halted_while_it_waits_for_blob_room_did_not_run_here() {
+    let shard = Shard::start().await;
+    shard.deploy(MEDIA).await;
+    shard.node.blob_store().unwrap().set_reserve(u64::MAX);
+    let message = shard.send("media/a", "write?size=5000");
+    let (probe, permits) = (&shard.node.probe, &shard.node.permits);
+    until(|| probe.turns_run.load(Ordering::SeqCst) == 1 && permits.available_permits() == 1).await;
+    shard.node.halt(WENT.into());
+    shard.tasks.stopped.close();
+    did_not_run_here(&answer(message).await.unwrap());
+}
+
+/// #2029: an input that passed the checks before its queue just before the
+/// halt, and reaches the queue after the halt emptied it. No worker comes.
+#[tokio::test]
+async fn an_input_queued_after_the_halt_did_not_run_here() {
+    let shard = Shard::start().await;
+    shard.node.halt(WENT.into());
+    shard.tasks.stopped.close();
+    let input = queue(&shard.node, None);
+    let done = shard.node.finish_remote(input, Check::default());
+    did_not_run_here(&answer(done).await);
+}
+
+/// #2029: a call or a connection's input has no lease that the halt ends: it
+/// gets its permit from a turn the halt stopped, and must not begin then.
+#[tokio::test]
+async fn an_input_without_a_lease_does_not_begin_after_the_halt() {
+    let shard = Shard::start().await;
+    let permit = shard.node.permits.acquire().await.unwrap();
+    let input = queue(&shard.node, None);
+    until(|| shard.node.running_turns() == 1).await;
+    shard.node.halt(WENT.into());
+    drop(permit);
+    let done = shard.node.finish_remote(input, Check::default());
+    did_not_run_here(&answer(done).await);
+}
+
+/// #2029: shard 0's own operator is told the same, not that the request was
+/// revoked.
+#[tokio::test]
+async fn a_local_send_queued_at_the_halt_did_not_run_here() {
+    let shard = Shard::start().await;
+    let drain = shard.node.drain(Duration::from_secs(20)).await.unwrap();
+    let node = shard.node.clone();
+    let message = pb::Message {
+        name: "increment".into(),
+        ..Default::default()
+    };
+    let authority = node.local_operator_authority().unwrap();
+    let actor = ActorRef::parse("counter/a").unwrap();
+    let sent =
+        tokio::spawn(async move { node.send(actor, message, audit(), false, authority).await });
+    shard.queued().await;
+    shard.lose().await;
+    let error = answer(sent).await.unwrap().unwrap_err();
+    assert!(is_not_begun(&error), "{error:?}");
+    drop(drain);
+}
+
+/// #2029: the log has the record of `counter/a`'s turn, or of the failed turn
+/// of a kind nobody deployed, and no majority answered for it: the next leader
+/// may have it.
+#[tokio::test]
+async fn a_turn_whose_record_is_in_doubt_may_have_run() {
+    for actor in ["counter/a", "nobody/a"] {
+        let shard = Shard::start().await;
+        may_have_run(&shard.lose_with_a_record_in_doubt(actor).await);
+    }
+}
+
+/// #2029: the input cannot run, as nobody deployed its kind, and the record
+/// that says so waits for an erasure.
+#[tokio::test]
+async fn an_input_halted_before_its_failure_is_recorded_did_not_run_here() {
+    let shard = Shard::start().await;
+    let erasure = shard.node.erase_lock.write().await;
+    let message = shard.send("nobody/a", "increment");
+    until(|| shard.hold.arrived.load(Ordering::SeqCst) == 1).await;
+    shard.node.halt(WENT.into());
+    drop(erasure);
+    did_not_run_here(&answer(message).await.unwrap());
+}
+
+/// #2029: the record in doubt is the actor's migration. The message that
+/// needs it first has not begun.
+#[tokio::test]
+async fn a_message_behind_a_migration_in_doubt_did_not_run_here() {
+    let shard = Shard::start().await;
+    shard.deploy(COUNTER_SCHEMA1).await;
+    did_not_run_here(&shard.lose_with_a_record_in_doubt("counter/a").await);
 }
 
 /// Shard 1's leader behind the cluster port, which refuses a `/run` body

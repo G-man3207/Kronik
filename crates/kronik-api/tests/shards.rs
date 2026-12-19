@@ -33,6 +33,8 @@ use kronik_sched::{BlobsConfig, Node, NodeConfig, start_local};
 use serde_json::{Value, json};
 
 mod common;
+#[path = "../../kronik-sched/tests/common/leader.rs"]
+mod leader;
 #[path = "../../kronik-sched/tests/common/shards.rs"]
 mod two;
 
@@ -595,7 +597,8 @@ async fn call_as(api: &Api, token: &str, method: &str, path: &str, body: Value) 
 /// it queues the turn: the request is `UNAUTHENTICATED`, and no turn runs.
 /// A live token's send and resend still run there. A send revoked between
 /// two tries is not tried again, even where shard 1's copy of the tokens
-/// does not have the revocation yet.
+/// does not have the revocation yet. Nor is one revoked in shard 1's queue,
+/// when the shard's leadership goes after that (#2029).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_token_revoked_before_another_shard_queues_its_request_stops_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -715,7 +718,7 @@ async fn a_token_revoked_before_another_shard_queues_its_request_stops_it() {
     *two.link.before_next_run.lock().unwrap() = Some(revoke("retried"));
     *two.link.next_run_fault.lock().unwrap() = Some(two::RunFault::NoLeader);
     let path = "/v1/actors/counter/one-retried/messages";
-    let (s, v) = call_as(&api, &retried, "POST", path, message).await;
+    let (s, v) = call_as(&api, &retried, "POST", path, message.clone()).await;
     assert_eq!(
         (s, v["error"]["code"].as_str()),
         (401, Some("UNAUTHENTICATED")),
@@ -726,6 +729,29 @@ async fn a_token_revoked_before_another_shard_queues_its_request_stops_it() {
         turns("one-retried").is_none(),
         "the revoked send went again"
     );
+
+    let queued = token("queued");
+    let drain = two.one.drain(std::time::Duration::from_secs(20));
+    let _drain = drain.await.unwrap();
+    let path = "/v1/actors/counter/one-queued/messages";
+    let next_dir = tempfile::tempdir().unwrap();
+    let next = two.another_one(next_dir.path()).await;
+    let leadership_goes = async {
+        let actor = ActorRef::parse("counter/one-queued").unwrap();
+        two::until("the send is queued", || two.one.queued_jobs(&actor) == 1).await;
+        revoke("queued").await;
+        two.link.replace(1, &next);
+        two.one.halt("shard 1's leadership went".into());
+    };
+    let sent = call_as(&api, &queued, "POST", path, message);
+    let ((s, v), ()) = tokio::join!(sent, leadership_goes);
+    assert_eq!(
+        (s, v["error"]["code"].as_str()),
+        (401, Some("UNAUTHENTICATED")),
+        "{v}"
+    );
+    let ran = next.store().db().actor("counter", "one-queued").unwrap();
+    assert!(ran.is_none(), "the next leader ran the revoked send");
 }
 
 /// Sends `fail` to `actor` as the local operator: its turn fails, and the
@@ -742,6 +768,29 @@ async fn send_fail(api: &Api, actor: &str) -> String {
 /// ahead of it may have run, says so, and is not sent again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_message_queued_when_the_leadership_goes_runs_on_the_next_leader() {
+    queued_when_the_leadership_goes(None).await;
+}
+
+/// #2029: the same when shard 1's log stops before the member halts the
+/// node, as the leadership went or its storage failed. The worker of the turn
+/// ahead answers that turn and takes the queued message, whose next try still
+/// meets the stopped node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_taken_before_the_member_halts_the_node_runs_on_the_next_leader() {
+    use kronik_log::Stop;
+
+    for stop in [
+        Stop::LostLeadership("shard 1's leadership went".into()),
+        Stop::Failed("shard 1's disk failed".into()),
+    ] {
+        queued_when_the_leadership_goes(Some(stop)).await;
+    }
+}
+
+/// `log_stops` is why shard 1's log stops before its member halts the node.
+async fn queued_when_the_leadership_goes(log_stops: Option<kronik_log::Stop>) {
+    let (leader, replication) = leader::Leader::new();
+    let replication = log_stops.as_ref().map(|_| replication);
     let (dir, next_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let (armed, reached) = (dir.path().join("armed"), dir.path().join("reached"));
     let hold = kronik_sched::TestHold {
@@ -749,7 +798,7 @@ async fn a_message_queued_when_the_leadership_goes_runs_on_the_next_leader() {
         armed: armed.clone(),
         reached: reached.clone(),
     };
-    let two = two::Two::start_holding(dir.path(), None, Some(hold)).await;
+    let two = two::Two::start_holding(dir.path(), None, Some(hold), replication).await;
     let api = Arc::new(Api::new(two.zero.clone()).with_shards(Arc::new(Shards {
         nodes: vec![two.zero.clone(), two.one.clone()],
         records: AtomicUsize::new(0),
@@ -792,6 +841,16 @@ async fn a_message_queued_when_the_leadership_goes_runs_on_the_next_leader() {
     .await;
 
     let next = two.another_one(next_dir.path()).await;
+    if let Some(stop) = log_stops {
+        let next_run = &two.link.before_next_run;
+        *next_run.lock().unwrap() = Some(Box::pin(async {}));
+        leader.commits.send(Err(stop)).unwrap();
+        for _ in 0..2 {
+            let tried = || next_run.lock().unwrap().is_none();
+            two::until("another try", || tried() || queued.is_finished()).await;
+            *next_run.lock().unwrap() = Some(Box::pin(async {}));
+        }
+    }
     two.link.replace(1, &next);
     two.one.halt("shard 1's leadership went".into());
 

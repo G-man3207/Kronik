@@ -665,6 +665,7 @@ impl Node {
         let env = self.env.clone();
         drop(self.env.spawn("remote-job", async move {
             let mut wait = Duration::from_millis(20);
+            let mut leader_stopped = false;
             loop {
                 // Revoked before this try: the shard never had it.
                 if let Some(Err(e)) = authority.as_ref().map(|a| a.check()) {
@@ -692,7 +693,12 @@ impl Node {
                     },
                 };
                 match done {
-                    Err(e) if operator && not_queued && e.code != ErrorCode::NotLeader => {
+                    Err(e)
+                        if operator
+                            && not_queued
+                            && e.code != ErrorCode::NotLeader
+                            && !(leader_stopped && e.code == ErrorCode::Unavailable) =>
+                    {
                         let _ = reply.send(Err(e));
                         return;
                     }
@@ -715,6 +721,7 @@ impl Node {
                         return;
                     }
                     Err(e) if transient(&e) => {
+                        leader_stopped |= is_not_begun(&e);
                         env.clock.sleep(wait).await;
                         wait = (wait * 2).min(Duration::from_secs(2));
                     }

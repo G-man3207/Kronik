@@ -3,8 +3,8 @@
 - **Status:** Accepted (decided under the [maintainers' delegation of the
   cluster track](https://github.com/G-man3207/Kronik/wiki/Project-status#milestones),
   2026-12-01)
-- **Date:** 2026-12-01, amended 2026-12-06 (#1170), 2026-12-07 (#1237) and
-  2026-12-09 (#1415, #1427)
+- **Date:** 2026-12-01, amended 2026-12-06 (#1170), 2026-12-07 (#1237),
+  2026-12-09 (#1415, #1427) and 2026-12-19 (#2029)
 
 ## Context
 
@@ -70,17 +70,29 @@ refusal before their turns were queued and is answered as one: each input of
 the batch gets `UNAVAILABLE` with `not_queued`, from the member that leads the
 shard and when the sender's own member leads it (amended 2026-12-09, #1415).
 
-A leader that loses the shard (`Node::halt`) before an input's turn began did
-not run it either: the input was still in its actor's queue, or the worker
-took it and stopped at the node's check before anything of the turn was
-appended. Each such input is answered `NOT_LEADER` with `not_queued`, so an
-operator's message is sent again to the shard's next leader and runs there
-once. A turn that got past that check can have committed and keeps the answer
-that it may have run. The answer reaches the sender when the sender's own
-member led the shard. A sender on another member gives the request up as
-soon as it hears from the shard's next leader (ADR 0172), which can be
-before the deposed leader's answer arrives: that is a lost answer, and the
-message may have run (amended 2026-12-09, #1427).
+A leader that loses the shard before an input's turn began did not run it.
+Neither did a leader whose node failed, as its member gives the shard up. Each
+such input is answered `NOT_LEADER` with `not_queued`, so an operator's
+message is sent again to the shard's next leader and runs there once. This
+holds as soon as the shard's log stops, before the member halts the node
+(`Node::halt`), and wherever the input is: in its actor's queue, with a worker
+that waits for a code switch, the configuration barrier, a turn permit or room
+in the blob store, or with a worker that is dropped with the node's other
+tasks. A turn has begun once the log can have a record of it: when its guest
+starts, or when the record of an input that cannot run goes to the log. Such a
+turn keeps the answer that it may have run. The migration that an actor needs
+first is a turn of its own, and the input behind it has not begun. Nor has a
+turn that met a full blob store before its `TurnBegin`, while it waits for
+room: it left no record.
+
+Until its member removes it, the stopped node refuses an operator's message
+before it queues it, with the `UNAVAILABLE` described above. A message that it
+had queued and sent back is tried again past that refusal. The answer reaches
+the sender when the sender's own member led the shard. A sender on another
+member gives the request up as soon as it hears from the shard's next leader
+(ADR 0172), which can be before the deposed leader's answer arrives: that is a
+lost answer, and the message may have run (amended 2026-12-09, #1427, and
+2026-12-19, #2029).
 
 A ping can wait behind a large batch that is still uploading, but only
 behind what the kernel's send buffer holds. The old 10 s bound covered the
