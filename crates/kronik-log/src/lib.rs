@@ -1393,9 +1393,11 @@ impl Log {
         self.admit_record(&record)?;
         let slot = tokio::select! {
             biased;
-            () = authority.cancelled() => return Err(AuthorizedAppendError::Authority(ApiError::new(
-                ErrorCode::Unauthenticated, "Mutation authority was revoked while waiting for log capacity",
-            ))),
+            () = authority.cancelled() => return Err(AuthorizedAppendError::Authority(
+                authority.check().err().unwrap_or_else(|| ApiError::new(
+                    ErrorCode::Unauthenticated, "Mutation authority was revoked while waiting for log capacity",
+                )),
+            )),
             slot = self.authorized_slots.clone().acquire_owned() => slot
                 .map_err(|_| LogError::Stopped("writer admission closed".into()))?,
         };

@@ -34,9 +34,11 @@ until the v1.0 compatibility promise takes effect.
   and the message was not sent again. It now goes to the next leader in these
   cases too, also when the leader's node failed, and runs there once. A
   message whose token was revoked is still refused, and a turn that had begun
-  still gets the answer that it may have run. As before, a sender on another
-  member than the old leader can give the request up before the answer
-  arrives. See
+  still gets the answer that it may have run. It now gets that answer as well
+  when its record waited for the log, instead of that its request was revoked,
+  and when it met a full blob store after an effect, instead of the advice to
+  free space and retry. As before, a sender on another member than the old
+  leader can give the request up before the answer arrives. See
   [ADR 0173](docs/adr/0173-inputs-for-another-shard-wait-for-their-turns.md).
 
 - **A deploy on a busy cluster no longer stops shard 0's leader (#1993).**

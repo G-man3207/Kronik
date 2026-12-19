@@ -27,13 +27,13 @@ const COUNTER_SCHEMA1: &str = concat!(
 );
 
 /// An operator's message.
-fn operator_message(name: &str) -> pb::Input {
+fn operator_message(name: &str, body: &str) -> pb::Input {
     pb::Input {
         kind: Some(pb::input::Kind::Message(pb::MessageInput {
             source: pb::MessageSource::Operator as i32,
             msg: Some(pb::Message {
                 name: name.into(),
-                body: Some(pb::Sealable::new_plain(None, Vec::new())),
+                body: Some(pb::Sealable::new_plain(None, body)),
                 ..Default::default()
             }),
             ..Default::default()
@@ -46,7 +46,7 @@ fn operator_message(name: &str) -> pb::Input {
 fn queue(node: &Node, rerun: Option<Rerun>) -> oneshot::Receiver<Result<TurnResult, ApiError>> {
     let (tx, rx) = oneshot::channel();
     let job = Job {
-        input: operator_message("increment"),
+        input: operator_message("increment", ""),
         causal_key: kronik_core::causal::root("r".into()),
         parent_time: 0,
         subject: None,
@@ -172,9 +172,18 @@ impl Shard {
     /// An operator's message for `actor` that another shard's node sends,
     /// and its answer.
     fn send(&self, actor: &str, name: &str) -> tokio::task::JoinHandle<RemoteDone> {
+        self.send_with(actor, name, "")
+    }
+
+    fn send_with(
+        &self,
+        actor: &str,
+        name: &str,
+        body: &str,
+    ) -> tokio::task::JoinHandle<RemoteDone> {
         let job = RemoteJob {
             to: Some(ActorRef::parse(actor).unwrap().to_pb()),
-            input: Some(operator_message(name)),
+            input: Some(operator_message(name, body)),
             causal_key: Some(kronik_core::causal::root("r".into())),
             ..RemoteJob::default()
         };
@@ -433,6 +442,62 @@ async fn an_input_halted_before_its_failure_is_recorded_did_not_run_here() {
     shard.node.halt(WENT.into());
     drop(erasure);
     did_not_run_here(&answer(message).await.unwrap());
+}
+
+/// #2029: the turn's guest ended, and its record waits behind the 64 that the
+/// log takes from requests at a time. Nobody revoked its request.
+#[tokio::test]
+async fn a_turn_halted_while_its_record_waits_for_the_log_may_have_run() {
+    let shard = Shard::start().await;
+    shard.leader.hold.store(true, Ordering::SeqCst);
+    let before = shard.persisted();
+    for n in 0..64 {
+        shard.send(&format!("counter/{n}"), "increment");
+    }
+    until(|| shard.persisted() == before + 64).await;
+    let message = shard.send("counter/a", "increment");
+    let (probe, permits) = (&shard.node.probe, &shard.node.permits);
+    until(|| probe.turns_run.load(Ordering::SeqCst) == 65 && permits.available_permits() == 1)
+        .await;
+    shard.lose().await;
+    may_have_run(&answer(message).await.unwrap());
+}
+
+/// #2029: the turn's `TurnBegin` is in the log, so the next leader runs the
+/// turn again. Its sender must not hear to free disk space and retry.
+#[tokio::test]
+async fn an_open_turn_halted_at_a_full_blob_store_may_have_run() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let shard = Shard::start().await;
+    shard.deploy(MEDIA).await;
+    let authority = shard.node.local_operator_authority().unwrap();
+    let recorded = kronik_effects::InForks::Recorded;
+    let (kind, capability) = ("media", "http:127.0.0.1");
+    let granted = shard.node.grant(
+        kind,
+        capability,
+        None,
+        None,
+        recorded,
+        audit(),
+        false,
+        authority,
+    );
+    granted.await.unwrap();
+    shard.node.blob_store().unwrap().set_reserve(u64::MAX);
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", server.local_addr().unwrap());
+    let message = shard.send_with("media/a", "fetch-write?size=5000", &url);
+    let (mut request, _) = answer(server.accept()).await.unwrap();
+    shard.leader.hold.store(true, Ordering::SeqCst);
+    let before = shard.persisted();
+    let response = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+    request.write_all(response).await.unwrap();
+    until(|| shard.persisted() > before).await;
+    shard.leader.commits.send(Ok(shard.persisted())).unwrap();
+    shard.node.halt(WENT.into());
+    may_have_run(&answer(message).await.unwrap());
 }
 
 /// #2029: the record in doubt is the actor's migration. The message that

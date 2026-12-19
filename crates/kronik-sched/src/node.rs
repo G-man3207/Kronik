@@ -2102,9 +2102,7 @@ impl Node {
         let mut attempts = 0u32;
         let mut own_full = 0u32;
         while matches!(&result, Err(e) if e.code == ErrorCode::BlobStoreFull) {
-            if self.fatal().is_some() {
-                break;
-            }
+            self.check_alive()?;
             if attempts.is_multiple_of(20) {
                 tracing::warn!(
                     actor = %actor,
