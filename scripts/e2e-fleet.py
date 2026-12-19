@@ -14,6 +14,7 @@ Failure summaries retain only fixed phase/error codes, owned-container state and
 packet/event counts before disposable private scratch is removed.
 """
 import argparse
+import base64
 import hashlib
 import ipaddress
 import json
@@ -37,6 +38,13 @@ DROP = ["/usr/bin/setpriv", "--bounding-set=-all", "--inh-caps=-all", "--ambient
 URL = "https://controller.test:8443"
 REASON = "owned M29 acceptance"
 OWNER = "kronik.m29.acceptance"
+GUESTS = Path(__file__).resolve().parents[1] / "tests/guests"
+POLICY_RULE = "owned-no-state-change"
+POLICY = f"""[[rule]]
+name = "{POLICY_RULE}"
+when = "size(diff.state.continuous) > 0"
+action = "deny"
+"""
 
 # Runs inside the isolated installation, not against a host/public API listener.
 UNIX_REQUEST = r'''
@@ -75,6 +83,10 @@ def write(path, value):
     os.chmod(path, 0o600)
 
 
+def component(guest):
+    return base64.b64encode((GUESTS / (guest + ".wasm")).read_bytes()).decode("ascii")
+
+
 class Proof:
     def __init__(self, binary, image, scratch):
         self.root = Path(tempfile.mkdtemp(prefix="kronik-m29-", dir=scratch)).resolve()
@@ -92,6 +104,7 @@ class Proof:
         self.router_name = self.id + "-router"
         self.phase = "setup"
         self.cli_failures = []
+        self.requests = []
         self.last_state_phase = None
 
     def run(self, *arguments, data=None, check=True, timeout=30):
@@ -231,6 +244,24 @@ class Proof:
         if allow_unready and result.returncode:
             return {}
         return json.loads(result.stdout)
+
+    def local_ok(self, path, method="GET", body=None):
+        answer = self.api(path, method=method, body=body)
+        assert answer["status"] == 200, "owned local preparation was refused"
+        return answer["value"]
+
+    def propose(self, guest):
+        proposal = self.local_ok("/v1/proposals", method="POST",
+                                 body={"wasm_base64": [component(guest)], "reason": REASON})["proposal"]
+        return proposal["id"], proposal["kinds"], proposal["policy"]["outcome"]
+
+    def remote(self, request_id, label, method, path, body):
+        request = {"id": label, "request_id": request_id, "method": method, "path": path, "body": body}
+        self.requests.append(json.dumps(request))
+        write(self.controller / "requests.next", "\n".join(self.requests) + "\n")
+        os.replace(self.controller / "requests.next", self.controller / "requests")
+        return wait_for("answer through the tunnel", lambda: [
+            seen for seen in self.events("http_result", request_id) if seen.get("id") == label])[0]
 
     def cli(self, *arguments, succeeds=True):
         result = self.install_exec("/opt/kronik", "--socket", "/work/api.sock", "--json",
@@ -415,6 +446,79 @@ class Proof:
             "iptables_source": str(self.iptables),
         }
 
+    def reenroll(self, scopes, token, *flags):
+        self.docker("stop", "--time", "10", self.install_name)
+        self.plan["scopes"] = scopes
+        write(self.controller / "plan.json", json.dumps(self.plan))
+        self.configure(scopes=scopes)
+        self.start_installation()
+        self.start_controller(token, *flags)
+        return self.cli("enroll", URL, "--token", token, "--reason", REASON)["state"]
+
+    def local_policy_veto(self):
+        self.phase = "local_policy_preparation"
+        self.local_ok("/v1/deployments", method="POST",
+                      body={"wasm_base64": component("counter"), "reason": REASON})
+        self.local_ok("/v1/actors/counter/owned/messages", method="POST",
+                      body={"name": "increment", "reason": REASON})
+        self.local_ok("/v1/policy", method="PUT", body={"rules_toml": POLICY, "reason": REASON})
+        denied, _, outcome = self.propose("counter-step2")
+        assert outcome == "deny", "the local rule did not fire"
+        allowed, allowed_kinds, outcome = self.propose("counter-body-v2")
+        assert outcome == "allow", "the local rule fired for the control"
+        before = self.local_ok("/v1/deployments")["deployments"]
+
+        self.phase = "promote_scope_enrollment"
+        write(self.controller / "requests", "")
+        state = self.reenroll(["read", "promote"], "fixture-one-time-4", "--requests", "/fixture/requests")
+        assert state["phase"] == "active" and state["plan"]["scopes"] == ["read", "promote"]
+        principal = "token:fleet-" + str(state["epoch"]) + "-" + state["request_id"][:32]
+
+        def promote(label, proposal, dry_run):
+            path = "/v1/proposals/" + proposal + "/promote"
+            body = {"reason": REASON, "dry_run": dry_run}
+            return self.remote(state["request_id"], label, "POST", path, body), path, body
+
+        def parity(label, proposal):
+            remote, path, body = promote(label, proposal, True)
+            local = self.api(path, method="POST", body=body, bearer_file="/work/data/keys/fleet/bearer")
+            assert (remote["status"], remote["body_sha256"]) == (local["status"], local["body_sha256"]), \
+                "local and remote promote differed"
+            return local
+
+        self.phase = "local_policy_denies_promote"
+        veto = parity("denied-dry-run", denied)
+        error = veto["value"]["error"]
+        assert veto["status"] == 403 and error["code"] == "POLICY_DENIED"
+        assert error["message"].endswith(denied + ": fired: " + POLICY_RULE), "another rule denied the promote"
+        assert self.local_ok("/v1/deployments")["deployments"] == before
+
+        self.phase = "local_policy_allows_control"
+        control = parity("allowed-dry-run", allowed)
+        assert control["status"] == 200 and control["value"]["dry_run"] is True
+        assert control["value"]["policy"]["outcome"] == "allow"
+        assert self.local_ok("/v1/deployments")["deployments"] == before
+
+        self.phase = "denied_promote_changes_nothing"
+        real, _, _ = promote("denied", denied, False)
+        assert (real["status"], real["body_sha256"]) == (403, veto["body_sha256"])
+        assert self.local_ok("/v1/deployments")["deployments"] == before
+
+        self.phase = "allowed_promote_attribution"
+        assert promote("allowed", allowed, False)[0]["status"] == 200
+        after = self.local_ok("/v1/deployments")["deployments"]
+        promoted = [entry for entry in after if entry not in before]
+        assert len(promoted) == 1 and len(after) == len(before) + 1
+        assert promoted[0]["cause"] == "promote" and promoted[0]["kinds"] == allowed_kinds
+        audit = self.local_ok("/v1/audit?limit=1&from=" + str(promoted[0]["lsn"]))["lines"][0]
+        assert (audit["action"], audit["token_id"], audit["reason"], audit["details"]["proposal_id"]) == \
+            ("promote", principal, REASON, allowed), "the promote was not attributed to the enrollment"
+        self.cli("revoke", "--reason", REASON)
+        return {"rule": POLICY_RULE, "scopes": state["plan"]["scopes"],
+                "denied": {"tunnel": real["status"], "local": veto["status"], "code": error["code"]},
+                "allowed": {"tunnel": 200, "local": control["status"]},
+                "denied_changed_no_deployment": True, "allowed_promote_audited_as_enrollment": True}
+
     def exercise(self):
         self.phase = "preview"
         initial = self.cli("status")
@@ -492,13 +596,7 @@ class Proof:
         assert not self.events("stream_open", bad_cert["request_id"])
         self.cli("revoke", "--reason", REASON)
         self.phase = "admin_reenrollment_native_streams"
-        self.docker("stop", "--time", "10", self.install_name)
-        self.plan["scopes"] = ["admin"]
-        write(self.controller / "plan.json", json.dumps(self.plan))
-        self.configure(scopes=["admin"])
-        self.start_installation()
-        self.start_controller("fixture-one-time-3")
-        renewed = self.cli("enroll", URL, "--token", "fixture-one-time-3", "--reason", REASON)["state"]
+        renewed = self.reenroll(["admin"], "fixture-one-time-3")
         assert renewed["phase"] == "active" and renewed["epoch"] > revoked["epoch"]
         assert renewed["request_id"] != active["request_id"]
         assert hashlib.sha256((self.install / "data/keys/fleet/client.key").read_bytes()).hexdigest() == key_before
@@ -518,12 +616,14 @@ class Proof:
         assert self.events("stream_closed", renewed["request_id"])[-1]["reason"] == "peer_closed"
         streams = self.events("stream_open", renewed["request_id"])
         assert len(streams) >= 2 and all(event["peer_ip"] == self.router_wan for event in streams)
+        veto = self.local_policy_veto()
         return {"bootstrap": True, "preview_no_effects": True, "wrong_server_ca_denied": True,
                 "lost_reply_same_csr_no_token_reuse": True, "ordinary_get_scope_denial_parity": True,
                 "higher_remote_credentials_and_cookie_ignored": True,
                 "native_sse_and_websocket_events_and_ping_pong": True,
                 "restart_same_identity": True, "revoke_closes_active_stream": True,
                 "wrong_issued_certificate_binding_denied": True, "reenroll_old_epoch_rejected": True,
+                "local_policy_vetoes_promote": veto,
                 "nat": {"kind": "actual_owned_snat", **self.nat_topology}}
 
     def cleanup(self):

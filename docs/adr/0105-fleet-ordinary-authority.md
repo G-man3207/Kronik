@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-10-31
-- **Updated:** 2026-12-18 (an enrollment when another member takes shard 0)
+- **Updated:** 2026-12-19 (a local policy vetoes a promote through the tunnel)
 
 ## Context
 
@@ -176,3 +176,32 @@ with that build too.
 
 It is evidence for these transitions, not for uninterrupted remote control and
 not for every race of a member and a leader at admission.
+
+## Amendment (2026-12-19): a local policy vetoes a promote through the tunnel
+
+The proof compared refusals for a missing scope only. Those do not show that
+the installation's policy stops an operation that the enrollment may perform
+(#1997).
+
+`scripts/e2e-fleet.py` now sets a local policy with one deny rule,
+`owned-no-state-change`, and makes two proposals: one changes the actor's
+state and one does not. It enrolls with the scopes `read` and `promote`, and
+sends each promote through the tunnel. Each dry run is also sent to the local
+socket with the enrollment's own bearer, and the two answers must have the
+same status and body:
+
+| Promote | Through the tunnel | Locally | Active deployment |
+| --- | --- | --- | --- |
+| Denied proposal, dry run | 403 `POLICY_DENIED`, the rule named | the same body | unchanged |
+| Allowed proposal, dry run | 200 | the same body | unchanged |
+| Denied proposal | 403, the same body as its dry run | not sent | unchanged |
+| Allowed proposal | 200 | not sent | the proposal's code |
+
+The last promote's audit line names the enrollment's token, its reason and the
+proposal, although the controller sends an administrator's credential with
+every request. The proof passed with a release build of 1128b7a4
+(v0.7.0-dev) on Docker 29.10.1 on 2026-12-19. An enrollment with `read` alone
+gets `SCOPE_MISSING`, and the proof fails.
+
+It is evidence for a single node. It does not replace the cluster proof above
+or accept the milestone.
