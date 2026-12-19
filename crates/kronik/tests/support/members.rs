@@ -140,12 +140,16 @@ pub fn until<T>(
 }
 
 pub fn init(members: &mut [Member], shards: &str) {
+    init_with(members, &["--shards", shards]);
+}
+
+pub fn init_with(members: &mut [Member], args: &[&str]) {
     std::fs::write(
         members[0].dir.join("keys/master.key"),
         format!("{KEY_HEX}\n"),
     )
     .unwrap();
-    members[0].enter("init", &["--shards", shards]);
+    members[0].enter("init", args);
     members[0].run();
     let socket = members[0].dir.join("api.sock");
     until(members, "member 1 serves", |_| {

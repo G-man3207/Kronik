@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -381,6 +381,7 @@ pub struct Member {
     /// while the file is replaced.
     saved: tokio::sync::Mutex<Lsn>,
     changes: tokio::sync::Mutex<()>,
+    removal_confirmed: AtomicBool,
     /// Signalled when the book changes, and each time its task has read the
     /// log, further or not.
     pub changed: tokio::sync::Notify,
@@ -471,6 +472,7 @@ impl Member {
             read: AtomicU64::new(covered),
             saved: tokio::sync::Mutex::new(covered),
             changes: tokio::sync::Mutex::new(()),
+            removal_confirmed: AtomicBool::new(false),
             changed: tokio::sync::Notify::new(),
             asked: tokio::sync::Notify::new(),
         });
@@ -671,14 +673,24 @@ impl Member {
     }
 
     /// Records a member that listens at `address` and adds it to shard 0 as
-    /// a learner; the leaders of the shards add it to theirs and promote it
-    /// once it has caught up. Returns a fresh id. An address still in use
-    /// must leave before it can join again. `audit` is the joining
-    /// command's, which the record keeps. Only on the leader of shard 0.
+    /// a learner; each shard promotes a selected learner after catch-up.
+    /// Returns a fresh id. An address still in use must leave before it can
+    /// join again. Only on the leader of shard 0.
     pub async fn add(
         &self,
         address: String,
         gateway: String,
+        audit: Option<pb::Audit>,
+    ) -> Result<NodeId, AddError> {
+        self.add_labeled(address, gateway, BTreeMap::new(), audit)
+            .await
+    }
+
+    pub async fn add_labeled(
+        &self,
+        address: String,
+        gateway: String,
+        labels: BTreeMap<String, String>,
         audit: Option<pb::Audit>,
     ) -> Result<NodeId, AddError> {
         audit.as_ref().map_or(Ok(()), check_audit)?;
@@ -706,6 +718,7 @@ impl Member {
             node,
             address,
             gateway,
+            labels,
             audit,
             ..Default::default()
         }))
@@ -821,12 +834,17 @@ impl Member {
             .await
     }
 
+    pub fn confirm_own_removal(&self) {
+        self.removal_confirmed.store(true, Ordering::Release);
+    }
+
     /// Whether this member was removed from the cluster (`cluster leave`).
     pub fn is_removed(&self) -> bool {
-        current_book(&self.book)
-            .members
-            .get(&self.id)
-            .is_some_and(|m| m.removed)
+        self.removal_confirmed.load(Ordering::Acquire)
+            || current_book(&self.book)
+                .members
+                .get(&self.id)
+                .is_some_and(|m| m.removed)
     }
 
     /// Applies the committed cluster records of shard 0 to the book and
@@ -1051,8 +1069,8 @@ impl Member {
     }
 
     /// The upkeep of the shards this member leads, every second: members the
-    /// book names join as learners and become voters once they have caught
-    /// up, removed members leave, and a shard moves to its preferred leader.
+    /// book names join as learners, the selected voters catch up and take
+    /// over, removed members leave, and a shard moves to its preferred leader.
     /// A member that leaves or is drained hands its shards over, a drained one
     /// shard 0 last: losing it restarts the member (ADR 0201). A transfer
     /// holds the shard's appends until it is done or given up, so a voter that
@@ -1062,6 +1080,12 @@ impl Member {
         let mut asked = BTreeMap::<(GroupId, NodeId), Duration>::new();
         loop {
             self.env.clock.sleep(Duration::from_secs(1)).await;
+            self.read_through(self.meta().commit()).await;
+            let members = self.members();
+            let placement = Placement::new(&members);
+            let drained = members.get(&self.id).is_some_and(|m| m.drained());
+            let leaving = self.is_removed();
+            let book: Vec<_> = members.into_values().collect();
             for s in 0..self.shards() {
                 let Some(g) = self.group(s) else { continue };
                 let status = g.status();
@@ -1069,7 +1093,7 @@ impl Member {
                     asked.retain(|(shard, _), _| *shard != s);
                     continue;
                 }
-                if !status.ready || status.transferring {
+                if !status.ready || status.transferring || status.membership_index > status.commit {
                     continue;
                 }
                 let now = self.env.clock.monotonic();
@@ -1078,11 +1102,6 @@ impl Member {
                     let at = asked.get(&(s, p.id));
                     at.is_none_or(|at| now >= *at + ASK_AGAIN)
                 });
-                let book: Vec<pb::ClusterMember> =
-                    current_book(&self.book).members.values().cloned().collect();
-                let me = book.iter().find(|m| m.node == self.id);
-                let leaving = me.is_some_and(|m| m.removed);
-                let drained = me.is_some_and(|m| m.drained());
                 let others_first =
                     drained && s == SHARD_0 && (1..self.shards()).any(|s| self.leads(s));
                 // Until a voter that is staying can take over, we must still
@@ -1096,8 +1115,22 @@ impl Member {
                     asked.insert((s, to), now);
                     continue;
                 }
-                if let Some(next) = next_membership(self.id, &status, &book) {
+                let voters = placement.voters(s);
+                if let Some(next) = next_membership(self.id, &status, &book, voters.as_ref()) {
                     let _one = self.changes.lock().await;
+                    self.read_through(self.meta().commit()).await;
+                    if !current_book(&self.book).members.values().eq(&book) {
+                        break;
+                    }
+                    let latest = g.status();
+                    if !latest.leads()
+                        || latest.term != status.term
+                        || latest.membership_index != status.membership_index
+                        || next_membership(self.id, &latest, &book, voters.as_ref()).as_ref()
+                            != Some(&next)
+                    {
+                        continue;
+                    }
                     match change(&g, next.clone()).await {
                         Ok(()) => tracing::info!(
                             shard = s,
@@ -1113,10 +1146,10 @@ impl Member {
                 }
                 // One move a second at most: a node starts on the member
                 // that takes a shard.
-                if leaving || now < moved_at + Duration::from_secs(1) {
+                if leaving || drained || now < moved_at + Duration::from_secs(1) {
                     continue;
                 }
-                if let Some(to) = preferred_leader(s, &able, &book)
+                if let Some(to) = placement_target(s, &mut able, &book, voters.as_ref())
                     && to != self.id
                 {
                     tracing::info!(shard = s, to, "moving the shard to its preferred leader");
@@ -1191,23 +1224,70 @@ fn preferred_leader(
     (peer.active && peer.matched >= status.commit).then_some(want)
 }
 
-/// The next membership change a leader makes so its shard matches the book:
-/// one at a time, removals first, then promotions, then new learners.
+pub struct Placement {
+    zones: Vec<Vec<NodeId>>,
+}
+
+impl Placement {
+    pub fn new(book: &BTreeMap<NodeId, pb::ClusterMember>) -> Self {
+        let mut zones = BTreeMap::<&str, Vec<NodeId>>::new();
+        for member in book.values().filter(|m| !m.removed) {
+            if let Some(zone) = member.labels.get("zone").filter(|z| !z.is_empty()) {
+                zones.entry(zone).or_default().push(member.node);
+            }
+        }
+        Self {
+            zones: zones.into_values().collect(),
+        }
+    }
+
+    pub fn voters(&self, shard: GroupId) -> Option<BTreeSet<NodeId>> {
+        let n = self.zones.len();
+        if n < 3 {
+            return None;
+        }
+        let start = 3 * shard as usize;
+        Some(
+            (start..start + 3)
+                .map(|slot| {
+                    let members = &self.zones[slot % n];
+                    members[slot / n % members.len()]
+                })
+                .collect(),
+        )
+    }
+}
+
+fn placement_target(
+    shard: GroupId,
+    status: &mut GroupStatus,
+    book: &[pb::ClusterMember],
+    voters: Option<&BTreeSet<NodeId>>,
+) -> Option<NodeId> {
+    if let Some(want) = voters
+        && *want != status.membership.voters
+    {
+        if !want.is_subset(&status.membership.voters) || want.contains(&status.leader?) {
+            return None;
+        }
+        status.peers.retain(|p| want.contains(&p.id));
+        return handover_target(shard, status, book, false);
+    }
+    preferred_leader(shard, status, book)
+}
+
 fn next_membership(
     me: NodeId,
     status: &GroupStatus,
     book: &[pb::ClusterMember],
+    voters: Option<&BTreeSet<NodeId>>,
 ) -> Option<Membership> {
     let current = &status.membership;
     let mut next = current.clone();
+    let members = current.members();
     let removed: BTreeSet<NodeId> = book.iter().filter(|m| m.removed).map(|m| m.node).collect();
-    if let Some(gone) = current
-        .members()
-        .iter()
-        .find(|n| removed.contains(n) && **n != me)
-    {
+    if let Some(gone) = current.learners.intersection(&removed).next() {
         next.learners.remove(gone);
-        next.voters.remove(gone);
         return Some(next);
     }
     // A heartbeat makes a learner active even while it fetches its first
@@ -1215,20 +1295,58 @@ fn next_membership(
     // at zero can time out and restart that fetch every term (#1871).
     // Even on a short log, require the configuration that names it: a
     // replacement must have the prefix through its predecessor's removal.
-    if let Some(caught_up) = status.peers.iter().find(|p| {
-        current.learners.contains(&p.id)
-            && p.active
+    let ready = |p: &raft::PeerStatus| {
+        p.active
             && p.matched > 0
             && p.matched >= status.membership_index
             && status.commit.saturating_sub(p.matched) <= 64
+    };
+    let ready_voter = |id: NodeId| id == me || status.peers.iter().any(|p| p.id == id && ready(p));
+    let can_drop = |id: NodeId| {
+        id != me
+            && current
+                .voters
+                .iter()
+                .filter(|&&n| n != id && ready_voter(n))
+                .count()
+                >= current.voters.len().div_ceil(2)
+    };
+    if voters.is_none()
+        && let Some(gone) = current
+            .voters
+            .intersection(&removed)
+            .find(|&&id| can_drop(id))
+    {
+        next.voters.remove(gone);
+        return Some(next);
+    }
+    if let Some(caught_up) = status.peers.iter().find(|p| {
+        current.learners.contains(&p.id)
+            && voters.is_none_or(|want| want.contains(&p.id))
+            && ready(p)
+            && book.iter().any(|m| m.node == p.id && !m.removed)
     }) {
         next.learners.remove(&caught_up.id);
         next.voters.insert(caught_up.id);
         return Some(next);
     }
+    if let Some(want) = voters
+        && want.is_subset(&current.voters)
+        && want.iter().filter(|&&id| ready_voter(id)).count() > want.len() / 2
+        && let Some(spare) = current
+            .voters
+            .difference(want)
+            .find(|&&id| can_drop(id) && book.iter().any(|m| m.node == id))
+    {
+        next.voters.remove(spare);
+        if !removed.contains(spare) {
+            next.learners.insert(*spare);
+        }
+        return Some(next);
+    }
     if let Some(new) = book
         .iter()
-        .find(|m| !m.removed && !current.members().contains(&m.node))
+        .find(|m| !m.removed && !members.contains(&m.node))
     {
         next.learners.insert(new.node);
         return Some(next);
@@ -1586,34 +1704,139 @@ mod tests {
     }
 
     #[test]
+    fn placement_rotates_zones_then_members_and_excludes_retired_ids() {
+        let labeled = |id, zone: &str| pb::ClusterMember {
+            labels: [("zone".to_owned(), zone.to_owned())].into(),
+            ..member(id, false)
+        };
+        let mut book = BTreeMap::from([
+            (1, labeled(1, "b")),
+            (2, labeled(2, "a")),
+            (3, member(3, false)),
+            (4, labeled(4, "a")),
+            (5, labeled(5, "c")),
+        ]);
+        book.get_mut(&1).unwrap().drained = Some(true);
+        let placement = Placement::new(&book);
+        assert_eq!(placement.voters(0), Some([1, 2, 5].into()));
+        assert_eq!(placement.voters(1), Some([1, 4, 5].into()));
+        assert_eq!(placement.voters(2), placement.voters(0));
+        book.insert(6, labeled(6, "d"));
+        let placement = Placement::new(&book);
+        for (s, ids) in [[1, 2, 5], [1, 4, 6], [2, 5, 6], [1, 5, 6]]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(placement.voters(s as u32), Some(ids.into()));
+        }
+        book.get_mut(&5).unwrap().removed = true;
+        assert_eq!(Placement::new(&book).voters(1), Some([1, 4, 6].into()));
+        book.remove(&6);
+        assert_eq!(Placement::new(&book).voters(0), None);
+    }
+
+    #[test]
+    fn placement_promotes_before_demoting_and_then_stops() {
+        let book = [1, 2, 3, 4, 5].map(|id| member(id, false));
+        let want = [1, 2, 4].into();
+        let next = |s: &GroupStatus| next_membership(1, s, &book, Some(&want));
+        let mut s = status(
+            &[1, 2, 3],
+            &[4, 5],
+            &[(2, 100), (3, 100), (4, 79), (5, 100)],
+        );
+        s.membership_index = 80;
+        assert_eq!(next(&s), None);
+        s.peers[2].matched = 80;
+        s.peers[2].active = false;
+        assert_eq!(next(&s), None);
+        s.peers[2].active = true;
+        s.membership = next(&s).unwrap();
+        assert_eq!(s.membership.voters, [1, 2, 3, 4].into());
+        assert_eq!(s.membership.learners, [5].into());
+        s.membership_index = 100;
+        s.peers[0].active = false;
+        assert_eq!(next(&s), None);
+        s.peers[2].matched = 100;
+        s.membership = next(&s).unwrap();
+        assert_eq!(s.membership.voters, want);
+        assert_eq!(s.membership.learners, [3, 5].into());
+        assert_eq!(next(&s), None);
+    }
+
+    #[test]
+    fn retirement_needs_a_surviving_majority_with_or_without_three_zones() {
+        let book = [
+            member(1, false),
+            member(2, false),
+            member(3, true),
+            member(4, false),
+        ];
+        let want = [1, 2, 4].into();
+        for voters in [None, Some(&want)] {
+            let mut s = status(&[1, 2, 3], &[4], &[(3, 100), (4, 0)]);
+            let next = |s: &GroupStatus| next_membership(1, s, &book, voters);
+            assert_eq!(next(&s), None);
+            s.peers[1].matched = 100;
+            s.membership = next(&s).unwrap();
+            assert_eq!(s.membership.voters, [1, 2, 3, 4].into());
+            s.membership = next(&s).unwrap();
+            assert_eq!(s.membership.voters, want);
+            assert!(s.membership.learners.is_empty());
+            assert_eq!(next(&s), None);
+        }
+    }
+
+    #[test]
+    fn an_unselected_leader_hands_over_even_shard_zero_before_demotion() {
+        let book = [
+            member(1, false),
+            member(2, false),
+            drained(3),
+            member(4, false),
+        ];
+        let want = [2, 3, 4].into();
+        let mut s = status(&[1, 2, 3, 4], &[], &[(2, 100), (3, 100), (4, 99)]);
+        assert_eq!(next_membership(1, &s, &book, Some(&want)), None);
+        for shard in [SHARD_0, 3] {
+            assert_eq!(placement_target(shard, &mut s, &book, Some(&want)), Some(2));
+        }
+        s.leader = Some(2);
+        assert_eq!(placement_target(SHARD_0, &mut s, &book, Some(&want)), None);
+        let next = next_membership(2, &s, &book, Some(&want)).unwrap();
+        assert_eq!(next.voters, want);
+        assert_eq!(next.learners, [1].into());
+    }
+
+    #[test]
     fn a_shard_follows_the_book_one_change_at_a_time() {
         let book = [member(1, false), member(2, false), member(3, false)];
         let s = status(&[1, 2], &[], &[(2, 100)]);
-        let next = next_membership(1, &s, &book).unwrap();
+        let next = next_membership(1, &s, &book, None).unwrap();
         assert_eq!(next.learners, [3].into());
         // A learner at most 64 entries behind becomes a voter.
         let s = status(&[1, 2], &[3], &[(2, 100), (3, 36)]);
-        let next = next_membership(1, &s, &book).unwrap();
+        let next = next_membership(1, &s, &book, None).unwrap();
         assert_eq!((next.voters, next.learners), ([1, 2, 3].into(), [].into()));
         // #1869: even within that window it needs the configuration
         // that added it, after any previous voter at its address left.
         let mut s = status(&[1, 2], &[3], &[(2, 100), (3, 36)]);
         s.membership_index = 37;
-        assert_eq!(next_membership(1, &s, &book), None);
+        assert_eq!(next_membership(1, &s, &book, None), None);
         s.membership_index = 36;
         assert_eq!(
-            next_membership(1, &s, &book).unwrap().voters,
+            next_membership(1, &s, &book, None).unwrap().voters,
             [1, 2, 3].into()
         );
         let s = status(&[1, 2], &[3], &[(2, 100), (3, 35)]);
-        assert_eq!(next_membership(1, &s, &book), None);
+        assert_eq!(next_membership(1, &s, &book, None), None);
         let book = [member(1, false), member(2, true), member(3, false)];
         let s = status(&[1, 2, 3], &[], &[(2, 100), (3, 100)]);
-        let next = next_membership(1, &s, &book).unwrap();
+        let next = next_membership(1, &s, &book, None).unwrap();
         assert_eq!(next.voters, [1, 3].into());
         let book = [member(1, false), member(2, false), member(3, false)];
         let s = status(&[1, 2, 3], &[], &[(2, 100), (3, 100)]);
-        assert_eq!(next_membership(1, &s, &book), None);
+        assert_eq!(next_membership(1, &s, &book, None), None);
     }
 
     /// #1827: the highest id is leaving too. The voter that stays must
@@ -1689,15 +1912,18 @@ mod tests {
         let book = [member(1, true), member(2, true), member(3, false)];
         let mut s = status(&[1, 2], &[3], &[(2, 100), (3, 100)]);
         assert_eq!(handover_target(1, &s, &book, true), None);
-        s.membership = next_membership(1, &s, &book).unwrap();
+        s.membership = next_membership(1, &s, &book, None).unwrap();
         assert_eq!(s.membership.voters, [1].into());
         assert_eq!(s.membership.learners, [3].into());
         assert_eq!(handover_target(1, &s, &book, true), None);
-        s.membership = next_membership(1, &s, &book).unwrap();
+        s.membership = next_membership(1, &s, &book, None).unwrap();
         assert_eq!(s.membership.voters, [1, 3].into());
         assert_eq!(handover_target(1, &s, &book, true), Some(3));
-        assert_eq!(next_membership(1, &s, &book), None);
-        assert_eq!(next_membership(3, &s, &book).unwrap().voters, [3].into());
+        assert_eq!(next_membership(1, &s, &book, None), None);
+        assert_eq!(
+            next_membership(3, &s, &book, None).unwrap().voters,
+            [3].into()
+        );
     }
 
     /// A member alone until connected to its peers.
@@ -2168,7 +2394,12 @@ mod tests {
             reason: reason.into(),
             ..Default::default()
         };
-        let joined = leader.add("two:7480".to_owned(), "two:80".to_owned(), None);
+        let joined = leader.add_labeled(
+            "two:7480".to_owned(),
+            "two:80".to_owned(),
+            [("zone".into(), "west".into())].into(),
+            None,
+        );
         assert_eq!(joined.await, Ok(2));
         let (done, ()) = tokio::join!(leader.drain(2, true, audit("disk")), async { drop(behind) });
         done.unwrap();
@@ -2208,6 +2439,7 @@ mod tests {
             node: 2,
             address: "two:7480".into(),
             gateway: "two:80".into(),
+            labels: [("zone".into(), "west".into())].into(),
             audit,
             drained,
             ..Default::default()

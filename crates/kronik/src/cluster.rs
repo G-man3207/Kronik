@@ -7,7 +7,7 @@
 //! (`cluster.key`), and the runtime's `shard-0.state` and `members`.
 #![allow(clippy::disallowed_methods)] // the binary: the real clock, tasks and network
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -23,7 +23,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use kronik_api::tokens::TokenCopy;
 use kronik_cluster::group::{BeforeWrite, GroupStatus};
-use kronik_cluster::member::{AddError, Member, MemberConfig, Network};
+use kronik_cluster::member::{AddError, Member, MemberConfig, Network, Placement};
 use kronik_cluster::raft::{NodeId, Role};
 use kronik_cluster::transport::{self, Handler, Identity, Links, REQUEST_TIMEOUT};
 use kronik_cluster::wire::WireMessage;
@@ -109,6 +109,8 @@ pub struct InitArgs {
     /// When `[tls]` is on, that dial is TLS and checks this member's certificate.
     #[arg(long)]
     gateway: Option<String>,
+    #[arg(long, value_parser = parse_zone, help = "This member's failure zone for voting replica placement")]
+    zone: Option<String>,
     /// The cluster's number of shards, fixed for its life. Actors are
     /// placed by a hash of `kind/key`; the node's actors so far stay on
     /// shard 0. 1 keeps the whole node on one replicated log.
@@ -142,6 +144,8 @@ pub struct JoinArgs {
     /// `[tls]` is on, that dial is TLS and checks this member's certificate.
     #[arg(long)]
     gateway: Option<String>,
+    #[arg(long, value_parser = parse_zone, help = "This member's failure zone for voting replica placement")]
+    zone: Option<String>,
     /// The token from `kronik cluster token`.
     #[arg(value_name = "TOKEN")]
     join_token: String,
@@ -713,6 +717,23 @@ fn lock(config: &Config) -> anyhow::Result<kronik_privacy::key_source::DataOwner
     })
 }
 
+fn parse_zone(zone: &str) -> Result<String, &'static str> {
+    if !(1..=63).contains(&zone.len())
+        || !zone
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        || zone.starts_with('-')
+        || zone.ends_with('-')
+    {
+        return Err("a zone needs 1 to 63 lowercase ASCII letters, digits or internal hyphens");
+    }
+    Ok(zone.to_owned())
+}
+
+fn zone_labels(zone: Option<String>) -> BTreeMap<String, String> {
+    zone.into_iter().map(|z| ("zone".to_owned(), z)).collect()
+}
+
 fn init(args: InitArgs) -> anyhow::Result<()> {
     let audit = audit_of(&args.mutation)?;
     let config = load_config(&args.config.config)?;
@@ -744,6 +765,7 @@ fn init(args: InitArgs) -> anyhow::Result<()> {
                 args.shards,
                 [&args.advertise, &args.listen, &gateway],
                 pinned.len(),
+                args.zone.as_deref(),
             )
         );
         return Ok(());
@@ -760,12 +782,13 @@ fn init(args: InitArgs) -> anyhow::Result<()> {
         shards: args.shards,
     };
     let first = pb::ClusterMember {
+        labels: zone_labels(args.zone),
         audit: Some(audit),
         ..record_of(&member)
     };
     // Refuse an insecure key path before recording the new membership.
     write_member_keys(&dir, &ca, &ca_key, &cert, &key, &hex(&random32()?))?;
-    runtime()?.block_on(append_records(&config, args.shards, &pinned, first))?;
+    runtime()?.block_on(append_records(&config, args.shards, &pinned, first.clone()))?;
     // The first member is shard 0's only voter; its log so far is the
     // committed history of term 0.
     let state = kronik_cluster::raft::Persistent {
@@ -780,7 +803,7 @@ fn init(args: InitArgs) -> anyhow::Result<()> {
             &kronik_cluster::wire::encode_state(&state),
         )?;
     }
-    write_book(&dir, &[record_of(&member)], member.shards)?;
+    write_book(&dir, &[first], member.shards)?;
     write_private(
         &dir.join("member.json"),
         &serde_json::to_vec_pretty(&member)?,
@@ -806,6 +829,7 @@ fn init_plan(
     shards: u32,
     [advertise, listen, gateway]: [&str; 3],
     pinned: usize,
+    zone: Option<&str>,
 ) -> String {
     let dir = data.join(DIR);
     let states = if shards == 1 {
@@ -827,7 +851,7 @@ fn init_plan(
     records.push("ClusterMember (member 1, with this reason)".to_owned());
     format!(
         "Dry run: would make {data} the first member of a new cluster of {shards} shard{s}\n\
-         member 1  advertise {advertise}, listen {listen}, gateway {gateway}\n\
+         member 1  advertise {advertise}, listen {listen}, gateway {gateway}{zone}\n\
          actors    {pinned} stay on shard 0\n\
          files     {dir}/: ca.pem, ca.key, node.pem, node.key, cluster.key, {states}, members, member.json\n\
          records   {records}, appended to {log}\n\
@@ -835,6 +859,7 @@ fn init_plan(
         data = data.display(),
         s = if shards == 1 { "" } else { "s" },
         dir = dir.display(),
+        zone = zone.map_or_else(String::new, |z| format!(", zone {z}")),
         records = records.join(", "),
         log = data.join("branches/main/log").display(),
     )
@@ -983,6 +1008,8 @@ struct JoinRequest {
     token: String,
     advertise: String,
     gateway: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    zone: Option<String>,
     /// The joining command's audit, which the member's record keeps; a node
     /// of an earlier version sends none.
     #[serde(default)]
@@ -1028,6 +1055,8 @@ struct JoinResponse {
     cluster_key: String,
     master_key: Option<String>,
     members: Vec<(NodeId, String, String)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    zones: BTreeMap<NodeId, String>,
     #[serde(default = "one")]
     shards: u32,
 }
@@ -1102,7 +1131,8 @@ fn join(args: JoinArgs) -> anyhow::Result<()> {
                 &t,
                 &config.server.data_dir,
                 key,
-                [&args.advertise, &args.listen, &gateway]
+                [&args.advertise, &args.listen, &gateway],
+                args.zone.as_deref(),
             )
         );
         return Ok(());
@@ -1111,10 +1141,18 @@ fn join(args: JoinArgs) -> anyhow::Result<()> {
         token: args.join_token.trim().to_owned(),
         advertise: args.advertise.clone(),
         gateway: gateway.clone(),
+        zone: args.zone.clone(),
         audit: Some(audit.into()),
     })?);
     // The runtime, and every thread it had, is gone before root is given up.
-    let res = runtime()?.block_on(ask_to_join(t.address.clone(), tls, body))?;
+    let mut res = runtime()?.block_on(ask_to_join(t.address.clone(), tls, body))?;
+    if res.zones.get(&res.node) != args.zone.as_ref() {
+        eprintln!(
+            "warning: the leader did not confirm the requested zone for member {}; \
+             verify its label with `kronik cluster status` before relying on placement",
+            res.node
+        );
+    }
     if let Some(material) = &res.master_key {
         let retry = || {
             format!(
@@ -1175,10 +1213,14 @@ fn join(args: JoinArgs) -> anyhow::Result<()> {
             node: *node,
             address: address.clone(),
             gateway: gateway.clone(),
+            labels: zone_labels(res.zones.remove(node)),
             ..Default::default()
         })
         .collect();
-    book.push(record_of(&member));
+    book.push(pb::ClusterMember {
+        labels: zone_labels(res.zones.remove(&member.node)),
+        ..record_of(&member)
+    });
     write_book(&dir, &book, member.shards)?;
     write_private(
         &dir.join("member.json"),
@@ -1214,6 +1256,7 @@ fn join_plan(
     data: &Path,
     key: &Path,
     [advertise, listen, gateway]: [&str; 3],
+    zone: Option<&str>,
 ) -> String {
     let left = t.expires_ms.saturating_sub(unix_ms()) / 60_000;
     let key_line = if key.exists() {
@@ -1231,11 +1274,12 @@ fn join_plan(
         "Dry run: would join cluster {cluster} through {address}, which answered with the \
          token's CA\n\
          token     valid for {left} more minute{s}; not used\n\
-         member    advertise {advertise}, listen {listen}, gateway {gateway}\n\
+         member    advertise {advertise}, listen {listen}, gateway {gateway}{zone}\n\
          data      {data} holds no log\n\
          key       {key_line}\n\
          Nothing was written.\n",
         cluster = t.cluster,
+        zone = zone.map_or_else(String::new, |z| format!(", zone {z}")),
         address = t.address,
         s = if left == 1 { "" } else { "s" },
         data = data.display(),
@@ -1299,10 +1343,54 @@ async fn status(args: ConfigArg, json: bool) -> anyhow::Result<()> {
     let text = if json {
         serde_json::to_string(&v)?
     } else {
+        if let Some(warning) = zone_warning(&v) {
+            eprintln!("warning: {warning}");
+        }
         serde_json::to_string_pretty(&v)?
     };
     println!("{text}");
     Ok(())
+}
+
+fn zone_warning(status: &serde_json::Value) -> Option<String> {
+    let zones: BTreeMap<_, _> = status["members"]
+        .as_array()?
+        .iter()
+        .filter(|m| m["persisted_phase"] != "REMOVED")
+        .filter_map(|m| Some((m["member_id"].as_u64()?, m["labels"]["zone"].as_str()?)))
+        .collect();
+    if zones.is_empty() {
+        return None;
+    }
+    let count = zones.values().collect::<BTreeSet<_>>().len();
+    if count < 3 {
+        return Some(format!(
+            "fewer than three distinct failure zones ({count} labeled); all members are \
+             eligible to vote, without three-zone protection"
+        ));
+    }
+    let pending = status["shards"]
+        .as_array()?
+        .iter()
+        .filter_map(|shard| {
+            let local = &shard["local"];
+            let voters = local["voters"].as_array()?;
+            let distinct = voters
+                .iter()
+                .filter_map(|id| zones.get(&id.as_u64()?))
+                .collect::<BTreeSet<_>>();
+            let committed =
+                local["configuration_index"].as_u64()? <= local["commit_index"].as_u64()?;
+            (!committed || voters.len() != 3 || distinct.len() != 3)
+                .then_some(shard["shard_id"].as_u64()?)
+        })
+        .collect::<Vec<_>>();
+    (!pending.is_empty()).then(|| {
+        format!(
+            "three voters in three zones not yet confirmed on this member for shards: {}",
+            ranges(&pending)
+        )
+    })
 }
 
 /// The status of the member's daemon at `local`, asked over the cluster
@@ -3365,11 +3453,16 @@ async fn handle_join(
             Bytes::from_static(b"a cluster needs [keys] source = \"file\" in this version"),
         ));
     }
+    let zone = match req.zone.as_deref().map(parse_zone).transpose() {
+        Ok(zone) => zone,
+        Err(why) => return Ok((400, Bytes::from_static(why.as_bytes()))),
+    };
     // The id is chosen where it is recorded, one join at a time (#1172).
     let node = match member
-        .add(
+        .add_labeled(
             req.advertise.clone(),
-            req.gateway.clone(),
+            req.gateway,
+            zone_labels(zone),
             req.audit.map(pb::Audit::from),
         )
         .await
@@ -3396,6 +3489,15 @@ async fn handle_join(
         None => None,
     };
     tracing::info!(member = node, address = %req.advertise, "a member joined");
+    let members = member.members();
+    let mut zones: BTreeMap<_, _> = members
+        .values()
+        .filter(|m| !m.removed)
+        .filter_map(|m| Some((m.node, m.labels.get("zone")?.clone())))
+        .collect();
+    if let Some(zone) = req.zone {
+        zones.insert(node, zone);
+    }
     let res = JoinResponse {
         node,
         cluster_id: cluster_id.to_owned(),
@@ -3405,8 +3507,8 @@ async fn handle_join(
         key,
         cluster_key: read(dir, "cluster.key")?,
         master_key,
-        members: member
-            .members()
+        zones,
+        members: members
             .values()
             .filter(|m| !m.removed && m.node != node)
             .map(|m| (m.node, m.address.clone(), m.gateway.clone()))
@@ -3714,13 +3816,9 @@ async fn leaving(
                     ));
                 }
             }
-            None => {
-                return Ok((
-                    202,
-                    Bytes::from_static(b"shard 0 has no leader now; waiting"),
-                ));
-            }
+            None => return confirm_removal(member, me, links).await,
         }
+        member.confirm_own_removal();
         return Ok((
             202,
             Bytes::from_static(b"removed; handing over this member's shards"),
@@ -3784,6 +3882,12 @@ async fn confirm_removal(
     links: &Links,
 ) -> anyhow::Result<(u16, Bytes)> {
     let waiting = unconfirmed_shards(member, node, links).await;
+    if node == member.id && !member.is_removed() {
+        return Ok((
+            202,
+            Bytes::from_static(b"shard 0 has no leader now; waiting"),
+        ));
+    }
     if waiting == 0 {
         Ok((200, Bytes::new()))
     } else {
@@ -3812,6 +3916,14 @@ fn leaving_audit(body: &Bytes) -> anyhow::Result<Option<pb::Audit>> {
 struct LeaveStatus {
     local_member_id: NodeId,
     shards: Vec<LeaveReplica>,
+    #[serde(default)]
+    members: Vec<LeaveMember>,
+}
+
+#[derive(Deserialize)]
+struct LeaveMember {
+    member_id: NodeId,
+    persisted_phase: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3887,6 +3999,20 @@ async fn unconfirmed_shards(member: &Member, me: NodeId, links: &Links) -> usize
         let Ok(Some(status)) = answer else {
             continue;
         };
+        if me == member.id
+            && !member.is_removed()
+            && status
+                .members
+                .iter()
+                .any(|m| m.member_id == me && m.persisted_phase == "REMOVED")
+            && status.shards.iter().any(|s| {
+                s.shard_id == 0
+                    && s.local.role == "LEADER"
+                    && s.local.leader_member_id == Some(status.local_member_id)
+            })
+        {
+            member.confirm_own_removal();
+        }
         for replica in status.shards {
             if let Some(shard) = shards.get_mut(replica.shard_id as usize) {
                 shard.observe(&replica.local, status.local_member_id, me);
@@ -5106,8 +5232,8 @@ fn group_json(s: &GroupStatus) -> serde_json::Value {
     serde_json::json!({
         "term": s.term,
         "role": role,
-        "leader_term": s.leader.map(|_| s.term),
-        "leader_member_id": s.leader,
+        "leader_term": s.live_leader.map(|_| s.term),
+        "leader_member_id": s.live_leader,
         "commit_index": s.commit,
         "applied_index": s.commit,
         "persisted_index": s.persisted,
@@ -5125,13 +5251,18 @@ fn group_json(s: &GroupStatus) -> serde_json::Value {
 fn status_json(member: &Member, cluster: &str, me: NodeId, age: Duration) -> serde_json::Value {
     let s = member.status();
     let local = group_json(&s);
-    let members: Vec<serde_json::Value> = member
-        .members()
+    let book = member.members();
+    let voters = Placement::new(&book).voters(0);
+    let members: Vec<serde_json::Value> = book
         .values()
         .map(|m| {
             let phase = if m.removed {
                 "REMOVED"
-            } else if s.membership.voters.contains(&m.node) {
+            } else if s.membership.voters.contains(&m.node)
+                || (s.membership.learners.contains(&m.node)
+                    && s.membership_index <= s.commit
+                    && voters.as_ref().is_some_and(|want| !want.contains(&m.node)))
+            {
                 "ACTIVE"
             } else {
                 "JOINING"
@@ -5202,7 +5333,7 @@ fn status_json(member: &Member, cluster: &str, me: NodeId, age: Duration) -> ser
         "observation_timeout_ms": 1000,
         "metadata": {
             "shard_id": null,
-            "leader_member_id": s.leader,
+            "leader_member_id": s.live_leader,
             "local": local,
             "under_replicated": under_replicated(&s),
         },
@@ -5211,7 +5342,7 @@ fn status_json(member: &Member, cluster: &str, me: NodeId, age: Duration) -> ser
                 let g = member.group(shard)?.status();
                 Some(serde_json::json!({
                     "shard_id": shard,
-                    "leader_member_id": g.leader,
+                    "leader_member_id": g.live_leader,
                     "local": group_json(&g),
                     "under_replicated": under_replicated(&g),
                 }))
@@ -6240,6 +6371,7 @@ mod tests {
                 advertise: "127.0.0.1:1".into(),
                 listen: "127.0.0.1:1".into(),
                 gateway: None,
+                zone: None,
                 shards: 1,
                 mutation: reasoned(),
             })),
@@ -6258,6 +6390,7 @@ mod tests {
                 advertise: "127.0.0.1:1".into(),
                 listen: "127.0.0.1:1".into(),
                 gateway: None,
+                zone: None,
                 join_token: "token".into(),
                 mutation: reasoned(),
             })),
@@ -6496,6 +6629,7 @@ mod tests {
             token,
             advertise: advertise.to_owned(),
             gateway: advertise.replace(":7480", ":80"),
+            zone: None,
             audit: Some(JoinAudit {
                 token_id: "unix:uid=0".into(),
                 reason: format!("join {advertise}"),
@@ -6592,6 +6726,78 @@ mod tests {
             );
         }
         assert_eq!(join(valid).await.0, 200);
+    }
+
+    #[test]
+    fn zones_take_one_to_63_lowercase_ascii_letters_digits_or_internal_hyphens() {
+        for zone in ["0", "west-2a", &"z".repeat(63)] {
+            assert_eq!(parse_zone(zone).unwrap(), zone);
+        }
+        for zone in [
+            "",
+            "-a",
+            "a-",
+            "A",
+            "a.b",
+            "a_b",
+            "a b",
+            "é",
+            &"a".repeat(64),
+        ] {
+            assert!(parse_zone(zone).is_err(), "{zone:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn join_checks_the_zone_before_adding_a_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let (member, file) = first_member(dir.path()).await;
+        let token = make_token(dir.path(), &file, Duration::from_secs(60)).unwrap();
+        let join = |zone: &str| {
+            let body = serde_json::json!({
+                "token": token, "advertise": "two.test:7480", "gateway": "two.test:80", "zone": zone,
+            });
+            handle_join(
+                &member,
+                dir.path(),
+                &file.cluster_id,
+                None,
+                true,
+                body.to_string().into(),
+            )
+        };
+        let last = member.status().last;
+        let (status, reply) = join("West").await.unwrap();
+        assert_eq!(status, 400);
+        assert!(String::from_utf8_lossy(&reply).contains("zone"));
+        assert_eq!(member.status().last, last);
+
+        let (status, reply) = join("west").await.unwrap();
+        assert_eq!(status, 200);
+        let two: JoinResponse = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(two.zones, BTreeMap::from([(two.node, "west".to_owned())]));
+        let stored = recorded(&member, two.node, |_| true).await;
+        assert_eq!(stored.labels["zone"], "west");
+        let three = ask(&member, dir.path(), &file, "three.test:7480").await;
+        assert_eq!(three.zones, two.zones);
+    }
+
+    #[test]
+    fn joins_without_zones_keep_the_previous_wire_format() {
+        let request = serde_json::json!({
+            "token": "t", "advertise": "two.test:7480", "gateway": "two.test:80", "audit": null,
+        });
+        let join: JoinRequest = serde_json::from_value(request.clone()).unwrap();
+        assert_eq!(join.zone, None);
+        assert_eq!(serde_json::to_value(join).unwrap(), request);
+        let response = serde_json::json!({
+            "node": 2, "cluster_id": "c", "ca": "", "ca_key": "", "cert": "", "key": "",
+            "cluster_key": "", "master_key": null, "shards": 1,
+            "members": [[1, "one.test:7480", "one.test:80"]],
+        });
+        let joined: JoinResponse = serde_json::from_value(response.clone()).unwrap();
+        assert!(joined.zones.is_empty());
+        assert_eq!(serde_json::to_value(joined).unwrap(), response);
     }
 
     /// #1955: `--ttl-minutes` takes 1 to 525600, a year. 0 printed a token
@@ -6748,6 +6954,7 @@ mod tests {
                 token: make_token(dir.path(), &file, Duration::from_secs(60)).unwrap(),
                 advertise: "two.test:7480".into(),
                 gateway: "two.test:80".into(),
+                zone: None,
                 audit: Some(JoinAudit {
                     token_id: token_id.into(),
                     reason: reason.into(),
@@ -6803,6 +7010,7 @@ mod tests {
             advertise: "192.0.2.1:7480".into(),
             listen: "127.0.0.1:7480".into(),
             gateway: None,
+            zone: None,
             shards,
             mutation,
         }
@@ -6816,6 +7024,7 @@ mod tests {
             advertise: "192.0.2.2:7480".into(),
             listen: "127.0.0.1:7480".into(),
             gateway: None,
+            zone: None,
             join_token: token.to_owned(),
             mutation,
         }
@@ -6907,7 +7116,7 @@ mod tests {
     /// where it appended nothing before.
     #[test]
     fn init_records_member_1_with_its_audit() {
-        for shards in [1, 3] {
+        for (shards, zone) in [(1, None), (3, Some("west-2a"))] {
             let root = tempfile::tempdir().unwrap();
             let data = root.path().join("data");
             let config = config_at(root.path(), &data, "");
@@ -6915,7 +7124,9 @@ mod tests {
                 reason: Some("first member".into()),
                 dry_run: false,
             };
-            init(init_args(&config, shards, mutation)).unwrap();
+            let mut args = init_args(&config, shards, mutation);
+            args.zone = zone.map(str::to_owned);
+            init(args).unwrap();
             let changes: Vec<pb::cluster_meta::Change> = log_records(&data)
                 .into_iter()
                 .map(|r| match r {
@@ -6930,6 +7141,11 @@ mod tests {
             assert_eq!(
                 (first.node, first.address.as_str(), first.removed),
                 (1, "192.0.2.1:7480", false)
+            );
+            assert_eq!(first.labels.get("zone").map(String::as_str), zone);
+            assert_eq!(
+                std::fs::read(data.join(DIR).join("members")).unwrap(),
+                kronik_cluster::member::initial_book(vec![first.clone()], shards, Vec::new())
             );
             let audit = first.audit.clone().unwrap();
             assert_eq!(audit.reason, "first member");
@@ -7049,7 +7265,7 @@ mod tests {
     #[test]
     fn init_plan_names_what_init_would_write() {
         let addresses = ["192.0.2.1:7480", "0.0.0.0:7480", "192.0.2.1:80"];
-        let plan = init_plan(Path::new("/var/lib/kronik"), 256, addresses, 10_001);
+        let plan = init_plan(Path::new("/var/lib/kronik"), 256, addresses, 10_001, None);
         for part in [
             "Dry run: would make /var/lib/kronik the first member of a new cluster of 256 shards\n",
             "member 1  advertise 192.0.2.1:7480, listen 0.0.0.0:7480, gateway 192.0.2.1:80\n",
@@ -7063,13 +7279,49 @@ mod tests {
         ] {
             assert!(plan.contains(part), "{part:?} not in:\n{plan}");
         }
-        let one = init_plan(Path::new("/d"), 1, ["a:1", "b:2", "a:3"], 0);
+        let one = init_plan(Path::new("/d"), 1, ["a:1", "b:2", "a:3"], 0, None);
         assert!(one.contains("cluster of 1 shard\n"), "{one}");
         assert!(one.contains(", shard-0.state, "), "{one}");
         assert!(
             one.contains("records   ClusterMember (member 1, with this reason)"),
             "{one}"
         );
+    }
+
+    #[test]
+    fn zone_warnings_distinguish_too_few_zones_from_unconfirmed_shards() {
+        use serde_json::json;
+        let unlabeled = json!({"members": [{"member_id": 1, "labels": {}}]});
+        assert_eq!(zone_warning(&unlabeled), None);
+
+        let shard = |id: u64, voters: &[u64], commit: u64| {
+            json!({
+                "shard_id": id,
+                "local": {"voters": voters, "configuration_index": 5, "commit_index": commit},
+            })
+        };
+        let mut status = json!({
+            "members": [
+                {"member_id": 1, "labels": {"zone": "a"}},
+                {"member_id": 2, "labels": {"zone": "b"}},
+                {"member_id": 3, "labels": {"zone": "c"}, "persisted_phase": "REMOVED"},
+                {"member_id": 4, "labels": {"zone": "a"}},
+            ],
+            "shards": [shard(0, &[1, 2, 3], 5)],
+        });
+        let warning = zone_warning(&status).unwrap();
+        assert!(warning.contains("2 labeled"), "{warning}");
+
+        status["members"][2]["persisted_phase"] = json!("ACTIVE");
+        assert_eq!(zone_warning(&status), None);
+        status["shards"] = json!([
+            shard(0, &[1, 2, 4], 5),
+            shard(1, &[1, 2, 3], 4),
+            shard(2, &[1, 2, 3], 5),
+            shard(3, &[1, 2, 3, 4], 5),
+        ]);
+        let warning = zone_warning(&status).unwrap();
+        assert!(warning.ends_with("shards: 0-1, 3"), "{warning}");
     }
 
     /// #1196: `leave --dry-run` names the shards that have the member and
@@ -7155,6 +7407,7 @@ mod tests {
     /// at chosen points in catch-up across successive polls of /leave.
     struct LeavePeer {
         node: NodeId,
+        retired: Option<NodeId>,
         groups: std::sync::Mutex<[GroupStatus; 2]>,
     }
 
@@ -7180,6 +7433,7 @@ mod tests {
                 .collect();
             let body = serde_json::json!({
                 "local_member_id": self.node,
+                "members": self.retired.map(|id| serde_json::json!({"member_id": id, "persisted_phase": "REMOVED"})).into_iter().collect::<Vec<_>>(),
                 "metadata": shards[0],
                 "shards": shards,
             });
@@ -7193,6 +7447,7 @@ mod tests {
         dir: &Path,
         me: NodeId,
         peers: &[Arc<LeavePeer>],
+        removed: bool,
     ) -> (Arc<Member>, Arc<Links>) {
         let cluster = "c1a57e25";
         let (ca, ca_key) = new_ca(cluster).unwrap();
@@ -7207,7 +7462,7 @@ mod tests {
         let links = Links::new(transport::client_config(&identity(me)).unwrap());
         let mut book = vec![pb::ClusterMember {
             node: me,
-            removed: true,
+            removed,
             ..Default::default()
         }];
         for peer in peers {
@@ -7247,11 +7502,48 @@ mod tests {
             role: Some(Role::Leader),
             term: 1,
             leader: Some(leader),
+            live_leader: Some(leader),
             commit: index,
             membership: kronik_cluster::raft::Membership::voters(voters.iter().copied()),
             membership_index: index,
             ..GroupStatus::default()
         }
+    }
+
+    #[tokio::test]
+    async fn a_learner_that_missed_its_removal_checks_with_shard_zero() {
+        for retired in [None, Some(3)] {
+            let root = tempfile::tempdir().unwrap();
+            let peer = Arc::new(LeavePeer {
+                node: 1,
+                retired,
+                groups: std::sync::Mutex::new([
+                    leave_group(1, &[1, 2], 8),
+                    leave_group(1, &[1, 2, 3], 9),
+                ]),
+            });
+            let (member, links) =
+                departing(root.path(), 3, std::slice::from_ref(&peer), false).await;
+            let poll = || leaving(&member, 3, &links, Bytes::new());
+            assert_eq!(poll().await.unwrap().0, 202);
+            assert_eq!(member.is_removed(), retired.is_some());
+            locked(&peer.groups)[1] = leave_group(1, &[1, 2], 10);
+            assert_eq!(
+                poll().await.unwrap().0,
+                if retired.is_some() { 200 } else { 202 }
+            );
+        }
+    }
+
+    #[test]
+    fn an_isolated_learner_does_not_report_an_expired_leader() {
+        let mut group = leave_group(1, &[1, 2, 3], 10);
+        group.role = Some(Role::Follower);
+        group.membership.learners.insert(4);
+        group.live_leader = None;
+        let local = group_json(&group);
+        assert!(local["leader_member_id"].is_null());
+        assert!(local["leader_term"].is_null());
     }
 
     /// #1738: member 2 took over shard 0 before it received anything on
@@ -7261,6 +7553,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let two = Arc::new(LeavePeer {
             node: 2,
+            retired: None,
             groups: std::sync::Mutex::new([leave_group(2, &[2], 8), GroupStatus::default()]),
         });
         let state = kronik_cluster::raft::Persistent {
@@ -7272,7 +7565,7 @@ mod tests {
             &kronik_cluster::wire::encode_state(&state),
         )
         .unwrap();
-        let (member, links) = departing(root.path(), 1, &[two]).await;
+        let (member, links) = departing(root.path(), 1, &[two], true).await;
         let group = member.group(1).unwrap();
         let sole = tokio::time::timeout(Duration::from_secs(5), group.wait_for(|s| s.ready))
             .await
@@ -7296,13 +7589,15 @@ mod tests {
         let meta = leave_group(2, &[1, 2], 8);
         let two = Arc::new(LeavePeer {
             node: 2,
+            retired: None,
             groups: std::sync::Mutex::new([meta.clone(), follower(leave_group(1, &[1, 2], 9))]),
         });
         let one = Arc::new(LeavePeer {
             node: 1,
+            retired: None,
             groups: std::sync::Mutex::new([follower(meta), leave_group(1, &[1, 2, 3], 10)]),
         });
-        let (member, links) = departing(root.path(), 3, &[two.clone(), one.clone()]).await;
+        let (member, links) = departing(root.path(), 3, &[two.clone(), one.clone()], true).await;
         let poll = || leaving(&member, 3, &links, Bytes::new());
         assert_eq!(poll().await.unwrap().0, 202, "still a voter");
         locked(&one.groups)[1] = GroupStatus {

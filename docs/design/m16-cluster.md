@@ -75,9 +75,9 @@ its leader is the only replica that appends.
   `applied` field in `members` is the LSN. A `members-lsn` that fails its
   check is `STORAGE_CORRUPT`, and the member does not start.
 
-Every member is a voter or a learner of every group, so a group has at most
-as many replicas as the cluster has members; three members give the
-brief's three replicas.
+Every member is a voter or a learner of every group. With three or more
+labeled zones, each group selects three voters in different zones (§6).
+The other members still hold copies.
 
 ## 2. Raft
 
@@ -305,7 +305,7 @@ asks for `/snapshots/<s>`, per shard
   the next member id, records it (`ClusterMeta`), adds it as a learner,
   signs its certificate and sends it the CA, the token key and the master
   key (only a `[keys] source = "file"` master key can be sent). When a
-  learner has caught up, the leader promotes it to voter, one at a time.
+  selected learner has caught up, the leader promotes it, one at a time.
   The learner must be active and, in the current term, have acknowledged
   a nonempty log prefix through the latest configuration and no more than
   64 entries behind the commit index (ADR 0194).
@@ -320,7 +320,18 @@ asks for `/snapshots/<s>`, per shard
   node retries. Joins at different addresses get distinct ids (#1172).
   An address that has not left is refused. Removed ids stay in the book;
   a new disk at an old address never gets its predecessor's vote (#1869).
+- `init` and `join` take `--zone` for `ClusterMember.labels["zone"]`.
+  Each leader selects voters from the same ordered member book, not from
+  local observations of which peers answer. With at least three zones it
+  rotates triples of zones across shards and members within each zone
+  ([ADR 0202](../adr/0202-place-voters-across-zones.md)). Otherwise all
+  members are candidates. A leader promotes selected learners before
+  demoting surplus voters, handing over first if it must itself become a
+  learner, even on shard 0.
 - `kronik cluster status` prints what `GET /v1/cluster/status` answers.
+  `local.voters` is committed once `local.commit_index` reaches
+  `local.configuration_index`; a learner can stay a learner on shard 0
+  and still be `ACTIVE`. An expired leader is not reported.
 - Run as root over the nonroot service's data directory, `init` and `join`
   give up root for its owner before they write in it; `join` writes the
   master key, which is outside it, first. `init --dry-run` gives up root too,
@@ -604,8 +615,8 @@ ADR 0171 records the decisions; this is how they run.
     committed entry and is staying in the cluster, if possible one that is
     not drained. If none can take over, the leader keeps changing membership
     one member at a time.
-    It removes other departing members first, so two leaving voters
-    cannot keep handing the shard to each other (#1827). Even as the
+    It never hands over to another departing voter (#1827), and removes
+    one only with a majority ready in the next configuration. Even as the
     sole voter it adds learners from the book and promotes a learner
     that has caught up (#1739). Only a new leader can remove the
     departing leader from the group. The command waits for
@@ -618,7 +629,10 @@ ADR 0171 records the decisions; this is how they run.
     a configuration index no higher than its commit index. A missing
     answer, an empty group or a follower's older copy on the leader of
     shard 0 cannot confirm a removal. Each poll starts with every shard
-    unconfirmed.
+    unconfirmed. A learner may stop hearing shard 0 before it learns of its
+    own retirement. A committed `/remove` reply or shard 0's leader
+    reporting the id `REMOVED` also lets it begin handover; neither
+    substitutes for the per-shard checks.
 14. **`kronik node drain`** ([ADR 0201](../adr/0201-drain-a-member-for-maintenance.md))
     moves the leaderships off a member that comes back with the same id. The
     drained member goes on voting and replicating. Once a second it hands
@@ -678,8 +692,8 @@ ADR 0171 records the decisions; this is how they run.
   shard 0: a follower's gateway forwards neither upgrades nor streams, and a
   change of that leader closes every connection. A foreign actor's `/data`
   stays on the member that ran it.
-- Placement: every member holds every shard. A cluster of many members
-  would place each shard on a few of them (M17).
+- Placing the votes does not limit storage to the voters: every member
+  still replicates every shard.
 - The simulator runs Raft groups (`kronik-sim/tests/cluster.rs`), the
   shards' nodes with their outboxes and barrier (`tests/shards.rs`) and the
   connections of every shard (`tests/shard_connections.rs`) separately: 16,

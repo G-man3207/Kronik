@@ -6,6 +6,14 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Place shard voters across failure zones (M17, #1998).** `kronik cluster
+  init` and `join` accept `--zone`. With at least three distinct labeled
+  zones, each shard converges to three voters in three different zones.
+  Other members still replicate the shard as learners. With fewer zones
+  all members remain eligible to vote. `cluster status` warns about
+  insufficient zones and unconfirmed placement on stderr unless `--json`
+  is set. Unlabeled clusters keep the previous voting policy.
+
 - **Security: Wasmtime 50.0.5 (#2023).** Existing data needs a passing
   `kronik upgrade check` with the new binary before startup. The patch fixes
   three advisories without changing the engine settings or ignoring any
