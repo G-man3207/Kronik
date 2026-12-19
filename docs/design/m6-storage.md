@@ -558,7 +558,10 @@ subjects whose sealed values have no key in the keystore, for a caller with
   criterion. With `--hosts SOURCE RESTORED` they are two machines that the
   script reaches by SSH, and the bucket is one that both reach. The script
   does not delete a machine: the source's loss is its killed daemon and its
-  deleted directory, of which nothing is read afterwards.
+  deleted directory, of which nothing is read afterwards. It passed that way
+  on 2026-12-19 with a release build of b51fc83a (v0.7.0-dev), on two VPSs
+  and a bucket on a third machine (#2006). Accepting the criterion is the
+  maintainers' decision.
 
 ## 9. Startup target
 
