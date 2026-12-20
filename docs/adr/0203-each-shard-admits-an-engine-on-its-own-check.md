@@ -130,9 +130,10 @@ missing. So even shard 0's check read a busy cluster as a behavior change.
   shard as on a single node; `EngineUpgrade.checked_through_lsn` records
   where the evidence ends.
 - Members do not tell each other their engines, so a leader can hand a shard
-  to a member that will refuse it. `kronik upgrade roll`, its health checks
-  and its rollback are #2003; `kronik cluster status` does not show a shard
-  that its leader refuses.
+  to a member that will refuse it. Since ADR 0212 a member that has refused
+  the shard declines the hand-over. `kronik upgrade roll`, its health checks
+  and its rollback are #2003 (ADR 0212); `kronik cluster status` does not
+  show a shard that its leader refuses.
 - A report stops being this log's when the record at `checked_through_lsn`
   changes or goes: an erasure or `kronik privacy reseal` that rewrites it,
   retention that deletes it, or a follower's tail that a new leader

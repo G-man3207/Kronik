@@ -44,6 +44,7 @@ use crate::config::Config;
 
 mod blobs;
 pub(crate) mod drain;
+pub(crate) mod roll;
 mod snapshots;
 
 const DIR: &str = "cluster";
@@ -3993,6 +3994,9 @@ struct LeaveMember {
 struct LeaveReplica {
     shard_id: u32,
     local: LeaveGroup,
+    /// Set by the shard's leader: whether a voter lacks what it committed.
+    #[serde(default)]
+    under_replicated: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -5023,16 +5027,33 @@ impl Ctx {
         let mut synced = None;
         let mut follower_only = false;
         let mut refused: Option<(String, std::time::Instant)> = None;
+        let report = kronik_sched::upgrade::UpgradeReport::path(
+            &shard_dir(&self.data, s),
+            kronik_runtime::ENGINE_VERSION,
+        );
+        let mut declined: Option<std::time::SystemTime> = None;
         loop {
             let Some(group) = self.member.group(s) else {
                 return;
             };
-            let status = group
-                .wait_for(|st| {
-                    st.fatal.is_some()
-                        || (st.ready && st.role == Some(Role::Leader) && st.commit == st.last)
-                })
-                .await;
+            let leads = group.wait_for(|st| {
+                st.fatal.is_some()
+                    || (st.ready && st.role == Some(Role::Leader) && st.commit == st.last)
+            });
+            tokio::pin!(leads);
+            let status = loop {
+                tokio::select! {
+                    biased;
+                    status = &mut leads => break status,
+                    () = tokio::time::sleep(Duration::from_secs(1)), if declined.is_some() => {
+                        let written = std::fs::metadata(&report).and_then(|m| m.modified());
+                        if written.is_ok_and(|at| declined.is_some_and(|since| at > since)) {
+                            declined = None;
+                            self.member.decline_transfers(s, false);
+                        }
+                    }
+                }
+            };
             if status.fatal.is_some() {
                 if !status.restartable() {
                     // Member::fatal ends the process.
@@ -5107,6 +5128,8 @@ impl Ctx {
                             tracing::error!(shard = s, error = %text, "starting a shard's node failed");
                             refused = Some((text, std::time::Instant::now()));
                         }
+                        declined = Some(std::time::SystemTime::now());
+                        self.member.decline_transfers(s, true);
                     } else if stopped.stopped_while_leading(status.term) {
                         follower_only = true;
                         tracing::error!(
@@ -5125,6 +5148,8 @@ impl Ctx {
                 }
             };
             refused = None;
+            declined = None;
+            self.member.decline_transfers(s, false);
             node.on_segment_rewritten(on_rewritten_segment(self.member.clone(), s));
             let _ = slot.set(node.clone());
             let gateway = Arc::new(Gateway::new(node.clone(), self.gateway.clone()));

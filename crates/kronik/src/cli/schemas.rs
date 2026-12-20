@@ -55,6 +55,10 @@ const COMMANDS: &[(&str, Output)] = &[
         Output::Local(of::<crate::upgrade::UpgradeCheckOutput>),
     ),
     (
+        "upgrade roll",
+        Output::Local(of::<crate::cluster::roll::RollOutput>),
+    ),
+    (
         "cluster init",
         Output::None("it prints the new cluster's id and refuses --json"),
     ),
@@ -560,12 +564,14 @@ pub(crate) fn page() -> String {
          response body unchanged, so its schema is that of the operation it calls,\n\
          as in [openapi.json](openapi.json), the OpenAPI 3.1 description that\n\
          `GET /v1/openapi.json` serves. `explain`, `doctor`, `init`, `build`,\n\
-         `restore`, `upgrade check`, `node drain` and `audit verify` answer\n\
-         themselves. A command that fails prints the [`Error`](#error) object\n\
+         `restore`, `upgrade check`, `upgrade roll`, `node drain` and `audit verify`\n\
+         answer themselves. A command that fails prints the [`Error`](#error) object\n\
          instead and exits 1. These commands also exit 1 for an outcome that is\n\
          not an error, and then print their own object, not `Error`:\n\n\
          - `upgrade check`: its report, when a verified difference remains (`code`\n  \
          is `ENGINE_UPGRADE_DIVERGED`);\n\
+         - `upgrade roll`: its result, when a step failed (`outcome` is\n  \
+         `rolled_back` or `stopped`, and `error` says why);\n\
          - `audit verify`: its report, when it is not `complete`;\n\
          - `doctor`: its report, when a check failed;\n\
          - `proposal status` and `proposals show`: the proposal, when its `status`\n  \

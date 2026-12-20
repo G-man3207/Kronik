@@ -8,6 +8,7 @@
 //! sees it lead one.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,8 +22,8 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 use super::{
-    ConfigArg, LeaveGroup, LeaveReplica, audit_of, cluster_dir, cluster_error, coded, identity,
-    leaving_audit, load_config, loopback, member_status, ranges, require_member, runtime,
+    ConfigArg, LeaveGroup, LeaveReplica, MemberFile, audit_of, cluster_dir, cluster_error, coded,
+    identity, leaving_audit, load_config, loopback, member_status, ranges, require_member, runtime,
 };
 use crate::cli::Mutation;
 
@@ -95,13 +96,7 @@ async fn drain(args: DrainArgs, json: bool) -> anyhow::Result<DrainOutput> {
     let config = load_config(&args.config.config)?;
     let dir = cluster_dir(&config);
     let me = require_member(&dir)?;
-    let mut members = Members {
-        tls: transport::client_config(&identity(&dir)?)?,
-        local: (me.node, loopback(&me.listen)),
-        addresses: BTreeMap::new(),
-    };
-    let here = member_status(&members.local.1, members.tls.clone()).await?;
-    members.learn(&[serde_json::from_value(here).context("this member's status")?]);
+    let mut members = Members::new(&dir, &me).await?;
     let node = args.node;
     let mut seen = Vec::new();
     for round in 1.. {
@@ -169,6 +164,26 @@ async fn drain(args: DrainArgs, json: bool) -> anyhow::Result<DrainOutput> {
     Ok(output)
 }
 
+/// A drain of `node`, or its end, for `kronik upgrade roll`, which reports
+/// it itself: the shards the member led when it began.
+pub(super) async fn quietly(
+    config: PathBuf,
+    node: NodeId,
+    end: bool,
+    reason: String,
+) -> anyhow::Result<Vec<u64>> {
+    let args = DrainArgs {
+        config: ConfigArg { config },
+        node,
+        end,
+        mutation: Mutation {
+            reason: Some(reason),
+            dry_run: false,
+        },
+    };
+    Ok(drain(args, true).await?.led_shards)
+}
+
 /// What `--dry-run` prints.
 fn plan(o: &DrainOutput) -> String {
     let what = if o.drained {
@@ -232,7 +247,7 @@ fn gave_up(node: NodeId, end: bool, recorded: bool, why: &str) -> ApiError {
 }
 
 /// The members' addresses, and how to ask them.
-struct Members {
+pub(super) struct Members {
     tls: Arc<rustls::ClientConfig>,
     /// The member this command runs on, which is asked over loopback.
     local: (NodeId, String),
@@ -240,6 +255,19 @@ struct Members {
 }
 
 impl Members {
+    /// The members that this member's daemon knows of, with the identity in
+    /// `dir`, its cluster directory.
+    pub(super) async fn new(dir: &Path, me: &MemberFile) -> anyhow::Result<Members> {
+        let mut members = Members {
+            tls: transport::client_config(&identity(dir)?)?,
+            local: (me.node, loopback(&me.listen)),
+            addresses: BTreeMap::new(),
+        };
+        let here = member_status(&members.local.1, members.tls.clone()).await?;
+        members.learn(&[serde_json::from_value(here).context("this member's status")?]);
+        Ok(members)
+    }
+
     fn learn(&mut self, seen: &[View]) {
         let Some(book) = newest(seen) else { return };
         self.addresses = book
@@ -257,7 +285,7 @@ impl Members {
     /// The status of every member that answers: `first`'s, and then those of
     /// the others, so that one of them that keeps up with `first` shows at
     /// least what `first` had committed.
-    async fn ask(&mut self, first: NodeId) -> Vec<View> {
+    pub(super) async fn ask(&mut self, first: NodeId) -> Vec<View> {
         let ask = |address: &str| {
             let (address, tls) = (address.to_owned(), self.tls.clone());
             async move {
@@ -338,51 +366,58 @@ pub(super) async fn serve(
     Ok((200, Bytes::new()))
 }
 
-/// One member's `/status`, as far as a drain reads it.
+/// One member's `/status`, as far as a drain or a roll reads it.
 #[derive(Debug, Deserialize)]
-struct View {
-    local_member_id: NodeId,
-    shards: Vec<LeaveReplica>,
-    members: Vec<Seen>,
+pub(super) struct View {
+    pub(super) local_member_id: NodeId,
+    pub(super) shards: Vec<LeaveReplica>,
+    pub(super) members: Vec<Seen>,
 }
 
 impl View {
     fn group(&self, shard: u64) -> Option<&LeaveGroup> {
+        Some(&self.replica(shard)?.local)
+    }
+
+    pub(super) fn replica(&self, shard: u64) -> Option<&LeaveReplica> {
         let at = self
             .shards
             .binary_search_by_key(&shard, |s| s.shard_id.into());
-        Some(&self.shards.get(at.ok()?)?.local)
+        self.shards.get(at.ok()?)
     }
 
-    fn member(&self, id: NodeId) -> Option<&Seen> {
+    pub(super) fn member(&self, id: NodeId) -> Option<&Seen> {
         self.members.iter().find(|m| m.member_id == id)
     }
 }
 
 /// A member in another's members book.
 #[derive(Debug, Deserialize)]
-struct Seen {
-    member_id: NodeId,
-    advertise: String,
+pub(super) struct Seen {
+    pub(super) member_id: NodeId,
+    pub(super) advertise: String,
     persisted_phase: String,
     /// `None` from a version that does not know drains.
-    drained: Option<bool>,
+    pub(super) drained: Option<bool>,
+    /// The engine of the member's daemon, in its own answer only.
+    #[serde(default)]
+    pub(super) engine_version: Option<String>,
 }
 
 impl Seen {
-    fn removed(&self) -> bool {
+    pub(super) fn removed(&self) -> bool {
         self.persisted_phase == "REMOVED"
     }
 }
 
 /// The view that has read the most of shard 0's log, where the members are.
-fn newest(seen: &[View]) -> Option<&View> {
+pub(super) fn newest(seen: &[View]) -> Option<&View> {
     seen.iter()
         .max_by_key(|v| v.group(0).map(|g| g.commit_index))
 }
 
 /// Who leads `shard` in the latest term that any of the answers know.
-fn leader(seen: &[View], shard: u64) -> Option<NodeId> {
+pub(super) fn leader(seen: &[View], shard: u64) -> Option<NodeId> {
     let groups = || seen.iter().filter_map(|v| v.group(shard));
     let term = groups().map(|g| g.term).max()?;
     groups()
@@ -391,7 +426,7 @@ fn leader(seen: &[View], shard: u64) -> Option<NodeId> {
 }
 
 /// The shards that `node` leads to itself or to any member that answers.
-fn led(seen: &[View], node: NodeId) -> Vec<u64> {
+pub(super) fn led(seen: &[View], node: NodeId) -> Vec<u64> {
     let shards: BTreeSet<u64> = seen
         .iter()
         .flat_map(|v| &v.shards)
@@ -402,7 +437,7 @@ fn led(seen: &[View], node: NodeId) -> Vec<u64> {
 }
 
 /// `shard 4`, `shards 0-3, 7` or `no shard`.
-fn shards(ids: &[u64]) -> String {
+pub(super) fn shards(ids: &[u64]) -> String {
     match ids {
         [] => "no shard".to_owned(),
         [one] => format!("shard {one}"),

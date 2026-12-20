@@ -3473,12 +3473,53 @@ Each release has its own engine version, `kronik-<version>+wasmtime-<version>`
 
 ### Cluster members
 
-**Kronik has no command that rolls an engine change over a cluster.**
-`kronik upgrade roll` (M19), with its health checks and its rollback, is
-not built ([#2003](https://github.com/G-man3207/Kronik/issues/2003)). What
-exists is the admission of an engine by each shard
-([ADR 0203](../adr/0203-each-shard-admits-an-engine-on-its-own-check.md)),
-and the steps below use it by hand.
+`kronik upgrade roll` (M19,
+[ADR 0212](../adr/0212-roll-an-engine-change-member-by-member.md)) changes
+the binary of every member, one at a time, and rolls back if a check or a
+health check fails. It needs:
+
+- every member installed by `kronik serve --init`, running as
+  `kronik.service` from the same path on every host, with its configuration
+  at the same path;
+- the new binary copied to one path on every member's host, for example
+  `/usr/local/lib/kronik/kronik-<version>`;
+- on the member where you run the roll, root's ssh to every other member's
+  host, at the host of the address it advertises, without a password and
+  with the host's key known (`ssh <host> true` as root must succeed);
+- a healthy cluster: every member answers and none is drained, and every
+  shard has a leader with every voter caught up.
+
+Look at the plan first, then roll:
+
+```sh
+sudo kronik upgrade roll --binary /usr/local/lib/kronik/kronik-0.8.0 \
+  --reason "upgrade to 0.8.0" --dry-run
+sudo kronik upgrade roll --binary /usr/local/lib/kronik/kronik-0.8.0 \
+  --reason "upgrade to 0.8.0"
+```
+
+The roll takes the members in the order of their ids, the member that leads
+shard 0 last. It drains each one, runs `kronik upgrade check` with the new
+binary on it, installs that binary in place of the old one, which it keeps
+as `<binary>.before-roll`, restarts the service, waits for the member and
+every shard to be healthy, and ends the drain, before it begins the next
+member. A check that does not pass, or a member that is not healthy within
+three minutes, stops the roll. The roll then puts back the old binary on the
+members it switched, the last first, by the same steps, after the members
+still on the old engine have checked the shards that switched, and exits 1
+with the failure. The [CLI
+reference](../reference/cli.md#kronik-upgrade-roll) has the details.
+
+If a step of the rollback fails too, the roll stops where it is and says
+which engine each member runs and whether it is drained. Find out what
+failed and end the drains with `kronik node drain <member> --end --reason
+"..."`. Then either run the roll again with the binary that every member
+should run, which skips the members that run it already, or go on by hand
+with the steps below.
+
+What the roll and the steps below rely on is the admission of an engine by
+each shard
+([ADR 0203](../adr/0203-each-shard-admits-an-engine-on-its-own-check.md)).
 
 On a member of a cluster of several shards, `kronik upgrade check` replays
 the member's copy of every shard and writes one report for each:
@@ -3517,7 +3558,11 @@ engine. Without the report:
 A shard that has switched can be led only by members on the new engine. A
 member on the old binary refuses it in the same way, and one that is
 elected to a switched shard 0 stops. So until every member runs the new
-binary, a switched shard has fewer members that can lead it.
+binary, a switched shard has fewer members that can lead it. A member that
+has refused a shard above 0 does not take it when its leader hands it over,
+so the shard stays with that leader. It takes such a shard again once a
+check run after the refusal has written its report, and an election still
+gives it the shard when no other member can lead it.
 
 A report allows one change of engines. Once a shard's log holds an engine
 change after the record that a report replayed through, the start refuses
@@ -3525,10 +3570,10 @@ that report. So going back needs the old binary's own check of every
 shard, run after the change, and a report that is left from an earlier
 change allows nothing.
 
-To change one member's binary, take one member at a time, and the member
-that leads shard 0 (`metadata.leader_member_id` in `kronik cluster status`)
-last, so that shard 0 stays on the old engine while a member on the old
-binary could be elected to it:
+To change the members' binary by hand, as the roll does, take one member at
+a time, and the member that leads shard 0 (`metadata.leader_member_id` in
+`kronik cluster status`) last, so that shard 0 stays on the old engine while
+a member on the old binary could be elected to it:
 
 1. `kronik node drain <member> --reason "..."`: a drained member is given no
    shard, so it refuses none while its binary changes (see [Maintenance of
