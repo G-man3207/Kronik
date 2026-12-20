@@ -6,6 +6,19 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A turn copies its input for its guest only (#2147).** Besides the copy
+  its guest gets, every turn of a message, an HTTP request or a connection
+  frame copied its whole input up to three more times: for a retry, should
+  the blob store be full, on every node with blobs; into the `TurnBegin`
+  that only a turn with an effect writes; and, for a connection turn, the
+  whole connection input, which only an open turn reads. A turn now shares
+  its input with its effects and gives it to its record: a `TurnBegin`
+  copies it only when it is written, a turn that meets a full blob store
+  gives it back for the retry, and only an open turn copies its event. A
+  message turn with a 512 KiB body makes 4 allocations of that size, not 6,
+  and a frame turn 5, not 8. What a turn runs and records is the same. See
+  [performance](docs/perf.md#input-copies-on-every-turn-for-rare-branches-issue-2147).
+
 - **Blobs: a turn takes a blob lease only when it keeps a blob (#2148).**
   On a node with blobs, every turn took a lease in the blob store's
   process-wide lease table and started a task to renew it, even when its
