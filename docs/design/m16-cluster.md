@@ -501,8 +501,11 @@ ADR 0171 records the decisions; this is how they run.
    Reads of an actor, a turn, a trace or a page of dead letters on another
    member carry shard 0's full scrub inventory. Shard 0 checks the encoded size of
    `/api/<s>` before sending it. A request over 64 MiB, counting names and
-   framing as well as values, gets `PAYLOAD_TOO_LARGE` (#1740). A resend
-   goes to the dead letter's shard (`/resend/<s>`), audited on
+   framing as well as values, gets `PAYLOAD_TOO_LARGE` (#1740). The shard's
+   node keeps the output matcher it builds from that inventory while the
+   names and values it is sent are the same
+   ([ADR 0214](../adr/0214-a-shard-keeps-the-matcher-of-the-inventory-it-is-sent.md)).
+   A resend goes to the dead letter's shard (`/resend/<s>`), audited on
    shard 0. An operator's send to another shard's actor and a resend
    there carry the name of the caller's token, which that shard's leader
    looks up in its member's copy of the token store (§5) before it queues

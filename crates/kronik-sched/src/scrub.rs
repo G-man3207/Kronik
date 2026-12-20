@@ -1150,11 +1150,57 @@ impl CertifiedScrubber {
         // Built outside the lock, which is taken only to read or to replace
         // the entry: misses that race build one matcher each, rather than
         // wait for one another.
-        let patterns = crate::effects::secret_patterns(&snapshot.values);
-        let matcher = Arc::new(
-            CompiledScrubber::new_output(&patterns, MAX_SECRET_PATTERN_BYTES)?.into_owned(),
-        );
+        let matcher = output_matcher(&snapshot.values)?;
         *kronik_core::sync::lock(&self.held) = Some((snapshot.fingerprint, matcher.clone()));
+        Ok(matcher)
+    }
+}
+
+/// Secret names and values as a certified snapshot holds them.
+type Inventory = [(String, Arc<zeroize::Zeroizing<Vec<u8>>>)];
+
+fn output_matcher(values: &Inventory) -> Result<Arc<CompiledScrubber<'static>>, ScrubError> {
+    let patterns = crate::effects::secret_patterns(values);
+    Ok(Arc::new(
+        CompiledScrubber::new_output(&patterns, MAX_SECRET_PATTERN_BYTES)?.into_owned(),
+    ))
+}
+
+/// The output matcher of the inventory that shard 0's API sends with a read
+/// of another shard, kept while the names and values sent are the same
+/// (#2150, ADR 0214). The shard's node has no certificate of its own whose
+/// fingerprint could tell two inventories apart, so the entry holds the
+/// inventory it was built from and is used only for an equal one.
+#[derive(Default)]
+pub struct SentScrubber {
+    held: Mutex<Option<Arc<Sent>>>,
+}
+
+struct Sent {
+    inventory: Box<Inventory>,
+    matcher: Arc<CompiledScrubber<'static>>,
+}
+
+impl SentScrubber {
+    /// The matcher of `sent`, built unless the one held was built from the
+    /// same names and values in the same order. `Err` when it cannot be
+    /// built. That and an empty inventory leave the entry held as it was:
+    /// the reads whose answers need no scrub send an empty one, between the
+    /// reads that send shard 0's.
+    pub fn get(&self, sent: &Inventory) -> Result<Arc<CompiledScrubber<'static>>, ScrubError> {
+        let held = kronik_core::sync::lock(&self.held).clone();
+        if let Some(held) = held
+            && *held.inventory == *sent
+        {
+            return Ok(held.matcher.clone());
+        }
+        let matcher = output_matcher(sent)?;
+        if !sent.is_empty() {
+            *kronik_core::sync::lock(&self.held) = Some(Arc::new(Sent {
+                inventory: sent.into(),
+                matcher: matcher.clone(),
+            }));
+        }
         Ok(matcher)
     }
 }

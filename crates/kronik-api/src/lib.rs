@@ -1468,9 +1468,12 @@ impl Api {
         value.scrub_certified(self.node.certified_scrubber(snapshot))
     }
 
+    /// A read's answer. A read shard 0's API sent ([`Self::read_shard`]) is
+    /// scrubbed with the matcher the node keeps for the inventory sent with
+    /// it, which is built once per inventory and not once per read (#2150).
     fn ok_scrubbed<T: ScrubbedOutput>(&self, mut value: T) -> Result<ApiResponse> {
         match &self.inventory {
-            Some(secrets) => value.scrub_free(&kronik_sched::effects::secret_patterns(secrets))?,
+            Some(secrets) => value.scrub_certified(self.node.sent_scrubber(secrets))?,
             None => self.scrub_certified(&self.node.native_secret_snapshot()?, &mut value)?,
         }
         ok(&value)

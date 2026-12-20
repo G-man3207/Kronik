@@ -2575,6 +2575,76 @@ streams send different buffers. The runs above had that test's rooms with
 1,000 connections, nine broadcasts each, a clock, and an allocator that
 also adds up the bytes live.
 
+## A secret-scrub matcher per read of another shard (issue #2150)
+
+#1914 kept the output matcher of a node's own certified inventory. On a
+cluster of several shards, a read of another shard's actor, its history, a
+turn, a trace or a page of dead letters is answered by the node that leads
+that shard. That node has no secret store: shard 0's API sends its scrub
+inventory with the read, and the node built an output matcher from the
+whole inventory for every answer.
+
+The shard's node now keeps the matcher with the inventory it was built
+from, and uses it while the names and values it is sent are the same
+([ADR 0214](adr/0214-a-shard-keeps-the-matcher-of-the-inventory-it-is-sent.md)).
+A secret set or set again builds the next one. A deleted secret's value
+stays in the inventory, so its delete builds none. The answers are the
+same, and the read still carries the whole inventory: its 64 MiB limit
+(#1740) is unchanged.
+
+### Results (2026-12-20)
+
+Debug builds of `main` at `74c3e9a3` with the change and of the same tree
+without it.
+
+**Two nodes in one process.** kronik-api's shard tests stand two local
+nodes in for shards 0 and 1, with no cluster port between them. A throwaway
+test set the secrets on shard 0, then timed 51 reads of
+`GET /v1/actors/counter/one`, an actor of shard 1, through shard 0's API,
+on a machine with four vCPUs (AMD EPYC Genoa). Each time is the median of a
+run's reads. The rows of 1, 10 and 100 secrets give two alternating runs of
+each build, and the row of 1,000 one run of each, during which other builds
+shared the machine.
+
+| | Before | After |
+| --- | ---: | ---: |
+| Fifty reads of another shard's actor, one secret: matchers built | 50 | 1 |
+| The same read, one secret: time | 0.69 to 0.71 ms | 0.29 to 0.30 ms |
+| The same read, 10 secrets: time | 2.2 ms | 0.95 to 0.99 ms |
+| The same read, 100 secrets: time | 16.3 to 16.7 ms | 8.0 ms |
+| The same read, 1,000 secrets: time | 161 ms | 75 ms |
+
+After the change the read takes what a read of shard 0's own actor takes,
+which was the same before the change and after it: 0.28 ms with one secret,
+0.95 to 0.98 ms with 10, 7.8 to 8.1 ms with 100 and 77 to 78 ms with 1,000.
+
+**Three members.** A cluster of three members and four shards on three
+machines of four vCPUs each, which other builds shared during the runs.
+Member 1 led shards 0 and 3, member 2 shard 1 and member 3 shard 2, for
+both builds. With 301 secrets set, a throwaway script on member 1 timed 101
+reads of `GET /v1/actors/counter/<key>` through the API socket for an actor
+of each shard. Each time is the median of a run, and the table gives the
+range of three runs.
+
+| A read of an actor of | Before | After |
+| --- | ---: | ---: |
+| shard 0, the API's own node | 23.2 to 23.8 ms | 23.6 to 24.4 ms |
+| shard 3, which member 1 leads too | 45.8 to 48.0 ms | 22.7 to 24.6 ms |
+| shard 1, over the cluster port to member 2 | 63.5 to 66.7 ms | 32.9 to 33.3 ms |
+| shard 2, over the cluster port to member 3 | 152 to 161 ms | 38.1 to 39.3 ms |
+
+A secret set, set again and deleted on that cluster showed in the next read
+of each of the four actors, scrubbed as shard 0's own answer.
+
+`reads_of_another_shard_under_one_inventory_compile_one_matcher` in
+`crates/kronik-api/tests/shards.rs` counts the builds with kronik-effects'
+`test-util` counter: fifty reads of another shard's actor build at most one
+matcher, also after a secret is set, set again or deleted, and each answer
+is scrubbed as shard 0's own. Before the change the fifty reads built
+fifty. `crates/kronik-sched/src/scrub/tests.rs` checks that the kept
+matcher is rebuilt only for other names or values, and that an empty or
+oversized inventory does not replace it.
+
 ## M32 benchmark and regression contract
 
 The M32 targets are unchanged:
