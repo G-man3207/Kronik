@@ -2263,16 +2263,29 @@ mod tests {
             acme.keys.key_path(&acme.server.data_dir),
             PathBuf::from(MASTER_KEY)
         );
-        let plain =
-            Config::parse(&config_file(&[], None, &Default::default()).unwrap(), path).unwrap();
+        let text = config_file(&[], None, &Default::default()).unwrap();
+        let mut plain = Config::parse(&text, path).unwrap();
         assert_eq!(plain.tls.mode, crate::config::TlsMode::Off);
         assert_eq!(plain.http_listen(), "0.0.0.0:80".parse().unwrap());
-        // Apart from TLS and the listen address, the file is the brief's.
         let defaults = Config::default();
-        assert_eq!(plain.gateway, defaults.gateway);
-        assert_eq!(plain.retention, defaults.retention);
-        assert_eq!(plain.promote, defaults.promote);
-        assert_eq!(plain.log, defaults.log);
+        plain.server.http_listen = defaults.server.http_listen;
+        plain.keys.master_key_file = defaults.keys.master_key_file.clone();
+        assert_eq!(
+            plain, defaults,
+            "the template must repeat every default of config.rs"
+        );
+        let connections = text
+            .lines()
+            .skip_while(|line| !line.starts_with("# [connections]"))
+            .take_while(|line| !line.is_empty())
+            .map(|line| format!("{}\n", line.strip_prefix("# ").unwrap()))
+            .collect::<String>();
+        assert!(connections.starts_with("[connections]"), "{text}");
+        assert_eq!(
+            Config::parse(&connections, path).unwrap(),
+            defaults,
+            "the commented [connections] table must show the defaults"
+        );
     }
 
     /// The generated comment must not call a TLS admin listener metrics-only.
