@@ -919,7 +919,9 @@ pub(crate) struct TurnSpec {
     pub config: Arc<Config>,
     pub limits: KindLimits,
     pub call_chain: Vec<ActorRef>,
-    /// The `TurnBegin` written before the first external effect.
+    /// The `TurnBegin` written before the first external effect. A new
+    /// turn's has no input: [`TurnFx::admitted_begin`] adds
+    /// [`FxState::input`].
     pub begin: pb::TurnBegin,
     /// Recorded results of an earlier execution (re-runs only).
     pub recorded: Option<Vec<pb::EffectRecord>>,
@@ -937,6 +939,10 @@ pub(crate) struct TurnSpec {
 #[derive(Default)]
 pub(crate) struct FxState {
     pub begun: bool,
+    /// The turn's input, shared with the turn while its guest runs: only a
+    /// `TurnBegin` that is written copies it (#2147). Whoever takes the
+    /// state back drops it, so the turn's record takes the input itself.
+    pub input: Option<Arc<pb::Input>>,
     /// Every effect of the turn, denied ones included.
     pub records: Vec<pb::EffectRecord>,
     /// What the turn's record may still take: every effect and compensation
@@ -1105,7 +1111,12 @@ impl TurnFx {
         Ok(())
     }
 
-    pub fn new(node: Arc<Node>, spec: TurnSpec, original_execution: AuthLease) -> Arc<TurnFx> {
+    pub fn new(
+        node: Arc<Node>,
+        spec: TurnSpec,
+        input: Arc<pb::Input>,
+        original_execution: AuthLease,
+    ) -> Arc<TurnFx> {
         let begun = spec.recorded.is_some();
         let budget = spec.budget.clone();
         let effect_bytes =
@@ -1116,6 +1127,7 @@ impl TurnFx {
             original_execution,
             state: Mutex::new(FxState {
                 begun,
+                input: Some(input),
                 budget,
                 effect_bytes,
                 ..FxState::default()
@@ -1164,8 +1176,14 @@ impl TurnFx {
         state.records.push(rec);
     }
 
-    pub(crate) fn admitted_begin(&self) -> &pb::TurnBegin {
-        &self.spec.begin
+    /// The turn's `TurnBegin`: a re-run's as it was written, a new turn's
+    /// with its input, as long as [`FxState::input`] holds it.
+    pub(crate) fn admitted_begin(&self) -> pb::TurnBegin {
+        let mut begin = self.spec.begin.clone();
+        if begin.input.is_none() {
+            begin.input = lock(&self.state).input.as_deref().cloned();
+        }
+        begin
     }
 
     fn kind(&self) -> &str {
@@ -1243,7 +1261,7 @@ impl TurnFx {
         }
         // Sealed against the turn's provenance: an erasure that began while
         // the turn ran leaves tombstones, never a newer key (crate::erasure).
-        let mut begin = Record::TurnBegin(self.spec.begin.clone());
+        let mut begin = Record::TurnBegin(self.admitted_begin());
         let fence = self
             .node
             .seal_born(&mut begin, self.spec.born)

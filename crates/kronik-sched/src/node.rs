@@ -325,9 +325,9 @@ impl Job {
     }
 }
 
-/// What a job needs to run again unchanged after it met a full blob store.
+/// What a job needs to run again unchanged after it met a full blob store,
+/// besides its input, which the turn gives back ([`JobProgress::blob_input`]).
 struct BlobRetry {
-    input: pb::Input,
     key: pb::CausalKey,
     subject: Option<String>,
     rerun: Option<Rerun>,
@@ -350,13 +350,22 @@ struct JobProgress<'a> {
     /// Only a full blob store needs the begin and the last result's LSN
     /// to retry in this process (ADR 0117 §9).
     blob_wait: Option<Box<(pb::TurnBegin, u64)>>,
+    /// The job's input, given back by a turn that met a full blob store
+    /// before it wrote its `TurnBegin`, so that the retry runs it unchanged
+    /// without a copy kept for every job (#2147). A migration that met it
+    /// gives back the job's input, not its own.
+    blob_input: Option<Box<pb::Input>>,
 }
 
 impl JobProgress<'_> {
-    fn stash_blob_wait(&mut self, begin: &pb::TurnBegin, last_result_lsn: u64) {
+    /// Keeps what the retry of a turn that met a full blob store runs:
+    /// its `TurnBegin` once written, else the input it holds.
+    fn stash_blob_wait(&mut self, mut begin: pb::TurnBegin, last_result_lsn: u64) {
         self.may_have_run &= self.begun;
         if self.begun {
-            self.blob_wait = Some(Box::new((begin.clone(), last_result_lsn)));
+            self.blob_wait = Some(Box::new((begin, last_result_lsn)));
+        } else {
+            self.blob_input = begin.input.take().map(Box::new);
         }
     }
 
@@ -1920,12 +1929,12 @@ impl Node {
                 may_have_run: job.rerun.is_some(),
                 begun: job.rerun.is_some(),
                 blob_wait: None,
+                blob_input: None,
             };
             let close = connections::close_counts(&job.input);
             // What an unchanged run needs, should the turn meet a full blob
             // store (ADR 0117 §9).
             let blob_retry = self.blobs.as_ref().map(|_| BlobRetry {
-                input: job.input.clone(),
                 key: job.causal_key.clone(),
                 subject: job.subject.clone(),
                 rerun: job.rerun.clone(),
@@ -2173,9 +2182,12 @@ impl Node {
                     .await
                 }
                 None => {
+                    let Some(input) = progress.blob_input.take() else {
+                        break;
+                    };
                     self.run_job(
                         actor,
-                        again.input.clone(),
+                        *input,
                         again.key.clone(),
                         parent_time,
                         again.subject.clone(),
@@ -2844,7 +2856,7 @@ impl Node {
                     to_schema_version: target,
                 })),
             };
-            let r = self
+            let r = match self
                 .run_turn(
                     actor,
                     &kind,
@@ -2860,7 +2872,16 @@ impl Node {
                     born,
                     progress,
                 )
-                .await?;
+                .await
+            {
+                Ok(r) => r,
+                Err(error) => {
+                    if error.code == ErrorCode::BlobStoreFull {
+                        progress.blob_input = Some(Box::new(input));
+                    }
+                    return Err(error);
+                }
+            };
             // The migration has a terminal record. Its begin cannot
             // belong to the next migration or the input's own turn.
             progress.begun = false;
@@ -3249,6 +3270,7 @@ impl Node {
             ))
             .await;
         }
+        let input = Arc::new(input);
         let fx = TurnFx::new(
             me,
             TurnSpec {
@@ -3271,13 +3293,14 @@ impl Node {
                     causal_key: Some(key.clone()),
                     logical_time_ms: time,
                     random_seed: seed.to_vec(),
-                    input: Some(input.clone()),
+                    input: None,
                     config_epoch: epoch,
                 }),
                 recorded,
                 origin: origin.clone(),
                 born,
             },
+            input.clone(),
             original_execution,
         );
         let sql = Arc::new(Mutex::new(SqlTurn::new(
@@ -3370,7 +3393,7 @@ impl Node {
                 if progress.begun {
                     let effects = self.logged_effects(&fx, &execution_id).await?;
                     return Box::pin(self.close_open_turn(
-                        fx.admitted_begin().clone(),
+                        fx.admitted_begin(),
                         effects,
                         ErrorCode::BlobMissing,
                         message,
@@ -3388,6 +3411,7 @@ impl Node {
         };
         drop(out.sql.take());
         let mut fxs = std::mem::take(&mut *lock(&fx.state));
+        fxs.input = None;
         let causal_id = causal::causal_id(&key);
         emit_logs(
             actor,
@@ -3478,7 +3502,9 @@ impl Node {
             }
             _ => None,
         };
-        let connection_input = kronik_proto::connection::input(Some(&input)).cloned();
+        let open_input = kronik_proto::connection::input(Some(&input))
+            .filter(|c| matches!(c.event, Some(pb::connection_input::Event::Open(_))))
+            .cloned();
         let mut record = pb::TurnRecord {
             execution_id,
             actor: Some(actor.to_pb()),
@@ -3487,7 +3513,7 @@ impl Node {
             causal_key: Some(key.clone()),
             logical_time_ms: time,
             random_seed: seed.to_vec(),
-            input: Some(input),
+            input: Some(Arc::unwrap_or_clone(input)),
             effects: std::mem::take(&mut fxs.records),
             writes: out.writes,
             messages: out.messages,
@@ -3571,7 +3597,11 @@ impl Node {
         {
             return Err(match error {
                 kronik_blob::BlobError::StoreFull { .. } => {
-                    progress.stash_blob_wait(fx.admitted_begin(), fxs.last_result_lsn);
+                    let mut begin = fx.admitted_begin();
+                    if begin.input.is_none() {
+                        begin.input = record.input.take();
+                    }
+                    progress.stash_blob_wait(begin, fxs.last_result_lsn);
                     ApiError::new(ErrorCode::BlobStoreFull, error.to_string())
                 }
                 // Naming the blobs failed on disk: the node stops, as for
@@ -3648,9 +3678,7 @@ impl Node {
         // M24 §4.3: the record is fsynced and applied; the connection
         // opens (or not), and the buffered frames and closes go to their
         // writers, before messages, timers and the turn's result.
-        let open = connection_input
-            .as_ref()
-            .filter(|c| matches!(c.event, Some(pb::connection_input::Event::Open(_))));
+        let open = open_input.as_ref();
         if let Some(edge) = &self.edge {
             if open.is_some() || !connection_ops.is_empty() {
                 let open = open.map(|c| (c, &outcome));
@@ -3823,7 +3851,7 @@ impl Node {
         }
         let canonical = self.logged_effects(fx, execution_id).await?;
         Box::pin(self.fail_recorded_secret(
-            fx.admitted_begin().clone(),
+            fx.admitted_begin(),
             canonical,
             ErrorCode::SecretVersionGone,
             born,

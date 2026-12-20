@@ -2474,6 +2474,50 @@ the next round takes all of them.
 take at most 26 replacements, each with one file fsync and one directory
 fsync. Before the change they took 200.
 
+## Input copies on every turn for rare branches (issue #2147)
+
+Besides the copy its guest gets, the scheduler copied the whole input of
+every turn up to three more times: for the retry of a job that meets a
+full blob store, on every turn of a node with blobs, as production runs;
+into the `TurnBegin` of every new turn, which only a turn with an effect
+writes; and, for a connection turn, the whole connection input after the
+guest ran, which only an open turn uses to settle its open. Each copy is
+a pass over the turn's body, message or frame.
+
+A turn now shares its input with its effects and gives it to its record
+without a copy. Its `TurnBegin` copies the input only when it is written;
+a turn that meets a full blob store gives the input back for the retry;
+and only an open turn copies its connection event. The guest still gets a
+copy of its own: the runtime takes its request by value. What a turn runs
+and records is the same.
+
+### Results (2026-12-20)
+
+Builds of `kronik-sched`'s integration tests at `main` (`d1c2a247`) and of
+the same commit with the change, on a development machine with eight
+vCPUs (AMD EPYC 9354P) that other builds shared (load average 11 to 13).
+Each turn ran on a node with a blob store, on a runtime of two workers,
+and had a payload of 512 KiB: a `probe` message to the `counter` kind,
+which commits without an effect, and a text frame to the `room` kind,
+which answers a command it does not know with a short frame. The counts
+are of a debug build's allocations of at least 512 KiB while the turn ran.
+The times are those of a release build: the median of 61 turns of each
+kind, and the range of three alternating runs.
+
+| | Before | After |
+| --- | ---: | ---: |
+| A message turn: payload-sized allocations | 6 | 4 |
+| A message turn: time | 7.8 to 9.0 ms | 6.5 to 6.9 ms |
+| A frame turn: payload-sized allocations | 8 | 5 |
+| A frame turn: time | 7.6 to 8.3 ms | 5.9 to 6.4 ms |
+
+The four allocations of a message turn are the guest's copy, the runtime's
+lowering of it into the guest's types, and the log's encoding of the
+record and then of its entry. The runtime lowers a text frame in two
+steps. `crates/kronik-sched/tests/input_copies.rs` counts both turns with
+the same allocator, and fails on a fifth allocation of the message turn
+or a sixth of the frame turn.
+
 ## M32 benchmark and regression contract
 
 The M32 targets are unchanged:
