@@ -568,6 +568,8 @@ fn a_fork_at_the_old_edge_of_the_window_works_after_the_base_moved() {
 /// fork with the read error. It is not "no erasure", and not the request's
 /// fault: a promote does not mark the proposal stale. The node keeps its open
 /// database while the file is moved away, so only a reader by path fails.
+/// Without that file the floor is the newest snapshot's, as a follower's is
+/// (#2123), so the snapshot's `state.db` is moved away too.
 #[test]
 fn an_unreadable_erasure_floor_stops_a_fork_without_making_it_stale() {
     let dir = tempdir();
@@ -585,9 +587,17 @@ fn an_unreadable_erasure_floor_stops_a_fork_without_making_it_stale() {
     let (prop, _) =
         p.rt.block_on(props.propose(propose_request(vec![wasm]), p.owner()))
             .unwrap();
-    let state = data.join("branches/main/state.db");
-    let away = data.join("state.db.away");
-    std::fs::rename(&state, &away).unwrap();
+    let (newest, _) = kronik_sched::snapshots::list(data, "main").pop().unwrap();
+    let moved = [
+        (
+            data.join("branches/main/state.db"),
+            data.join("state.db.away"),
+        ),
+        (newest.join("state.db"), data.join("snapshot.db.away")),
+    ];
+    for (file, away) in &moved {
+        std::fs::rename(file, away).unwrap();
+    }
     let err = kronik_fork::pick_base(data, "main", head, false, None).unwrap_err();
     assert!(matches!(err, kronik_fork::BaseError::Store(_)), "{err}");
     let err =
@@ -595,5 +605,7 @@ fn an_unreadable_erasure_floor_stops_a_fork_without_making_it_stale() {
             .unwrap_err();
     assert_eq!(err.code, ErrorCode::Internal, "{err}");
     assert_ne!(p.rt.block_on(props.get(&prop.id)).unwrap().status, "stale");
-    std::fs::rename(&away, &state).unwrap();
+    for (file, away) in &moved {
+        std::fs::rename(away, file).unwrap();
+    }
 }

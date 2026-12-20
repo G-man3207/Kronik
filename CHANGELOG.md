@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **`kronik upgrade check` checks the shards that a member follows
+  (#2123).** On a member of a cluster of several shards, the check failed
+  with `INTERNAL` (`state.db: unable to open database file`) for a shard
+  that the member held snapshots of but had never led: only a shard's
+  leader writes its `state.db`. Every member that joined after the
+  cluster's first start was affected, and `kronik upgrade roll` stopped at
+  its check and rolled back. Such a member now checks the shard from its
+  newest snapshot and the log after it. An erasure in that log rules out
+  every snapshot the member holds, so the check never starts from a copy
+  that still holds erased rows. See
+  [ADR 0203](docs/adr/0203-each-shard-admits-an-engine-on-its-own-check.md).
+
 - **Cluster: a read of another shard whose node stops under it is
   `NOT_LEADER`, not `INTERNAL` (#2127).** A read of an actor, a turn or a
   trace on a shard above 0, such as `GET /v1/actors/<kind>/<key>/history`,

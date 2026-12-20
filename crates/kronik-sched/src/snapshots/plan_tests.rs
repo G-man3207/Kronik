@@ -224,27 +224,15 @@ fn snapshots_before_an_erasure_stay_until_one_after_it_exists() {
     assert_eq!(plan.keep.into_iter().collect::<Vec<_>>(), [50, 100]);
 }
 
-/// #2063: the erasure and rebase floors limit which snapshot a fork starts
-/// from, and come from the branch's `state.db`. With a snapshot to limit, a
-/// missing or corrupt `state.db` is an error, never "no erasure" or "no
-/// rebase". Without one they are not read: a member before its first start
-/// has no `state.db` yet.
-#[test]
-fn the_floors_of_a_missing_or_corrupt_state_db_are_errors() {
-    let dir = tempfile::tempdir().unwrap();
-    let data = dir.path();
-    let state = data.join("branches/main/state.db");
-    std::fs::create_dir_all(state.parent().unwrap()).unwrap();
-    let floors = || (erasure_floor(data, "main"), last_rebase_at(data, "main"));
-    std::fs::write(&state, b"not a SQLite database").unwrap();
-    assert!(matches!(floors(), (Ok(None), Ok(None))));
-    let snapshot = snapshots_dir(data, "main").join(dir_name(1));
+/// A snapshot at `lsn` with a manifest and no files.
+fn bare_snapshot(data: &Path, lsn: Lsn) -> PathBuf {
+    let snapshot = snapshots_dir(data, "main").join(dir_name(lsn));
     std::fs::create_dir_all(&snapshot).unwrap();
     let manifest = Manifest {
         format: 1,
-        id: "main-1".into(),
+        id: format!("main-{lsn}"),
         branch: "main".into(),
-        lsn: 1,
+        lsn,
         engine_version: "test".into(),
         created_wall_ms: 0,
         logical_time_ms: 0,
@@ -259,9 +247,114 @@ fn the_floors_of_a_missing_or_corrupt_state_db_are_errors() {
         serde_json::to_vec(&manifest).unwrap(),
     )
     .unwrap();
+    snapshot
+}
+
+/// #2063: the erasure and rebase floors limit which snapshot a fork starts
+/// from, and come from the branch's `state.db`. With a snapshot to limit, a
+/// corrupt `state.db` is an error, never "no erasure" or "no rebase".
+/// Without one they are not read: a member before its first start has no
+/// `state.db` yet. A member without `state.db` reads them from its newest
+/// snapshot's (#2123), and one that it cannot read is an error too.
+#[test]
+fn the_floors_of_an_unreadable_state_db_are_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let state = data.join("branches/main/state.db");
+    std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+    let floors = || (erasure_floor(data, "main"), last_rebase_at(data, "main"));
+    std::fs::write(&state, b"not a SQLite database").unwrap();
+    assert!(matches!(floors(), (Ok(None), Ok(None))));
+    let snapshot = bare_snapshot(data, 1);
     assert!(matches!(floors(), (Err(_), Err(_))), "corrupt");
     std::fs::remove_file(&state).unwrap();
-    assert!(matches!(floors(), (Err(_), Err(_))), "missing");
-    kronik_store::StateDb::open(rusqlite::Connection::open(&state).unwrap()).unwrap();
+    assert!(
+        matches!(floors(), (Err(_), Err(_))),
+        "missing in the snapshot too"
+    );
+    let sound = |path: &Path| {
+        kronik_store::StateDb::open(rusqlite::Connection::open(path).unwrap()).unwrap();
+    };
+    sound(&snapshot.join("state.db"));
+    assert!(matches!(floors(), (Ok(None), Ok(None))), "the snapshot's");
+    std::fs::write(&state, b"not a SQLite database").unwrap();
+    assert!(
+        matches!(floors(), (Err(_), Err(_))),
+        "corrupt beside a snapshot"
+    );
+    std::fs::remove_file(&state).unwrap();
+    sound(&state);
     assert!(matches!(floors(), (Ok(None), Ok(None))), "sound");
+}
+
+/// #2123: a member without `state.db`, as a shard's follower is, has the
+/// floors that a start from its newest snapshot would have: the snapshot's,
+/// and a StateRebase switch in the log after it. An erasure in the log
+/// after the newest snapshot rules out every snapshot, also one whose own
+/// state names an earlier erasure. A member with `state.db` reads it alone.
+/// Here the newest snapshot is at 2 and has its own erasure there; the log
+/// after it has a switch at 3 and erasures at 5 and 6, in the next segment.
+#[test]
+fn a_member_without_state_db_has_the_floors_of_its_snapshot_and_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let floors = || {
+        (
+            erasure_floor(data, "main").unwrap(),
+            last_rebase_at(data, "main").unwrap(),
+        )
+    };
+    bare_snapshot(data, 1);
+    let snapshot = bare_snapshot(data, 2);
+    let state = snapshot.join("state.db");
+    kronik_store::StateDb::open(rusqlite::Connection::open(&state).unwrap()).unwrap();
+    rusqlite::Connection::open(&state)
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO erasures (subject, key_version, lsn, epoch) VALUES ('user:0', 1, 2, 0);
+             INSERT OR REPLACE INTO meta (k, v) VALUES ('rebase_lsn', 1), ('rebase_base', 0);",
+        )
+        .unwrap();
+    let erasure = |subject: &str| {
+        Record::Erasure(pb::Erasure {
+            epoch: 1,
+            subject: subject.into(),
+            key_version: 1,
+            ..Default::default()
+        })
+    };
+    let switch = Record::StateRebase(pb::StateRebase {
+        rebase_id: "r-000000000001".into(),
+        part: Some(pb::state_rebase::Part::Switch(pb::RebaseSwitch {
+            base_lsn: 1,
+            deployment: Some(pb::Deployment {
+                epoch: 2,
+                cause: pb::DeploymentCause::Rollback as i32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+    });
+    let marker = Record::SnapshotMarker(pb::SnapshotMarker::default());
+    let log = data.join("branches/main/log");
+    std::fs::create_dir_all(&log).unwrap();
+    let segment = |first: Lsn, records: &[&Record]| {
+        let mut image = kronik_log::segment_header("main", first);
+        for (lsn, record) in (first..).zip(records) {
+            kronik_log::encode_entry(lsn, record, &mut image);
+        }
+        std::fs::write(log.join(kronik_log::segment_name(first)), image).unwrap();
+    };
+    segment(1, &[&marker, &erasure("user:0"), &switch]);
+    segment(4, &[&marker, &erasure("user:1"), &erasure("user:2")]);
+    assert_eq!(floors(), (Some(5), Some((3, 1))));
+    segment(4, &[&marker]);
+    assert_eq!(floors(), (Some(2), Some((3, 1))), "no erasure after it");
+    segment(1, &[&marker, &erasure("user:0"), &marker]);
+    assert_eq!(floors(), (Some(2), Some((1, 0))), "no switch after it");
+    kronik_store::StateDb::open(
+        rusqlite::Connection::open(data.join("branches/main/state.db")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(floors(), (None, None), "the state.db of a leader");
 }

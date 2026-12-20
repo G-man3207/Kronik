@@ -75,6 +75,19 @@ missing. So even shard 0's check read a busy cluster as a behavior change.
    the member yet is named (`shards_without_log`) and gets no report. A
    single node, and a cluster made with `--shards 1`, are checked as
    before, in both modes.
+6. **A member checks a shard it follows from its snapshots (#2123).** The
+   check starts from a snapshot that the floors allow: none from before
+   the earliest erasure (docs/design/m8-privacy.md §6.6) and none between
+   the base and the switch of the newest `StateRebase` (ADR 0017). The
+   floors are in the shard's `state.db`, which only the shard's leader
+   writes, and a follower deletes the one its last leadership left at an
+   erasure. On a member without that file, the floors are those that a
+   start from the member's newest snapshot would have: that snapshot's
+   `state.db`, and the switches in the log after it. An erasure in the log
+   after the newest snapshot is after every snapshot the member holds, and
+   rules them all out, also when that snapshot's own state names an
+   earlier erasure. A `state.db` that is there and cannot be read still
+   stops the check (#2063).
 
 ## Alternatives
 
@@ -108,9 +121,26 @@ missing. So even shard 0's check read a busy cluster as a behavior change.
   refuses the engine therefore stays electable: while it leads, the member
   that was behind receives the entries it lacks, and the pause lets it
   win. It also takes a report without a restart.
+- **Take a follower's floors from its earliest erasure, as a leader's
+  `state.db` has them.** With an earlier erasure in its snapshot, that
+  floor allows the snapshots between the two erasures, and they hold the
+  rows of the later one. A leader deletes those once it has a snapshot
+  after the erasure; a follower keeps them until it has fetched that one.
+- **Ask the shard's leader for the floors.** The check runs offline,
+  beside a daemon or without one, and must not depend on the cluster.
+- **Refuse the check of a shard the member has not led.** Every member that
+  joined after the cluster's first start would block an engine change.
 
 ## Consequences
 
+- A member that follows a shard checks it from its newest snapshot and the
+  log after it. While the log holds an erasure newer than every snapshot
+  the member holds, its check replays that shard's log from the first
+  record; once retention has deleted that, the check fails as outside
+  retention until the member has fetched the leader's snapshot after the
+  erasure. Verified by `kronik-sched`'s unit tests of the floors and by
+  `kronik-fork/tests/upgrade.rs` and `rebase.rs`, with a data directory
+  whose `state.db` is gone as a follower's is.
 - A shard that has switched can be led only by members on the new engine,
   until every member runs it. A member on the old engine that is handed such
   a shard refuses it, and the shard has no turns until another member leads
