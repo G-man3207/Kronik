@@ -1894,6 +1894,15 @@ impl LogReader {
         list_segments(&self.env, &self.dir).await
     }
 
+    /// Whether the segment that starts at `start` is in the directory: one
+    /// lookup, where [`Self::starts`] lists and sorts every segment. Retention
+    /// deletes the oldest segment first, so while this one is there,
+    /// retention deleted no record from `start` on.
+    pub async fn has_segment(&self, start: Lsn) -> Result<bool, LogError> {
+        let path = self.dir.join(segment_name(start));
+        Ok(self.env.fs.exists(path).await?)
+    }
+
     /// The raw bytes of the segment that starts at `start`.
     pub async fn read_image(&self, start: Lsn) -> Result<Vec<u8>, LogError> {
         read_file(&self.env, self.dir.join(segment_name(start))).await
