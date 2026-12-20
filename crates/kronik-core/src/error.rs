@@ -189,6 +189,9 @@ codes! {
     HostRedactionFailure = "HOST_REDACTION_FAILURE", 500, "M28",
         "The host could not safely disclose a recorded effect result",
         "Inspect the turn and its effects; repair the scrub inventory or reduce free output, and check the external system before resending.";
+    HttpHostRefused = "HTTP_HOST_REFUSED", 403, "M2",
+        "The fetch's Host header names another host or port than its URL",
+        "Leave out the Host header, or set it to the URL's host and port; a capability covers the URL's host only, so fetch another host by its own URL.";
     HttpPortRefused = "HTTP_PORT_REFUSED", 403, "M2",
         "The fetch URL names a port, which no capability covers",
         "Fetch the scheme's default port by omitting `:port`; ports are not part of the capability.";

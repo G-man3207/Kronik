@@ -375,6 +375,11 @@ interface http-client {
 - **Framing.** The host frames the request from its body. A guest's
   `Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`, `TE`,
   `Trailer`, `Upgrade` and `Proxy-*` headers are not sent.
+- **Host.** Without a `Host` header the host sends the URL's host and port.
+  A guest's `Host` header must name them (in any letter case, with or
+  without the scheme's default port) and appear once, as text; otherwise
+  the guest gets `denied("HTTP_HOST_REFUSED: <host>")` and nothing is sent,
+  so a proxy at the granted host cannot route the request to another.
 - **Rate.** A grant with a rate (`N/s`, `N/m` or `N/h`) makes the call wait
   for a free slot.
 - **Errors.** `network(message)` when the connection fails or breaks,

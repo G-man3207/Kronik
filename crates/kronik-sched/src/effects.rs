@@ -15,7 +15,7 @@ use kronik_core::ids::{ActorRef, TurnId};
 use kronik_core::sync::lock;
 use kronik_effects::http::{
     CompiledScrubber, ScrubError, Target, fingerprint as legacy_http_fingerprint, fingerprint_v2,
-    is_loopback, parse_request_url, prepared_version,
+    is_loopback, names_authority, parse_request_url, prepared_version,
 };
 use kronik_effects::simulator::{EffectRequest, RecordedMatch, ReplayContext};
 use kronik_effects::{Config, Delivery, Grant, KindLimits};
@@ -66,6 +66,22 @@ pub fn scheme_or_port_refusal(
     }
     (scheme == "http" && secret_header)
         .then(|| format!("{}: {host}", ErrorCode::SecretCleartextRefused.as_str()))
+}
+
+/// `Some` when the guest sets a `Host` header that does not name the fetch
+/// URL's authority (#2058). The gate grants and connects to the URL's host;
+/// a proxy or virtual-host listener there routes by `Host`, so another host
+/// would reach a backend no grant covers. One text `Host` naming the URL's
+/// host and port is sent as given. A fork applies it to a fetch it answers
+/// without a recording.
+pub fn host_header_refusal(target: &Target, headers: &[(String, FetchHeader)]) -> Option<String> {
+    let mut hosts = headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("host"));
+    let named =
+        matches!(hosts.next()?, (_, FetchHeader::Text(value)) if names_authority(target, value));
+    (!named || hosts.next().is_some())
+        .then(|| format!("{}: {}", ErrorCode::HttpHostRefused.as_str(), target.host))
 }
 
 pub fn secret_ref(
@@ -2032,6 +2048,7 @@ impl TurnFx {
                     .iter()
                     .any(|(_, value)| matches!(value, FetchHeader::Secret { .. })),
             )
+            .or_else(|| host_header_refusal(target, requested))
         {
             self.note(self.denied(ordinal, kind, cap_target.clone(), error.clone()))?;
             return Ok(Err(error));
@@ -3541,7 +3558,71 @@ impl EffectGate for Gate {
 
 #[cfg(test)]
 mod target_rule_tests {
-    use super::scheme_or_port_refusal;
+    use super::{FetchHeader, host_header_refusal, scheme_or_port_refusal};
+    use kronik_effects::http::parse_url;
+
+    /// #2058: one text `Host` naming the URL's host and port, in any letter
+    /// case and with or without the scheme's default port, passes; another
+    /// host or port, a second `Host`, a secret one, or one that is not a
+    /// bare authority is refused.
+    #[test]
+    fn a_host_header_must_name_the_url_authority() {
+        let refusal = |url: &str, hosts: &[&str]| {
+            let headers: Vec<_> = hosts
+                .iter()
+                .map(|value| ("Host".to_owned(), FetchHeader::Text((*value).into())))
+                .collect();
+            host_header_refusal(&parse_url(url).unwrap(), &headers)
+        };
+        for (url, host) in [
+            ("https://shared.example/x", "shared.example"),
+            ("https://shared.example/x", "Shared.EXAMPLE:443"),
+            ("https://shared.example:443/x", "shared.example"),
+            ("http://shared.example/x", "shared.example:80"),
+            ("http://127.0.0.1:8080/x", "127.0.0.1:8080"),
+            ("http://[::1]:8080/x", "[::1]:8080"),
+        ] {
+            assert_eq!(refusal(url, &[host]), None, "{url} {host}");
+        }
+        assert_eq!(refusal("https://shared.example/x", &[]), None);
+        for (url, hosts) in [
+            ("https://shared.example/x", &["admin.internal"][..]),
+            ("https://shared.example/x", &["shared.example:80"]),
+            ("https://shared.example/x", &["shared.example:8443"]),
+            ("https://shared.example/x", &["shared.example:"]),
+            ("https://shared.example/x", &["shared.example:+443"]),
+            ("https://shared.example/x", &["shared.example:70000"]),
+            ("https://shared.example/x", &["user@shared.example"]),
+            ("https://shared.example/x", &["shared.example/admin"]),
+            ("https://shared.example/x", &[" shared.example"]),
+            (
+                "https://shared.example/x",
+                &["shared.example", "admin.internal"],
+            ),
+            (
+                "https://shared.example/x",
+                &["shared.example", "shared.example"],
+            ),
+            ("http://127.0.0.1:8080/x", &["127.0.0.1"]),
+        ] {
+            assert_eq!(
+                refusal(url, hosts).as_deref(),
+                Some(format!("HTTP_HOST_REFUSED: {}", parse_url(url).unwrap().host).as_str()),
+                "{url} {hosts:?}"
+            );
+        }
+        let secret = [(
+            "host".to_owned(),
+            FetchHeader::Secret {
+                name: "vhost".into(),
+                template: "{}".into(),
+            },
+        )];
+        assert_eq!(
+            host_header_refusal(&parse_url("https://shared.example/").unwrap(), &secret),
+            Some("HTTP_HOST_REFUSED: shared.example".into())
+        );
+    }
 
     /// #269: beyond loopback an explicit port is refused for either scheme,
     /// and cleartext http carries no secret; https without a port, and every

@@ -1011,6 +1011,30 @@ fn identity_replay_over_a_fetch_to_a_refused_port_is_empty() {
     assert_eq!(s.divergent_turns, 0);
 }
 
+/// The same for a `Host` header naming another authority (#2058).
+#[test]
+fn identity_replay_over_a_fetch_with_another_host_header_is_empty() {
+    let dir = tempdir();
+    let p = Proc::start(dir.path());
+    p.grant("http:example.com");
+    let fork_lsn = p.settle();
+    let r = p.http(
+        "f",
+        "fetch-ok",
+        "GET https://example.com/x\nH Host admin.internal",
+    );
+    let body = http_body(&r);
+    assert!(
+        body.contains("HTTP_HOST_REFUSED: example.com"),
+        "{body} {:?}",
+        r.outcome
+    );
+    let out = replay(&p, None, fork_lsn, &opts(Mode::Both), 1);
+    let s = &out.diff.summary;
+    assert!(!s.changed, "{}", String::from_utf8_lossy(&out.bytes));
+    assert_eq!(s.divergent_turns, 0);
+}
+
 /// A capability the actor type lacks is denied in production's words
 /// (#1951): a reveal, a fetch to a host without a grant, a secret header
 /// and an HMAC each record `CAPABILITY_NOT_GRANTED` with the capability,
