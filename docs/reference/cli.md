@@ -1360,6 +1360,15 @@ turns. Turn ids are on main (`main:<lsn>`); fork turns follow once forks
 keep logs. `--json` also has the traced turn's effects, with the secret
 versions each used (`secrets`).
 
+A trace of a main turn reads at most 2000 other turns of its tree, those
+nearest the turn in the log (1000 on each side when both have more), and
+the root input, so a tree of any size answers as fast. A trace that a
+bound cut ends with a line naming it, and `--json` has `truncated` and
+`truncated_by`: `descendants` when the turn caused more than 1000 turns,
+`turns` when the tree has more turns than the trace reads. With `turns`,
+the ancestors stop where the chain leaves the turns read, and turns
+further from this one are left out of the tree.
+
 A turn that carries blobs (M25, M26) ends its line with them, as
 `blob b3:4f1c09ab77e9 (300.0 MiB)`: every reference its input, effects,
 messages, holds and reply carry, several separated by a comma. The hash is

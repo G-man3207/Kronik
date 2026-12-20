@@ -1806,13 +1806,43 @@ impl StateDb {
         })
     }
 
-    /// The turns of a causal tree (root id), in LSN order.
-    pub fn tree(&self, root: &str) -> Result<Vec<TurnRef>, StoreError> {
+    /// At most `limit` turns of a causal tree (root id) on one side of
+    /// `lsn`, nearest first: below it newest first, above it oldest first.
+    /// The query walks the tree's own rows from `lsn`, so its cost is that
+    /// of the rows it returns, not of the tree (#2052).
+    pub fn tree_beside(
+        &self,
+        root: &str,
+        lsn: Lsn,
+        above: bool,
+        limit: usize,
+    ) -> Result<Vec<TurnRef>, StoreError> {
+        let mut st = self.conn.prepare_cached(if above {
+            "SELECT t.lsn, t.segment, t.offset FROM trees r CROSS JOIN turn_index t \
+             ON t.lsn = r.lsn WHERE r.root = ?1 AND r.lsn > ?2 ORDER BY r.lsn LIMIT ?3"
+        } else {
+            "SELECT t.lsn, t.segment, t.offset FROM trees r CROSS JOIN turn_index t \
+             ON t.lsn = r.lsn WHERE r.root = ?1 AND r.lsn < ?2 ORDER BY r.lsn DESC LIMIT ?3"
+        })?;
+        let rows = st.query_map(params![root, i(lsn), limit as i64], turn_ref)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The `limit` oldest turns of actor `kind`/`key` in a causal tree
+    /// (root id).
+    pub fn tree_first_of(
+        &self,
+        root: &str,
+        kind: &str,
+        key: &str,
+        limit: usize,
+    ) -> Result<Vec<TurnRef>, StoreError> {
         let mut st = self.conn.prepare_cached(
-            "SELECT t.lsn, t.segment, t.offset FROM trees r JOIN turn_index t ON t.lsn = r.lsn \
-             WHERE r.root = ?1 ORDER BY r.lsn",
+            "SELECT t.lsn, t.segment, t.offset FROM trees r CROSS JOIN turn_index t \
+             ON t.lsn = r.lsn WHERE r.root = ?1 AND t.kind = ?2 AND t.key = ?3 \
+             ORDER BY r.lsn LIMIT ?4",
         )?;
-        let rows = st.query_map([root], turn_ref)?;
+        let rows = st.query_map(params![root, kind, key, limit as i64], turn_ref)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 

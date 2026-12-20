@@ -92,8 +92,8 @@ syntax-checks `ui/app.js` and runs the admin UI's Node+Chrome test scripts
 (`scripts/test-ui-session-retry.cjs`, `scripts/test-ui-paging-focus.cjs`,
 `scripts/test-ui-paging-end.cjs`, `scripts/test-ui-proposal-view.cjs`,
 `scripts/test-ui-approve-diff.cjs`, `scripts/test-ui-oidc-refusal.cjs`,
-`scripts/test-ui-fork-turn-link.cjs`, `scripts/test-ui-cluster-null.cjs` and
-`scripts/test-ui-stale-response.cjs`),
+`scripts/test-ui-fork-turn-link.cjs`, `scripts/test-ui-cluster-null.cjs`,
+`scripts/test-ui-stale-response.cjs` and `scripts/test-ui-trace-bounds.cjs`),
 which drive a real Chrome over CDP and check some states with axe-core; it
 needs Node.js 22.20 or later with npm and network access, since it installs
 `ui/`'s pinned packages (`npm ci --prefix ui`, which downloads no browser),

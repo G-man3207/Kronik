@@ -619,7 +619,11 @@
     tree.append(element("h3", "Ancestors (root to parent)"));
     if (trace.ancestors.length) tree.append(ancestors); else tree.append(element("p", "No retained ancestors."));
     tree.append(element("h3", "Selected turn and descendants"), traceTree([{ turn_id: trace.turn.turn_id, actor: trace.actor, input: trace.turn.input, outcome: trace.turn.outcome, children: trace.descendants }]));
-    if (trace.truncated) notice(tree, "The server truncated this causal tree at its retained-data or 1,000-turn limit.");
+    const bounds = {
+      descendants: "This turn caused more than 1,000 turns: the tree shows the first 1,000.",
+      turns: "This causal tree has more turns than a trace reads: it shows the 2,000 nearest this turn in the log and the root input, without the ancestors and descendants beyond them.",
+    };
+    for (const bound of trace.truncated_by || []) notice(tree, bounds[bound]);
   }
 
   function comparisons(parent, title, items, name) {

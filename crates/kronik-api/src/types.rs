@@ -1575,7 +1575,24 @@ pub struct TraceResponse {
     pub ancestors: Vec<TurnSummary>,
     /// What the turn caused, as a tree (at most 1000 turns).
     pub descendants: Vec<TraceNode>,
+    /// Whether a bound left turns of the tree out; `truncated_by` names it.
     pub truncated: bool,
+    /// The bounds that left turns out; absent when none did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub truncated_by: Vec<TraceBound>,
+}
+
+/// A bound that left turns out of a trace (`TraceResponse::truncated_by`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TraceBound {
+    /// The turn caused more than 1000 turns: `descendants` holds the first
+    /// 1000, each turn's children in log order.
+    Descendants,
+    /// The causal tree has more turns than a trace reads: the 2000 nearest
+    /// the turn in the log and the root input. `ancestors` and `descendants`
+    /// leave out the turns beyond them.
+    Turns,
 }
 
 /// A turn run in a fork (`POST /v1/forks/{name}/actors/{kind}/{key}/messages`).

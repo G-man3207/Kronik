@@ -10,7 +10,7 @@ use kronik_api::types::{
     LimitsListResponse, LimitsResponse, LimitsView, OrphansResponse, Outcome, Payload, Reply,
     RevokeResponse, Route, SecretBackendsResponse, SecretDeleteResponse, SecretHistoryResponse,
     SecretLinkResponse, SecretResponse, SecretRestoreResponse, SecretVersionPhase, SecretsResponse,
-    TimersResponse, TraceNode, TraceResponse, TurnResponse, TurnSummary,
+    TimersResponse, TraceBound, TraceNode, TraceResponse, TurnResponse, TurnSummary,
 };
 use kronik_core::error::ApiError;
 use kronik_core::explain::{Topic, TopicKind};
@@ -639,8 +639,15 @@ pub fn trace(r: &TraceResponse) -> String {
         )
     );
     tree(&mut out, &r.descendants, &"   ".repeat(depth));
-    if r.truncated {
+    let hit = |bound| r.truncated_by.contains(&bound);
+    if hit(TraceBound::Descendants) || r.truncated && r.truncated_by.is_empty() {
         out.push_str("… more than 1000 turns follow from it; the tree stops here\n");
+    }
+    if hit(TraceBound::Turns) {
+        out.push_str(
+            "… the causal tree has more turns than a trace reads: it shows the 2000 \
+             nearest this one in the log and the root input\n",
+        );
     }
     out.push_str(&next(&[format!("kronik history {}", r.actor)]));
     out
@@ -1976,6 +1983,7 @@ mod tests {
                 children: Vec::new(),
             }],
             truncated: false,
+            truncated_by: Vec::new(),
         });
         println!("{shown}");
         assert_eq!(
@@ -1983,6 +1991,41 @@ mod tests {
             3,
             "{shown}"
         );
+    }
+
+    #[test]
+    fn a_trace_names_each_bound_that_cut_it() {
+        let shown = |truncated, truncated_by| {
+            trace(&TraceResponse {
+                turn: turn_summary("main:9", 9, "message", "tick from counter/a"),
+                actor: "counter/a".into(),
+                root: None,
+                ancestors: Vec::new(),
+                descendants: Vec::new(),
+                truncated,
+                truncated_by,
+            })
+        };
+        let descendants = "more than 1000 turns follow from it";
+        let turns = "it shows the 2000 nearest this one in the log and the root input";
+        for (truncated, by, lines) in [
+            (false, vec![], [false, false]),
+            (true, vec![TraceBound::Descendants], [true, false]),
+            (true, vec![TraceBound::Turns], [false, true]),
+            (
+                true,
+                vec![TraceBound::Descendants, TraceBound::Turns],
+                [true, true],
+            ),
+            (true, vec![], [true, false]),
+        ] {
+            let out = shown(truncated, by);
+            assert_eq!(
+                [out.contains(descendants), out.contains(turns)],
+                lines,
+                "{out}"
+            );
+        }
     }
 
     #[test]
