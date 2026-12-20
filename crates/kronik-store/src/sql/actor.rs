@@ -78,9 +78,11 @@ fn not_internal(col: &str) -> String {
     format!("{col} NOT GLOB '_kronik*' AND {col} NOT LIKE 'sqlite\\_%' ESCAPE '\\'")
 }
 
-fn reserved_table_names(conn: &Connection) -> Result<BTreeSet<String>, String> {
+/// Reserved names of every object type: the host finds its tables by name
+/// (#2133).
+fn reserved_names(conn: &Connection) -> Result<BTreeSet<String>, String> {
     let mut st = conn
-        .prepare("SELECT name FROM sqlite_schema WHERE type = 'table'")
+        .prepare("SELECT name FROM sqlite_schema")
         .map_err(|e| e.to_string())?;
     let names = st
         .query_map([], |r| r.get(0))
@@ -475,10 +477,28 @@ fn authorize(s: &mut Shared, ctx: &AuthContext<'_>) -> Authorization {
             }
             Authorization::Allow
         }
-        AuthAction::CreateIndex { .. }
-        | AuthAction::CreateTrigger { .. }
-        | AuthAction::CreateView { .. }
-        | AuthAction::DropIndex { .. }
+        AuthAction::CreateIndex {
+            index_name: name,
+            table_name: on,
+        }
+        | AuthAction::CreateTrigger {
+            trigger_name: name,
+            table_name: on,
+        } => {
+            s.stmt.ddl = true;
+            if internal(name) || internal(on) {
+                return deny(s, "names starting with _kronik are reserved".into());
+            }
+            Authorization::Allow
+        }
+        AuthAction::CreateView { view_name } => {
+            s.stmt.ddl = true;
+            if internal(view_name) {
+                return deny(s, "names starting with _kronik are reserved".into());
+            }
+            Authorization::Allow
+        }
+        AuthAction::DropIndex { .. }
         | AuthAction::DropTable { .. }
         | AuthAction::DropTrigger { .. }
         | AuthAction::DropView { .. } => {
@@ -527,22 +547,26 @@ fn changeset_hash(changesets: &[(Option<String>, Vec<u8>)]) -> blake3::Hash {
 /// `_kronik_scrubbed`. That table stays the guest's, so the log rebuilds it
 /// and the hash keeps it. The host's is the first of `base`, `base_1`, …
 /// stored under exactly that name, or else the first that no name in the
-/// schema matches in any case (#1456).
+/// schema matches in any case (#1456). Before #2133 a guest could also take
+/// such a name for a view, index or trigger, so only a table is the host's.
 fn host_table(conn: &Connection, base: &str) -> rusqlite::Result<(String, bool)> {
-    let names: Vec<String> = conn
-        .prepare_cached("SELECT name FROM sqlite_schema")?
-        .query_map([], |r| r.get(0))?
+    let names: Vec<(String, bool)> = conn
+        .prepare_cached("SELECT name, type = 'table' FROM sqlite_schema")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     // A name matches at most one candidate, so one of them is free.
     let mut candidates = (0..=names.len()).map(|n| match n {
         0 => base.to_owned(),
         n => format!("{base}_{n}"),
     });
-    if let Some(own) = candidates.clone().find(|c| names.contains(c)) {
+    if let Some(own) = candidates
+        .clone()
+        .find(|c| names.iter().any(|(n, table)| *table && n == c))
+    {
         return Ok((quote_ident(&own), true));
     }
     let free = candidates
-        .find(|c| !names.iter().any(|n| n.eq_ignore_ascii_case(c)))
+        .find(|c| !names.iter().any(|(n, _)| n.eq_ignore_ascii_case(c)))
         .unwrap_or_else(|| base.to_owned());
     Ok((quote_ident(&free), false))
 }
@@ -650,7 +674,10 @@ impl SqlActor {
         // not write has another case of the name, which SQLite takes for
         // this one (#1456).
         let meta: Vec<String> = conn
-            .prepare("SELECT name FROM sqlite_schema WHERE name = '_kronik_meta' COLLATE NOCASE")?
+            .prepare(
+                "SELECT name FROM sqlite_schema \
+                 WHERE type = 'table' AND name = '_kronik_meta' COLLATE NOCASE",
+            )?
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         if let Some(other) = meta.iter().find(|n| *n != "_kronik_meta") {
@@ -967,7 +994,7 @@ impl SqlActor {
         }
         lock(&self.shared).host = true;
         let reserved_before = if kind.ddl {
-            match reserved_table_names(&self.conn) {
+            match reserved_names(&self.conn) {
                 Ok(names) => names,
                 Err(e) => return Err(SqlError::Syntax(e)),
             }
@@ -1010,7 +1037,7 @@ impl SqlActor {
             Ok(()) => Ok(()),
         };
         if outcome.is_ok() && kind.ddl {
-            outcome = match reserved_table_names(&self.conn) {
+            outcome = match reserved_names(&self.conn) {
                 Ok(after) => match after
                     .into_iter()
                     .find(|name| !reserved_before.contains(name))
@@ -3361,6 +3388,93 @@ mod tests {
         assert_eq!(guest, ("_KRONIK_omitted".into(), "id".into(), 0));
         a.erase_subject("user:1", 3).unwrap();
         assert_eq!(a.has_omitted(), Ok(false));
+    }
+
+    /// #2133: before the fix a guest could give a view, index or trigger the
+    /// name of a host table; the host replays that DDL as a rebuild does. The
+    /// host keeps its scrub memory in a table of its own across a restart, so
+    /// the second turn does not scan again. A rebuild that omits the erased
+    /// subject remembers it in its own table across a restart, the actor still
+    /// opens, and erasure completes.
+    #[test]
+    fn a_view_index_or_trigger_under_a_host_name_is_not_the_hosts_table() {
+        let secret = "sk-live-0123456789";
+        let notes = "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, \
+                     _subject TEXT DEFAULT (kronik_subject()))";
+        let legacy: [&[&str]; 3] = [
+            &[
+                "CREATE VIEW _kronik_scrubbed AS \
+                 SELECT '' AS name, zeroblob(32) AS value_hash WHERE 0",
+                "CREATE VIEW _kronik_omitted AS SELECT 'user:1' AS subject",
+            ],
+            &[
+                "CREATE INDEX _kronik_scrubbed ON notes(body)",
+                "CREATE INDEX _kronik_omitted ON notes(id, body)",
+            ],
+            &[
+                "CREATE TRIGGER _kronik_scrubbed AFTER INSERT ON notes BEGIN SELECT 1; END",
+                "CREATE TRIGGER _kronik_omitted AFTER INSERT ON notes BEGIN SELECT 1; END",
+                "CREATE TRIGGER \"_KRONIK_meta\" AFTER INSERT ON notes BEGIN SELECT 1; END",
+            ],
+        ];
+        let turn = |lsn: u8| TurnOpts {
+            seed: [lsn; 32],
+            time_ms: lsn.into(),
+            default_subject: Some("user:1".into()),
+            migrate: false,
+            sql_budget: 50_000_000,
+            max_bytes: 0,
+        };
+        for objects in legacy {
+            let dir = tempfile::tempdir().unwrap();
+            let opener = FileOpener {
+                root: dir.path().to_path_buf(),
+            };
+            let ddl = std::iter::once(notes)
+                .chain(objects.iter().copied())
+                .map(String::from)
+                .collect();
+            let mut log = vec![TurnSql {
+                ddl,
+                ..TurnSql::default()
+            }];
+            let mut a = SqlActor::open(&opener, "notes/n").unwrap();
+            a.apply(&log[0], 1, &BTreeSet::new()).unwrap();
+            for lsn in [2u8, 3] {
+                drop(a);
+                a = SqlActor::open(&opener, "notes/n").unwrap();
+                a.begin_turn(&turn(lsn)).unwrap();
+                a.execute(
+                    "INSERT INTO notes(body) VALUES (?1)",
+                    &[Value::Text(secret.into())],
+                )
+                .unwrap();
+                a.scrub(&[("api", secret.as_bytes())]).unwrap();
+                if lsn == 3 {
+                    assert_eq!(a.last_scrub_fullscan_steps, 0, "{objects:?}");
+                }
+                let t = a.end_turn(true).unwrap();
+                a.apply(&t, lsn.into(), &BTreeSet::new()).unwrap();
+                log.push(t);
+            }
+            let erased = BTreeSet::from(["user:1".to_string()]);
+            {
+                let mut r = SqlActor::open(&opener, "notes/r").unwrap();
+                for (lsn, t) in (1..).zip(&log) {
+                    r.apply(t, lsn, &erased).unwrap();
+                }
+            }
+            let mut r = SqlActor::open(&opener, "notes/r").unwrap();
+            assert_eq!(r.omitted_has("user:1"), Ok(true), "{objects:?}");
+            r.erase_subject("user:1", 4).unwrap();
+            assert_eq!(r.has_omitted(), Ok(false), "{objects:?}");
+            assert_eq!(a.erase_subject("user:1", 4).unwrap(), 2, "{objects:?}");
+            assert_eq!(
+                a.canonical_hash().unwrap(),
+                r.canonical_hash().unwrap(),
+                "{objects:?}"
+            );
+        }
     }
 
     /// #1456: `_kronik_meta` exists from an actor's first open, before any

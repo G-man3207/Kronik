@@ -232,8 +232,9 @@ placeholders in order.
   (`BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`), TEMP objects
   (a TEMP table, view, trigger or index; see **Schema** for the others),
   virtual tables, `CREATE TABLE ... AS`,
-  `changes()` and `total_changes()`, the `dbstat` table, tables whose names
-  start with `_kronik` in any ASCII case, and every pragma except a read-only allowlist (`table_info`,
+  `changes()` and `total_changes()`, the `dbstat` table, tables, views,
+  indexes and triggers whose names start with `_kronik` in any ASCII case,
+  an index or trigger on such a table, and every pragma except a read-only allowlist (`table_info`,
   `table_xinfo`, `table_list`, `index_list`, `index_info`, `index_xinfo`,
   `foreign_key_list`, `foreign_key_check`, `collation_list`,
   `function_list`, `pragma_list` and `compile_options`, plus reading
