@@ -80,6 +80,40 @@ async fn plain_blobs_round_trip_at_every_frame_border() {
     );
 }
 
+#[tokio::test]
+async fn replay_reads_main_without_disturbing_its_writer_or_an_existing_fork() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = open(dir.path()).await;
+    let original = put(&main, None, b"recorded", 8).await;
+    let mut writing = main
+        .writer(Space::Main, None, u64::MAX, main.leases().take("turn"))
+        .await
+        .unwrap();
+    writing.write(&vec![1; FRAME_SIZE + 1]).await.unwrap();
+    let fork = Space::Fork("trial".into());
+    let saved = put_in(&main, &fork, None, b"saved", 5).await;
+    let scratch = tempfile::tempdir().unwrap();
+    let replay = BlobStore::replay(
+        main.env().clone(),
+        dir.path(),
+        StoreConfig::default(),
+        scratch.path().to_owned(),
+        Some(main.leases().clone()),
+    );
+    let floor = replay.leases().floor("fork", 12);
+    assert_eq!(main.leases().lowest_floor(), Some(12));
+    let reader = replay.reader(&fork, &original, &NoKeys).await.unwrap();
+    assert_eq!(reader.read_at(0, 8).await.unwrap(), &b"recorded"[..]);
+    assert!(!replay.contains(&fork, &saved.id).await.unwrap());
+    let result = put_in(&replay, &fork, None, b"new", 3).await;
+    assert!(!main.contains(&fork, &result.id).await.unwrap());
+    assert!(!main.contains(&Space::Main, &result.id).await.unwrap());
+    assert!(replay.prepare(&Space::Main).await.is_err());
+    writing.finish().await.unwrap();
+    drop(floor);
+    assert_eq!(main.leases().lowest_floor(), None);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn equal_content_is_one_object_and_a_claim_keeps_it() {
     let dir = tempfile::tempdir().unwrap();

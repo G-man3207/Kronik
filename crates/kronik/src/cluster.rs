@@ -44,6 +44,7 @@ use crate::config::Config;
 
 mod blobs;
 pub(crate) mod drain;
+mod replay;
 pub(crate) mod roll;
 mod snapshots;
 
@@ -3389,6 +3390,7 @@ struct MemberHandler {
     data: PathBuf,
     windows: Arc<snapshots::Windows>,
     member: OnceLock<Arc<Member>>,
+    replay: OnceLock<Arc<Ctx>>,
     node_slot: NodeSlot,
     keystore: Arc<KeystoreSync>,
     slot: Arc<KeystoreSlot>,
@@ -3421,6 +3423,13 @@ impl Handler for MemberHandler {
         path: String,
         body: Bytes,
     ) -> BoxFuture<'static, (u16, Bytes)> {
+        if let (replay::PATH, Some(from)) = (path.as_str(), from) {
+            let Some(ctx) = self.replay.get().cloned() else {
+                return Box::pin(async { (503, Bytes::from_static(b"starting")) });
+            };
+            let cluster = self.cluster_id.clone();
+            return Box::pin(async move { replay::serve(&ctx, &cluster, from, body).await });
+        }
         let member = self.member.get().cloned();
         let dir = self.dir.clone();
         let code = self.code.clone();
@@ -4717,6 +4726,7 @@ impl Cluster {
             data: data.clone(),
             windows: Arc::default(),
             member: OnceLock::new(),
+            replay: OnceLock::new(),
             node_slot: node.clone(),
             keystore: keystore.clone(),
             slot: slot.clone(),
@@ -4844,6 +4854,7 @@ impl Cluster {
             files: (0..member.shards()).map(|_| Arc::default()).collect(),
             fetching: tokio::sync::Mutex::default(),
         });
+        let _ = handler.replay.set(ctx.clone());
         for s in 0..member.shards() {
             let ctx = ctx.clone();
             tokio::spawn(async move { ctx.follow_snapshots(s).await });
