@@ -488,15 +488,23 @@ async function main() {
       return button && !button.disabled;
     }, name + '-button');
     check(await page.locator('#' + name + '-dry-run').isChecked(), 'dry-run-defaults-on-' + name);
-    if (name === 'promote') {
-      await page.locator('#promote-dry-run').setChecked(false);
-      const named = await page.locator('#promote-button').evaluate((element, id) => {
-        const described = (element.getAttribute('aria-describedby') || '').split(/\s+/).map((item) => document.getElementById(item)?.textContent || '').join(' ');
-        return element.textContent.includes('production will change') && element.textContent.includes(id) && described.includes('a real promotion changes production');
-      }, proposal.id);
-      check(named, 'real-promote-names-production');
-      await page.locator('#promote-dry-run').setChecked(true);
+    const label = {approve: 'Approve proposal', promote: 'Promote proposal', resend: 'Resend dead letter'}[name];
+    const subject = name === 'resend' ? resendId : proposal.id;
+    const [realName, warning] = {
+      approve: ['Approve ' + subject + ': record my approval', 'to your authenticated principal'],
+      promote: ['Promote ' + subject + ': production will change', 'a real promotion changes production'],
+      resend: ['Resend ' + subject + ': production effects may run', 'A real resend may perform production effects'],
+    }[name];
+    async function namedButton(accessibleName) {
+      const buttons = page.getByRole('button', {name: accessibleName, exact: true});
+      return await buttons.count() === 1 && buttons.evaluate(element => element.id);
     }
+    check(await namedButton(label) === name + '-button', 'dry-run-name-' + name);
+    await page.locator('#' + name + '-dry-run').setChecked(false);
+    const described = await page.locator('#' + name + '-button').evaluate(element =>
+      (element.getAttribute('aria-describedby') || '').split(/\s+/).map(item => document.getElementById(item)?.textContent || '').join(' '));
+    check(await namedButton(realName) === name + '-button' && described.includes(warning), 'real-' + name + '-names-what-it-commits');
+    await page.locator('#' + name + '-dry-run').setChecked(true);
     await page.locator('#' + name + '-reason').fill('Synthetic M27 acceptance ' + name);
     await page.locator('#' + name + '-dry-run').setChecked(dryRun);
     const responseWait = page.waitForResponse(reply => new URL(reply.url()).pathname === route && reply.request().method() === 'POST');
@@ -513,7 +521,6 @@ async function main() {
     const result = await response.json();
     check(result.dry_run === dryRun, 'public-mutation-result-' + name + '-' + dryRun);
     if (name === 'resend') check(dryRun ? result.turn_id === null : typeof result.turn_id === 'string' && result.outcome?.kind === 'committed', 'real-resend-outcome-' + dryRun);
-    const label = {approve: 'Approve proposal', promote: 'Promote proposal', resend: 'Resend dead letter'}[name];
     await page.locator('#' + name + '-result h3').filter({hasText: dryRun ? 'Dry run result — nothing changed' : label + ' result'}).waitFor({state: 'visible'});
     await storageSafe(name + '-' + dryRun);
     return result;

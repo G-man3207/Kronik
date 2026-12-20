@@ -843,7 +843,7 @@
       // An approval is for the diff this page rendered (#1187). The proposal
       // that names it is read before the diff, so the name cannot belong to a
       // later diff: refused then, and the page reloads to the current one.
-      mutation(content, "approve", "Approve proposal", "approve", `/v1/proposals/${encodeURIComponent(id)}/approve`, "Approval binds the diff hash on this page and the verified-through LSN to your authenticated principal. When the proposal's diff has changed since this page loaded, the approval is refused and the proposal is reloaded. Verified OIDC issuer and subject are stored encrypted and revealed only with pii:read.", undefined, undefined, {
+      mutation(content, "approve", "Approve proposal", "approve", `/v1/proposals/${encodeURIComponent(id)}/approve`, "Approval binds the diff hash on this page and the verified-through LSN to your authenticated principal. When the proposal's diff has changed since this page loaded, the approval is refused and the proposal is reloaded. Verified OIDC issuer and subject are stored encrypted and revealed only with pii:read.", undefined, `Approve ${proposal.id}: record my approval`, {
         fields: { diff_hash: proposal.diff_hash },
         done: "Your approval of this diff has been recorded.",
         refresh,
@@ -917,7 +917,7 @@
         mutation(selected, "resend", "Resend dead letter", "operate", `/v1/dead-letters/${encodeURIComponent(letter.id)}/resend`, "Resend the original input as a new root input. A real resend may perform production effects.", async (data, away) => {
           if (data?.turn_id) letter.resent_as = data.turn_id;
           await markResent(letter, away);
-        }, undefined, { done: "This input has been resent. Select its new turn to inspect the outcome.", refresh: "Refresh the Dead letters view to see whether the letter is marked resent." });
+        }, `Resend ${letter.id}: production effects may run`, { done: "This input has been resent. Select its new turn to inspect the outcome.", refresh: "Refresh the Dead letters view to see whether the letter is marked resent." });
       }
       selected.setAttribute("tabindex", "-1");
       if (focus) selected.focus();

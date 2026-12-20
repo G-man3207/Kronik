@@ -508,9 +508,11 @@ A resend that succeeds also reloads the Dead letters list,
 which then shows its new turn. When that reload fails, its error is shown and
 takes focus, and the resend stays done: its result, its note and the status
 line still say that it completed, and nothing says that it failed or may have
-been sent. Refresh during that reload cancels it and shows no error. A real
-promotion's button names the proposal and says production will change, and
-that warning is part of the button's description.
+been sent. Refresh during that reload cancels it and shows no error. With
+Dry run unchecked, the button's name says what the click commits:
+`Promote p-…: production will change`, `Approve p-…: record my approval`
+or `Resend <id>: production effects may run`. The form's warning is part
+of the button's description.
 
 The UI offers neither Approve nor Promote while replay is running or after
 it fails: there is no completed diff. A promoted, stale or rejected proposal
