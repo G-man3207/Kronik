@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Compaction deletes resolved orphans that are past retention (#2054).**
+  Every failed call whose callee committed left a row in `state.db`'s
+  `orphans` table for the life of the node, also once its compensation
+  resolved it, so a node where calls fail often grew every snapshot and
+  every state hash with them. Compaction now deletes the orphans resolved
+  below the log's first retained LSN, and a start does too after its replay,
+  so a state rebuilt from a snapshot holds the same rows. An unresolved
+  orphan stays whatever its age. `kronik history --orphans --all` lists a
+  resolved orphan until retention deletes the segment that holds the turn
+  that resolved it.
+
 - **Shard leadership follows the load (M17, #2002).** A cluster's members
   now even out what their shards carry, not only how many each leads. A
   shard's load is the log records it committed in the last 60 seconds, and a
