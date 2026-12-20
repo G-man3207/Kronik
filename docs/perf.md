@@ -2346,6 +2346,47 @@ matcher, two when the turn reveals a secret after its first fetch, and
 twenty `send-now` frames or the frame of a revealed value one output
 matcher with the turn's output.
 
+## A page from an old cursor opened every segment after it (issue #2064)
+
+#1908 made a page capture its reader from the cursor's next LSN, but the
+readset still held every segment from there to the applied head. A page
+reads at most 256 records for the event feed, 64 for a stream round and
+the batch for an export or a webhook, yet a page from an old cursor opened,
+measured and header-read every segment after it, and the next page did the
+same for the rest. An export follower without a resume point held every
+retained segment. Catching up across `M` segments cost `O(M)` opens a page.
+
+A reader now holds no segment: the capture lists the log, reads the head
+with one `read_at` and keeps the listing. A page opens the segments that
+can hold its records, from that listing, and closes them when it returns.
+
+### Results (2026-12-20)
+
+Debug builds of `kronik` at `main` (`e4944619`) and of the same commit with
+the change, on a development machine with eight vCPUs (AMD EPYC 9354P) that
+other builds shared. Each daemon ran with `segment_max_age_s = 1` and
+served `counter` turns from 16 parallel clients for 60 s, which left about
+60 segments. A throwaway script then paged `GET /v1/events` with
+`limit=256` from no cursor until `more` was false, and `strace` counted
+the daemon's opens of a segment during each page.
+
+| | Before | After |
+| --- | ---: | ---: |
+| Segments | 59 | 60 |
+| Pages to the head | 85 | 64 |
+| Segment opens over the catch-up | 2 649 | 187 |
+| Segment opens of the largest page | 60 | 4 |
+
+The runs served a different number of turns, so the page counts differ.
+Before the change the first page opened every segment and each later page
+every segment from its cursor on; after it a page opens the head's segment,
+which the capture reads, and the one or two that hold its records.
+
+`crates/kronik-sched/src/node/records/export_reads.rs` counts the same
+through the test `Env`'s file system: catching up across 301 segments with a
+reader per page, every capture opens only the head's segment and every page
+only the segments of its records.
+
 ## M32 benchmark and regression contract
 
 The M32 targets are unchanged:
