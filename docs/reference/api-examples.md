@@ -602,8 +602,11 @@ Content-Type: application/json
 The installation's actual cluster observation. A native installation answers
 `{"member": false}`. The leader of a cluster (M16 phase A) answers with its
 member's view in the member shape of the schema: shard 0's term, leader,
-commit index and configuration, and the members it knows. Followers run no
-API; `kronik cluster status` asks any member over the cluster port.
+commit index and configuration, and the members it knows. Its own row in
+`members` has its engine, clock, free disk and hosted groups; another
+member's row has them null, and its `groups` empty, because the leader does
+not observe them. Followers run no API; `kronik cluster status` asks any
+member over the cluster port.
 
 ```http
 GET /v1/cluster/status HTTP/1.1

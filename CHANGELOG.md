@@ -6,6 +6,14 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Cluster status reports the member's own free disk (#2008).**
+  `GET /v1/cluster/status` and `kronik cluster status` gave
+  `free_disk_bytes: null` in every row. The reporting member's own row now
+  has the free bytes of its data directory's file system. The schema says
+  which fields only the reporting member's own row holds: another member's
+  engine, clock, free disk and observation age are null, and its `groups`
+  is empty because it is not observed, not because the member hosts none.
+
 - **`kronik upgrade check` checks the shards that a member follows
   (#2123).** On a member of a cluster of several shards, the check failed
   with `INTERNAL` (`state.db: unable to open database file`) for a shard

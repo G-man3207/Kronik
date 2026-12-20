@@ -50,7 +50,8 @@ rusqlite = { workspace = true }
 rustls = { workspace = true }
 rustls-native-certs = { workspace = true }
 # termios: `secret set` turns the terminal's echo off itself, without `stty`.
-rustix = { workspace = true, features = ["termios"] }
+# fs: a cluster member's status reports its data directory's free disk.
+rustix = { workspace = true, features = ["termios", "fs"] }
 # The JSON Schemas of the local commands' --json output (docs/reference/json.md).
 schemars = { workspace = true }
 serde = { workspace = true }

@@ -3427,7 +3427,7 @@ impl Handler for MemberHandler {
                 }
                 ("/status", Some(_)) => Ok((
                     200,
-                    Bytes::from(status_json(&member, &cluster_id, me, age).to_string()),
+                    Bytes::from(status_json(&member, &cluster_id, me, &data, age).to_string()),
                 )),
                 (p, Some(_)) if p.starts_with("/code/") => serve_code(&code, &p[6..]),
                 ("/keystore", Some(_)) => export_keystore(boot, &slot),
@@ -5008,8 +5008,9 @@ impl Cluster {
         let member = self.member.clone();
         let cluster = self.file.cluster_id.clone();
         let me = self.file.node;
+        let data = self.ctx.data.clone();
         let started = std::time::Instant::now();
-        Arc::new(move || status_json(&member, &cluster, me, started.elapsed()))
+        Arc::new(move || status_json(&member, &cluster, me, &data, started.elapsed()))
     }
 }
 
@@ -5375,10 +5376,22 @@ fn group_json(s: &GroupStatus) -> serde_json::Value {
     })
 }
 
-fn status_json(member: &Member, cluster: &str, me: NodeId, age: Duration) -> serde_json::Value {
+/// The member's report: only its own row holds what it observes of itself
+/// (engine, clock, free disk of `data`, hosted groups); the other rows hold
+/// the book and what shard 0's group tells of them (#2008).
+fn status_json(
+    member: &Member,
+    cluster: &str,
+    me: NodeId,
+    data: &Path,
+    age: Duration,
+) -> serde_json::Value {
     let s = member.status();
     let local = group_json(&s);
     let book = member.members();
+    let free_disk = rustix::fs::statvfs(data)
+        .ok()
+        .map(|v| v.f_bavail.saturating_mul(v.f_frsize));
     let voters = Placement::new(&book).voters(0);
     let members: Vec<serde_json::Value> = book
         .values()
@@ -5415,7 +5428,7 @@ fn status_json(member: &Member, cluster: &str, me: NodeId, age: Duration) -> ser
                 "live": live,
                 "fresh": live,
                 "observation_age_ms": (m.node == me).then_some(0),
-                "free_disk_bytes": null,
+                "free_disk_bytes": if m.node == me { free_disk } else { None },
                 "clock_unix_ms": (m.node == me).then(unix_ms),
                 "metadata_lag": peer.map(|p| s.commit.saturating_sub(p.matched)),
                 "groups": if m.node == me {
@@ -7355,6 +7368,45 @@ mod tests {
         assert_eq!(removed.audit, Some(audit));
         assert_eq!(removed.address, "two.test:7480");
         assert_eq!(leaving_audit(&Bytes::new()).unwrap(), None);
+    }
+
+    /// #2008: a member's report has its own free disk, engine, clock and
+    /// hosted groups; another member's row has none of them, because the
+    /// answering member does not observe them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn status_reports_only_what_the_member_observes_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let (member, file) = first_member(dir.path()).await;
+        let two = ask(&member, dir.path(), &file, "two.test:7480").await;
+        recorded(&member, two.node, |_| true).await;
+        let v = status_json(
+            &member,
+            &file.cluster_id,
+            file.node,
+            dir.path(),
+            Duration::ZERO,
+        );
+        let row = |id: NodeId| {
+            let rows = v["members"].as_array().unwrap();
+            rows.iter().find(|m| m["member_id"] == id).unwrap().clone()
+        };
+        let (me, other) = (row(file.node), row(two.node));
+        assert!(
+            me["free_disk_bytes"].as_u64().is_some_and(|b| b > 0),
+            "{me}"
+        );
+        assert!(me["clock_unix_ms"].as_u64().is_some(), "{me}");
+        assert_eq!(me["engine_version"], kronik_runtime::ENGINE_VERSION);
+        assert_eq!(me["groups"].as_array().map(Vec::len), Some(1), "{me}");
+        for field in [
+            "free_disk_bytes",
+            "engine_version",
+            "clock_unix_ms",
+            "observation_age_ms",
+        ] {
+            assert!(other[field].is_null(), "{field}: {other}");
+        }
+        assert_eq!(other["groups"], serde_json::json!([]));
     }
 
     /// #1559: `/join` and `/remove` refuse an audit that `kronik cluster`
