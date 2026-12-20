@@ -1,0 +1,271 @@
+//! Committed, dependency-closed replay windows for a multi-shard member (ADR 0217).
+
+mod assets;
+mod plan;
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use kronik_core::env::Env;
+use kronik_core::error::{ApiError, ErrorCode};
+use kronik_core::ids::{ActorRef, Lsn, shard_of};
+use kronik_log::LogReader;
+use kronik_sched::snapshots;
+use kronik_store::Store;
+use kronik_store::db::MailboxRow;
+use serde::{Deserialize, Serialize};
+
+use crate::ProductionIndex;
+use crate::privacy::ForkPrivacy;
+use crate::proposal::internal;
+use crate::replay::{advance, cursor};
+use plan::Plan;
+
+const FILE: &str = "cluster-window.json";
+const SCHEMA: u32 = 1;
+
+/// One member's main histories. `committed` returns the local Raft commit
+/// index, not the last appended LSN. A missing group is not an idle group.
+pub struct ClusterHistory<'a> {
+    pub env: &'a Env,
+    pub data: &'a Path,
+    pub cluster_id: &'a str,
+    pub shards: u32,
+    pub pinned: &'a BTreeSet<ActorRef>,
+    pub history: Duration,
+    pub privacy: &'a ForkPrivacy,
+    pub committed: &'a (dyn Fn(u32) -> Option<Lsn> + Sync),
+}
+
+/// An upper bound, not a global LSN. A numeric LSN anchors shard 0 only.
+#[derive(Clone, Copy)]
+pub enum Point {
+    Head,
+    Time(u64),
+    Lsn(Lsn),
+}
+
+#[derive(Clone, Copy)]
+pub enum Start {
+    Window(u64),
+    At(Point),
+}
+
+/// State between turns. Only `pending` should be dispatched; a receiver
+/// already committed each `unacknowledged` message still in a sender's outbox.
+pub struct Cut {
+    pub positions: Vec<Lsn>,
+    pub epoch: u64,
+    pub shortened: bool,
+    pub pending: Vec<(u32, MailboxRow)>,
+    pub unacknowledged: Vec<(u32, String)>,
+}
+
+/// Each index covers `(start, end]` on its own shard, in shard number order.
+/// Cross-shard arrivals are not replay roots.
+pub struct ClusterWindow {
+    pub shards: Vec<ProductionIndex>,
+    pub start: Cut,
+    pub end: Cut,
+    saved: Saved,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Saved {
+    schema: u32,
+    cluster_id: String,
+    pinned_hash: String,
+    no_pii: bool,
+    start: Boundary,
+    end: Boundary,
+    history_hash: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Boundary {
+    positions: Vec<Lsn>,
+    shortened: bool,
+}
+
+impl ClusterWindow {
+    /// Atomically persist the original verified coordinates, never user data.
+    pub fn save(&self, dir: &Path) -> Result<(), ApiError> {
+        let bytes = serde_json::to_vec(&self.saved).map_err(internal)?;
+        crate::write_atomic(&dir.join(FILE), &bytes).map_err(internal)
+    }
+}
+
+fn unavailable(message: impl Into<String>) -> ApiError {
+    ApiError::new(ErrorCode::Unavailable, message)
+}
+
+fn invalid(message: impl Into<String>) -> ApiError {
+    ApiError::new(ErrorCode::BadRequest, message)
+}
+
+impl ClusterHistory<'_> {
+    fn owner(&self, actor: &ActorRef) -> u32 {
+        if self.pinned.contains(actor) {
+            0
+        } else {
+            shard_of(actor, self.shards)
+        }
+    }
+
+    fn pinned_hash(&self) -> String {
+        let mut hash = blake3::Hasher::new();
+        for actor in self.pinned {
+            hash.update(actor.kind.as_bytes()).update(&[0]);
+            hash.update(actor.key.as_bytes()).update(&[0]);
+        }
+        hash.finalize().to_hex().to_string()
+    }
+
+    fn data_at(&self, shard: u32) -> PathBuf {
+        if shard == 0 {
+            self.data.to_owned()
+        } else {
+            self.data.join("shards").join(shard.to_string())
+        }
+    }
+
+    fn reader(&self, data: &Path) -> LogReader {
+        LogReader::new(self.env.clone(), data.join("branches/main/log"), "main")
+    }
+
+    /// Sample committed heads once, then close both bounds under dependencies.
+    pub async fn capture(&self, start: Start, to: Point) -> Result<ClusterWindow, ApiError> {
+        let plan = Plan::read(self).await?;
+        let (start, end) = plan.select(start, to)?;
+        let saved = Saved {
+            schema: SCHEMA,
+            cluster_id: self.cluster_id.into(),
+            pinned_hash: self.pinned_hash(),
+            no_pii: self.privacy.no_pii,
+            start,
+            end,
+            history_hash: String::new(),
+        };
+        self.load(saved, plan).await
+    }
+
+    /// Rebuild exactly the saved interval, even if all leaders and heads moved.
+    pub async fn reopen(&self, dir: &Path) -> Result<ClusterWindow, ApiError> {
+        let bytes = std::fs::read(dir.join(FILE)).map_err(internal)?;
+        let saved: Saved = serde_json::from_slice(&bytes).map_err(invalid_manifest)?;
+        if saved.schema != SCHEMA
+            || saved.cluster_id != self.cluster_id
+            || saved.no_pii != self.privacy.no_pii
+            || saved.pinned_hash != self.pinned_hash()
+            || saved.start.positions.len() != self.shards as usize
+            || saved.end.positions.len() != self.shards as usize
+            || saved.history_hash.is_empty()
+        {
+            return Err(invalid("incompatible cluster replay window"));
+        }
+        let plan = Plan::read(self).await?;
+        plan.verify(&saved.start, &saved.end)?;
+        self.load(saved, plan).await
+    }
+
+    async fn load(&self, mut saved: Saved, plan: Plan) -> Result<ClusterWindow, ApiError> {
+        let mut hash = blake3::Hasher::new();
+        let expected = std::mem::take(&mut saved.history_hash);
+        hash.update(&serde_json::to_vec(&saved).map_err(internal)?);
+        let mut shards = Vec::with_capacity(self.shards as usize);
+        let mut stores = Vec::with_capacity(self.shards as usize);
+        for shard in 0..self.shards {
+            let i = shard as usize;
+            let from = saved.start.positions[i];
+            let to = saved.end.positions[i];
+            let data = self.data_at(shard);
+            let rebase = snapshots::last_rebase_at(&data, "main").map_err(internal)?;
+            let base = crate::pick_base(&data, "main", from, false, rebase)?;
+            if base.as_ref().is_some_and(|b| b.lsn < plan.erasure(i)) {
+                return Err(unavailable(format!(
+                    "shard {shard}: snapshot predates erasure"
+                )));
+            }
+            let mut index = ProductionIndex::load_from(&self.reader(&data), base, from, to)
+                .await
+                .map_err(internal)?;
+            if index.first_lsn() - 1 + index.records.len() as u64 != to {
+                return Err(unavailable(format!(
+                    "shard {shard}: log does not reach {to}"
+                )));
+            }
+            assets::check(self.env, &data, &mut index, self.privacy).await?;
+            index.sealer = self.privacy.sealer.clone();
+            let store = cursor(&index).map_err(internal)?;
+            advance(&store, &index, from).map_err(internal)?;
+            hash.update(store.state_hash().map_err(internal)?.as_bytes());
+            for c in index
+                .records
+                .iter()
+                .skip((from + 1 - index.first_lsn()) as usize)
+            {
+                hash.update(kronik_sched::upgrade::record_hash(&c.record).as_bytes());
+            }
+            stores.push(store);
+            shards.push(index);
+        }
+        saved.history_hash = hash.finalize().to_hex().to_string();
+        if !expected.is_empty() && saved.history_hash != expected {
+            return Err(invalid(
+                "cluster replay window belongs to a different history",
+            ));
+        }
+        let start = self.cut(&stores, &saved.start, &plan)?;
+        for (index, store) in shards.iter_mut().zip(&stores) {
+            advance(store, index, index.to_lsn).map_err(internal)?;
+            index.reveal(self.privacy);
+        }
+        let end = self.cut(&stores, &saved.end, &plan)?;
+        Ok(ClusterWindow {
+            shards,
+            start,
+            end,
+            saved,
+        })
+    }
+
+    fn cut(&self, stores: &[Arc<Store>], bound: &Boundary, plan: &Plan) -> Result<Cut, ApiError> {
+        let mut cut = Cut {
+            positions: bound.positions.clone(),
+            epoch: stores[0].db().config_epoch().map_err(internal)?,
+            shortened: bound.shortened,
+            pending: Vec::new(),
+            unacknowledged: Vec::new(),
+        };
+        for (i, store) in stores.iter().enumerate() {
+            if store.applied.get() != cut.positions[i]
+                || store.db().config_epoch().map_err(internal)? != cut.epoch
+                || !store.db().open_turns().map_err(internal)?.is_empty()
+            {
+                return Err(unavailable(format!(
+                    "shard {i}: inconsistent replay boundary"
+                )));
+            }
+            let mailbox = store.db().mailbox().map_err(internal)?;
+            for mut row in mailbox {
+                if plan.consumed(i, &row.message_id, bound) {
+                    cut.unacknowledged.push((i as u32, row.message_id));
+                } else {
+                    self.privacy.reveal_input(&mut row.input);
+                    cut.pending.push((i as u32, row));
+                }
+            }
+        }
+        Ok(cut)
+    }
+}
+
+fn invalid_manifest(error: serde_json::Error) -> ApiError {
+    invalid(format!("invalid cluster replay window: {error}"))
+}

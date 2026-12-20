@@ -1,0 +1,365 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
+
+use super::*;
+use kronik_core::causal;
+use kronik_proto::Record;
+use kronik_proto::log::v1 as pb;
+
+fn actor(shard: u32) -> ActorRef {
+    (0..)
+        .map(|i| ActorRef::new("counter", format!("{shard}-{i}")).unwrap())
+        .find(|a| shard_of(a, 3) == shard)
+        .unwrap()
+}
+
+fn log(data: &Path, shard: u32, records: &[Record]) {
+    let mut bytes = kronik_log::segment_header("main", 1);
+    for (i, record) in records.iter().enumerate() {
+        kronik_log::encode_entry(i as u64 + 1, record, &mut bytes);
+    }
+    let mut dir = data.to_owned();
+    if shard > 0 {
+        dir = dir.join("shards").join(shard.to_string());
+    }
+    let dir = dir.join("branches/main/log");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(kronik_log::segment_name(1)), bytes).unwrap();
+}
+
+fn message() -> pb::Message {
+    pb::Message {
+        name: "increment".into(),
+        body: Some(pb::Sealable::new_plain(None, b"")),
+        ..Default::default()
+    }
+}
+
+fn root(actor: &ActorRef, time: u64) -> pb::TurnRecord {
+    let id = format!("{}-{time}", actor.key);
+    pb::TurnRecord {
+        execution_id: id.clone(),
+        actor: Some(actor.to_pb()),
+        logical_time_ms: time,
+        causal_key: Some(causal::root(id)),
+        input: Some(pb::Input {
+            kind: Some(pb::input::Kind::Message(pb::MessageInput {
+                source: pb::MessageSource::Operator as i32,
+                msg: Some(message()),
+                ..Default::default()
+            })),
+        }),
+        outcome: Some(pb::Outcome {
+            kind: pb::OutcomeKind::Committed as i32,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn child(sender: &mut pb::TurnRecord, to: &ActorRef, time: u64, call: bool) -> pb::TurnRecord {
+    let key = sender.causal_key.as_ref().unwrap();
+    let id = causal::message_id(key, 1);
+    let mut t = root(to, time);
+    t.causal_key = Some(causal::child(
+        key,
+        &ActorRef::from_pb(sender.actor.as_ref().unwrap()),
+        1,
+    ));
+    let source = if call {
+        sender.effects.push(pb::EffectRecord {
+            ordinal: 1,
+            kind: "actor.call".into(),
+            target: format!("actor:{to}"),
+            status: pb::EffectStatus::Ok as i32,
+            grounding: pb::Grounding::Live as i32,
+            callee_source: Some(pb::ActorSource {
+                branch: "main".into(),
+                shard: Some(1),
+                lsn: 2,
+            }),
+            ..Default::default()
+        });
+        pb::MessageSource::Call
+    } else {
+        sender.messages.push(pb::OutboundMessage {
+            ordinal: 1,
+            to: Some(to.to_pb()),
+            msg: Some(message()),
+            message_id: id.clone(),
+        });
+        pb::MessageSource::Actor
+    };
+    t.input = Some(pb::Input {
+        kind: Some(pb::input::Kind::Message(pb::MessageInput {
+            source: source as i32,
+            sender: sender.actor.clone(),
+            msg: Some(message()),
+            message_id: id,
+            ..Default::default()
+        })),
+    });
+    t
+}
+
+struct History {
+    data: tempfile::TempDir,
+    env: Env,
+    pins: BTreeSet<ActorRef>,
+    privacy: ForkPrivacy,
+    heads: [Lsn; 3],
+}
+
+impl History {
+    fn new(heads: [Lsn; 3]) -> Self {
+        Self {
+            data: tempfile::tempdir().unwrap(),
+            env: Env::real(tokio::runtime::Handle::current()),
+            pins: BTreeSet::new(),
+            privacy: ForkPrivacy::plain(),
+            heads,
+        }
+    }
+
+    fn source<'a>(
+        &'a self,
+        committed: &'a (dyn Fn(u32) -> Option<Lsn> + Sync),
+    ) -> ClusterHistory<'a> {
+        ClusterHistory {
+            data: self.data.path(),
+            env: &self.env,
+            pinned: &self.pins,
+            privacy: &self.privacy,
+            history: Duration::from_secs(60),
+            shards: 3,
+            cluster_id: "three",
+            committed,
+        }
+    }
+
+    async fn capture(&self, start: Start, to: Point) -> ClusterWindow {
+        self.source(&|s| self.heads.get(s as usize).copied())
+            .capture(start, to)
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn both_bounds_close_a_three_shard_chain_despite_overlapping_lsns_and_clock_skew() {
+    let mut h = History::new([2, 2, 2]);
+    let (a, b) = (actor(2), actor(1));
+    let c = (0..)
+        .map(|i| ActorRef::new("counter", format!("third-{i}")).unwrap())
+        .find(|x| shard_of(x, 3) == 2)
+        .unwrap();
+    h.pins.insert(a.clone());
+    let mut send = root(&a, 50);
+    let mut forward = child(&mut send, &b, 5, false);
+    let receive = child(&mut forward, &c, 6, false);
+    for (i, first, second) in [
+        (0, root(&a, 10), send),
+        (1, root(&b, 1), forward),
+        (2, root(&c, 1), receive),
+    ] {
+        log(
+            h.data.path(),
+            i,
+            &[Record::TurnRecord(first), Record::TurnRecord(second)],
+        );
+    }
+    let w = h.capture(Start::At(Point::Lsn(1)), Point::Head).await;
+    assert_eq!(w.start.positions, [1, 1, 1]);
+    assert!(w.start.shortened);
+    assert_eq!(w.end.positions, [2, 2, 2]);
+    assert_eq!(w.end.unacknowledged.len(), 2);
+    assert!(w.end.pending.is_empty());
+    let w = h.capture(Start::At(Point::Lsn(0)), Point::Time(10)).await;
+    assert_eq!(w.end.positions, [1, 1, 1]);
+    assert!(w.end.shortened);
+    assert!(w.end.unacknowledged.is_empty());
+    h.heads = [2, 2, 1];
+    let w = h.capture(Start::At(Point::Head), Point::Head).await;
+    assert_eq!(w.start.unacknowledged[0].0, 0);
+    assert_eq!(w.start.pending[0].1.to, c);
+    assert_eq!(w.start.pending[0].0, 1);
+}
+
+#[tokio::test]
+async fn an_ack_cannot_overtake_a_receipt_and_a_lost_ack_is_not_pending() {
+    let mut h = History::new([2, 0, 0]);
+    let (a, b) = (actor(0), actor(1));
+    let mut send = root(&a, 1);
+    let receipt = child(&mut send, &b, 2, false);
+    let id = send.messages[0].message_id.clone();
+    log(
+        h.data.path(),
+        0,
+        &[
+            Record::TurnRecord(send),
+            Record::OutboxDelivered(pb::OutboxDelivered {
+                shard: 1,
+                message_ids: vec![id.clone()],
+            }),
+        ],
+    );
+    log(h.data.path(), 1, &[Record::TurnRecord(receipt)]);
+    log(h.data.path(), 2, &[]);
+    let w = h.capture(Start::Window(10), Point::Head).await;
+    assert_eq!(w.end.positions, [1, 0, 0]);
+    assert!(w.end.shortened);
+    assert_eq!(w.end.pending[0].1.message_id, id);
+    h.heads = [2, 1, 0];
+    let w = h.capture(Start::At(Point::Time(1)), Point::Head).await;
+    assert_eq!(w.start.positions, [1, 0, 0]);
+    assert_eq!(w.start.pending[0].1.message_id, id);
+    assert_eq!(w.end.positions, [2, 1, 0]);
+    assert!(w.end.pending.is_empty());
+    assert!(w.end.unacknowledged.is_empty());
+    h.heads = [1, 1, 0];
+    let w = h.capture(Start::Window(10), Point::Head).await;
+    assert_eq!(w.end.unacknowledged, [(0, id)]);
+    assert!(w.end.pending.is_empty());
+}
+
+#[tokio::test]
+async fn a_callee_commit_and_the_callers_reply_cannot_straddle_either_cut() {
+    let mut h = History::new([3, 2, 0]);
+    let (a, b) = (actor(0), actor(1));
+    let mut caller = root(&a, 25);
+    let callee = child(&mut caller, &b, 15, true);
+    let begin = pb::TurnBegin {
+        execution_id: caller.execution_id.clone(),
+        actor: caller.actor.clone(),
+        causal_key: caller.causal_key.clone(),
+        input: caller.input.clone(),
+        logical_time_ms: 25,
+        ..Default::default()
+    };
+    log(
+        h.data.path(),
+        0,
+        &[
+            Record::TurnRecord(root(&a, 1)),
+            Record::TurnBegin(begin),
+            Record::TurnRecord(caller),
+        ],
+    );
+    log(
+        h.data.path(),
+        1,
+        &[Record::TurnRecord(root(&b, 1)), Record::TurnRecord(callee)],
+    );
+    log(h.data.path(), 2, &[]);
+    let w = h.capture(Start::At(Point::Lsn(2)), Point::Head).await;
+    assert_eq!(w.start.positions, [1, 1, 0]);
+    assert_eq!(w.end.positions, [3, 2, 0]);
+    assert_eq!(w.shards[0].roots.len(), 1);
+    assert!(w.shards[1].roots.is_empty());
+    for heads in [[2, 2, 0], [3, 1, 0]] {
+        h.heads = heads;
+        let w = h.capture(Start::Window(60), Point::Head).await;
+        assert_eq!(w.end.positions, [1, 1, 0]);
+        assert!(w.end.shortened);
+    }
+}
+
+#[tokio::test]
+async fn saved_windows_bind_the_history_and_require_every_group_even_when_idle() {
+    let h = History::new([0, 2, 0]);
+    let actor = actor(1);
+    log(h.data.path(), 0, &[]);
+    log(h.data.path(), 2, &[]);
+    let write = |time| {
+        log(
+            h.data.path(),
+            1,
+            &[
+                Record::TurnRecord(root(&actor, 10)),
+                Record::TurnRecord(root(&actor, time)),
+            ],
+        )
+    };
+    write(100);
+    let dir = tempfile::tempdir().unwrap();
+    let w = h.capture(Start::Window(100), Point::Head).await;
+    w.save(dir.path()).unwrap();
+    let heads = |s: u32| Some(h.heads[s as usize]);
+    let mut history = h.source(&heads);
+    let reopened = history.reopen(dir.path()).await.unwrap();
+    assert_eq!(reopened.end.positions, [0, 2, 0]);
+    assert_eq!(reopened.shards[1].roots.len(), 2);
+    history.cluster_id = "other";
+    assert!(history.reopen(dir.path()).await.is_err());
+    history.cluster_id = "three";
+    history.history = Duration::from_millis(1);
+    assert!(history.reopen(dir.path()).await.is_err());
+    let short = history
+        .capture(Start::Window(100), Point::Head)
+        .await
+        .unwrap();
+    assert_eq!(short.start.positions, [0, 2, 0]);
+    assert!(short.start.shortened);
+    let missing = h.source(&|s| if s == 2 { None } else { Some(0) });
+    assert!(
+        missing
+            .capture(Start::Window(100), Point::Head)
+            .await
+            .is_err()
+    );
+    write(101);
+    let error = h.source(&heads).reopen(dir.path()).await.err().unwrap();
+    assert!(error.message.contains("different history"));
+}
+
+#[tokio::test]
+async fn the_last_common_configuration_applies_even_when_one_copy_is_late() {
+    let mut h = History::new([2, 1, 0]);
+    let limits = Record::Limits(pb::Limits {
+        epoch: 1,
+        ..Default::default()
+    });
+    let barrier = Record::ClusterMeta(pb::ClusterMeta {
+        change: Some(pb::cluster_meta::Change::Barrier(pb::ClusterBarrier {
+            source_lsn: 1,
+            lsns: vec![1, 1, 1],
+            epoch: 1,
+        })),
+    });
+    for i in [1, 2] {
+        log(h.data.path(), i, std::slice::from_ref(&limits));
+    }
+    log(h.data.path(), 0, &[limits, barrier]);
+    let w = h.capture(Start::Window(0), Point::Head).await;
+    assert_eq!(w.end.positions, [0, 0, 0]);
+    assert!(w.end.shortened);
+    h.heads[2] = 1;
+    let w = h.capture(Start::Window(0), Point::Head).await;
+    assert_eq!(w.end.positions, [2, 1, 1]);
+    assert_eq!(w.end.epoch, 1);
+}
+
+#[tokio::test]
+async fn v1_empty_cluster_fixture_reopens_but_unknown_schemas_do_not() {
+    const V1: &str = concat!(
+        r#"{"schema":1,"cluster_id":"three","pinned_hash":"af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262","#,
+        r#""no_pii":false,"start":{"positions":[0,0,0],"shortened":false},"#,
+        r#""end":{"positions":[0,0,0],"shortened":false},"history_hash":""}"#,
+    );
+    let h = History::new([0; 3]);
+    let empty = Store::memory().unwrap().state_hash().unwrap();
+    let mut hash = blake3::Hasher::new();
+    hash.update(V1.as_bytes());
+    for i in 0..3 {
+        log(h.data.path(), i, &[]);
+        hash.update(empty.as_bytes());
+    }
+    let bytes = V1.replace(r#""""#, &format!(r#""{}""#, hash.finalize().to_hex()));
+    let file = h.data.path().join(FILE);
+    std::fs::write(&file, &bytes).unwrap();
+    let source = h.source(&|_| Some(0));
+    let w = source.reopen(h.data.path()).await.unwrap();
+    assert_eq!(w.start.positions, [0; 3]);
+    assert_eq!(w.end.positions, [0; 3]);
+    std::fs::write(&file, bytes.replace(r#""schema":1"#, r#""schema":2"#)).unwrap();
+    assert!(source.reopen(h.data.path()).await.is_err());
+}

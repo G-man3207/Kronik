@@ -2,6 +2,7 @@
 //! grouping, catch-up, and rendering of behavior diffs to JSON and Markdown
 //! (docs/design/m3-fork.md).
 
+pub mod cluster;
 pub mod diff;
 pub mod index;
 pub mod markdown;

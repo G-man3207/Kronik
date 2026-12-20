@@ -732,6 +732,8 @@ ADR 0171 records the decisions; this is how they run.
   another shard does not run, so the diff can show differences at those
   places with the same code. [ADR 0216](../adr/0216-delivery-and-execution-in-a-cluster-fork.md)
   proposes how a cluster fork orders delivery and execution.
+  [ADR 0217](../adr/0217-cluster-replay-windows.md) defines how to save and
+  reopen its two consistent cuts. Selecting those cuts does not run the fork.
 - With more than one shard, `[ship]` uploads shard 0 only and `kronik
   restore` brings back shard 0's actors only (#1185): one shipper runs, on
   the member that leads shard 0, over `branches/main`, and nothing uploads
