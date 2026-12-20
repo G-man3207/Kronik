@@ -141,6 +141,7 @@ pub(crate) struct Dir {
 pub struct BlobStore {
     pub(crate) env: Env,
     data_dir: PathBuf,
+    replay_root: Option<PathBuf>,
     /// `[blobs] disk_reserve`; a test can change it ([`BlobStore::set_reserve`]).
     reserve: AtomicU64,
     lease_ttl: Duration,
@@ -178,10 +179,37 @@ impl BlobStore {
         data_dir: &Path,
         cfg: StoreConfig,
     ) -> Result<Arc<BlobStore>, BlobError> {
-        let leases = Leases::new(env.clock.clone(), cfg.lease_ttl);
-        let store = Arc::new(BlobStore {
+        let store = Self::new(env, data_dir, cfg, None, None);
+        store.prepare(&Space::Main).await?;
+        Ok(store)
+    }
+
+    /// One replay's view of a replica. Reads fall through to main without
+    /// opening or preparing it. Every fork write goes under `scratch`, a
+    /// private directory the caller removes after this replay. Pass the
+    /// running node's lease table if it collects blobs on this replica.
+    pub fn replay(
+        env: Env,
+        data_dir: &Path,
+        cfg: StoreConfig,
+        scratch: PathBuf,
+        leases: Option<Arc<Leases>>,
+    ) -> Arc<BlobStore> {
+        Self::new(env, data_dir, cfg, Some(scratch), leases)
+    }
+
+    fn new(
+        env: Env,
+        data_dir: &Path,
+        cfg: StoreConfig,
+        replay_root: Option<PathBuf>,
+        leases: Option<Arc<Leases>>,
+    ) -> Arc<BlobStore> {
+        let leases = leases.unwrap_or_else(|| Leases::new(env.clock.clone(), cfg.lease_ttl));
+        Arc::new(BlobStore {
             env,
             data_dir: data_dir.to_path_buf(),
+            replay_root,
             reserve: AtomicU64::new(cfg.reserve),
             lease_ttl: cfg.lease_ttl,
             leases,
@@ -193,9 +221,7 @@ impl BlobStore {
             writers: Arc::new(Writers::default()),
             undeleted: Mutex::new(BTreeMap::new()),
             mutation: cfg.mutation,
-        });
-        store.prepare(&Space::Main).await?;
-        Ok(store)
+        })
     }
 
     pub fn env(&self) -> &Env {
@@ -267,7 +293,10 @@ impl BlobStore {
     pub fn root(&self, space: &Space) -> PathBuf {
         match space {
             Space::Main => self.data_dir.join("blobs"),
-            Space::Fork(name) => self.data_dir.join("branches").join(name).join("blobs"),
+            Space::Fork(name) => self
+                .replay_root
+                .clone()
+                .unwrap_or_else(|| self.data_dir.join("branches").join(name).join("blobs")),
             Space::Scratch(path) => path.clone(),
         }
     }
@@ -283,6 +312,9 @@ impl BlobStore {
     /// Creates a space's layout, makes every name in it durable and deletes
     /// its part files; once per space per process.
     pub async fn prepare(&self, space: &Space) -> Result<(), BlobError> {
+        if self.replay_root.is_some() && !matches!(space, Space::Fork(_)) {
+            return Err(BlobError::Invalid("replay may write only its fork".into()));
+        }
         let root = self.root(space);
         let mut prepared = self.prepared.lock().await;
         if prepared.contains(&root) {

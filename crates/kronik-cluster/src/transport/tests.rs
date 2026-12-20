@@ -382,6 +382,52 @@ async fn an_unfinished_join_cannot_hold_a_slot_indefinitely() {
     assert_eq!(res.status(), 408);
 }
 
+#[tokio::test]
+async fn cancelling_replay_releases_the_member_slot() {
+    use tokio::sync::oneshot;
+
+    struct Worker(mpsc::UnboundedSender<oneshot::Receiver<()>>);
+
+    impl Handler for Worker {
+        fn raft(&self, _: NodeId, _: Vec<WireMessage>) {}
+
+        fn call(&self, _: Option<NodeId>, _: String, _: Bytes) -> BoxFuture<'static, (u16, Bytes)> {
+            let (hold, released) = oneshot::channel();
+            self.0.send(released).unwrap();
+            Box::pin(async move {
+                let _hold = hold;
+                std::future::pending().await
+            })
+        }
+    }
+
+    let cluster = ca();
+    let one = member(&cluster, 1);
+    let tls = client_config(&member(&cluster, 2)).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let (tx, mut started) = mpsc::unbounded_channel();
+    tokio::spawn(async move { serve(listener, &one, Arc::new(Worker(tx)), 4).await });
+    tokio::time::timeout(REQUEST_TIMEOUT, async {
+        for _ in 0..2 {
+            let mut work = Box::pin(call(&addr, tls.clone(), REPLAY, Bytes::new()));
+            let released = tokio::select! {
+                biased;
+                result = &mut work => panic!("unexpected replay answer: {result:?}"),
+                started = started.recv() => started.unwrap(),
+            };
+            let (status, _) = call(&addr, tls.clone(), REPLAY, Bytes::new())
+                .await
+                .unwrap();
+            assert_eq!(status, 429);
+            drop(work);
+            released.await.unwrap_err();
+        }
+    })
+    .await
+    .expect("disconnected replay kept running");
+}
+
 /// Answers `/slow` after longer than the transport's answer timeout, and
 /// never answers `/hang`; counts the requests it gets.
 #[derive(Default)]

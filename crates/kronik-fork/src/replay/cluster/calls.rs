@@ -164,7 +164,7 @@ impl Calls {
         i: usize,
         (order, queued): (Vec<u64>, Queued),
         sends: &mut Vec<Send>,
-    ) -> Result<(), ReplayError> {
+    ) -> Result<Option<Edge>, ReplayError> {
         let runner = shards[i].runner.clone();
         let mut step = Step {
             shard: i,
@@ -181,30 +181,35 @@ impl Calls {
                     let Some(pb::input::Kind::Message(m)) = &p.input.kind else {
                         return Err(ReplayError::Unavailable("missing call input".into()));
                     };
+                    let to = replay.routing.owner(&p.actor) as usize;
+                    if !shards[to].assigned {
+                        return Ok(Some((i, to)));
+                    }
                     if self.waiting.insert(m.message_id.clone(), (step, call.reply)).is_some() {
                         return Err(ReplayError::Unavailable("duplicate active cluster call".into()));
                     }
                     self.sequence += 1;
-                    return replay.enqueue(shards, i, p, [2, self.sequence]).await;
+                    replay.enqueue(shards, i, p, [2, self.sequence]).await?;
+                    return Ok(None);
                 }
             };
             shards[i].last = shards[i].last.max(step.at);
             sends.append(&mut lock(&shards[i].runner.outgoing));
-            let Some(turn) = turn else { return Ok(()) };
+            let Some(turn) = turn else { return Ok(None) };
             let Some(pb::input::Kind::Message(m)) = turn
                 .record
                 .input
                 .as_ref()
                 .and_then(|input| input.kind.as_ref())
             else {
-                return Ok(());
+                return Ok(None);
             };
             let Some(sender) = &m.sender else {
-                return Ok(());
+                return Ok(None);
             };
             let from = replay.routing.owner(&ActorRef::from_pb(sender)) as usize;
             if i == from {
-                return Ok(());
+                return Ok(None);
             }
             match m.source() {
                 pb::MessageSource::Call => {
@@ -222,8 +227,9 @@ impl Calls {
                         step = caller;
                         continue;
                     }
+                    let (actor, committed) = resolution(&turn.record)?;
+                    shards[from].finish(m, actor, committed)?;
                     let store = &shards[from].runner.store;
-                    finish(store, &turn.record, m)?;
                     if let Some(mut send) = released(store, from as u32, &turn.record, m)? {
                         send.pending.unverified = turn.erased;
                         send.pending.sql = turn.sql;
@@ -233,12 +239,13 @@ impl Calls {
                 pb::MessageSource::Actor | pb::MessageSource::Compensation => {
                     shards[from].ack(i as u32, m.message_id.clone())?;
                     if m.source() == pb::MessageSource::Compensation {
-                        finish(&shards[from].runner.store, &turn.record, m)?;
+                        let (actor, committed) = resolution(&turn.record)?;
+                        shards[from].finish(m, actor, committed)?;
                     }
                 }
                 _ => {}
             }
-            return Ok(());
+            return Ok(None);
         }
     }
 }
@@ -262,6 +269,12 @@ fn released(
 }
 
 fn finish(store: &Store, t: &pb::TurnRecord, m: &pb::MessageInput) -> Result<(), ReplayError> {
+    let (actor, committed) = resolution(t)?;
+    store.db().finish_fork_call(m, actor, committed)?;
+    Ok(())
+}
+
+fn resolution(t: &pb::TurnRecord) -> Result<(&pb::ActorRef, bool), ReplayError> {
     let actor = t
         .actor
         .as_ref()
@@ -270,6 +283,5 @@ fn finish(store: &Store, t: &pb::TurnRecord, m: &pb::MessageInput) -> Result<(),
         .outcome
         .as_ref()
         .is_some_and(|o| o.kind() == pb::OutcomeKind::Committed);
-    store.db().finish_fork_call(m, actor, committed)?;
-    Ok(())
+    Ok((actor, committed))
 }

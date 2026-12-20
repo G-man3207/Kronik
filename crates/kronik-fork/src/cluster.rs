@@ -72,12 +72,13 @@ pub struct ClusterWindow {
     pub start: Cut,
     pub end: Cut,
     pub(crate) pinned: Arc<BTreeSet<ActorRef>>,
-    saved: Saved,
+    pub(crate) saved: Saved,
+    pub(crate) privacy_stamp: blake3::Hash,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Saved {
+pub(crate) struct Saved {
     schema: u32,
     cluster_id: String,
     pinned_hash: String,
@@ -100,6 +101,23 @@ impl ClusterWindow {
         let bytes = serde_json::to_vec(&self.saved).map_err(internal)?;
         crate::write_atomic(&dir.join(FILE), &bytes).map_err(internal)
     }
+}
+
+pub(crate) fn privacy_stamp(privacy: &ForkPrivacy) -> Result<blake3::Hash, ApiError> {
+    let mut hash = blake3::Hasher::new();
+    if privacy.no_pii
+        && let Some(sample) = privacy.sealer.pseudonym("cluster-replay", b"v1")
+    {
+        hash.update(sample.as_bytes());
+    }
+    let mut erased = privacy.sealer.observed_erasures().map_err(internal)?;
+    erased.sort_unstable_by(|a, b| a.subject.cmp(&b.subject));
+    for e in erased {
+        hash.update(&(e.subject.len() as u64).to_le_bytes());
+        hash.update(e.subject.as_bytes());
+        hash.update(&e.last_version.to_le_bytes());
+    }
+    Ok(hash.finalize())
 }
 
 fn unavailable(message: impl Into<String>) -> ApiError {
@@ -159,7 +177,11 @@ impl ClusterHistory<'_> {
     /// Rebuild exactly the saved interval, even if all leaders and heads moved.
     pub async fn reopen(&self, dir: &Path) -> Result<ClusterWindow, ApiError> {
         let bytes = std::fs::read(dir.join(FILE)).map_err(internal)?;
-        let saved: Saved = serde_json::from_slice(&bytes).map_err(invalid_manifest)?;
+        self.reopen_manifest(&bytes).await
+    }
+
+    pub(crate) async fn reopen_manifest(&self, bytes: &[u8]) -> Result<ClusterWindow, ApiError> {
+        let saved: Saved = serde_json::from_slice(bytes).map_err(invalid_manifest)?;
         if saved.schema != SCHEMA
             || saved.cluster_id != self.cluster_id
             || saved.no_pii != self.privacy.no_pii
@@ -178,6 +200,7 @@ impl ClusterHistory<'_> {
     async fn load(&self, mut saved: Saved, plan: Plan) -> Result<ClusterWindow, ApiError> {
         let mut hash = blake3::Hasher::new();
         let expected = std::mem::take(&mut saved.history_hash);
+        let privacy_stamp = privacy_stamp(self.privacy)?;
         hash.update(&serde_json::to_vec(&saved).map_err(internal)?);
         let mut shards = Vec::with_capacity(self.shards as usize);
         let mut stores = Vec::with_capacity(self.shards as usize);
@@ -234,6 +257,7 @@ impl ClusterHistory<'_> {
             end,
             pinned: Arc::new(self.pinned.clone()),
             saved,
+            privacy_stamp,
         })
     }
 

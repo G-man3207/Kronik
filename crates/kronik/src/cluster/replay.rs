@@ -1,0 +1,244 @@
+use std::os::unix::fs::PermissionsExt as _;
+use std::sync::Arc;
+
+use anyhow::{Context as _, ensure};
+use bytes::Bytes;
+use kronik_api::auth::Scope;
+use kronik_blob::{BlobStore, StoreConfig};
+use kronik_cluster::group::GroupStatus;
+use kronik_cluster::member::Member;
+use kronik_cluster::raft::NodeId;
+use kronik_cluster::transport::MAX_BODY;
+use kronik_core::authority::{AuthLease, Authority, Principal};
+use kronik_core::env::BoxFuture;
+use kronik_core::error::{ApiError, ErrorCode};
+use kronik_fork::cluster::ClusterHistory;
+use kronik_fork::privacy::ForkPrivacy;
+pub(super) use kronik_fork::replay::cluster::distributed::PATH;
+use kronik_fork::replay::cluster::distributed::Work;
+use kronik_privacy::keystore::Pseudonyms;
+use kronik_privacy::sealer::Sealer;
+
+use super::{Ctx, member_pinned, shard_data, superseded};
+
+#[derive(Clone)]
+struct Assignment {
+    member: Arc<Member>,
+    leader: NodeId,
+    term: u64,
+}
+
+impl Assignment {
+    fn current(&self, status: &GroupStatus) -> bool {
+        status.fatal.is_none()
+            && status.term == self.term
+            && status.live_leader == Some(self.leader)
+            && !status.transferring
+            && status.membership_index <= status.commit
+            && status.membership.voters.contains(&self.leader)
+            && (status.membership.voters.contains(&self.member.id)
+                || status.membership.learners.contains(&self.member.id))
+    }
+}
+
+impl Authority for Assignment {
+    fn check(&self) -> Result<(), ApiError> {
+        if self.current(&self.member.status())
+            && !self.member.is_removed()
+            && self
+                .member
+                .leader()
+                .is_some_and(|m| m.node == self.leader && !m.removed)
+        {
+            Ok(())
+        } else {
+            Err(superseded())
+        }
+    }
+
+    fn cancelled(&self) -> BoxFuture<'static, ()> {
+        let assignment = self.clone();
+        Box::pin(async move {
+            assignment
+                .member
+                .meta()
+                .wait_for(|status| !assignment.current(status))
+                .await;
+        })
+    }
+
+    fn admit(&self, _: &mut dyn FnMut() -> Result<(), ApiError>) -> Result<(), ApiError> {
+        Err(ApiError::new(
+            ErrorCode::ScopeMissing,
+            "replay is read-only",
+        ))
+    }
+
+    fn principal(&self) -> Option<Principal> {
+        Some(Principal::Local)
+    }
+}
+
+fn authority(ctx: &Ctx, work: &Work) -> Result<AuthLease, ApiError> {
+    let execution: AuthLease = Arc::new(Assignment {
+        member: ctx.member.clone(),
+        leader: work.leader(),
+        term: work.term(),
+    });
+    execution.check()?;
+    let Principal::Token(name) = work.principal() else {
+        return Ok(execution);
+    };
+    let tokens = &ctx.prerequisites.tokens;
+    let lease = match tokens.authority(&name, Scope::Fork, execution.clone()) {
+        Err(e) if e.code == ErrorCode::ScopeMissing => {
+            tokens.authority(&name, Scope::Propose, execution)?
+        }
+        other => other?,
+    };
+    if work.no_pii() {
+        Ok(lease)
+    } else {
+        tokens.authority(&name, Scope::PiiRead, lease)
+    }
+}
+
+pub(super) async fn serve(ctx: &Ctx, cluster: &str, from: NodeId, body: Bytes) -> (u16, Bytes) {
+    if ctx.member.status().live_leader != Some(from) {
+        return (403, Bytes::from_static(b"not the shard 0 leader"));
+    }
+    let Ok(work) = Work::decode(&body) else {
+        return (400, Bytes::from_static(b"invalid replay assignment"));
+    };
+    drop(body);
+    if from != work.leader() || work.member() != ctx.member.id {
+        return (403, Bytes::from_static(b"wrong replay sender or receiver"));
+    }
+    let refused = |e: ApiError| {
+        let status = if e.code == ErrorCode::NotLeader {
+            409
+        } else {
+            403
+        };
+        (status, Bytes::from(e.code.to_string()))
+    };
+    let lease = match authority(ctx, &work) {
+        Ok(lease) => lease,
+        Err(e) => return refused(e),
+    };
+    let result = tokio::select! {
+        biased;
+        () = lease.cancelled() => return (409, Bytes::from_static(b"replay authority expired")),
+        result = execute(ctx, cluster, work, &lease) => result,
+    };
+    if let Err(e) = lease.check() {
+        return refused(e);
+    }
+    match result {
+        Ok(body) if body.len() <= MAX_BODY => (200, Bytes::from(body)),
+        Ok(_) => (413, Bytes::from_static(b"replay result too large")),
+        Err(_) => (
+            503,
+            Bytes::from_static(b"cannot replay this window on this member"),
+        ),
+    }
+}
+
+async fn execute(
+    ctx: &Ctx,
+    cluster: &str,
+    work: Work,
+    authority: &AuthLease,
+) -> anyhow::Result<Vec<u8>> {
+    let p = &ctx.prerequisites;
+    let leader = work.leader();
+    let sealing = work.sealing();
+    let node = ctx.running.node(0);
+    if leader == ctx.member.id {
+        ensure!(node.as_ref().is_some_and(|n| n.sealer().is_on() == sealing));
+    }
+    let master = p.master().await.map_err(anyhow::Error::msg)?;
+    let keys = p.slot.get();
+    ensure!(!p.keystore.behind(leader));
+    let sealer = if keys.is_some() {
+        Sealer::shared(p.slot.clone())
+    } else {
+        ensure!(!sealing && node.is_none() && !ctx.data.join("keys/keystore.db").try_exists()?);
+        Sealer::plain()
+    }
+    .with_pseudonyms(Pseudonyms::new(master)?)
+    .with_clock(ctx.env.clock.clone());
+    sealer.set_on(sealing);
+    let privacy = ForkPrivacy {
+        sealer: Arc::new(sealer),
+        no_pii: work.no_pii(),
+    };
+    let secrets = if let Some(node) = &node {
+        node.secrets().cloned()
+    } else if ctx.data.join("keys/secrets.db").try_exists()? {
+        Some(ctx.handle.link.secrets().await?)
+    } else {
+        None
+    };
+    let pinned = member_pinned(&ctx.data)?;
+    let history = ClusterHistory {
+        env: &ctx.env,
+        data: &ctx.data,
+        cluster_id: cluster,
+        shards: ctx.member.shards(),
+        pinned: &pinned,
+        history: ctx.template.storage.as_ref().context("no storage")?.history,
+        privacy: &privacy,
+        committed: &|shard| {
+            let status = ctx.member.group(shard)?.status();
+            status.fatal.is_none().then_some(status.commit)
+        },
+    };
+    let scratch = tempfile::Builder::new()
+        .prefix("replay-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(ctx.data.join(super::DIR))?;
+    let free = ctx.env.fs.available(scratch.path().to_owned()).await?;
+    let config = ctx.template.blobs.as_ref().context("no blob store")?;
+    let mut files = Vec::new();
+    let mut floors = Vec::new();
+    let mut stores = Vec::with_capacity(history.shards as usize);
+    for shard in 0..history.shards {
+        let leases = if let Some(node) = ctx.running.node(shard) {
+            let store = node.blob_store().context("missing shard blob store")?;
+            let floor = store.leases().floor("replay", 0);
+            floor.keep_alive(&ctx.env);
+            floors.push(floor);
+            Some(store.leases().clone())
+        } else {
+            files.push(ctx.files[shard as usize].try_lock()?);
+            None
+        };
+        let store = BlobStore::replay(
+            ctx.env.clone(),
+            &shard_data(&ctx.data, shard),
+            StoreConfig {
+                reserve: config.disk_reserve,
+                lease_ttl: config.lease_ttl,
+                ..StoreConfig::default()
+            },
+            scratch.path().join(shard.to_string()),
+            leases,
+        );
+        store.set_free(free);
+        stores.push(store);
+    }
+    let result = work
+        .execute(
+            &history,
+            &ctx.handle.code,
+            secrets,
+            |shard| stores.get(shard as usize).cloned(),
+            authority,
+        )
+        .await?;
+    ensure!(!p.keystore.behind(leader));
+    ensure!(keys.as_ref().map(Arc::as_ptr) == p.slot.get().as_ref().map(Arc::as_ptr));
+    ensure!(node.as_ref().is_none_or(|n| n.sealer().is_on() == sealing));
+    Ok(result)
+}

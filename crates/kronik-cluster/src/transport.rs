@@ -31,6 +31,7 @@ pub const SERVER_NAME: &str = "kronik-cluster";
 /// The largest body except on `/join` and `POST /raft`, and the largest
 /// answer except `/records/<shard>`'s ([`answer_limit`]).
 pub const MAX_BODY: usize = 64 << 20;
+const REPLAY: &str = "/fork/replay";
 /// A token, two addresses and the audit, with room for even a 4096-byte
 /// reason escaped as six JSON bytes per byte. No log records travel here.
 const JOIN_MAX_BODY: usize = 32 << 10;
@@ -286,6 +287,7 @@ pub async fn serve(
     cfg.alpn_protocols = vec![b"h2".to_vec()];
     let acceptor = TlsAcceptor::from(Arc::new(cfg));
     let slots = Arc::new(Semaphore::new(max_connections));
+    let replay = Arc::new(Semaphore::new(1));
     // Once TLS has identified the peer, joiners may hold at most half the
     // slots. Leave the others for members' links and calls (#1742).
     let joiners = Arc::new(Semaphore::new((max_connections / 2).max(1)));
@@ -303,6 +305,7 @@ pub async fn serve(
         let acceptor = acceptor.clone();
         let handler = handler.clone();
         let joiners = joiners.clone();
+        let replay = replay.clone();
         tokio::spawn(async move {
             let _slot = slot;
             let tls = match tokio::time::timeout(CONNECT_TIMEOUT, acceptor.accept(tcp)).await {
@@ -327,7 +330,7 @@ pub async fn serve(
             } else {
                 None
             };
-            if let Err(e) = connection(tls, from, handler).await {
+            if let Err(e) = connection(tls, from, handler, replay).await {
                 tracing::debug!(%peer, error = %e, "cluster connection");
             }
         });
@@ -339,6 +342,7 @@ async fn connection(
     tls: tokio_rustls::server::TlsStream<TcpStream>,
     from: Option<NodeId>,
     handler: Arc<dyn Handler>,
+    replay: Arc<Semaphore>,
 ) -> Result<(), h2::Error> {
     let mut builder = h2::server::Builder::new();
     builder.max_concurrent_streams(MAX_STREAMS);
@@ -362,11 +366,34 @@ async fn connection(
             Err(_) if conn.has_streams() => continue,
             Ok(None) | Err(_) => return Ok(()),
         };
-        let (req, respond) = req?;
+        let (req, mut respond) = req?;
         let handler = handler.clone();
+        let slot = if from.is_some() && req.uri().path() == REPLAY {
+            let Ok(slot) = replay.clone().try_acquire_owned() else {
+                reply(respond, 429, Bytes::from_static(b"replay busy"));
+                continue;
+            };
+            Some(slot)
+        } else {
+            None
+        };
         tokio::spawn(async move {
-            let (status, body) = request(req, from, handler).await;
-            reply(respond, status, body);
+            let work = request(req, from, handler);
+            let (status, body) = if slot.is_some() {
+                tokio::select! {
+                    biased;
+                    _ = std::future::poll_fn(|cx| respond.poll_reset(cx)) => return,
+                    result = work => result,
+                }
+            } else {
+                work.await
+            };
+            if slot.is_some() && !body.is_empty() {
+                let transfer = replay_answer(respond, status, body);
+                let _ = tokio::time::timeout(REQUEST_TIMEOUT, transfer).await;
+            } else {
+                reply(respond, status, body);
+            }
         });
     }
 }
@@ -396,6 +423,14 @@ async fn request(
         }
     } else if path == "/raft" && post {
         read_body(body, RAFT_MAX_BODY).await
+    } else if path == REPLAY {
+        if !post {
+            return (405, Bytes::new());
+        }
+        match tokio::time::timeout(REQUEST_TIMEOUT, read_body(body, MAX_BODY)).await {
+            Ok(read) => read,
+            Err(_) => return (408, Bytes::from_static(b"replay body timed out")),
+        }
     } else {
         read_body(body, MAX_BODY).await
     };
@@ -414,6 +449,25 @@ async fn request(
             Err(e) => (400, Bytes::from(e.to_string())),
         },
         _ => handler.call(from, path, body).await,
+    }
+}
+
+async fn replay_answer(mut respond: h2::server::SendResponse<Bytes>, status: u16, mut body: Bytes) {
+    let Ok(res) = Response::builder().status(status).body(()) else {
+        return;
+    };
+    let Ok(mut stream) = respond.send_response(res, false) else {
+        return;
+    };
+    while !body.is_empty() {
+        stream.reserve_capacity(body.len());
+        let Some(Ok(capacity)) = std::future::poll_fn(|cx| stream.poll_capacity(cx)).await else {
+            return;
+        };
+        let chunk = body.split_to(capacity.min(body.len()));
+        if stream.send_data(chunk, body.is_empty()).is_err() {
+            return;
+        }
     }
 }
 
@@ -537,6 +591,9 @@ async fn post(
     body: Bytes,
     wait: Option<Duration>,
 ) -> Result<(u16, Bytes), TransportError> {
+    if path == REPLAY && body.len() > MAX_BODY {
+        return Err(TransportError::TooLarge(MAX_BODY));
+    }
     let mut ready = send.clone().ready().await.map_err(io_err)?;
     let req = Request::builder()
         .method(Method::POST)
