@@ -3118,12 +3118,7 @@ impl Api {
 
 /// Whether an input holds a sealed value (privacy mode `on` with a subject).
 pub(crate) fn input_has_sealed(input: Option<&pb::Input>) -> bool {
-    let mut copy = input.cloned();
-    let mut sealed = false;
-    kronik_proto::sealables::input_mut(copy.as_mut(), &mut |s| {
-        sealed |= matches!(s.value, Some(pb::sealable::Value::Sealed(_)));
-    });
-    sealed
+    input.is_some_and(kronik_proto::sealables::input_sealed)
 }
 
 /// Replaces a turn's HTTP path, query and parameter values with the
