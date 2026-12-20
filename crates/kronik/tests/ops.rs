@@ -747,6 +747,30 @@ fn status<'a>(report: &'a serde_json::Value, name: &str) -> &'a serde_json::Valu
         .unwrap_or_else(|| panic!("no {name} check in {report}"))
 }
 
+fn assert_doctor_example(names: &[&str]) {
+    let (_, example) = include_str!("../../../docs/reference/cli.md")
+        .split_once("$ kronik doctor\n")
+        .unwrap();
+    let (report, _) = example.split_once("\n```").unwrap();
+    let (checks, summary) = report.rsplit_once('\n').unwrap();
+    let mut shown = Vec::new();
+    let (mut pass, mut warn, mut fail) = (0, 0, 0);
+    for line in checks.lines() {
+        let mut words = line.split_whitespace();
+        match words.next().unwrap() {
+            "pass" => pass += 1,
+            "warn" => warn += 1,
+            "FAIL" => fail += 1,
+            "hint:" => continue,
+            _ => panic!("unexpected doctor example line: {line}"),
+        }
+        shown.push(words.next().unwrap());
+    }
+    assert_eq!(shown, names);
+    let totals = format!("{pass} passed, {warn} warnings, {fail} failed");
+    assert_eq!(summary, totals);
+}
+
 #[test]
 fn doctor_checks_the_host_and_the_configured_certificate() {
     let dir = tempfile::tempdir().unwrap();
@@ -810,6 +834,7 @@ fn doctor_checks_the_host_and_the_configured_certificate() {
         "connections",
     ];
     assert_eq!(names, expected);
+    assert_doctor_example(&names);
     assert_eq!(status(&report, "config")["status"], "pass");
     assert_eq!(status(&report, "tls")["status"], "pass", "{report}");
     assert_ne!(status(&report, "kvm")["status"], "fail", "{report}");
