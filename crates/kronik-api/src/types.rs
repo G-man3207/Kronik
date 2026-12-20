@@ -788,7 +788,8 @@ pub struct SecretRestoreRequest {
     /// Required: missing or blank answers REASON_REQUIRED.
     #[serde(default)]
     pub reason: String,
-    /// Checks that the version qualifies, not the value, and writes nothing.
+    /// Checks that the version qualifies, not the value, which may be
+    /// omitted, and writes nothing.
     #[serde(default)]
     pub dry_run: bool,
 }

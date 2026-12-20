@@ -8167,7 +8167,7 @@
           },
           "dry_run": {
             "default": false,
-            "description": "Checks that the version qualifies, not the value, and writes nothing.",
+            "description": "Checks that the version qualifies, not the value, which may be\nomitted, and writes nothing.",
             "type": "boolean"
           },
           "reason": {
