@@ -1,7 +1,8 @@
 # 0120. Collecting blobs: roots, leases and a two-phase sweep
 
-- **Status:** Accepted (2026-11-13), amended 2026-11-18 and 2026-12-04 (the
-  dry run's reasons)
+- **Status:** Accepted (2026-11-13), amended 2026-11-18, 2026-12-04 (the
+  dry run's reasons) and 2026-12-20 (a turn's lease starts with its first
+  blob)
 - **Date:** 2026-11-13
 
 ## Context
@@ -185,3 +186,30 @@ version (`UnrootedReason` in `crates/kronik-sched/src/blob_gc.rs`).
 `fork-deleted` cannot occur in main's store: a fork writes its blobs into
 its own space, which is deleted with it
 ([M26 §6.6](../design/m26-blobs.md#66-the-dry-run-and-inspection)).
+
+## Amendment (2026-12-20): a turn's lease starts with its first blob
+
+Section 4 has a turn in progress hold a lease that it renews. The scheduler
+took the lease, and started the task that renews it, when it built the
+turn's blob host, which it does for every turn on a node with blobs. A turn
+that kept no blob took an empty lease, locked the process-wide lease table
+to add and remove it, and started and stopped a timer task (#2148).
+
+A turn's host now takes its lease when it first keeps a blob: the
+references of its input, added before the guest runs, or the first blob it
+writes (a guest's writer or `put`, a spooled `wasi:http` request body, an
+effect response stored as a blob). A turn that keeps none takes no lease
+and starts no renewal. What a lease holds, and until when, is unchanged.
+`kronik_blob_leases` and `kronik blobs status` no longer count a turn that
+keeps no blob. A fork turn's host behaves the same way.
+
+The host itself stays on every turn, also for a component that does not
+import `kronik:actor/blobs`. Such a component still has `blob-ref` in
+`message.blobs` and `http-body`, and whether its turn has a host decides
+what a use of one does: with a host, the turn may pass on the blobs of a
+`call`'s reply or a blob its actor holds from earlier code, and an unknown
+reference traps with `BLOB_NOT_HELD`; without one, every such use traps
+with `NOT_IMPLEMENTED`. Building the host only for a component that
+imports the interface, or for an input with references, would change those
+outcomes, and fork replays, which build a host for every turn, would no
+longer agree with production.

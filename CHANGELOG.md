@@ -6,6 +6,15 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Blobs: a turn takes a blob lease only when it keeps a blob (#2148).**
+  On a node with blobs, every turn took a lease in the blob store's
+  process-wide lease table and started a task to renew it, even when its
+  input referenced no blob and it wrote none. A turn now takes its lease
+  with the first blob it keeps: its input's references, or the first blob
+  it writes. Blobs are kept as before. `kronik_blob_leases` and
+  `kronik blobs status` no longer count turns that keep no blob. See
+  [ADR 0120](docs/adr/0120-blob-gc-roots-and-leases.md).
+
 - **SQL: a NULL in a primary key fails the statement instead of losing the
   row (#1282).** SQLite lets a primary-key column that is not an `INTEGER
   PRIMARY KEY` hold NULL in a rowid table, but the session that records a

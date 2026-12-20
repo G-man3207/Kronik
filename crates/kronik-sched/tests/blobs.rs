@@ -20,7 +20,9 @@ use kronik_core::env::test_fs::{FsCall, Then, hooked};
 use kronik_core::ids::ActorRef;
 use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
-use kronik_sched::{BlobsConfig, BodyPolicy, Ingress, IngressExtras, NodeConfig, TurnResult};
+use kronik_sched::{
+    BlobsConfig, BodyPolicy, HoldPoint, Ingress, IngressExtras, NodeConfig, TestHold, TurnResult,
+};
 
 const MEDIA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/guests/media.wasm");
 
@@ -1338,4 +1340,56 @@ fn a_running_turn_leases_its_input() {
     );
     let r = p.rt.block_on(turn).unwrap();
     assert_eq!(answer(&r), "status 200");
+}
+
+/// Issue #2148: a turn takes a lease only for the blobs it keeps. Parked
+/// before its commit, a turn whose input is inline and that writes no blob
+/// holds no lease, though its kind reads blobs; one whose input is a blob
+/// holds it under the turn's lease.
+#[test]
+fn a_turn_takes_a_lease_only_for_the_blobs_it_keeps() {
+    let dir = tempfile::tempdir().unwrap();
+    let armed = dir.path().join("hold-armed");
+    let reached = dir.path().join("hold-reached");
+    let p = start_proc(
+        dir.path(),
+        NodeConfig {
+            concurrency: 8,
+            blobs: Some(BlobsConfig::default()),
+            test_hold: Some(TestHold {
+                point: HoldPoint::BeforeCommit,
+                armed: armed.clone(),
+                reached: reached.clone(),
+            }),
+            ..NodeConfig::default()
+        },
+    );
+    p.deploy_file(MEDIA);
+    let store = p.node.blob_store().unwrap().clone();
+    let blob = p.upload(dir.path(), b"an uploaded body");
+    let id = kronik_blob::BlobId::parse(&blob.hash).unwrap();
+    let parked = |body: pb::body::Value| {
+        std::fs::write(&armed, b"armed").unwrap();
+        let node = p.node.clone();
+        let input = http("info", "", body);
+        let turn = p.rt.spawn(async move {
+            let actor = ActorRef::parse("media/a").unwrap();
+            wait_turn(node.ingress(actor, input, None).unwrap()).await
+        });
+        for _ in 0..2000 {
+            if reached.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(reached.exists(), "the turn never parked");
+        let leases = (store.leases().holders(), store.leases().is_leased(&id));
+        std::fs::remove_file(&reached).unwrap();
+        std::fs::remove_file(&armed).unwrap();
+        let r = p.rt.block_on(turn).unwrap().unwrap();
+        assert!(r.committed(), "{r:?}");
+        leases
+    };
+    assert_eq!(parked(inline(b"inline")), (vec![], false));
+    assert_eq!(parked(pb::body::Value::Blob(blob)), (vec!["turn"], true));
 }

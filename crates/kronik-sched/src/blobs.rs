@@ -29,9 +29,6 @@ const SCRUB_BUFFER_BYTES: usize = 16 << 20;
 /// Readers a turn keeps open; reading another blob closes the oldest. The
 /// results do not depend on it, only how often a header is read again.
 const OPEN_READERS: usize = 32;
-/// How often a running turn renews its lease (ADR 0120 §4), at most a
-/// quarter of the lease's lifetime.
-const RENEW_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The secret values a turn has used or revealed, by name.
 pub type SecretValues = Vec<(String, Arc<zeroize::Zeroizing<Vec<u8>>>)>;
@@ -82,7 +79,8 @@ struct Inner {
     sealer: Arc<Sealer>,
     /// The turn's effect state: the secret values it used or revealed.
     secrets: SecretSource,
-    lease: Lease,
+    /// The turn's lease, taken with the first blob it keeps ([`Inner::lease`]).
+    lease: std::sync::OnceLock<Lease>,
     /// What one blob of the turn may hold (the turn's created-bytes limit).
     limit: u64,
     next: AtomicU64,
@@ -142,9 +140,9 @@ struct Slot {
 }
 
 impl TurnBlobs {
-    /// A host writing to `space` of `store` under a new lease, reading
-    /// subjects' keys from `sealer`, scrubbing writes of what `secrets`
-    /// gives, at most `limit` bytes per blob.
+    /// A host writing to `space` of `store`, reading subjects' keys from
+    /// `sealer`, scrubbing writes of what `secrets` gives, at most `limit`
+    /// bytes per blob. It takes no lease until it keeps a blob.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         store: Arc<BlobStore>,
@@ -156,14 +154,13 @@ impl TurnBlobs {
         options: HostOptions,
         holds: Option<Holds>,
     ) -> TurnBlobs {
-        let lease = store.leases().take("turn");
-        let inner = Arc::new(Inner {
+        TurnBlobs(Arc::new(Inner {
             store,
             space,
             env,
             sealer,
             secrets: fx_state,
-            lease,
+            lease: std::sync::OnceLock::new(),
             limit,
             next: AtomicU64::new(0),
             writers: Mutex::new(HashMap::new()),
@@ -178,22 +175,7 @@ impl TurnBlobs {
             after_finish: std::sync::OnceLock::new(),
             erased_since: std::sync::OnceLock::new(),
             grant_key: std::sync::OnceLock::new(),
-        });
-        // The lease lives as long as the host, renewed while the turn runs,
-        // however long it waits (ADR 0120 §4); the loop ends with the host.
-        let weak = Arc::downgrade(&inner);
-        let every = RENEW_EVERY.min(inner.store.lease_ttl() / 4);
-        let clock = inner.env.clock.clone();
-        drop(inner.env.spawn("blob lease renewal", async move {
-            loop {
-                clock.sleep(every).await;
-                match weak.upgrade() {
-                    Some(inner) => inner.lease.renew(),
-                    None => return,
-                }
-            }
-        }));
-        TurnBlobs(inner)
+        }))
     }
 
     /// Charges what the turn writes to `budget`, a preview's blob space
@@ -257,7 +239,7 @@ impl TurnBlobs {
         };
         let writer = inner
             .store
-            .writer(inner.space.clone(), keys, u64::MAX, inner.lease.clone())
+            .writer(inner.space.clone(), keys, u64::MAX, inner.lease().clone())
             .await
             .map_err(StreamError::from_blob)?;
         let mut writer = match inner.budget.get() {
@@ -352,7 +334,7 @@ impl TurnBlobs {
         kronik_proto::blobs::input(Some(input), &mut refs);
         for blob in refs {
             if let Ok(id) = BlobId::parse(&blob.hash) {
-                self.0.lease.add(id);
+                self.0.lease().add(id);
             }
         }
     }
@@ -464,6 +446,17 @@ fn scrub_error(error: ScrubError) -> BlobHostError {
 }
 
 impl Inner {
+    /// The turn's lease (ADR 0120 §4), taken when the turn first keeps a
+    /// blob (its input's or one it writes) and renewed while it lives: a
+    /// turn that keeps none never touches the store's lease table (#2148).
+    fn lease(&self) -> &Lease {
+        self.lease.get_or_init(|| {
+            let lease = self.store.leases().take("turn");
+            lease.keep_alive(&self.env);
+            lease
+        })
+    }
+
     /// The keys of a subject's new blob: created when the host may, else
     /// the subject's existing key, else a fork-local test key (never
     /// sealed), so a fork never changes the keystore. `None`: shard 0 has
@@ -652,7 +645,12 @@ impl BlobHost for TurnBlobs {
             };
             let writer = inner
                 .store
-                .writer(inner.space.clone(), keys, inner.limit, inner.lease.clone())
+                .writer(
+                    inner.space.clone(),
+                    keys,
+                    inner.limit,
+                    inner.lease().clone(),
+                )
                 .await
                 .map_err(host_error)?;
             let writer = match inner.budget.get() {
@@ -936,6 +934,50 @@ mod tests {
         // (M25 §7.6): the last one's include the value held back across the
         // reveal.
         assert_eq!(*lock(&COUNTED), [0, 1, 3]);
+    }
+
+    /// Issue #2148: a host takes no lease until it keeps a blob. An input
+    /// without references leaves the lease table empty; a blob the host
+    /// writes takes its one lease, a referenced input joins it, and it ends
+    /// with the host.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_host_takes_its_lease_with_the_first_blob_it_keeps() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets: Secrets = Arc::default();
+        let (blobs, store) = host(dir.path(), &secrets).await;
+        let input = |body: pb::body::Value| pb::Input {
+            kind: Some(pb::input::Kind::Http(pb::HttpInput {
+                body: Some(pb::Body { value: Some(body) }),
+                ..Default::default()
+            })),
+        };
+        let plain = pb::Sealable::new_plain(None, b"inline".to_vec());
+        blobs.lease_input(&input(pb::body::Value::Inline(plain)));
+        let mut upload = store
+            .writer(Space::Main, None, u64::MAX, store.leases().take("upload"))
+            .await
+            .unwrap();
+        upload.write(b"received").await.unwrap();
+        let received = upload.finish().await.unwrap();
+        assert!(store.leases().holders().is_empty());
+
+        let id = blobs.create(None).await.unwrap();
+        assert_eq!(store.leases().holders(), ["turn"]);
+        blobs
+            .write(id, b"written".to_vec(), u64::MAX)
+            .await
+            .unwrap();
+        let (written, _) = blobs.finish(id, u64::MAX).await.unwrap();
+        assert!(
+            store
+                .leases()
+                .is_leased(&BlobId::parse(&written.hash).unwrap())
+        );
+        blobs.lease_input(&input(pb::body::Value::Blob(received.to_pb())));
+        assert_eq!(store.leases().holders(), ["turn"]);
+        assert!(store.leases().is_leased(&received.id));
+        drop(blobs);
+        assert!(store.leases().holders().is_empty());
     }
 
     /// An unfinished writer leaves nothing behind but what the store's
