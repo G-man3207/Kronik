@@ -6,6 +6,14 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **An export batch no longer lists the log to look for a retention gap
+  (#2066).** Before each batch of an OTel or audit export or a webhook, and
+  every second while a sink asked for a retry, the follower listed and
+  sorted every retained segment only to learn the oldest one. It now looks
+  up the oldest segment its last listing found, and lists the log again
+  only when retention deleted that segment or the cursor is before it.
+  Retention gaps are reported as before.
+
 - **A page from an old cursor no longer opens every segment after it
   (#2064).** A page of `GET /v1/events`, of a stream (`/v1/events/stream`,
   `/v1/events/ws`, `kronik events tail`) and each batch of an OTel or audit
