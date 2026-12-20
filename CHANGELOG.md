@@ -6,6 +6,16 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A fetch's `Host` header must name its URL's authority (#2058).** The gate
+  checked the capability against the URL's host and connected there, but sent
+  a guest's `Host` header as given, so an actor granted `http:shared.example`
+  could reach any virtual host behind a proxy or listener at that address.
+  A `Host` header that names another host or port than the URL, a second
+  `Host` header, or one holding a secret is now denied `HTTP_HOST_REFUSED`
+  before anything is sent; a fork without a recording denies it in the same
+  words. A `Host` header naming the URL's host and port, in any letter case
+  and with or without the scheme's default port, is still sent.
+
 - **An HTTP effect is framed by its body, not by the actor's headers
   (#2059).** Kronik sent an actor's `Content-Length` with an inline request
   body, and its `Transfer-Encoding`, `Connection`, `TE`, `Trailer`,
