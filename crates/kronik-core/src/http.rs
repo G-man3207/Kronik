@@ -1,4 +1,5 @@
-//! HTTP rules the gateway, the API and the foreign-actor bridge share.
+//! HTTP rules the gateway, the API, the foreign-actor bridge and HTTP
+//! effects share.
 
 /// Headers that belong to one connection (RFC 9110 §7.6.1), plus
 /// `Content-Length`, which the sender computes from the body. Neither an

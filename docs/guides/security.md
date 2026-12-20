@@ -66,7 +66,10 @@ repository root says how to report a vulnerability.
   is recorded. The capabilities that a component asks for in its manifest
   grant nothing. Grants are records in the log, apply per kind (so new code
   of a kind keeps them), carry a delivery class and an optional rate, and
-  are checked against the configuration of the turn's epoch.
+  are checked against the configuration of the turn's epoch. The host
+  frames an outgoing request from its body: an actor's `Content-Length`,
+  `Transfer-Encoding`, `Connection` or other hop-by-hop header is not sent,
+  so a request cannot smuggle a second one to the upstream.
 - **Host code.** `unsafe_code` is denied in the workspace. The modules that
   opt out are listed, each with its reason, in `scripts/unsafe-allowlist.txt`,
   and the hygiene step enforces the list (a module with `unsafe` that the file
