@@ -504,6 +504,13 @@ Enter in **Logout reason** moves focus to **Sign out** without ending the
 session or discarding a bearer token. Press Enter or Space on **Sign out**
 to submit. **Dry run** starts unchecked for logout; check it to stay signed in.
 
+**Use token** and **Sign out** announce their progress on the status line.
+If you submit from the button, focus moves to **Authentication** while you
+wait, then to the error on failure or the view heading when a session loads.
+After sign-out, focus stays on **Authentication** so you can sign in again.
+A logout dry run returns focus to **Sign out**. If you move focus elsewhere
+while waiting, the result does not move it back.
+
 Mutations retain reason/dry-run, proposal hashes, catch-up and required approvals.
 Approve, promote and resend start as dry runs. Enter in the reason field does not
 submit it; it moves focus to the button, and the button submits. When a dry

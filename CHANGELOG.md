@@ -21,6 +21,11 @@ until the v1.0 compatibility promise takes effect.
   and
   [performance](docs/perf.md#a-secret-scrub-matcher-per-read-of-another-shard-issue-2150).
 
+- **Admin UI: Use token and Sign out announce progress and keep keyboard
+  focus (#2159).** Focus moves to the result or error unless you moved it
+  elsewhere while waiting. After sign-out you can tab straight to the
+  sign-in controls.
+
 - **Admin UI: Enter in the logout reason no longer signs you out (#2157).**
   It moves focus to **Sign out**, keeping the reason, **Dry run** setting
   and current view. Press Enter or Space on the button to submit.
