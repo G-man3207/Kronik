@@ -708,8 +708,14 @@ class PromoteTest(ActionTest):
         self.gh.runs = runs
         for outcome in outcomes:
             with self.subTest(runs=runs, outcome=outcome):
+                for name in ("output", "summary.md"):
+                    (self.tmp / name).unlink(missing_ok=True)
                 p, calls = self.promote(scenario(outcome))
                 self.assertEqual(p.returncode, 1, p.stdout)
+                self.assertEqual(self.outputs(), {"proposal-id": "p-1", "outcome": "error", "status": "failed"})
+                summary = (self.tmp / "summary.md").read_text()
+                self.assertTrue(summary.startswith("### Kronik proposal `p-1`: FAILED\n"), summary)
+                self.assertIn(f"Not promoted: refs/heads/main moved from {MERGE_SHA[:12]} to cccccccccccc, and no newer run", summary)
                 self.assertEqual(self.subcommands(calls), ["--version", "proposal", "diff"], "no approve, no promote")
                 self.assertIn("no newer push run of this workflow can promote the new head", p.stdout)
                 self.assertIn("kronik promote p-1 --reason", p.stdout)
@@ -802,7 +808,7 @@ class PromoteTest(ActionTest):
         p, _ = self.promote(scenario("allow", promote_error="PROPOSAL_STALE"))
         self.assertEqual(p.returncode, 1)
         self.assertIn("PROPOSAL_STALE", p.stdout)
-        self.assertEqual(self.outputs()["status"], "failed")
+        self.assertEqual(self.outputs(), {"proposal-id": "p-1", "outcome": "error", "status": "failed"})
 
     def test_refused_on_pull_request(self):
         p, calls = self.run_action("promote")

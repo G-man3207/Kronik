@@ -590,7 +590,7 @@ def promote(event):
             moved = f"{env('GITHUB_REF')} moved from {sha[:12]} to {head[:12]}"
             if not newer_push_run(head):
                 cmd = shlex.join(["kronik", "promote", pid, "--reason", reason])
-                r["extra"] = f"Not promoted: {moved}, and no newer run of this workflow will promote it."
+                r.update(status="failed", outcome="error", extra=f"Not promoted: {moved}, and no newer run of this workflow will promote it.")
                 report(r, render(r)[1])
                 raise Failure(
                     f"Kronik did not promote {pid}: {moved}, and no newer push run of this workflow can promote the new head "
@@ -627,7 +627,7 @@ def promote(event):
             r["status"] = "promoted"
             r["extra"] = f"Promoted: epoch {deployment.get('epoch')}, lsn {deployment.get('lsn')}"
     except KronikError as e:
-        r.update(status="failed", error=e)
+        r.update(status="failed", outcome="error", error=e)
     report(r, render(r)[1])
     return r
 
