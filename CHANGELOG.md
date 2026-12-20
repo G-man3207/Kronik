@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A trace of a turn in a large causal tree reads a bounded part of it
+  (#2052).** `GET /v1/turns/{id}/trace`, behind `kronik trace`, MCP
+  `trace_turn` and the admin UI's turn view, read every turn of the tree
+  before it cut the answer to 1000 descendants, so a turn of an actor that
+  reschedules a timer, whose tree grows by a turn a tick, took seconds to
+  open. A trace now reads at most the 2000 turns of its tree nearest it in
+  the log and the root input. A tree within that bound answers as before.
+  The answer's new `truncated_by` names each bound that cut it:
+  `descendants` for more than 1000 descendants, `turns` for a tree larger
+  than the trace reads; `kronik trace` and the admin UI say which.
+
 - **Every size takes both `512Mi` and `512MiB` (#2050).** `kronik limits
   set` and `kronik foreign add --memory` now also accept `B`, `KiB`,
   `MiB`, `GiB` and `TiB`, as `kronik.toml` writes sizes, and
