@@ -20,7 +20,7 @@ const path = require('node:path');
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
 
-const { chromeBin, sleep, connect, chromeArgs, serveUi } = require('./test-ui-common.cjs');
+const { chromeBin, sleep, connect, chromeArgs, serveUi, accessible } = require('./test-ui-common.cjs');
 
 const PAGE = 50;
 // `actors` counts the `counter` actors, `audits` the `audit` ones, which sort before them.
@@ -28,6 +28,7 @@ const counts = { dead: 50, actors: 50, audits: 0, turns: 50 };
 // Set: every continuation page is empty, as if its rows went away.
 let vanish = false;
 const pad = (n) => String(n).padStart(3, '0');
+const deadId = (i) => `main:${i + 1}`;
 
 function page(total, start, limit, row, cursor) {
   const rows = [];
@@ -41,11 +42,11 @@ function answer(url) {
   const after = url.searchParams.get('after');
   const before = url.searchParams.get('before');
   if (url.pathname === '/v1/dead-letters') {
-    const start = after ? Number(after.slice(2)) + 1 : 0;
+    const start = after ? Number(after.split(':')[1]) : 0;
     const p = vanish && after ? { rows: [], next: null } : page(counts.dead, start, limit, (i) => ({
-      id: `dl${pad(i)}`, actor: `counter/a${pad(i)}`, input: { type: 'message', summary: `n${i}` },
+      id: deadId(i), actor: `counter/a${pad(i)}`, input: { type: 'message', summary: `n${i}` },
       error_code: 'TURN_FAILED', message: 'failed', resent_as: null,
-    }), (i) => `dl${pad(i)}`);
+    }), deadId);
     return { dead_letters: p.rows, next: p.next };
   }
   if (url.pathname === '/v1/actors') {
@@ -75,6 +76,7 @@ const READ = (section) => `(() => {
   const node = document.getElementById(${JSON.stringify(section)});
   if (!node) return null;
   return {
+    heading: node.querySelector('h2')?.textContent,
     rows: [...node.querySelectorAll('tbody tr')].map((tr) => tr.firstChild.textContent),
     buttons: [...node.querySelectorAll('button[id]')].map((b) => b.id),
     text: node.textContent,
@@ -123,6 +125,11 @@ async function main() {
     await evaluate(`location.hash === '#${view}' ? document.getElementById('refresh-button').click() : (location.hash = '#${view}')`);
     return shown(section, (v) => v.status === `${title} loaded.` && v.rows.length > 0, `open ${view}`);
   }
+  async function selected(id) {
+    await shown('deadletter-detail', (v) => v.heading === `Dead letter ${id}`, `selected ${id}`);
+    assert.equal(await evaluate('document.title'), `Kronik · Dead letters · ${id}`);
+    assert.equal(await evaluate('location.hash'), `#deadletters/${encodeURIComponent(id)}`);
+  }
   const emptyList = (v) => /: no entries\./.test(v.text);
   try {
     let v = await shown('deadletter-list', (x) => x.status === 'Dead letters loaded.' && x.rows.length > 0, 'dead letters');
@@ -134,7 +141,7 @@ async function main() {
     assert.deepEqual(v.buttons, ['deadletters-next']);
     await click('deadletters-next');
     v = await shown('deadletter-list', (x) => x.buttons.includes('deadletters-first'), 'dead letters page 2');
-    assert.deepEqual(v.rows, ['dl050']);
+    assert.deepEqual(v.rows, ['main:51']);
     assert.deepEqual(v.buttons, ['deadletters-first']);
 
     counts.dead = 100;
@@ -142,8 +149,33 @@ async function main() {
     await click('deadletters-next');
     v = await shown('deadletter-list', (x) => x.buttons.includes('deadletters-first'), 'dead letters page 2 of 2');
     assert.equal(v.rows.length, 50);
-    assert.equal(v.rows[0], 'dl050');
+    assert.equal(v.rows[0], 'main:51');
     assert.deepEqual(v.buttons, ['deadletters-first']);
+
+    assert.equal(await evaluate('document.title'), 'Kronik · Dead letters');
+    await evaluate(`document.querySelector('[data-testid="deadletter-open"]').click()`);
+    await selected('main:51');
+    await evaluate(`document.querySelectorAll('[data-testid="deadletter-open"]')[1].click()`);
+    await selected('main:52');
+    await evaluate('history.back()');
+    await selected('main:51');
+    await evaluate('history.forward()');
+    await selected('main:52');
+
+    counts.dead = 52;
+    await evaluate('location.reload()');
+    v = await shown('deadletter-list', (x) => x.status === 'Dead letters loaded.' && x.rows.length === 2, 'reloaded page 2');
+    assert.deepEqual(v.rows, ['main:51', 'main:52']);
+    await selected('main:52');
+    assert.deepEqual(await accessible(page.send, `document.getElementById('deadletter-detail')`), { role: 'region', name: 'Dead letter main:52' });
+
+    await evaluate(`location.hash = '#deadletters/main%3A999'`);
+    v = await shown('deadletter-detail', (x) => x.text.includes('main:999 not found'), 'missing dead letter');
+    assert.match(v.text, /Next dead letters/);
+    assert.equal(await evaluate('document.title'), 'Kronik · Dead letters');
+    assert.equal(await evaluate('document.activeElement.id'), 'deadletter-detail');
+    await click('deadletters-next');
+    await shown('deadletter-list', (x) => x.rows[0] === 'main:51', 'paging after a missing link');
 
     // An empty continuation keeps the rows and does not read as an empty queue.
     vanish = true;
@@ -151,7 +183,7 @@ async function main() {
     await click('deadletters-next');
     v = await shown('deadletter-list', (x) => x.text.includes('no further entries'), 'dead letters empty continuation');
     assert.equal(v.rows.length, 50);
-    assert.equal(v.rows[0], 'dl000');
+    assert.equal(v.rows[0], 'main:1');
     assert.deepEqual(v.buttons, []);
     assert.equal(emptyList(v), false, v.text);
     assert.equal(await evaluate(`document.activeElement.id`), 'deadletter-list', 'focus left the list');
