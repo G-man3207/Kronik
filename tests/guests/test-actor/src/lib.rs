@@ -656,6 +656,19 @@ fn migrate(from: u32) -> Result<(), HandlerError> {
             sql::execute("CREATE TABLE audit(line TEXT)", &[])
                 .map_err(|e| HandlerError::Failed(format!("migrate: {e:?}")))?;
         }
+        if cfg!(feature = "secret-ddl") {
+            let v = kronik::actor::secrets::reveal("ddl-key")
+                .map_err(|e| HandlerError::Failed(format!("reveal: {e}")))?;
+            for ddl in [
+                format!("CREATE TABLE kept(x TEXT DEFAULT '{v}')"),
+                format!("CREATE VIEW shown AS SELECT '{v}' AS v"),
+                format!("CREATE TRIGGER noted AFTER INSERT ON notes BEGIN SELECT '{v}'; END"),
+                format!("CREATE INDEX picked ON notes(body) WHERE body <> '{v}'"),
+            ] {
+                sql::execute(&ddl, &[])
+                    .map_err(|e| HandlerError::Failed(format!("migrate: {e:?}")))?;
+            }
+        }
     }
     Ok(())
 }

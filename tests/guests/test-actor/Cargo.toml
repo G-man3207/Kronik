@@ -50,6 +50,10 @@ sql-call = []
 # Fork tests of erasures (ADR 0109): with `notes`, the migration also
 # creates a table without `_subject`.
 untagged = []
+# Secret scrubbing of DDL (#2134): with `notes`, the migration also reveals
+# the secret `ddl-key` and puts its value in a table default, a view, a
+# trigger and an index.
+secret-ddl = []
 # Host-buffer regression: `budget` loops guest logs, stdout, state writes,
 # messages or timers, for the per-turn host budget's boundary.
 budget = []
