@@ -28,3 +28,34 @@ expect() {
 
 # json EXPR: print the Python expression EXPR of d, the JSON on standard input.
 json() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
+
+demo_workdir() {
+    local dir=${1:?the demo needs a work directory} real top
+    real=$(realpath -m -- "$dir")
+    case "$real" in
+    /*/*) ;;
+    *)
+        echo "refusing work directory $dir: it is / or a directory right below it" >&2
+        exit 2
+        ;;
+    esac
+    for top in "${HOME:-/}" "$PWD"; do
+        case "$(realpath -m -- "$top")/" in
+        "$real"/*)
+            echo "refusing work directory $dir: it is or holds $top" >&2
+            exit 2
+            ;;
+        esac
+    done
+    if [ -e "$dir" ]; then
+        if [ ! -e "$dir/.kronik-demo" ] && [ "${KRONIK_DEMO_RESET:-}" != 1 ]; then
+            echo "refusing to delete $dir: no demo made it; remove it or set KRONIK_DEMO_RESET=1 to delete it" >&2
+            exit 2
+        fi
+        echo "removing $dir and everything in it" >&2
+        umount "$dir/run/runsc/null-netns" 2>/dev/null || true
+        rm -rf -- "$dir"
+    fi
+    mkdir -p -- "$dir"
+    touch -- "$dir/.kronik-demo"
+}

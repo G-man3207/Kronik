@@ -67,9 +67,8 @@ if [ -n "${KRONIK_DEMO_SOCKET:-}" ]; then
 fi
 pid=""
 
-if [ "$external" = 0 ]; then rm -rf "$dir"; fi
 umask 077
-mkdir -p "$dir"
+demo_workdir "$dir"
 trap '[ -n "$pid" ] && kill "$pid" 2>/dev/null; true' EXIT
 
 step() { printf '\n== %s (%ss)\n' "$1" "$(( $(date +%s) - started ))"; }

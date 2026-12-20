@@ -63,12 +63,8 @@ invoice() {
 
 payments_serve() { # [EXTRA-TOML]: reset the sandbox, serve, wait for health
     trap payments_cleanup EXIT
-    if [ -d "$dir" ]; then
-        umount "$dir/run/runsc/null-netns" 2>/dev/null || true
-        rm -rf "$dir"
-    fi
     umask 077
-    mkdir -p "$dir"
+    demo_workdir "$dir"
     sock="$dir/api.sock"
     gw="http://127.0.0.1:$port"
     image="oci-layout:$(realpath "$layout")"

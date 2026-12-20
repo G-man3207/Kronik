@@ -6,6 +6,19 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A demo no longer deletes a work directory that it did not make
+  (#2072).** `demo/billing.sh`, the `demo/payments-platform-*.sh` demos,
+  `demo/verify-change.sh`, `demo/vps-otel.sh` and `demo/vps-restore.sh`
+  deleted their WORKDIR argument with `rm -rf` before they started, whatever
+  it held. A demo now marks the directory it makes with a `.kronik-demo`
+  file and deletes an existing WORKDIR only when it holds that file or when
+  `KRONIK_DEMO_RESET=1` is set, and prints the path first. Otherwise it
+  exits with status 2. It always refuses `/`, a directory right below it,
+  `$HOME`, the checkout and a directory that holds one of them. A WORKDIR
+  left by a demo before this change has no `.kronik-demo` file: remove it or
+  set `KRONIK_DEMO_RESET=1` once. See
+  [ADR 0209](docs/adr/0209-demos-delete-only-their-own-work-directory.md).
+
 - **`kronik events` refuses the `metadata` and `actor-0` sources (#2070).**
   `kronik events list` and `events tail` accepted `--source metadata` and
   `--source actor-0`, and the CLI reference, the API examples and the

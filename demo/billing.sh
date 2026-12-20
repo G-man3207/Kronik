@@ -64,12 +64,8 @@ if [ -n "${KRONIK_DEMO_SOCKET:-}" ]; then
     image=$KRONIK_DEMO_PAYMENTS_IMAGE
 fi
 trap payments_cleanup EXIT
-if [ "$external" = 0 ] && [ -d "$dir" ]; then
-    umount "$dir/run/runsc/null-netns" 2>/dev/null || true
-    rm -rf "$dir"
-fi
 umask 077
-mkdir -p "$dir"
+demo_workdir "$dir"
 
 step "serve, with owned foreign runtime"
 if [ "$external" = 0 ]; then
