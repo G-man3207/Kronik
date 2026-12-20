@@ -694,6 +694,9 @@ impl Store {
     /// (ADR 0153). An in-memory store has no file to copy: it hashes the
     /// live connections and retries if an apply lands mid-hash.
     pub fn state_hash(&self) -> Result<String, StoreError> {
+        if self.cow.is_some() {
+            return self.state_hash_consistent();
+        }
         let path = {
             let db = self.db();
             db.conn()
@@ -2284,7 +2287,8 @@ mod tests {
         let copy = store.snapshot_to_with_ingress_ttl(&snap, Some(10)).unwrap();
         assert_eq!((copy.lsn, copy.logical_time_ms), (4, 111));
         let saved = Store::open_snapshot_in_memory(&snap).unwrap();
-        for s in [&saved, &store] {
+        let cursor = SnapshotImage::load(&snap).unwrap().open().unwrap();
+        for s in [&saved, &store, &cursor] {
             assert!(s.db().ingress("notes", "n", "old").unwrap().is_none());
             assert!(s.db().ingress("notes", "n", "new").unwrap().is_some());
             assert!(s.db().ingress("notes", "n", "latest").unwrap().is_some());

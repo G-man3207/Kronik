@@ -1,0 +1,486 @@
+use std::collections::{HashMap, VecDeque};
+
+use kronik_core::causal;
+use kronik_core::ids::ActorRef;
+use kronik_log::LogError;
+use kronik_proto::Record;
+use kronik_proto::log::v1 as pb;
+use kronik_store::StateDb;
+
+use super::{
+    ApiError, Boundary, ClusterHistory, Lsn, Point, Start, internal, invalid, unavailable,
+};
+
+#[derive(Default)]
+struct Timeline {
+    head: Lsn,
+    base: Lsn,
+    floor: Lsn,
+    erasure: Lsn,
+    times: Vec<(Lsn, u64)>,
+    roots: Vec<(Lsn, u64)>,
+    epochs: Vec<(Lsn, u64)>,
+    dependents: Vec<(Lsn, usize, Lsn)>,
+    receipts: HashMap<String, (usize, Lsn)>,
+}
+
+fn at(marks: &[(Lsn, u64)], lsn: Lsn) -> u64 {
+    let n = marks.partition_point(|&(pos, _)| pos <= lsn);
+    marks[..n].last().map_or(0, |&(_, value)| value)
+}
+
+fn mark(marks: &mut Vec<(Lsn, u64)>, lsn: Lsn, time: u64) {
+    if marks.last().is_none_or(|&(_, last)| time > last) {
+        marks.push((lsn, time));
+    }
+}
+
+impl Timeline {
+    fn before(&self, marks: &[(Lsn, u64)], limit: u64) -> Lsn {
+        let n = marks.partition_point(|&(_, value)| value <= limit);
+        marks
+            .get(n)
+            .map_or(self.head, |&(lsn, _)| lsn.saturating_sub(1))
+    }
+
+    fn requires(&mut self, prerequisite: Lsn, dependent: usize, pos: Lsn) {
+        self.dependents.push((prerequisite, dependent, pos));
+    }
+}
+
+#[derive(Default)]
+struct Transit {
+    sent: Option<Lsn>,
+    received: Option<Lsn>,
+    ack: Option<Lsn>,
+    reply: Option<Lsn>,
+    call: bool,
+}
+
+type Messages = HashMap<(usize, usize, String), Transit>;
+
+pub(super) struct Plan {
+    lines: Vec<Timeline>,
+}
+
+impl Plan {
+    pub(super) async fn read(history: &ClusterHistory<'_>) -> Result<Self, ApiError> {
+        if !(2..=kronik_proto::MAX_SHARD_COUNT).contains(&history.shards)
+            || history.cluster_id.is_empty()
+        {
+            return Err(invalid("expected a multi-shard cluster history"));
+        }
+        let mut lines = (0..history.shards)
+            .map(|shard| {
+                let head = (history.committed)(shard)
+                    .ok_or_else(|| unavailable(format!("shard {shard}: missing commit index")))?;
+                Ok(Timeline {
+                    head,
+                    ..Timeline::default()
+                })
+            })
+            .collect::<Result<Vec<_>, ApiError>>()?;
+        let mut messages = Messages::new();
+        let mut snapshots = Vec::new();
+        let mut barriers = Vec::new();
+        for (i, line) in lines.iter_mut().enumerate() {
+            let data = history.data_at(i as u32);
+            let reader = history.reader(&data);
+            let starts = reader.starts().await.map_err(internal)?;
+            if starts.is_empty() {
+                return Err(unavailable(format!("shard {i}: missing main log")));
+            }
+            let rebase =
+                kronik_sched::snapshots::last_rebase_at(&data, "main").map_err(internal)?;
+            let base = crate::pick_base(&data, "main", line.head, true, rebase)?;
+            let mut open = HashMap::new();
+            snapshots.push(if let Some(base) = base {
+                let conn = rusqlite::Connection::open_with_flags(
+                    base.dir.join("state.db"),
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .map_err(internal)?;
+                let db = StateDb::read_only(conn).map_err(internal)?;
+                line.base = db.applied_lsn().map_err(internal)?;
+                if line.base != base.lsn {
+                    return Err(unavailable(format!("shard {i}: snapshot LSN mismatch")));
+                }
+                line.times
+                    .push((line.base, db.time_hwm().map_err(internal)?));
+                line.epochs
+                    .push((line.base, db.config_epoch().map_err(internal)?));
+                for t in db.open_turns().map_err(internal)? {
+                    open.insert(t.execution_id, t.lsn);
+                }
+                for row in db.mailbox().map_err(internal)? {
+                    let to = history.owner(&row.to) as usize;
+                    if to != i {
+                        messages.entry((i, to, row.message_id)).or_default().sent = Some(row.lsn);
+                    }
+                }
+                Some(db)
+            } else {
+                None
+            });
+            let mut last = line.base;
+            reader
+                .read_buffered_while(&starts, last + 1, None, line.head, |c| {
+                    if c.lsn != last + 1 {
+                        return Err(LogError::Corrupt(format!(
+                            "shard {i}: missing log records after {last}"
+                        )));
+                    }
+                    last = c.lsn;
+                    if let Some(epoch) = kronik_sched::copied_epoch(&c.record) {
+                        line.epochs.push((last, epoch));
+                    }
+                    match c.record {
+                        Record::TurnBegin(b) => {
+                            mark(&mut line.times, last, b.logical_time_ms);
+                            open.insert(b.execution_id, last);
+                        }
+                        Record::TurnRecord(t) => {
+                            mark(&mut line.times, last, t.logical_time_ms);
+                            if causal::is_root_input(&t) {
+                                mark(&mut line.roots, last, t.logical_time_ms);
+                            }
+                            if let Some(begin) = open.remove(&t.execution_id) {
+                                line.requires(last, i, begin);
+                            }
+                            turn(history, &mut messages, i, last, &t)?;
+                        }
+                        Record::OutboxDelivered(ack) => {
+                            if ack.shard >= history.shards {
+                                return Err(LogError::Corrupt("unknown outbox destination".into()));
+                            }
+                            for id in ack.message_ids {
+                                messages
+                                    .entry((i, ack.shard as usize, id))
+                                    .or_default()
+                                    .ack
+                                    .get_or_insert(last);
+                            }
+                        }
+                        Record::ClusterMeta(m) => match m.change {
+                            Some(pb::cluster_meta::Change::Barrier(b)) => barriers.push((last, b)),
+                            Some(pb::cluster_meta::Change::Shards(s))
+                                if s.count != history.shards =>
+                            {
+                                return Err(LogError::Corrupt("wrong cluster shard count".into()));
+                            }
+                            _ => {}
+                        },
+                        Record::Erasure(e) => {
+                            line.erasure = last;
+                            if history
+                                .privacy
+                                .sealer
+                                .erasure_floor(&e.subject)
+                                .ok()
+                                .flatten()
+                                < Some(e.key_version)
+                            {
+                                return Err(LogError::Corrupt(
+                                    "incomplete replay erasure history".into(),
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+                    Ok(true)
+                })
+                .await
+                .map_err(internal)?;
+            if last != line.head {
+                return Err(unavailable(format!(
+                    "shard {i}: main log ends before committed LSN {}",
+                    line.head
+                )));
+            }
+            if let Some(begin) = open.into_values().min() {
+                line.requires(Lsn::MAX, i, begin);
+            }
+            let cutoff =
+                kronik_sched::snapshots::history_cutoff(at(&line.times, last), history.history);
+            line.floor = line.base;
+            if let Some((_, first)) = line.times.first()
+                && *first < cutoff
+            {
+                line.floor = line.times[line.times.partition_point(|&(_, t)| t < cutoff)].0;
+            }
+        }
+        for (lsn, barrier) in barriers {
+            if barrier.lsns.len() != lines.len() {
+                return Err(unavailable("incomplete configuration barrier"));
+            }
+            for (i, pos) in barrier.lsns.into_iter().enumerate() {
+                lines[i].requires(pos, 0, lsn);
+            }
+        }
+        for ((from, to, id), message) in messages {
+            let mut received = message.received;
+            if received.is_none()
+                && let Some(db) = &snapshots[to]
+            {
+                received = db.delivery(&id).map_err(internal)?;
+                if received.is_none() && message.sent.is_some() && !message.call {
+                    return Err(unavailable(format!(
+                        "shard {to}: delivery history was compacted"
+                    )));
+                }
+            }
+            if let Some(lsn) = received {
+                if message.sent.is_none() && lines[from].base > 0 {
+                    return Err(unavailable(format!(
+                        "shard {from}: missing retained sender history"
+                    )));
+                }
+                lines[from].requires(message.sent.unwrap_or(Lsn::MAX), to, lsn);
+                if !message.call {
+                    lines[from].receipts.insert(id, (to, lsn));
+                }
+            }
+            if let Some(ack) = message.ack {
+                lines[to].requires(received.unwrap_or(Lsn::MAX), from, ack);
+            }
+            if let Some(reply) = message.reply
+                && let Some(sent) = message.sent
+            {
+                if reply != 0 && received.is_some_and(|lsn| lsn != reply) {
+                    return Err(unavailable("call reply refers to a different callee turn"));
+                }
+                lines[to].requires(received.unwrap_or(Lsn::MAX), from, sent);
+            }
+        }
+        for line in &mut lines {
+            line.dependents.sort_unstable();
+        }
+        Ok(Self { lines })
+    }
+
+    pub(super) fn consumed(&self, sender: usize, id: &str, cut: &Boundary) -> bool {
+        self.lines[sender]
+            .receipts
+            .get(id)
+            .is_some_and(|&(to, lsn)| cut.positions[to] >= lsn)
+    }
+
+    pub(super) fn erasure(&self, i: usize) -> Lsn {
+        self.lines[i].erasure
+    }
+
+    fn point(&self, point: Point) -> Result<Vec<Lsn>, ApiError> {
+        let time = match point {
+            Point::Head => return Ok(self.lines.iter().map(|line| line.head).collect()),
+            Point::Time(ms) => ms,
+            Point::Lsn(lsn) => {
+                let zero = &self.lines[0];
+                if !(zero.floor..=zero.head).contains(&lsn) {
+                    return Err(invalid("shard 0 LSN outside retained committed history"));
+                }
+                at(&zero.times, lsn)
+            }
+        };
+        let mut positions: Vec<_> = self
+            .lines
+            .iter()
+            .map(|line| line.before(&line.times, time))
+            .collect();
+        if let Point::Lsn(lsn) = point {
+            positions[0] = lsn;
+        }
+        Ok(positions)
+    }
+
+    fn close(&self, mut positions: Vec<Lsn>) -> Result<Boundary, ApiError> {
+        let mut shortened = false;
+        let mut queue: VecDeque<_> = (0..self.lines.len()).collect();
+        let mut remaining: Vec<_> = self
+            .lines
+            .iter()
+            .map(|line| line.dependents.len())
+            .collect();
+        loop {
+            while let Some(i) = queue.pop_front() {
+                let line = &self.lines[i];
+                if !(line.floor..=line.head).contains(&positions[i]) {
+                    return Err(invalid(format!(
+                        "shard {i}: cut outside retained committed history"
+                    )));
+                }
+                while remaining[i] > 0 {
+                    let (required, other, dependent) = line.dependents[remaining[i] - 1];
+                    if required <= positions[i] {
+                        break;
+                    }
+                    remaining[i] -= 1;
+                    if positions[other] >= dependent {
+                        positions[other] = dependent - 1;
+                        shortened = true;
+                        queue.push_back(other);
+                    }
+                }
+            }
+            let epoch = self
+                .lines
+                .iter()
+                .zip(&positions)
+                .map(|(line, &pos)| at(&line.epochs, pos))
+                .min()
+                .unwrap_or(0);
+            for (i, line) in self.lines.iter().enumerate() {
+                let limit = line.before(&line.epochs, epoch);
+                if positions[i] > limit {
+                    positions[i] = limit;
+                    shortened = true;
+                    queue.push_back(i);
+                }
+            }
+            if queue.is_empty() {
+                return Ok(Boundary {
+                    positions,
+                    shortened,
+                });
+            }
+        }
+    }
+
+    pub(super) fn select(&self, start: Start, to: Point) -> Result<(Boundary, Boundary), ApiError> {
+        let end = self.close(self.point(to)?)?;
+        let start = match start {
+            Start::At(point) => self.close(self.point(point)?)?,
+            Start::Window(ms) => {
+                let newest = self
+                    .lines
+                    .iter()
+                    .zip(&end.positions)
+                    .map(|(line, &pos)| at(&line.roots, pos))
+                    .max()
+                    .unwrap_or(0);
+                let threshold = newest.saturating_sub(ms);
+                let mut shortened = false;
+                let positions = self
+                    .lines
+                    .iter()
+                    .zip(&end.positions)
+                    .map(|(line, &pos)| {
+                        let n = line.times.partition_point(|&(_, t)| t < threshold);
+                        let before = line
+                            .times
+                            .get(n)
+                            .map_or(pos, |&(lsn, _)| pos.min(lsn.saturating_sub(1)));
+                        shortened |= before < line.floor;
+                        before.max(line.floor)
+                    })
+                    .collect();
+                let mut start = self.close(positions)?;
+                start.shortened |= shortened;
+                start
+            }
+        };
+        ordered(&start, &end)?;
+        Ok((start, end))
+    }
+
+    pub(super) fn verify(&self, start: &Boundary, end: &Boundary) -> Result<(), ApiError> {
+        ordered(start, end)?;
+        for cut in [start, end] {
+            if self.close(cut.positions.clone())?.shortened {
+                return Err(invalid("saved replay boundary is no longer consistent"));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn ordered(start: &Boundary, end: &Boundary) -> Result<(), ApiError> {
+    if start
+        .positions
+        .iter()
+        .zip(&end.positions)
+        .any(|(s, e)| s > e)
+    {
+        return Err(invalid("fork point is after replay end"));
+    }
+    Ok(())
+}
+
+fn turn(
+    history: &ClusterHistory<'_>,
+    messages: &mut Messages,
+    i: usize,
+    lsn: Lsn,
+    t: &pb::TurnRecord,
+) -> Result<(), LogError> {
+    let owner = |actor: &pb::ActorRef| history.owner(&ActorRef::from_pb(actor)) as usize;
+    if t.actor.as_ref().is_none_or(|actor| owner(actor) != i) {
+        return Err(LogError::Corrupt(format!(
+            "turn does not belong to shard {i}"
+        )));
+    }
+    if let Some(pb::input::Kind::Message(m)) =
+        t.input.as_ref().and_then(|input| input.kind.as_ref())
+        && matches!(
+            m.source(),
+            pb::MessageSource::Actor | pb::MessageSource::Compensation | pb::MessageSource::Call
+        )
+    {
+        let from = m
+            .sender
+            .as_ref()
+            .map(owner)
+            .ok_or_else(|| LogError::Corrupt("missing message sender".into()))?;
+        if from != i {
+            messages
+                .entry((from, i, m.message_id.clone()))
+                .or_default()
+                .received
+                .get_or_insert(lsn);
+        }
+    }
+    let committed = t
+        .outcome
+        .as_ref()
+        .is_some_and(|o| o.kind() == pb::OutcomeKind::Committed);
+    for m in if committed {
+        &t.messages
+    } else {
+        &t.compensations
+    } {
+        if let Some(to) = m.to.as_ref().map(owner)
+            && to != i
+        {
+            messages
+                .entry((i, to, m.message_id.clone()))
+                .or_default()
+                .sent = Some(lsn);
+        }
+    }
+    for e in t.effects.iter().filter(|e| e.kind == "actor.call") {
+        let Some(target) = e
+            .target
+            .strip_prefix("actor:")
+            .and_then(|s| ActorRef::parse(s).ok())
+        else {
+            continue;
+        };
+        let to = history.owner(&target) as usize;
+        if to == i {
+            continue;
+        }
+        let Some(key) = &t.causal_key else { continue };
+        let id = causal::message_id(key, e.ordinal);
+        let call = messages.entry((i, to, id)).or_default();
+        call.sent = Some(lsn);
+        call.call = true;
+        if let Some(source) = &e.callee_source {
+            if source.shard.is_some_and(|shard| shard as usize != to) || source.branch != "main" {
+                return Err(LogError::Corrupt("wrong callee history".into()));
+            }
+            call.reply = Some(source.lsn);
+        } else if e.successful_call() {
+            call.reply = Some(0);
+        }
+    }
+    Ok(())
+}
