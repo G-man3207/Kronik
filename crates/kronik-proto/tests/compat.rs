@@ -1425,6 +1425,42 @@ fn malformed_blob_references_are_corrupt() {
     );
 }
 
+#[test]
+fn promotion_with_and_without_shard_positions_v1() {
+    let mut deployment = pb::Deployment {
+        epoch: 5,
+        verified_through_lsn: 18,
+        unverified_inputs: 2,
+        cause: pb::DeploymentCause::Promote as i32,
+        proposal_id: "p-1".into(),
+        audit: Some(pb::Audit {
+            token_id: "ops".into(),
+            reason: "reviewed".into(),
+            wall_time_ms: 42,
+        }),
+        ..Default::default()
+    };
+    pinned("promotion-v1", &Record::Deployment(deployment.clone()));
+    deployment.verified_shards = vec![18, 0, 222];
+    pinned(
+        "promotion-cluster-v1",
+        &Record::Deployment(deployment.clone()),
+    );
+    deployment.verified_through_lsn = 222;
+    let copy = Record::Deployment(deployment.clone());
+    assert_eq!(Record::decode(copy.kind(), &copy.encode()).unwrap(), copy);
+    for (cause, positions) in [
+        (pb::DeploymentCause::Rollback, vec![18, 222]),
+        (pb::DeploymentCause::Promote, vec![222]),
+        (pb::DeploymentCause::Promote, vec![18, 0]),
+    ] {
+        deployment.cause = cause as i32;
+        deployment.verified_shards = positions;
+        let invalid = Record::Deployment(deployment.clone());
+        assert!(Record::decode(invalid.kind(), &invalid.encode()).is_err());
+    }
+}
+
 /// The records of a replicated log (M16, ADR 0168): `ClusterTerm`, kind 50,
 /// `ClusterConfig`, kind 51, `ClusterMeta`, kind 52, and `OutboxDelivered`,
 /// kind 53.

@@ -591,6 +591,7 @@ impl Node {
             effective_lsn: 0,
             verified_through_lsn: sw.verified_through_lsn,
             unverified_inputs: 0,
+            verified_shards: Vec::new(),
             cause: pb::DeploymentCause::Rollback as i32,
             proposal_id: id.to_owned(),
             rollback_of_epoch: sw.rolled_back_epoch,

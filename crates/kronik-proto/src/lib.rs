@@ -525,6 +525,16 @@ pub fn validate_secret_link(m: &pb::SecretLink) -> Result<(), DecodeError> {
 fn deployment(m: &pb::Deployment) -> Result<(), DecodeError> {
     epoch(m.epoch, "Deployment.epoch")?;
     enum_value::<pb::DeploymentCause>(m.cause, "Deployment.cause")?;
+    if !m.verified_shards.is_empty()
+        && (m.cause != pb::DeploymentCause::Promote as i32
+            || m.verified_shards.len() < 2
+            || !m.verified_shards.contains(&m.verified_through_lsn))
+    {
+        return Err(invalid(
+            "Deployment.verified_shards",
+            "expected a cluster promotion with this shard's verified LSN",
+        ));
+    }
     for k in &m.kinds {
         if k.kind.is_empty() || k.code_hash.len() != 32 {
             return Err(invalid(

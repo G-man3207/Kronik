@@ -5,6 +5,9 @@ use std::future::Future;
 use kronik_core::env::Env;
 use kronik_proto::log::v1 as pb;
 
+#[path = "../tests/common/revocable.rs"]
+pub(crate) mod revocable;
+
 /// The counter test guest.
 pub(crate) const COUNTER: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
