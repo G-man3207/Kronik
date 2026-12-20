@@ -1293,14 +1293,33 @@ and one close per member.
   (`SECONDS`, 600 by default), about 100 incoming and 2,000 outgoing frames
   per second, then every client closing.
 - The driver samples the daemon's `VmRSS`, `RssAnon`, `RssFile`, `VmHWM`
-  and CPU time from `/proc` every 10 s. The growth is from the first sample
-  60 s into the steady phase to the last.
+  and CPU time from `/proc` every 10 s by default. The growth is from the
+  first sample 60 s into the steady phase to the last steady sample.
 - `scripts/acceptance_m24.py restart` (criterion 4) runs 200 clients in 10
   rooms for 90 s, with a graceful restart after a third of it and a
   `SIGKILL` after two thirds; the clients reconnect.
-- The runs below used the test machine, confined as above, and each run's
-  daemon flags came from the driver's defaults plus, where the table says
-  so, `--concurrency 8`.
+- The November runs used the test machine, confined as above, and each
+  run's daemon flags came from the driver's defaults plus, where the table
+  says so, `--concurrency 8`.
+
+To separate delays in the daemon from delays on the host, run
+`M24_DIAGNOSTICS=1 scripts/acceptance-m24.sh load` on Linux with CPUs 0–3,
+cgroup v2 with CPU pressure accounting and permission to start systemd
+scopes. This confines the daemon to CPUs 0–1 and 4 GiB and the clients to
+CPUs 2–3. It does not reserve the underlying physical CPUs. To alternate
+binaries without rebuilding, set `NO_BUILD=1`, `KRONIK_BIN`, `LOADGEN` and
+`CHAT` to use the same load generator and component. Give each run a fresh
+`WORKDIR`: the driver removes the previous contents.
+
+This mode samples every second. In `WORKDIR/report.json`, each steady
+sample's `host` gives the wall time (`unix_s`), the cumulative CPU pressure
+of each scope (`daemon_some_us` and `loadgen_some_us`, PSI `some`), the
+guest's cumulative steal ticks from `/proc/stat` and the time to hash
+1 MiB with SHA-256 on CPU 3 (`probe_us`). `turns` and `over_250_ms` are
+cumulative counts from the chat turn histogram at `/metrics`, not client
+latencies. Subtract adjacent samples to place slow turns in time. A 503
+appears as `metrics_status` instead of counts; it is not a second with
+zero slow turns. The pass thresholds are unchanged.
 
 ### Results with the release build (2026-11-14)
 
@@ -1482,8 +1501,81 @@ either release. On 2026-11-14 a 10-minute and a 60-minute run at the default
 concurrency passed
 ([the default turn concurrency](#the-default-turn-concurrency-adr-0140));
 on 2026-11-29, 7 of the 18 runs on two CPUs (the ten above and the eight
-here) missed the p99. Deciding the criterion needs a machine whose CPUs are
-not shared ([#1018](https://github.com/G-man3207/Kronik/issues/1018)).
+here) missed the p99. This led to the request for a comparison on CPUs
+that are not shared ([#1018](https://github.com/G-man3207/Kronik/issues/1018)).
+
+### M24 on shared cloud CPUs (2026-12-20)
+
+**Verdict: all 18 runs met the latency limits, but only 17 passed the
+whole criterion.** All 21,607,300 expected deliveries arrived once, in
+order. `v0.5.0` passed nine of nine runs and `v0.6.5` eight of nine. On
+G2 run 3, `VmRSS` grew from 369.3 to 408.0 MiB (+10.47 %, against a limit
+of less than 10 %). Of the 38.7 MiB increase, 36.9 MiB was anonymous
+memory and 1.8 MiB file-backed. No other check failed. A single miss does
+not establish a leak or a regression.
+
+These are [shared-cloud measurements](https://github.com/G-man3207/Kronik/issues/1018#issuecomment-7893505221),
+not dedicated CPUs or the brief's test VPS. Each machine was a separate
+KVM guest with four vCPUs, 7.6 GiB of RAM and the data directory on disk:
+
+- S: Intel Xeon (Skylake IBRS), Ubuntu 26.04.1 LTS, Linux 7.0.0-44-generic.
+- G1 and G2: AMD EPYC Genoa, Debian 13, Linux 6.12.122+deb13-cloud-amd64.
+
+Each guest ran the [load method](#long-lived-connections-m24) above with
+`M24_DIAGNOSTICS=1`, a fresh data directory per run and the default turn
+concurrency (16 on CPUs 0–1). Each run held 1,000 WebSockets in 50 rooms
+for 600 s after ramp and settle. Only the daemon changed: the published
+`x86_64-unknown-linux-musl` binaries alternated three times per guest,
+starting with the older release on G1 and the newer one on S and G2.
+The release load generator and `chat-ts` came from `0d9191cdcc`;
+`v0.6.5` built the component (`b3:d27b0d2347ec`).
+
+UTC is the first steady sample. Latencies are end to end. HWM is `VmHWM`
+in MiB, growth is `VmRSS` from steady second 60 to 600, CPU is the
+daemon's mean use in cores and slow counts chat turns over 250 ms.
+
+| VM, run | UTC | Daemon | Deliveries | p50 / p99 / max (ms) | HWM | Growth | CPU | Slow | Result |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| S 1 | 19:57:12 | v0.6.5 | 1,200,840 | 29.4 / 117.4 / 609 | 483.8 | +0.1% | 1.22 | 8 | pass |
+| S 2 | 20:08:20 | v0.5.0 | 1,200,820 | 31.5 / 125.8 / 418 | 490.8 | +2.2% | 1.26 | 2 | pass |
+| S 3 | 20:19:29 | v0.6.5 | 1,200,480 | 29.4 / 119.5 / 691 | 485.1 | -0.4% | 1.23 | 28 | pass |
+| S 4 | 20:30:44 | v0.5.0 | 1,200,860 | 33.6 / 201.3 / 654 | 490.6 | +1.5% | 1.30 | 13 | pass |
+| S 5 | 20:41:56 | v0.6.5 | 1,199,560 | 29.4 / 127.9 / 506 | 484.3 | -0.2% | 1.23 | 4 | pass |
+| S 6 | 20:53:05 | v0.5.0 | 1,200,220 | 31.5 / 163.6 / 689 | 480.8 | -0.03% | 1.26 | 8 | pass |
+| G1 1 | 19:56:53 | v0.5.0 | 1,200,440 | 10.0 / 24.6 / 73 | 489.8 | +7.6% | 0.49 | 0 | pass |
+| G1 2 | 20:07:39 | v0.6.5 | 1,199,940 | 9.7 / 23.6 / 104 | 475.2 | +8.0% | 0.47 | 0 | pass |
+| G1 3 | 20:18:27 | v0.5.0 | 1,199,900 | 10.2 / 24.1 / 91 | 500.1 | +3.5% | 0.49 | 0 | pass |
+| G1 4 | 20:30:24 | v0.6.5 | 1,200,760 | 9.7 / 23.6 / 241 | 474.6 | +3.3% | 0.47 | 0 | pass |
+| G1 5 | 20:41:11 | v0.5.0 | 1,200,780 | 9.7 / 22.5 / 128 | 480.7 | +5.9% | 0.47 | 0 | pass |
+| G1 6 | 20:51:57 | v0.6.5 | 1,198,940 | 10.0 / 24.6 / 358 | 483.1 | +3.3% | 0.48 | 6 | pass |
+| G2 1 | 19:56:53 | v0.6.5 | 1,200,500 | 10.0 / 23.6 / 95 | 480.9 | +5.8% | 0.49 | 0 | pass |
+| G2 2 | 20:07:40 | v0.5.0 | 1,200,040 | 10.2 / 24.1 / 123 | 496.3 | +2.8% | 0.50 | 0 | pass |
+| G2 3 | 20:18:27 | v0.6.5 | 1,201,380 | 10.2 / 25.2 / 256 | 482.9 | +10.5% | 0.51 | 0 | fail |
+| G2 4 | 20:30:24 | v0.5.0 | 1,201,280 | 10.2 / 23.6 / 109 | 492.9 | +3.1% | 0.49 | 0 | pass |
+| G2 5 | 20:41:11 | v0.6.5 | 1,200,640 | 10.0 / 23.1 / 93 | 483.8 | +5.1% | 0.49 | 0 | pass |
+| G2 6 | 20:51:58 | v0.5.0 | 1,199,920 | 10.2 / 24.1 / 79 | 498.3 | +2.9% | 0.50 | 0 | pass |
+
+All 10,818 samples (601 per run) had turn counts. All three guests
+reported zero steal ticks throughout; this does not rule out contention
+outside the guest. The table pools the 3,600 one-second intervals per
+guest. The first three columns after the VM give median / p99 / maximum:
+CPU pressure in ms stalled per elapsed second and the probe in ms.
+The last two give median probe time in ms / total slow turns, split by
+whether the interval midpoint fell in the first five seconds of a UTC
+minute (300 intervals) or the remaining 55 (3,300 intervals).
+
+| VM | Daemon pressure | Client pressure | Probe | First 5 s | Other 55 s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| S | 24.26 / 37.00 / 512.69 | 16.94 / 68.92 / 107.18 | 4.95 / 11.59 / 21.53 | 5.22 / 11 | 4.92 / 52 |
+| G1 | 9.52 / 23.49 / 107.82 | 7.36 / 11.92 / 16.03 | 0.65 / 0.81 / 3.80 | 0.65 / 0 | 0.65 / 6 |
+| G2 | 9.71 / 24.41 / 135.37 | 7.22 / 11.74 / 13.87 | 0.65 / 0.82 / 3.86 | 0.65 / 0 | 0.65 / 0 |
+
+The November pattern was not consistent across these guests. On S the
+median probe took about 6 % longer at the start of the minute; on G1 and
+G2 the medians barely changed. The largest burst on S (28 slow turns
+in the second ending at 20:26:54 UTC) coincided with 513 ms of daemon
+CPU pressure, but the probe took only 4.19 ms. The probe alone would
+have missed that delay.
 
 ## The default turn concurrency (ADR 0140)
 

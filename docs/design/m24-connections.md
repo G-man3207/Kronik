@@ -1922,7 +1922,9 @@ measured.
 - starts `kronik serve` on a fresh data directory, with `[connections]
   max_open = 4096` and `max_per_client = 2048`;
 - deploys `chat-ts` and runs the load;
-- samples the daemon's `VmRSS`, `VmHWM` and CPU every 10 s from `/proc`;
+- samples the daemon's `VmRSS`, `VmHWM` and CPU every 10 s from `/proc`
+  (every second with `M24_DIAGNOSTICS=1`, which also separates the CPU
+  scopes and samples host load; see [the method](../perf.md#long-lived-connections-m24));
 - writes one JSON report.
 
 **Pass when all hold:**

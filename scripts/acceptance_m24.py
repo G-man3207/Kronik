@@ -17,6 +17,9 @@ small machine can run a reduced shape; the defaults are the acceptance's:
              DRAIN=10, and it passes with P50_MS<=50, P99_MS<=250,
              HWM_MIB<=1536 and an RSS growth over the steady phase below
              RSS_GROWTH=0.10.
+             M24_DIAGNOSTICS=1 confines the daemon to CPUs 0-1 and 4 GiB
+             and loadgen to CPUs 2-3 in separate systemd scopes. It adds
+             one-second turn, CPU pressure, steal and probe samples.
     restart: CLIENTS=200 ROOMS=10 SECONDS=90; a graceful restart after
              a third of it and a SIGKILL after two thirds.
 
@@ -28,6 +31,7 @@ and components. Exits 1 when a check fails, with the reasons in the report.
 """
 
 import base64
+import hashlib
 import json
 import os
 import resource
@@ -36,6 +40,8 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -51,7 +57,7 @@ class Node:
     """A `kronik serve` (scripts/kronikd.py) on a data directory that outlives
     its restarts, with the calls the checks make."""
 
-    def __init__(self, workdir, port, admin_port, connections):
+    def __init__(self, workdir, port, admin_port, connections, prefix=()):
         config = workdir / "kronik.toml"
         text = f'[server]\nadmin_listen = "127.0.0.1:{admin_port}"\n'
         if connections:
@@ -68,6 +74,7 @@ class Node:
             str(workdir / "serve.log"),
             healthy_timeout=120.0,
             config=str(config),
+            prefix=prefix,
         )
 
     def start(self):
@@ -137,12 +144,12 @@ class Node:
         return fields
 
 
-def loadgen(port, args):
+def loadgen(port, args, prefix=()):
     # Where cargo puts it, also with CARGO_TARGET_DIR set (relative to ROOT,
     # where acceptance-m24.sh builds it).
     target = ROOT / (os.environ.get("CARGO_TARGET_DIR") or "tools/loadgen/target")
     binary = env("LOADGEN", str(target / "release/kronik-loadgen"))
-    return subprocess.Popen([binary, "chat", "--addr", f"127.0.0.1:{port}", *args], stdout=subprocess.PIPE, text=True)
+    return subprocess.Popen([*prefix, binary, "chat", "--addr", f"127.0.0.1:{port}", *args], stdout=subprocess.PIPE, text=True)
 
 
 def reap(lg):
@@ -192,6 +199,53 @@ def chat_component(name="CHAT", default="examples/dist/chat-ts.wasm"):
     return env(name, str(ROOT / default))
 
 
+def turn_counts(metrics: str) -> dict[str, int]:
+    counts = {}
+    for line in metrics.splitlines():
+        if line.startswith("kronik_turn_duration_seconds_"):
+            metric, value = line.rsplit(" ", 1)
+            if metric == 'kronik_turn_duration_seconds_count{kind="chat"}':
+                counts["turns"] = int(value)
+            elif metric == 'kronik_turn_duration_seconds_bucket{kind="chat",le="0.25"}':
+                counts["within_250_ms"] = int(value)
+    if len(counts) != 2:
+        raise Violation("missing chat turn count or 250 ms bucket in /metrics")
+    return {"turns": counts["turns"], "over_250_ms": counts["turns"] - counts["within_250_ms"]}
+
+
+def scope_path(process: subprocess.Popen | None, cpus: str) -> Path:
+    if process is None or process.poll() is not None:
+        raise Violation(f"no process running on CPUs {cpus}")
+    group = Path(f"/proc/{process.pid}/cgroup").read_text().strip().removeprefix("0::/")
+    path = Path("/sys/fs/cgroup") / group
+    if (path / "cpuset.cpus.effective").read_text().strip() != cpus:
+        raise Violation(f"expected CPUs {cpus} for {group}")
+    return path
+
+
+def cpu_pressure(scope: Path) -> int:
+    with (scope / "cpu.pressure").open() as pressure:
+        return int(pressure.readline().split("total=")[1])
+
+
+def host_sample(admin_port: int, daemon: Path, clients: Path, block: bytes) -> dict:
+    sample = {"unix_s": time.time(), "daemon_some_us": cpu_pressure(daemon),
+              "loadgen_some_us": cpu_pressure(clients)}
+    with open("/proc/stat") as stat:
+        sample["steal_ticks"] = int(stat.readline().split()[8])
+    start = time.perf_counter_ns()
+    hashlib.sha256(block).digest()
+    sample["probe_us"] = (time.perf_counter_ns() - start) / 1000
+    try:
+        with urlopen(f"http://127.0.0.1:{admin_port}/metrics", timeout=1) as response:
+            sample.update(turn_counts(response.read().decode()))
+    except HTTPError as error:
+        if error.code != 503:
+            raise
+        sample["metrics_status"] = error.code
+    return sample
+
+
 def load():
     """Criterion 1: chat-ts handles CLIENTS concurrent WebSocket clients."""
     d = workdir("load")
@@ -199,7 +253,11 @@ def load():
     ramp, settle, interval = env("RAMP", 20.0, float), env("SETTLE", 5.0, float), env("INTERVAL", 10.0, float)
     seconds, drain, sample = env("SECONDS", 600.0, float), env("DRAIN", 10.0, float), env("SAMPLE", 10.0, float)
     report = {"criterion": 1, "clients": clients, "rooms": rooms, "seconds": seconds, "open_files": raise_open_files()}
-    daemon = Node(d, env("PORT", 17510, int), env("ADMIN_PORT", 17511, int), {"max_open": 4096, "max_per_client": 2048})
+    diagnostics = env("M24_DIAGNOSTICS", "0") == "1"
+    scope = ["systemd-run", "--scope", "--quiet"]
+    admin_port = env("ADMIN_PORT", 17511, int)
+    daemon = Node(d, env("PORT", 17510, int), admin_port, {"max_open": 4096, "max_per_client": 2048},
+                  prefix=scope + ["-p", "AllowedCPUs=0-1", "-p", "MemoryMax=4G", "--"] if diagnostics else ())
     lg = None
     try:
         daemon.start()
@@ -208,13 +266,24 @@ def load():
         lg = loadgen(daemon.port, [
             "--clients", str(clients), "--rooms", str(rooms), "--ramp", str(ramp), "--settle", str(settle),
             "--interval", str(interval), "--seconds", str(seconds), "--drain", str(drain),
-        ])
+        ], prefix=scope + ["-p", "AllowedCPUs=2-3", "--"] if diagnostics else ())
         steady, stop = started + ramp + settle, started + ramp + settle + seconds
+        if diagnostics:
+            os.sched_setaffinity(0, {3})
+            block = bytes(1024 * 1024)
+            server = scope_path(daemon.daemon.proc, "0-1")
+            if int((server / "memory.max").read_text()) != 4 * 1024**3:
+                raise Violation("expected a 4 GiB daemon scope")
+            generator = None
         samples, open_mid = [], None
         while lg.poll() is None:
             now = time.monotonic()
             s = daemon.proc_status()
             s["t"] = round(now - started, 1)
+            if diagnostics and steady <= now and s["t"] <= stop - started:
+                if generator is None:
+                    generator = scope_path(lg, "2-3")
+                s["host"] = host_sample(admin_port, server, generator, block)
             samples.append(s)
             if open_mid is None and now > steady + min(30.0, seconds / 2):
                 # A failed listing fails its check, not the load run.
@@ -222,10 +291,16 @@ def load():
                     open_mid = len(daemon.connections("open"))
                 except (Violation, OSError) as e:
                     open_mid = f"error: {e}"
-            time.sleep(min(sample, 1.0) if now < steady else sample)
+            if diagnostics:
+                next_tick = started + int(now - started) + 1
+                time.sleep(max(0, next_tick - time.monotonic()))
+            else:
+                time.sleep(min(sample, 1.0) if now < steady else sample)
         out = json.loads(lg.stdout.read())
         report["loadgen"] = out
         report["samples"] = samples
+        if diagnostics:
+            check(report, any("turns" in s.get("host", {}) for s in samples), "sampled chat turns during steady load")
         steady_samples = [s for s in samples if steady - started + 60 <= s["t"] <= stop - started]
         hwm_kib = max((s["VmHWM"] for s in samples), default=0)
         growth = (steady_samples[-1]["VmRSS"] / steady_samples[0]["VmRSS"] - 1) if len(steady_samples) >= 2 else 0.0
