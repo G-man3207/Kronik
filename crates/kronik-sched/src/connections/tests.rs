@@ -282,3 +282,97 @@ async fn every_delivery_wakes_again_at_the_end_of_the_counter() {
         .deliver(&room.owner, &[send(&[a, b, c], &[2, 1, 0])]);
     assert_eq!(room.wakes(), [3, 2, 1]);
 }
+
+/// #2048: the calls of `/connections` to the gateway's hub, and its answer,
+/// as v0.6.5 encoded them.
+#[test]
+fn reads_the_v0_6_5_gateway_messages() {
+    use crate::test_support::released;
+    use remote::{Ask, Deliver, GatewayAnswer, GatewayCall, Held, Ids, InStep, SendNow, Stats};
+    let call = |ask| GatewayCall {
+        session: "hub-1".into(),
+        ask: Some(ask),
+    };
+    let ids = Ids {
+        connections: vec!["c-1".into(), "c-2".into()],
+    };
+    let opening = Held {
+        connection: "c-1".into(),
+        lsn: 30,
+        next_seq: 4,
+        opening: true,
+        leaving: false,
+    };
+    let leaving = Held {
+        connection: "c-2".into(),
+        lsn: 33,
+        next_seq: 7,
+        opening: false,
+        leaving: true,
+    };
+    released("gateway-call-held", call(Ask::Held(ids.clone())));
+    released(
+        "gateway-call-deliver",
+        call(Ask::Deliver(Box::new(Deliver {
+            owner: Some(pb::ActorRef {
+                kind: "room".into(),
+                key: "lobby".into(),
+            }),
+            lsn: 31,
+            open: Some(pb::ConnectionInput {
+                connection: "c-1".into(),
+                route: "/room/{key}/ws".into(),
+                ..Default::default()
+            }),
+            outcome: Some(pb::Outcome {
+                kind: pb::OutcomeKind::Committed.into(),
+                ..Default::default()
+            }),
+            ops: vec![pb::ConnectionOp {
+                connections: vec!["c-1".into()],
+                seqs: vec![4],
+                dropped: vec!["c-3".into()],
+                ..Default::default()
+            }],
+        }))),
+    );
+    released(
+        "gateway-call-in-step",
+        call(Ask::InStep(InStep {
+            lsn: 32,
+            connections: vec![opening.clone(), leaving.clone()],
+        })),
+    );
+    released(
+        "gateway-call-send-now",
+        call(Ask::SendNow(SendNow {
+            connection: "c-2".into(),
+            seq: 5,
+            frame: Some(pb::Frame {
+                kind: pb::frame::Kind::Event.into(),
+                event: "tick".into(),
+                id: "9".into(),
+                ..Default::default()
+            }),
+            timeout_ms: 2000,
+        })),
+    );
+    released("gateway-call-stats", call(Ask::Stats(ids)));
+    released(
+        "gateway-answer",
+        GatewayAnswer {
+            session: "hub-2".into(),
+            stale: true,
+            held: vec![leaving, opening],
+            lost: vec!["c-3".into()],
+            sent: 2,
+            stats: vec![Stats {
+                connection: "c-1".into(),
+                frames_written: 9,
+                queued_frames: 6,
+                queued_bytes: 70,
+                open: true,
+            }],
+        },
+    );
+}

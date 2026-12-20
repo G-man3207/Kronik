@@ -20,6 +20,22 @@ pub(crate) fn audit() -> pb::Audit {
     }
 }
 
+/// Checks a cluster-port message against its v0.6.5 bytes in
+/// `kronik-cluster/tests/fixtures/v0.6.5/<name>.hex` (#2048): they decode
+/// to `expected`, and `expected` encodes to them.
+pub(crate) fn released<M>(name: &str, expected: M)
+where
+    M: prost::Message + Default + PartialEq + std::fmt::Debug,
+{
+    let path = format!(
+        "{}/../kronik-cluster/tests/fixtures/v0.6.5/{name}.hex",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let bytes = kronik_proto::unhex(std::fs::read_to_string(path).unwrap().trim()).unwrap();
+    assert_eq!(M::decode(bytes.as_slice()).unwrap(), expected, "{name}");
+    assert_eq!(expected.encode_to_vec(), bytes, "{name}");
+}
+
 /// The real environment on the current runtime.
 pub(crate) fn env() -> Env {
     Env::real(tokio::runtime::Handle::current())

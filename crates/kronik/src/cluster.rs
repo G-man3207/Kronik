@@ -5954,6 +5954,193 @@ mod tests {
         }
     }
 
+    /// Checks a cluster-port message against its v0.6.5 bytes in
+    /// `kronik-cluster/tests/fixtures/v0.6.5/<name>.hex` (#2048): they
+    /// decode to `expected`, and `expected` encodes to them.
+    pub(super) fn released<M>(name: &str, expected: M)
+    where
+        M: prost::Message + Default + PartialEq + std::fmt::Debug,
+    {
+        let path = format!(
+            "{}/../kronik-cluster/tests/fixtures/v0.6.5/{name}.hex",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let bytes = kronik_proto::unhex(std::fs::read_to_string(path).unwrap().trim()).unwrap();
+        assert_eq!(M::decode(bytes.as_slice()).unwrap(), expected, "{name}");
+        assert_eq!(expected.encode_to_vec(), bytes, "{name}");
+    }
+
+    /// #2048: the bodies of the shard paths, `/pace`, `/barrier` and
+    /// `/foreign` as v0.6.5 encoded them. The fields added since then,
+    /// `Jobs::term`, `RemoteJob::token`, `RemoteDone::not_queued` and
+    /// `ApiResend`'s `token`, `commit` and `term`, decode as their defaults.
+    #[test]
+    fn reads_the_v0_6_5_cluster_port_messages() {
+        let header = |name: &str, value: &str| WireHeader {
+            name: name.into(),
+            value: value.into(),
+        };
+        let source = pb::ActorSource {
+            shard: Some(2),
+            lsn: 77,
+            branch: "main".into(),
+        };
+        released(
+            "pace-request",
+            PaceRequest {
+                key: "mail".into(),
+                count: 2,
+                per_ms: 1000,
+            },
+        );
+        released(
+            "jobs",
+            Jobs {
+                jobs: vec![kronik_sched::RemoteJob {
+                    to: Some(pb::ActorRef {
+                        kind: "room".into(),
+                        key: "lobby".into(),
+                    }),
+                    input: Some(pb::Input {
+                        kind: Some(pb::input::Kind::Timer(pb::TimerInput {
+                            timer_id: 3,
+                            due_ms: 40,
+                            scheduled_by: "main:9".into(),
+                            ..Default::default()
+                        })),
+                    }),
+                    causal_key: Some(pb::CausalKey {
+                        root: "0123456789abcdef0123456789abcdef".into(),
+                        ..Default::default()
+                    }),
+                    parent_time: 41,
+                    subject: Some("user-7".into()),
+                    gateway: "hub-1".into(),
+                    erasures: 5,
+                    token: String::new(),
+                }],
+                keys: 12,
+                term: None,
+            },
+        );
+        released(
+            "dones",
+            Dones {
+                dones: vec![kronik_sched::RemoteDone {
+                    error_code: "NOT_LEADER".into(),
+                    error_message: "moved".into(),
+                    delivered: true,
+                    turn_id: "main:78".into(),
+                    outcome: Some(pb::Outcome {
+                        kind: pb::OutcomeKind::Committed.into(),
+                        message: "ok".into(),
+                        ..Default::default()
+                    }),
+                    source: Some(source.clone()),
+                    not_queued: false,
+                }],
+                keys: 13,
+            },
+        );
+        released(
+            "wire-request",
+            WireRequest {
+                method: "POST".into(),
+                path: "/counter/a/increment".into(),
+                query: "n=1".into(),
+                headers: vec![header("content-type", "text/plain"), header("x-a", "1")],
+                body: b"hello".to_vec(),
+                peer: "192.0.2.4:5000".into(),
+            },
+        );
+        released(
+            "wire-response",
+            WireResponse {
+                status: 201,
+                headers: vec![header("location", "/a")],
+                body: b"made".to_vec(),
+            },
+        );
+        released(
+            "api-read",
+            ApiRead {
+                path: "/v1/actors".into(),
+                query: "limit=2".into(),
+                pii: true,
+                secrets: vec![WireSecret {
+                    name: "stripe".into(),
+                    value: b"s3cret-value".to_vec(),
+                }],
+            },
+        );
+        released(
+            "api-resend",
+            ApiResend {
+                id: "main:79".into(),
+                audit: Some(pb::Audit {
+                    token_id: "ops".into(),
+                    reason: "retry".into(),
+                    wall_time_ms: 1_700_000_000_000,
+                }),
+                dry_run: true,
+                token: String::new(),
+                commit: 0,
+                term: None,
+            },
+        );
+        released("records-request", RecordsRequest { next: Some(80) });
+        released(
+            "wire-records",
+            WireRecords {
+                branch: "main".into(),
+                applied: 90,
+                retained_from: 3,
+                scanned: true,
+                after: 81,
+                scanned_through: 89,
+                records: vec![WireRecord {
+                    source: Some(source),
+                    segment: 4,
+                    offset: 4096,
+                    kind: 7,
+                    record: vec![1, 2, 3],
+                }],
+                gap: vec![10, 20],
+            },
+        );
+        released(
+            "epoch-report",
+            EpochReport {
+                shard: 1,
+                epochs: vec![2, 3],
+                lsns: vec![14, 15],
+            },
+        );
+        released(
+            "foreign-call",
+            ForeignCall {
+                name: "pdf".into(),
+                method: "POST".into(),
+                url: "https://render.example/pdf".into(),
+                headers: vec![header("accept", "application/pdf")],
+                body: Bytes::from_static(b"{}"),
+                max_response_bytes: 1 << 20,
+                timeout_ms: 30_000,
+            },
+        );
+        released(
+            "foreign-answer",
+            ForeignAnswer {
+                status: 502,
+                headers: vec![header("retry-after", "1")],
+                body: Bytes::from_static(b"busy"),
+                connect: Some("refused".into()),
+                io: Some("reset".into()),
+                too_large: true,
+            },
+        );
+    }
+
     /// #1741: framing alone can put a request over the limit. Refuse it
     /// even before looking for a remote leader (there is none here).
     #[tokio::test(flavor = "multi_thread")]

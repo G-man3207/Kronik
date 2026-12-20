@@ -410,3 +410,62 @@ impl Node {
             .unwrap_or_else(|| Err(unavailable("the node is stopping")))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::released;
+
+    /// #2048: the questions of `/privacy/<shard>` and their answer as v0.6.5
+    /// encoded them.
+    #[test]
+    fn reads_the_v0_6_5_privacy_messages() {
+        let query = |ask| PrivacyQuery { ask: Some(ask) };
+        released(
+            "privacy-query-key",
+            query(Ask::Key(KeyAsk {
+                subject: "user-7".into(),
+                epoch: 6,
+            })),
+        );
+        released("privacy-query-keystore", PrivacyQuery::keystore());
+        released("privacy-query-erase", query(Ask::Erase("user-8".into())));
+        released("privacy-query-pending", query(Ask::Pending(())));
+        released("privacy-query-progress", query(Ask::Progress(())));
+        released(
+            "privacy-query-reseal",
+            query(Ask::Reseal(ResealAsk {
+                epoch: 7,
+                dry_run: true,
+            })),
+        );
+        released(
+            "privacy-answer",
+            PrivacyAnswer {
+                error_code: "NOT_LEADER".into(),
+                error_message: "moved".into(),
+                lsn: 40,
+                newest: 3,
+                oldest: 2,
+                plain_values: 12,
+                pending: vec!["user-9".into()],
+                progress: Some(ResealProgress {
+                    segments_done: 21,
+                    segments_total: 22,
+                    values_sealed: 23,
+                    tombstones: 24,
+                    pending_segments: 25,
+                    blobs_sealed: 26,
+                    pending_blobs: 27,
+                }),
+                reseal: Some(ResealDone {
+                    started: true,
+                    segments: 31,
+                    values_sealed: 32,
+                    tombstones: 33,
+                    blobs_sealed: 34,
+                }),
+            },
+        );
+    }
+}

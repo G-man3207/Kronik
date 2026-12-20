@@ -879,3 +879,36 @@ async fn a_copied_privacy_record_waits_for_the_records_being_sealed() {
         assert_eq!(s.one.epoch(), before + 1);
     }
 }
+
+/// #2048: the question of `/secret` and its answer as v0.6.5 encoded them.
+#[test]
+fn reads_the_v0_6_5_secret_messages() {
+    use crate::test_support::released;
+    released(
+        "secret-query",
+        SecretQuery {
+            name: "stripe".into(),
+            version: 3,
+            epoch: 8,
+            scrub: Some(pb::SecretRef {
+                name: "stripe".into(),
+                template: "Bearer {}".into(),
+                version: 2,
+                version_hash: vec![0xab; 16],
+                ..Default::default()
+            }),
+        },
+    );
+    released(
+        "secret-answer",
+        SecretAnswer {
+            error_code: "SECRET_NOT_FOUND".into(),
+            error_message: "gone".into(),
+            found: true,
+            version: 4,
+            version_hash: vec![0xcd; 16],
+            created_wall_ms: 1_700_000_000_000,
+            value: b"s3cret-value".to_vec(),
+        },
+    );
+}

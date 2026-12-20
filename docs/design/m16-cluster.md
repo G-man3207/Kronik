@@ -409,6 +409,11 @@ stay at 64 MiB. They
 are `/status`, `/code/<hash>`, `/keystore`, `/secrets`, `/tokens`,
 `/blob/<name>`, `/snapshots/<s>` and `/snapshot` (§5), and those of the
 shards (§8).
+The member paths' other Protobuf messages, outside the log schema, have no
+version. Bytes that v0.6.5 encoded hold their tags and types: a test decodes
+each one in `crates/kronik-cluster/tests/fixtures/v0.6.5/` and encodes it
+back, so a renumbered tag or a changed type fails it, and a field added since
+decodes as its default from a v0.6.5 member (#2048).
 
 ## 8. Shards
 
