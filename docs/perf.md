@@ -2192,6 +2192,53 @@ lengths. `crates/kronik-fork/tests/proposals.rs` checks that a replay and
 its catch-up leave an index of every turn of the fork's log, of the length
 of its newest segment, which reads then use.
 
+## A trace read its whole causal tree (issue #2052)
+
+`GET /v1/turns/{id}/trace`, behind `kronik trace`, MCP `trace_turn` and the
+admin UI's turn view, read and decoded every turn of the turn's causal tree
+that `state.db` lists, then showed at most 1 000 descendants. An actor that
+reschedules a timer keeps one tree, so opening any of its turns read every
+turn it ever ran in the retained log.
+
+A trace of a main turn now reads at most the 2 000 turns of its tree nearest
+it in the log, 1 000 on each side when both have more, and, when the tree is
+larger, the root input's actor's two oldest turns in it, which hold the root
+input ([ADR 0205](adr/0205-bound-a-trace-by-the-turns-nearest-it.md)). The
+queries walk `trees` from the turn's LSN, and the turn itself is no longer
+read twice.
+
+### Results (2026-12-20)
+
+Release builds of `main` at `f133b3ac` and of the same commit with the
+change, on a machine of the gate machine's type (AMD EPYC Genoa, 4 vCPU). A
+throwaway test wrote 101 000 turns of one actor, each with a 200-byte state
+write, 500 to a segment, on ext4: a tree of 100 000 turns, its root at LSN 1
+and every other turn a child of it, then 1 000 turns of a tree each. It
+started a node over them and timed the traces. Each time is the median of 11
+requests after the first, and the range is that of three alternating runs.
+The records and opens are those of one request on segment files.
+
+| | Before | After |
+| --- | ---: | ---: |
+| A trace of the root of the 100 000-turn tree: records, opens | 100 001, 200 | 2 001, 5 |
+| The same trace: time | 3 775 to 4 285 ms | 69 to 73 ms |
+| A trace of the tree's middle child: records, opens | 100 001, 200 | 2 003, 6 |
+| The same trace: time | 3 755 to 3 872 ms | 65 to 74 ms |
+| A trace of the tree's newest child: records, opens | 100 001, 200 | 2 003, 6 |
+| The same trace: time | 3 738 to 3 842 ms | 65 to 72 ms |
+| A trace of a tree of one turn: records | 2 | 1 |
+| The same trace: time | 0.16 to 0.31 ms | 0.12 to 0.13 ms |
+
+Before and after, the root's answer had 1 000 descendants and each child's
+one ancestor. After the change the answers also have `truncated_by`:
+`["descendants", "turns"]` for the root and `["turns"]` for the children.
+
+`crates/kronik-api/tests/positional_reads.rs` counts the calls through the
+test `Env`'s file system: a trace of a child in the middle of a tree of
+4 001 turns reads the 1 000 turns on each side of it and the root's first
+two, and one of the root its first 2 000 children, each segment opened
+once; a trace of a tree of four turns reads each of them once.
+
 ## M32 benchmark and regression contract
 
 The M32 targets are unchanged:
