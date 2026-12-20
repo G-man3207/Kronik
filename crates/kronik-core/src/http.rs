@@ -64,16 +64,17 @@ pub fn percent_encode(s: &str) -> String {
 /// Percent-decodes a path segment or a query value. `plus_is_space` says
 /// whether `+` stands for a space (`application/x-www-form-urlencoded`);
 /// in a path it is a literal character (RFC 3986 §3.3), so an actor key
-/// `a+b` arrives as `a+b`.
+/// `a+b` arrives as `a+b`. An escape is `%` and exactly two hex digits
+/// (RFC 3986 §2.1): `%2`, `%+A` or `%-0` makes the whole text `None`.
 pub fn percent_decode(s: &str, plus_is_space: bool) -> Option<String> {
     let b = s.as_bytes();
+    let hex = |i: usize| char::from(*b.get(i)?).to_digit(16);
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
         match b[i] {
             b'%' => {
-                let hex = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
-                out.push(u8::from_str_radix(hex, 16).ok()?);
+                out.push((hex(i + 1)? << 4 | hex(i + 2)?) as u8);
                 i += 3;
             }
             b'+' if plus_is_space => {
@@ -119,6 +120,25 @@ mod tests {
         assert_eq!(super::percent_decode("a+b", false).as_deref(), Some("a+b"));
         assert_eq!(super::percent_decode("a+b", true).as_deref(), Some("a b"));
         assert_eq!(super::percent_decode("%2", false), None);
+    }
+
+    /// An escape is two hex digits, not a signed or spaced number (#2061).
+    #[test]
+    fn an_escape_is_exactly_two_hex_digits() {
+        for (encoded, raw) in [
+            ("%2f%2F", "//"),
+            ("%0A%0d%09%00%7f", "\n\r\t\0\x7f"),
+            ("%c3%A4", "ä"),
+        ] {
+            assert_eq!(super::percent_decode(encoded, false).as_deref(), Some(raw));
+        }
+        for encoded in [
+            "%+A", "%+0", "%+F", "%-0", "% A", "%A ", "%\tA", "%0x", "%g0", "%", "a%", "%%41",
+            "%ä", "%C",
+        ] {
+            assert_eq!(super::percent_decode(encoded, false), None, "{encoded}");
+            assert_eq!(super::percent_decode(encoded, true), None, "{encoded}");
+        }
     }
 
     #[test]
