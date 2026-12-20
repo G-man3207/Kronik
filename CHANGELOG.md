@@ -6,6 +6,15 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Python SDK: blobs and binary frames refuse an int (#2137).**
+  `ctx.blobs.put`, a blob writer's `write` and `Frame.binary` converted
+  their argument with `bytes()`, which makes an int into that many NUL
+  bytes: `ctx.blobs.put(1024)` stored 1024 zero bytes. They now take
+  bytes, bytearray or memoryview, and `put` and `write` a str as UTF-8,
+  and raise `TypeError` for anything else before they call the host, as
+  `ctx.state.set` and `ctx.crypto` already did. A write refused this way
+  leaves the writer open.
+
 - **Cluster: a member's advertised address cannot pass an option to `ssh`
   (#2136).** `kronik upgrade roll` ran `ssh` with the host of each member's
   advertised address after its options, and a join recorded any address.

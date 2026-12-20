@@ -2,18 +2,8 @@ import io
 
 from .connections import send_now_failure, to_wit_frame
 from .errors import KronikError, host_error
-from .http import BLOB_CALL_BYTES, BLOB_FRAME_BYTES, BlobRef, FetchResponse, Message, Secret, SecretHeader, encode_body, parse_json, text, to_json
+from .http import BLOB_CALL_BYTES, BLOB_FRAME_BYTES, BlobRef, FetchResponse, Message, Secret, SecretHeader, encode_body, parse_json, text, to_bytes, to_json
 from .sql import SqlRows, has_order_by, to_sql
-
-
-def _utf8(value):
-    """A str as UTF-8, bytes as they are. Anything else is an error: bytes(3)
-    would be three NUL bytes."""
-    if isinstance(value, str):
-        return value.encode()
-    if isinstance(value, (bytes, bytearray, memoryview)):
-        return bytes(value)
-    raise TypeError(f"expected str or bytes, not {type(value).__name__} (use set_json for other values)")
 
 
 def _name(secret):
@@ -60,7 +50,7 @@ class State:
 
     def set(self, key, value):
         """Sets `key` (bytes, or str as UTF-8), tagged with the turn's default subject."""
-        self._h.state.set(key, _utf8(value))
+        self._h.state.set(key, to_bytes(value))
 
     def set_json(self, key, value):
         """Sets `key` to `value` as JSON, tagged with the turn's default subject."""
@@ -68,7 +58,7 @@ class State:
 
     def set_for(self, subject, key, value):
         """Sets `key` tagged with `subject` (None: no subject), whatever the turn's default subject is."""
-        self._h.state.set_for(subject, key, _utf8(value))
+        self._h.state.set_for(subject, key, to_bytes(value))
 
     def delete(self, key):
         """Deletes `key`."""
@@ -216,7 +206,7 @@ class Blobs:
         turn's default subject; the actor holds it once the turn commits. One
         host call takes at most 1 MiB: a larger value is written in parts and
         then retained, which is the same. Returns its BlobRef."""
-        data = data.encode() if isinstance(data, str) else bytes(data)
+        data = to_bytes(data)
         if len(data) > BLOB_CALL_BYTES:
             writer = self.writer()
             writer.write(data)
@@ -311,9 +301,10 @@ class BlobWriter:
     """Writes one blob in parts; `finish()` ends it and returns its BlobRef.
     Bytes go to the host as whole 64 KiB frames (calls of at most 1 MiB);
     what is short of a frame waits for the next write or `finish()`. A write
-    that fails ends the writer and frees its place among the 64 a turn may
-    hold open: the host keeps the calls before the failed one, so the blob
-    could no longer be the bytes written without an error."""
+    that fails in the host ends the writer and frees its place among the 64
+    a turn may hold open: the host keeps the calls before the failed one, so
+    the blob could no longer be the bytes written without an error. A write
+    of neither bytes nor a str sends nothing and leaves the writer open."""
 
     def __init__(self, h, writer):
         self._h = h
@@ -340,7 +331,7 @@ class BlobWriter:
     def write(self, data):
         """Appends bytes, or a str as UTF-8, of any length; returns how many bytes."""
         self._check_open()
-        data = data.encode() if isinstance(data, str) else bytes(data)
+        data = to_bytes(data)
         n = len(data)
         if self._pending:
             data = self._pending + data
@@ -371,14 +362,14 @@ class Crypto:
     def hmac_sha256(self, secret, data):
         """HMAC-SHA256 of `data` (bytes or str) keyed with `secret` (a Secret or its name)."""
         try:
-            return self._h.crypto.hmac_sha256(_name(secret), _utf8(data))
+            return self._h.crypto.hmac_sha256(_name(secret), to_bytes(data))
         except self._h.Err as e:
             raise host_error("crypto", e.value) from None
 
     def sign_ed25519(self, secret, data):
         """An Ed25519 signature of `data` with the private key `secret`."""
         try:
-            return self._h.crypto.sign_ed25519(_name(secret), _utf8(data))
+            return self._h.crypto.sign_ed25519(_name(secret), to_bytes(data))
         except self._h.Err as e:
             raise host_error("crypto", e.value) from None
 

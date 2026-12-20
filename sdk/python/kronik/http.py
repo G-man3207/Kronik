@@ -29,6 +29,17 @@ def encode_body(body):
     return to_json(body).encode(), "application/json"
 
 
+def to_bytes(data, text=True):
+    """`data` as bytes: bytes, bytearray or memoryview as they are, and a str as
+    UTF-8 if `text`. Anything else is a TypeError, an int too: bytes(3) would
+    be three NUL bytes."""
+    if isinstance(data, _BYTES):
+        return bytes(data)
+    if text and isinstance(data, str):
+        return data.encode()
+    raise TypeError(f"expected {'str or bytes' if text else 'bytes'}, not {type(data).__name__}")
+
+
 def text(data, what, topic):
     """`data` as UTF-8 text; raises a KronikError naming `what` if it is not."""
     try:
