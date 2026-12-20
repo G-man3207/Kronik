@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A page from an old cursor no longer opens every segment after it
+  (#2064).** A page of `GET /v1/events`, of a stream (`/v1/events/stream`,
+  `/v1/events/ws`, `kronik events tail`) and each batch of an OTel or audit
+  export or a webhook opened and held every retained segment from its
+  cursor to the applied head, and a follower without a resume point every
+  retained segment, though it reads at most 256 records, 64 or its batch.
+  The next page opened them all again, so catching up on a backlog opened
+  the remaining log once per page, with as many file descriptors held. A
+  page now opens only the segments its records can lie in and closes them
+  when it returns. See
+  [ADR 0176](docs/adr/0176-lists-ask-every-shard.md).
+
 - **A replay stops when the branch's `state.db` cannot be read (#2063).**
   A fork, a proposal, a promote and `kronik upgrade check` read the erasure
   and rebase floors from `state.db` to keep a replay off a snapshot that
