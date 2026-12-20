@@ -214,3 +214,4 @@
 - [ADR 0213: A NULL in a primary key fails the statement that writes it](adr/0213-a-null-primary-key-fails-the-statement.md)
 - [ADR 0214: A shard's node keeps the scrub matcher of the inventory it is sent](adr/0214-a-shard-keeps-the-matcher-of-the-inventory-it-is-sent.md)
 - [ADR 0215: Restore terminal echo on interruption of a secret prompt](adr/0215-restore-echo-on-interrupt.md)
+- [ADR 0216: Delivery and execution in a cluster fork](adr/0216-delivery-and-execution-in-a-cluster-fork.md)
