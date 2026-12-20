@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A follower of an installed cluster stores a deployment's code
+  (#2087).** Under the root unit's `UMask=0007` the daemon creates
+  `<data>/code` group-writable, and a follower refused to store there the
+  code that a `Deployment` names (`insecure private file`). It never wrote
+  the entry, and with every follower in that state `kronik deploy` did not
+  return once a second member had joined. A follower now stores fetched
+  code as the leader's code store does, and an error names the file. A
+  data directory whose `code` directory an earlier version created
+  group-writable needs no change. See
+  [ADR 0211](docs/adr/0211-follower-stores-code-as-the-code-store.md).
+
 - **`serve --init` lets the service write the directories its
   configuration names (#2077).** Under `ProtectSystem=strict` the root unit
   could write only `/var/lib/kronik`, `/run/kronik` and `/var/log/kronik`,
