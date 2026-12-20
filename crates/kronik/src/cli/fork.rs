@@ -977,8 +977,10 @@ const MAX_BACKOFF: Duration = Duration::from_secs(5);
 /// With a timeout (`proposal wait`), a daemon that cannot be reached or
 /// stays silent and a proxy's 502, 503 or 504 are retried with backoff;
 /// the timeout bounds everything, a single stalled poll included. Without
-/// one (`propose` following its own job), any error ends the wait with the
-/// proposal's id and how to follow it.
+/// one (`propose` following its own job), only the secret-coverage window
+/// ([`secret_coverage_window`]) is retried, for [`COVERAGE_WINDOW_BUDGET`]
+/// at a time; any other error ends the wait with the proposal's id and how
+/// to follow it.
 // The CLI client, not daemon code: `--timeout` is wall time (ADR 0004
 // covers the daemon).
 #[allow(clippy::disallowed_methods)]
@@ -992,6 +994,7 @@ fn wait_done(
     let mut polled = false;
     let mut failing: Option<Error> = None;
     let mut backoff = POLL;
+    let mut window_ends: Option<Instant> = None;
     loop {
         let limit = deadline.map_or(super::REQUEST_TIMEOUT, |d| {
             d.saturating_duration_since(Instant::now())
@@ -1003,7 +1006,7 @@ fn wait_done(
                 if p.status != "running" {
                     return Ok((p, body));
                 }
-                (polled, failing, backoff) = (true, None, POLL);
+                (polled, failing, backoff, window_ends) = (true, None, POLL, None);
                 let line = progress_line(&p);
                 if line.is_some() && line != shown {
                     if let Some(l) = &line {
@@ -1013,9 +1016,23 @@ fn wait_done(
                 }
                 POLL
             }
-            Err(e) if deadline.is_none() => return Err(follow_hint(e, id)),
-            Err(e) if !super::transient(&e) => return Err(e),
             Err(e) => {
+                let retry = match deadline {
+                    Some(_) => super::transient(&e),
+                    None => {
+                        secret_coverage_window(&e).is_some()
+                            && Instant::now()
+                                < *window_ends
+                                    .get_or_insert_with(|| Instant::now() + COVERAGE_WINDOW_BUDGET)
+                    }
+                };
+                if !retry {
+                    return Err(if deadline.is_none() {
+                        follow_hint(e, id)
+                    } else {
+                        e
+                    });
+                }
                 if failing.is_none() {
                     let _ = writeln!(std::io::stderr(), "{id}: {}; retrying", brief(&e));
                 }
@@ -1889,12 +1906,13 @@ pub fn watch(ctx: &Ctx, a: WatchArgs) -> Result<ExitCode, Error> {
 /// secret cache (crates/kronik-sched/src/secrets.rs
 /// `publish_secret_config_epoch`) and recertifying it: from the cached
 /// catalogue as the switch finishes or, when that cannot be reused, by the
-/// background rebuild. A scrubbed read can briefly answer 503
-/// `SECRET_UNAVAILABLE` or `UNAVAILABLE` in between. A watch status poll
-/// holds no secret and is read-only, and the daemon's own hint says to retry
-/// that window; retry exactly those two codes within a bounded budget, and
-/// return every other error unchanged.
-const WATCH_TRANSIENT_BUDGET: Duration = Duration::from_secs(30);
+/// background rebuild, which retries a failed build within seconds. A
+/// scrubbed read can briefly answer 503 `SECRET_UNAVAILABLE` or
+/// `UNAVAILABLE` in between. A watch status poll and `propose`'s poll of its
+/// proposal hold no secret and are read-only, and the daemon's own hint says
+/// to retry that window; retry exactly those two codes within a bounded
+/// budget, and return every other error unchanged.
+const COVERAGE_WINDOW_BUDGET: Duration = Duration::from_secs(30);
 const WATCH_TRANSIENT_BACKOFF: Duration = Duration::from_millis(100);
 
 // The watch follower runs on the operator's terminal, not the daemon: its
@@ -1912,7 +1930,7 @@ fn watch_status(ctx: &Ctx, id: &str) -> Result<Vec<u8>, Error> {
                 };
                 let first = deadline.is_none();
                 let limit =
-                    *deadline.get_or_insert_with(|| Instant::now() + WATCH_TRANSIENT_BUDGET);
+                    *deadline.get_or_insert_with(|| Instant::now() + COVERAGE_WINDOW_BUDGET);
                 if Instant::now() >= limit {
                     return Err(Error::from(
                         ApiError::new(
@@ -2676,6 +2694,65 @@ mod tests {
             error.message.contains("the API answered HTTP 503"),
             "{}",
             error.message
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `propose` follows its own job through the window in which the secret
+    /// inventory is certified again (#2126): the proposal's poll is retried,
+    /// and the command prints the finished proposal.
+    #[test]
+    fn propose_follows_its_proposal_through_the_secret_coverage_window() {
+        let dir = fake_dir("propose-retry");
+        let (endpoint, requests, server) = fake_api(
+            &dir.join("api.sock"),
+            vec![
+                (
+                    503,
+                    r#"{"error":{"code":"SECRET_UNAVAILABLE","message":"The retained secret identity or value is unavailable"}}"#,
+                ),
+                (
+                    200,
+                    r#"{"id":"p-1","fork":"proposal-p-1","status":"evaluated","fork_lsn":1,"verified_through_lsn":1,"diff_hash":"","policy":null,"summary":null,"kinds":[]}"#,
+                ),
+            ],
+        );
+        let (proposal, _) = wait_done(&fake_ctx(endpoint), "p-1", None).unwrap();
+        server.join().unwrap();
+        assert_eq!(proposal.status, "evaluated");
+        assert_eq!(*requests.lock().unwrap(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Any other error still ends `propose`'s follow at once, with the
+    /// proposal's id and how to follow it.
+    #[test]
+    fn propose_does_not_retry_another_503_of_its_proposal() {
+        let dir = fake_dir("propose-no-retry");
+        let (endpoint, requests, server) = fake_api(
+            &dir.join("api.sock"),
+            vec![(
+                503,
+                r#"{"error":{"code":"KEY_PROTECTION_UNAVAILABLE","message":"the key is unavailable","hint":"check the key source"}}"#,
+            )],
+        );
+        let error = wait_done(&fake_ctx(endpoint), "p-1", None).unwrap_err();
+        server.join().unwrap();
+        assert_eq!(*requests.lock().unwrap(), 1);
+        let Error::Local(error) = error else {
+            panic!("a follow failure names the proposal");
+        };
+        assert_eq!(error.code, ErrorCode::KeyProtectionUnavailable);
+        assert!(
+            error
+                .message
+                .starts_with("proposal p-1 started, but following it failed"),
+            "{}",
+            error.message
+        );
+        assert_eq!(
+            error.hint.as_deref(),
+            Some("Its replay runs on in the daemon; follow it with: kronik proposal wait p-1")
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

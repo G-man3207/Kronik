@@ -2363,10 +2363,13 @@ The checks run at once; the replay runs as a job in the daemon (M10,
 CLI going away. The CLI always starts the job (`"async": true`) and then
 follows it as [kronik proposal wait](#kronik-proposal-wait) does, printing
 the progress to stderr, until the proposal is done; the output is then
-the same as a sync propose's (`ProposeResponse` with `--json`). If
-following it fails (a broken connection, a proxy's timeout), the error
-names the proposal and the hint is `kronik proposal wait <id>`; the job
-goes on. With `--async` the command returns as soon as the job has
+the same as a sync propose's (`ProposeResponse` with `--json`). A poll
+answered with 503 `SECRET_UNAVAILABLE` or `UNAVAILABLE`, as one is while
+the daemon certifies its secret inventory again (after a deployment, for
+example), is retried for up to 30 seconds. If following it fails
+otherwise (a broken connection, a proxy's timeout), the error names the
+proposal and the hint is `kronik proposal wait <id>`; the job goes on.
+With `--async` the command returns as soon as the job has
 started, with the proposal's id and the status `running`. `--async` does
 not go with `--dry-run`, which keeps nothing to follow; a dry run is
 answered in the request.
