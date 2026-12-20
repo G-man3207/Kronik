@@ -720,6 +720,15 @@ fn unit(
             "ReadWritePaths=/var/lib/kronik",
             &format!("ReadWritePaths={}", config.server.data_dir.display()),
         );
+    if template != USERNS_UNIT {
+        text = text.replace(
+            "RuntimeDirectoryPreserve=restart\n",
+            &format!(
+                "RuntimeDirectoryPreserve=restart\n{}",
+                writable_directories(config, template == ROOT_UNIT)?
+            ),
+        );
+    }
     text = text
         .replace("kronik-userns.service", &host.pin_unit_name)
         .replace("kronik.service", &host.unit_name);
@@ -806,6 +815,83 @@ fn unit(
     } else {
         text
     })
+}
+
+/// The lines that let the service write the directories its configuration
+/// names outside the unit's own (#2077, ADR 0210), as the service sees the
+/// paths, from /. `ProtectSystem=strict` leaves it `/run/kronik`,
+/// `/var/log/kronik` and the data directory: the root unit's
+/// `StateDirectory=kronik`, the nonroot unit's `ReadWritePaths=`.
+/// Another data directory, which the plan creates, is a `ReadWritePaths=`,
+/// never a `RuntimeDirectory=`: systemd deletes those when the service stops.
+/// The API socket's directory and `[foreign] run_dir`, outermost first so
+/// that one holds the other, are a `RuntimeDirectory=` below /run, a tmpfs,
+/// which systemd creates at every start, and elsewhere a `ReadWritePaths=`,
+/// which must exist for the service to start. A runtime directory that
+/// exists must be the group `kronik`'s, because systemd gives it to the
+/// service.
+fn writable_directories(config: &Config, root: bool) -> anyhow::Result<String> {
+    let seen = |path: &Path| Path::new("/").join(path);
+    let data = seen(&config.server.data_dir);
+    let mut writable = vec![
+        PathBuf::from("/run/kronik"),
+        PathBuf::from("/var/log/kronik"),
+        if root {
+            PathBuf::from("/var/lib/kronik")
+        } else {
+            data.clone()
+        },
+    ];
+    let mut lines = String::new();
+    if !writable.iter().any(|dir| data.starts_with(dir)) {
+        lines += &format!("ReadWritePaths={}\n", data.display());
+        writable.push(data);
+    }
+    let socket = seen(&config.server.api_socket);
+    let mut named = [
+        (
+            socket.parent().unwrap_or(&socket).to_owned(),
+            "server.api_socket",
+        ),
+        (seen(&config.foreign.run_dir), "[foreign] run_dir"),
+    ];
+    named.sort();
+    for (dir, key) in named {
+        if writable.iter().any(|holder| dir.starts_with(holder)) {
+            continue;
+        }
+        let refuse = |why: &str, hint: &str| {
+            ApiError::new(
+                ErrorCode::BadRequest,
+                format!("{key} needs the directory {}, {why}", dir.display()),
+            )
+            .with_hint(hint)
+        };
+        match dir.strip_prefix("/run") {
+            Ok(name) if !name.as_os_str().is_empty() => {
+                if let Ok(found) = std::fs::metadata(&dir)
+                    && Some(found.gid()) != group_id()?
+                {
+                    return Err(refuse(
+                        "which is not kronik's: the unit would make it a RuntimeDirectory=, which systemd gives to the service and deletes when the service stops",
+                        "Choose a directory below /run that nothing else uses, or one inside the data directory.",
+                    )
+                    .into());
+                }
+                lines += &format!("RuntimeDirectory={}\n", name.display());
+            }
+            _ if dir.is_dir() => lines += &format!("ReadWritePaths={}\n", dir.display()),
+            _ => {
+                return Err(refuse(
+                    "which does not exist: kronik.service may write only the directories its unit names (ProtectSystem=strict), and it does not start with a ReadWritePaths= that names a missing directory",
+                    "Create the directory so that the service can write it and run `serve --init` again, or choose a directory below /run, which the unit creates at every start, or one inside the data directory.",
+                )
+                .into());
+            }
+        }
+        writable.push(dir);
+    }
+    Ok(lines)
 }
 
 /// The directory that holds `config_path`, as the plan's configuration step
@@ -2054,6 +2140,121 @@ mod tests {
         assert!(!written.contains(DEFAULT_PATH), "{written}");
     }
 
+    /// #2077: a data directory, an API socket's directory and a run directory
+    /// outside the unit's own directories are made writable in both units: a
+    /// directory below /run as a `RuntimeDirectory=`, any other as a
+    /// `ReadWritePaths=` that must exist. The defaults add nothing, and
+    /// neither does a directory inside the unit's own or inside another one.
+    /// A missing directory outside /run, which would keep the service from
+    /// starting, is refused, and so is someone else's directory below /run
+    /// (a root-owned one the host has), which systemd would give to the
+    /// service and delete when it stops.
+    #[test]
+    fn both_units_make_the_configured_directories_writable() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let host = host(dir.path(), None);
+        let config = |data: &str, socket: &str, run: &Path| {
+            let mut config = Config::default();
+            config.server.data_dir = data.into();
+            config.server.api_socket = socket.into();
+            config.foreign.run_dir = run.to_owned();
+            config
+        };
+        let render = |template: &str, config: &Config| {
+            unit(template, &host, Path::new(DEFAULT_PATH), config, 257)
+        };
+        let values = |text: &str, key: &str| -> Vec<String> {
+            text.lines()
+                .filter_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+                .map(str::to_owned)
+                .collect()
+        };
+        let run = Path::new("/run/kronik-foreign");
+        let existing = dir.path().join("run");
+        std::fs::create_dir(&existing).unwrap();
+        let existing_text = existing.to_str().unwrap();
+        for (config, root, nonroot, runtime) in [
+            (
+                Config::default(),
+                vec![],
+                vec!["/var/lib/kronik"],
+                vec!["kronik"],
+            ),
+            (
+                config("/srv/kronik", "/run/kronik-alt/api.sock", run),
+                vec!["/srv/kronik"],
+                vec!["/srv/kronik"],
+                vec!["kronik", "kronik-alt", "kronik-foreign"],
+            ),
+            (
+                config(
+                    "/srv/kronik",
+                    "/srv/kronik/api.sock",
+                    Path::new("/run/kronik/sandboxes"),
+                ),
+                vec!["/srv/kronik"],
+                vec!["/srv/kronik"],
+                vec!["kronik"],
+            ),
+            (
+                config(
+                    "/var/lib/kronik",
+                    "/run/kronik-x/sock/api.sock",
+                    Path::new("/run/kronik-x"),
+                ),
+                vec![],
+                vec!["/var/lib/kronik"],
+                vec!["kronik", "kronik-x"],
+            ),
+            (
+                config("/var/lib/kronik/data", "/run/kronik/api.sock", &existing),
+                vec![existing_text],
+                vec![existing_text, "/var/lib/kronik/data"],
+                vec!["kronik"],
+            ),
+        ] {
+            for (template, paths) in [(ROOT_UNIT, root), (UNIT, nonroot)] {
+                let text = render(template, &config).unwrap();
+                assert_eq!(values(&text, "ReadWritePaths"), paths, "{text}");
+                assert_eq!(values(&text, "RuntimeDirectory"), runtime, "{text}");
+            }
+        }
+        let missing = dir.path().join("missing");
+        for template in [ROOT_UNIT, UNIT] {
+            let error = render(
+                template,
+                &config("/var/lib/kronik", "/run/kronik/api.sock", &missing),
+            )
+            .unwrap_err()
+            .downcast::<ApiError>()
+            .unwrap();
+            assert_eq!(error.code, ErrorCode::BadRequest);
+            assert!(
+                error.message.contains("[foreign] run_dir")
+                    && error.message.contains(missing.to_str().unwrap()),
+                "{}",
+                error.message
+            );
+            assert!(error.hint.unwrap().contains("below /run"));
+        }
+        let Some(theirs) = ["/run/lock", "/run/systemd", "/run/mount"]
+            .into_iter()
+            .map(Path::new)
+            .find(|path| std::fs::metadata(path).is_ok_and(|found| found.gid() == 0))
+        else {
+            return;
+        };
+        let error = render(
+            ROOT_UNIT,
+            &config("/var/lib/kronik", "/run/kronik/api.sock", theirs),
+        )
+        .unwrap_err()
+        .downcast::<ApiError>()
+        .unwrap();
+        assert!(error.message.contains("not kronik's"), "{}", error.message);
+    }
+
     #[test]
     fn init_root_keeps_the_unit_it_wrote() {
         use super::*;
@@ -2069,7 +2270,14 @@ mod tests {
         let host = host(&units, None);
         let written = ROOT_UNIT
             .replace("@KRONIK@", &host.exe.to_string_lossy())
-            .replace("@CONFIG@", config.to_str().unwrap());
+            .replace("@CONFIG@", config.to_str().unwrap())
+            .replace(
+                "RuntimeDirectoryPreserve=restart\n",
+                &format!(
+                    "RuntimeDirectoryPreserve=restart\nReadWritePaths={}\n",
+                    dir.path().join("data").display()
+                ),
+            );
         std::fs::write(host.unit(), &written).unwrap();
         let (_, steps) = plan(&root_args(), &config, &host).unwrap();
         let unit = steps

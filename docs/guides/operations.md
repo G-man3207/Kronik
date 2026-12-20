@@ -1320,9 +1320,19 @@ nonroot unit and says where the root unit differs:
   the nonroot unit 3.2.
 
 `ProtectSystem=strict` makes the whole file system read-only for the daemon
-except its runtime and state directories. If `server.data_dir` is somewhere
-else, add that directory to the unit with `ReadWritePaths=` (in a drop-in:
-`systemctl edit kronik`).
+except its runtime and state directories. `serve --init` writes the
+directories that the configuration names elsewhere into the unit
+([ADR 0210](../adr/0210-init-makes-configured-directories-writable.md)):
+`server.data_dir` with `ReadWritePaths=`, and the directory of
+`server.api_socket` and `[foreign] run_dir`, when neither `/run/kronik` nor
+the data directory holds them, with `RuntimeDirectory=` below `/run` and
+`ReadWritePaths=` elsewhere. systemd creates a runtime directory at every
+start and deletes it when the service stops, so `--init` refuses one that
+exists and does not belong to the group `kronik`; a directory outside `/run`
+must exist, or `--init` refuses it. Run `serve --init` again after changing
+one of these settings. Any other directory the daemon writes, a `file://`
+ship target say, goes into a drop-in (`systemctl edit kronik`) with
+`ReadWritePaths=`.
 
 Day-to-day:
 

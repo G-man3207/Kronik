@@ -306,6 +306,14 @@ file for both the key step and the nonroot unit's credential; the root service
 reads `[keys] master_key_file` from the configuration, so with `--root` the
 flag must name the file the configuration already names (otherwise the key
 step and the daemon would use two different keys, and `--init` refuses it).
+Both units name the directories that the configuration puts outside their
+own (`/run/kronik`, `/var/log/kronik` and the data directory): another data
+directory with `ReadWritePaths=`, and the directory of `server.api_socket`
+and `[foreign] run_dir` with `RuntimeDirectory=` below `/run` and
+`ReadWritePaths=` elsewhere. `--init` stops with `BAD_REQUEST`, before it
+changes anything, at such a directory outside `/run` that does not exist, and
+at one below `/run` that exists and does not belong to the group `kronik`
+([ADR 0210](../adr/0210-init-makes-configured-directories-writable.md)).
 Each step checks the host
 first, so running it again changes nothing, and `--dry-run` prints the plan, as
 `{dry_run, mode, steps}` with `--json`. A configuration that either unit's

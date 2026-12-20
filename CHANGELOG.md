@@ -6,6 +6,24 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **`serve --init` lets the service write the directories its
+  configuration names (#2077).** Under `ProtectSystem=strict` the root unit
+  could write only `/var/lib/kronik`, `/run/kronik` and `/var/log/kronik`,
+  and the nonroot unit its data directory, `/run/kronik` and
+  `/var/log/kronik`, so `--init --root --data-dir /srv/kronik`,
+  `--api-socket /run/kronik-alt/api.sock` or a configuration with another
+  `[foreign] run_dir` gave a service that could not create its directories.
+  Both units now name such a data directory with `ReadWritePaths=`, and the
+  API socket's directory and the run directory with `RuntimeDirectory=`
+  below `/run` and `ReadWritePaths=` elsewhere. `--init` refuses, with
+  `BAD_REQUEST` and before it changes anything, a directory outside `/run`
+  that does not exist and one below `/run` that exists and does not belong
+  to the group `kronik`, which systemd would hand to the service and delete
+  when it stops. The default configuration's units are unchanged. Run
+  `serve --init` again to update the unit of an installation with such a
+  path. See
+  [ADR 0210](docs/adr/0210-init-makes-configured-directories-writable.md).
+
 - **The GitHub Action's `promote` reports a failed promotion as failed
   (#2075).** When the branch had moved on and no newer run of the workflow
   could promote its new head, `promote` failed the step but wrote the
