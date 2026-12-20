@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A replay stops when the branch's `state.db` cannot be read (#2063).**
+  A fork, a proposal, a promote and `kronik upgrade check` read the erasure
+  and rebase floors from `state.db` to keep a replay off a snapshot that
+  still holds an erased subject's rows, or one between a rebase's base and
+  its switch. A missing, damaged or busy `state.db` counted as no erasure
+  and no rebase, so they could start from such a snapshot. When the branch
+  has a snapshot, a `state.db` that cannot be read now stops them with the
+  read error, and a promote that meets it no longer marks the proposal
+  stale. A data directory without a snapshot, such as a cluster member
+  before its first start, is checked as before.
+
 - **A percent escape is `%` and two hex digits (#2061).** Decoding read the
   two characters after `%` as a number, which may carry a sign, so `%+A` in
   an API or gateway path segment, a query value or an OTLP or webhook header
