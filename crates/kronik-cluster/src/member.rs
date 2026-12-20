@@ -101,7 +101,9 @@ struct Book {
     shards: u32,
     pinned: BTreeSet<ActorRef>,
     barrier: Option<pb::ClusterBarrier>,
-    /// Shard 0's configuration records by LSN.
+    /// Shard 0's configuration records by LSN: those of epochs above the
+    /// last barrier's, and the latest deployment of each kind
+    /// ([`Book::raise_barrier`]).
     configs: BTreeMap<Lsn, Record>,
     /// The book covers shard 0's log through here at least: a book taken
     /// from a leader with a snapshot.
@@ -165,14 +167,26 @@ impl Book {
         }
     }
 
+    /// Moves the barrier up and drops the configuration records of its
+    /// epoch and before: every shard's log holds them, so none is copied
+    /// again (#2039). The latest deployment of each kind stays for
+    /// [`Member::routes`].
     fn raise_barrier(&mut self, barrier: pb::ClusterBarrier) {
         if (self.barrier.as_ref()).is_some_and(|old| old.epoch >= barrier.epoch) {
             return;
         }
-        // Every shard's log has these: they are not copied again, and the
-        // book does not keep the subjects they erased.
-        self.configs
-            .retain(|_, r| !matches!(r, Record::Erasure(e) if e.epoch <= barrier.epoch));
+        let mut latest = BTreeMap::new();
+        for (lsn, record) in &self.configs {
+            if let Record::Deployment(d) = record {
+                for version in &d.kinds {
+                    latest.insert(version.kind.as_str(), *lsn);
+                }
+            }
+        }
+        let routed: BTreeSet<Lsn> = latest.into_values().collect();
+        self.configs.retain(|lsn, r| {
+            routed.contains(lsn) || config_epoch(r).is_some_and(|e| e > barrier.epoch)
+        });
         self.barrier = Some(barrier);
     }
 
@@ -644,14 +658,25 @@ impl Member {
     }
 
     /// Shard 0's committed configuration records of epochs above `epoch`,
-    /// in log order: what a shard at `epoch` copies next.
-    pub fn configs_after(&self, epoch: u64) -> Vec<Record> {
-        current_book(&self.book)
+    /// in log order: what a shard at `epoch` copies next. Refused below the
+    /// last barrier's epoch, whose records the book no longer has: every
+    /// shard's log holds them, and a member behind that catches up from
+    /// the shard's group, by its log or a snapshot (#2039).
+    pub fn configs_after(&self, epoch: u64) -> Result<Vec<Record>, String> {
+        let book = current_book(&self.book);
+        let barrier = book.barrier.as_ref().map_or(0, |b| b.epoch);
+        if epoch < barrier {
+            return Err(format!(
+                "the shard is at configuration epoch {epoch}, below the barrier's {barrier}: \
+                 its own group has the records up to that"
+            ));
+        }
+        Ok(book
             .configs
             .values()
             .filter(|r| config_epoch(r).is_some_and(|e| e > epoch))
             .cloned()
-            .collect()
+            .collect())
     }
 
     /// Deployed routes, the latest deployment of each kind. A deployment this
@@ -1681,9 +1706,19 @@ mod tests {
         assert_eq!(book.configs, [(37, record)].into());
     }
 
-    /// The book names an erased subject no longer than the shards need it.
+    fn deployed(epoch: u64, kind: &str, routes: &[(&str, &str)]) -> Record {
+        let mut record = deployment(kind, routes);
+        if let Record::Deployment(d) = &mut record {
+            d.epoch = epoch;
+        }
+        record
+    }
+
+    /// The book keeps a record, an erased subject's too, no longer than the
+    /// shards need it, and the latest deployment of each kind for the routes
+    /// (#2039).
     #[test]
-    fn the_book_keeps_an_erasure_until_its_barrier() {
+    fn a_barrier_drops_the_records_every_shard_holds() {
         let erasure = |epoch| {
             Record::Erasure(pb::Erasure {
                 epoch,
@@ -1698,21 +1733,103 @@ mod tests {
             ..Default::default()
         });
         let mut book = Book {
-            configs: [(5, mode), (6, erasure(2)), (8, erasure(3))].into(),
+            configs: [
+                (5, mode),
+                (6, deployed(2, "room", &[("SSE", "/room/{key}/events")])),
+                (7, deployed(3, "chat", &[("WEBSOCKET", "/chat/{key}/ws")])),
+                (8, deployed(4, "room", &[("GET", "/room/{key}/members")])),
+                (9, erasure(5)),
+                (10, erasure(6)),
+            ]
+            .into(),
             ..Book::default()
         };
+        let routes = routes_of(book.configs.values());
         let barrier = |epoch| pb::ClusterBarrier {
             epoch,
             ..Default::default()
         };
-        assert_eq!(book.epoch(), 3);
-        book.raise_barrier(barrier(2));
-        assert_eq!(book.configs.keys().copied().collect::<Vec<_>>(), [5, 8]);
-        book.raise_barrier(barrier(1));
-        assert_eq!(book.barrier, Some(barrier(2)));
-        book.raise_barrier(barrier(3));
-        assert_eq!(book.configs.keys().copied().collect::<Vec<_>>(), [5]);
-        assert_eq!(book.epoch(), 3);
+        assert_eq!(book.epoch(), 6);
+        book.raise_barrier(barrier(5));
+        assert_eq!(book.configs.keys().copied().collect::<Vec<_>>(), [7, 8, 10]);
+        assert_eq!(routes_of(book.configs.values()), routes);
+        book.raise_barrier(barrier(4));
+        assert_eq!(book.barrier, Some(barrier(5)));
+        book.raise_barrier(barrier(6));
+        assert_eq!(book.configs.keys().copied().collect::<Vec<_>>(), [7, 8]);
+        assert_eq!(routes_of(book.configs.values()), routes);
+        assert_eq!(book.epoch(), 6);
+    }
+
+    /// A secret refreshed every hour is one configuration epoch an hour.
+    /// Behind each barrier, the `members` file and the book that shard 0's
+    /// snapshot listing serves hold only what comes after it and the routes:
+    /// they stop growing, and a shard copies from the barrier on (#2039).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_members_book_stops_growing_behind_its_barriers() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env::real(tokio::runtime::Handle::current());
+        let leader = alone(dir.path(), &[1]).await;
+        leader.meta().wait_for(|s| s.ready).await;
+        let sse = deployed(1, "room", &[("SSE", "/room/{key}/events")]);
+        leader.meta().propose(sse).await.unwrap();
+        let refreshed = |version: u64| {
+            Record::SecretVersion(pb::SecretVersion {
+                name: "token".into(),
+                version,
+                version_hash: vec![version as u8; 16],
+                backend: "file".into(),
+                source_version: version.to_string(),
+                audit: Some(audit("refresh")),
+                r#ref: "token".into(),
+                binding: "file".into(),
+                canonical_ref: "token".into(),
+                phase: pb::secret_version::Phase::Active as i32,
+                hash_revision: 1,
+                epoch: version,
+                ..Default::default()
+            })
+        };
+        let mut sizes = BTreeSet::new();
+        let mut previous = leader.meta().propose(refreshed(9)).await.unwrap();
+        for epoch in 10..40 {
+            let lsn = leader.meta().propose(refreshed(epoch)).await.unwrap();
+            let barrier = pb::ClusterBarrier {
+                epoch: epoch - 1,
+                source_lsn: previous,
+                lsns: vec![previous],
+            };
+            previous = lsn;
+            leader
+                .record(pb::cluster_meta::Change::Barrier(barrier))
+                .await
+                .unwrap();
+            settled(&leader, dir.path()).await;
+            let saved = load_book(&env, &dir.path().join("members")).await.unwrap();
+            let listed = BookFile::decode(&leader.book().await[..]).unwrap();
+            for file in [saved, listed] {
+                let book = Book::from_file(file).unwrap();
+                let epochs: Vec<_> = book.configs.values().filter_map(config_epoch).collect();
+                assert_eq!(epochs, [1, epoch]);
+            }
+            sizes.insert(std::fs::metadata(dir.path().join("members")).unwrap().len());
+        }
+        assert_eq!(sizes.len(), 1, "the members file took the sizes {sizes:?}");
+        assert_eq!(
+            leader.routes(),
+            [("SSE".to_owned(), "/room/{key}/events".to_owned())]
+        );
+        let copied = leader.configs_after(38).unwrap();
+        assert_eq!(
+            copied.iter().filter_map(config_epoch).collect::<Vec<_>>(),
+            [39]
+        );
+        assert!(
+            leader
+                .configs_after(37)
+                .unwrap_err()
+                .contains("below the barrier's 38")
+        );
     }
 
     #[test]

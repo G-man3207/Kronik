@@ -527,7 +527,13 @@ ADR 0171 records the decisions; this is how they run.
    copied deployment's code off its async workers, so that the member's Raft
    groups go on answering their leaders meanwhile (#1993). Once every shard
    holds an epoch, that leader writes
-   `ClusterBarrier{epoch, source_lsn, lsns}` on shard 0. A node of a cluster
+   `ClusterBarrier{epoch, source_lsn, lsns}` on shard 0. The book then drops
+   the records of that epoch and before, which no shard copies again, and
+   keeps the latest deployment of each kind for the routes a follower's
+   gateway checks (§5), so the `members` file and shard 0's snapshot listing
+   do not grow with the configuration history (#2039). A shard behind the
+   barrier is not copied to from the book: its own group has those records,
+   in its log or a snapshot. A node of a cluster
    of several shards starts a turn only when its epoch is the committed barrier's, so no turn anywhere starts with
    the new configuration while another shard can still start one with the old.
    Turns in progress finish under the epoch they began with, as during a
