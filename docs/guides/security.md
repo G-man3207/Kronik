@@ -59,7 +59,9 @@ repository root says how to report a vulnerability.
   them, and a port is not part of the capability; a fetch URL beyond
   loopback may not name a port, and its cleartext `http` form carries no
   secret header — `HTTP_PORT_REFUSED` and `SECRET_CLEARTEXT_REFUSED` say
-  so), `secret:<name>` to
+  so; a `Host` header naming another host or port than the URL is refused
+  with `HTTP_HOST_REFUSED`, so a proxy at the granted host cannot route the
+  request to one that is not granted), `secret:<name>` to
   use a secret in a header or in `crypto`, `secret-reveal:<name>` to read
   its value, `connection:send-now` to send on a connection before the turn
   commits (M24). Without a grant the guest gets `denied` and the denied effect

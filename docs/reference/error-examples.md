@@ -301,6 +301,20 @@ Idempotency-Key: fixture-retry-1
 Content-Length: 0
 ```
 
+## HTTP_HOST_REFUSED
+
+A fixture actor granted `http:shared.example` fetches
+`https://shared.example/admin` with the header `Host: admin.internal`. Kronik
+connects to the URL's host, and a reverse proxy or virtual-host listener there
+routes by `Host`, so the request would reach a host no capability covers.
+Leave the `Host` header out (Kronik sends the URL's authority), or set it to
+the URL's host and port. To reach another host, fetch its own URL and grant
+it.
+
+```sh
+kronik grant fetcher http:admin.internal --reason "allow the fixture admin service by its own name"
+```
+
 ## HTTP_PORT_REFUSED
 
 A fixture actor fetches a URL with an explicit port, such as

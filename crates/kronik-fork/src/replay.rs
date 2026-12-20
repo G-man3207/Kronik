@@ -2887,6 +2887,7 @@ impl ReplayGate {
                     .iter()
                     .any(|(_, value)| matches!(value, FetchHeader::Secret { .. })),
             )
+            .or_else(|| kronik_sched::effects::host_header_refusal(&t, &req.headers))
         {
             self.push(self.denied(ordinal, kind, cap, error.clone()))?;
             return Ok(FetchOutcome::Denied(error));

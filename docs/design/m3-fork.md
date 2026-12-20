@@ -823,10 +823,11 @@ differs from it:
   `options.live_allowlist` in that spelling.
 - **The fetch gate's refusals (#269).** An HTTP effect without a recording
   that production's gate refuses before any socket opens, an explicit port
-  beyond loopback (`HTTP_PORT_REFUSED`) or a secret header over cleartext
-  `http` (`SECRET_CLEARTEXT_REFUSED`), is denied in the same words, ahead
-  of stub rules, simulators and the live allowlist (#1508). A recorded
-  effect is still answered from its recording.
+  beyond loopback (`HTTP_PORT_REFUSED`), a secret header over cleartext
+  `http` (`SECRET_CLEARTEXT_REFUSED`) or a `Host` header naming another
+  authority than the URL (`HTTP_HOST_REFUSED`, #2058), is denied in the
+  same words, ahead of stub rules, simulators and the live allowlist
+  (#1508). A recorded effect is still answered from its recording.
 - **`--no-pii`** is accepted on fork create and propose and recorded in
   `options.no_pii` and `BranchCreated.no_pii`; until privacy mode (M8)
   nothing is sealed, so it changes no value.

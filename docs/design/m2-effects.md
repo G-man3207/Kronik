@@ -51,7 +51,11 @@ turn's gate:
    cleartext `http` form carries no secret header, so the value never
    transits unencrypted (`SECRET_CLEARTEXT_REFUSED`). Loopback
    (`localhost`, `127.0.0.1`, `::1`) keeps both: its bytes never leave the
-   host (#269). A secret header or
+   host (#269). A `Host` header must name the URL's host and port, in any
+   letter case and with or without the scheme's default port, and appear
+   once; otherwise the fetch is refused (`HTTP_HOST_REFUSED`), loopback
+   included, because a proxy at the granted host could route it to another
+   (#2058). A secret header or
    `crypto.*` needs `secret:<name>`; `secrets.reveal`
    needs `secret-reveal:<name>`. Without it the guest gets
    `denied("CAPABILITY_NOT_GRANTED")` and an `EffectRecord`

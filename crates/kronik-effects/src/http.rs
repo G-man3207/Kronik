@@ -204,6 +204,32 @@ pub fn is_loopback(host: &str) -> bool {
     matches!(inner, "localhost" | "127.0.0.1" | "::1")
 }
 
+/// Whether a `Host` header value names `target`'s authority (#2058): its
+/// host in any letter case, and its port, with or without the scheme's
+/// default one.
+pub fn names_authority(target: &Target, value: &str) -> bool {
+    let Ok(authority) = value.parse::<http::uri::Authority>() else {
+        return false;
+    };
+    if authority.as_str().contains('@') || !authority.host().eq_ignore_ascii_case(&target.host) {
+        return false;
+    }
+    let port = match authority.as_str()[authority.host().len()..].strip_prefix(':') {
+        None => None,
+        Some(port) if port.bytes().all(|b| b.is_ascii_digit()) => match port.parse::<u16>() {
+            Ok(port) => Some(port),
+            Err(_) => return false,
+        },
+        Some(_) => return false,
+    };
+    let default = match target.scheme.as_str() {
+        "http" => Some(80),
+        "https" => Some(443),
+        _ => None,
+    };
+    port.filter(|port| Some(*port) != default) == target.port
+}
+
 /// Parse the live URL once and retain its original host bytes for exact redaction.
 pub fn parse_request_url(url: &str) -> Result<(Target, &str), String> {
     let (uri, target) = parsed_url(url)?;

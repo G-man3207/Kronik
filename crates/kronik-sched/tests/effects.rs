@@ -421,6 +421,46 @@ fn beyond_loopback_an_explicit_port_is_refused_even_when_the_host_is_granted() {
     assert_eq!(denied.error, "HTTP_PORT_REFUSED: example.com:8443");
 }
 
+/// #2058: the gate connects to the URL's granted host, so a `Host` header
+/// naming another virtual host is refused before anything is sent; one
+/// naming the URL's authority, in any letter case, goes out as given.
+#[test]
+fn a_host_header_naming_another_virtual_host_is_refused_before_sending() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start();
+    let p = start(dir.path());
+    p.deploy();
+    p.grant("http:127.0.0.1", None, None);
+    let url = server.url("/ok");
+    let r = p.send(
+        "counter/a",
+        msg("fetch-ok", format!("GET {url}\nH Host admin.internal")),
+    );
+    assert!(
+        reply(&r).contains("HTTP_HOST_REFUSED: 127.0.0.1"),
+        "{}",
+        reply(&r)
+    );
+    assert!(server.seen_all().is_empty());
+    let records = p.records();
+    assert!(!records.iter().any(|r| matches!(r, Record::TurnBegin(_))));
+    let turns = turn_records(&records);
+    let denied = &turns.last().unwrap().effects[0];
+    assert_eq!(denied.status, pb::EffectStatus::Denied as i32);
+    assert_eq!(denied.target, "http:127.0.0.1");
+    assert_eq!(denied.error, "HTTP_HOST_REFUSED: 127.0.0.1");
+
+    let r = p.send(
+        "counter/a",
+        msg("fetch-ok", format!("GET {url}\nH HOST {}", server.addr)),
+    );
+    assert_eq!(reply(&r), "200 ok 1");
+    assert_eq!(
+        server.seen("/ok")[0].headers.get("host"),
+        Some(&server.addr)
+    );
+}
+
 #[test]
 fn beyond_loopback_a_secret_header_over_cleartext_http_is_refused() {
     let dir = tempfile::tempdir().unwrap();

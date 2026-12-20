@@ -4863,6 +4863,7 @@ below it was is unknown, and `frames_written` is null.
             "FUEL_EXHAUSTED",
             "GATEWAY_TIMEOUT",
             "HOST_REDACTION_FAILURE",
+            "HTTP_HOST_REFUSED",
             "HTTP_PORT_REFUSED",
             "IDEMPOTENCY_IN_FLIGHT",
             "IDEMPOTENCY_KEY_REUSED",

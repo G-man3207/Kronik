@@ -63,6 +63,7 @@ entries are defined in [Concepts](concepts/glossary.md).
 | [`FUEL_EXHAUSTED`](#fuel_exhausted) | 500 | M1 | The turn ran out of fuel |
 | [`GATEWAY_TIMEOUT`](#gateway_timeout) | 504 | M1 | The turn outlived the gateway timeout |
 | [`HOST_REDACTION_FAILURE`](#host_redaction_failure) | 500 | M28 | The host could not safely disclose a recorded effect result |
+| [`HTTP_HOST_REFUSED`](#http_host_refused) | 403 | M2 | The fetch's Host header names another host or port than its URL |
 | [`HTTP_PORT_REFUSED`](#http_port_refused) | 403 | M2 | The fetch URL names a port, which no capability covers |
 | [`IDEMPOTENCY_IN_FLIGHT`](#idempotency_in_flight) | 409 | M1 | The original request with this key is still running |
 | [`IDEMPOTENCY_KEY_REUSED`](#idempotency_key_reused) | 422 | M1 | The key was already used for a different request |
@@ -704,6 +705,18 @@ Inspect the turn and its effects, then resolve the reported redaction resource o
     kronik dead-letters list
 
 See also: [`EFFECT_OUTCOME_UNKNOWN`](#effect_outcome_unknown), [`SECRET_UNAVAILABLE`](#secret_unavailable), [`dead-letters`](concepts/glossary.md#dead-letters).
+
+## HTTP_HOST_REFUSED
+
+HTTP status 403, milestone M2. The fetch's Host header names another host or port than its URL.
+
+Default hint: Leave out the Host header, or set it to the URL's host and port; a capability covers the URL's host only, so fetch another host by its own URL.
+
+The request sets a `Host` header that does not name its URL's host and port, for example `Host: admin.internal` on a fetch of `https://shared.example/x`. The capability is checked against the URL's host and Kronik connects there, but a reverse proxy, load balancer or virtual-host listener at that address routes by `Host`, so the request could reach a host no grant covers. A second `Host` header, and one holding a secret, are refused the same way. The guest gets `denied`, and the attempt is recorded in the turn; a fork denies such a fetch the same way when it has no recording of it. A `Host` header that names the URL's host in any letter case, and its port with or without the scheme's default one, is sent as given.
+
+To fix it, leave the `Host` header out (Kronik sends the URL's authority), or set it to the URL's host and port. To reach another host, fetch that host's own URL and grant it.
+
+See also: [`CAPABILITY_NOT_GRANTED`](#capability_not_granted), [`HTTP_PORT_REFUSED`](#http_port_refused), [`capability`](concepts/glossary.md#capability), [`effect`](concepts/glossary.md#effect).
 
 ## HTTP_PORT_REFUSED
 
