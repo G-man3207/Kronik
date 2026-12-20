@@ -2414,6 +2414,25 @@ mod tests {
     }
 
     #[test]
+    fn policy_denied_example_tests_the_rules_file_against_the_proposal() {
+        use crate::Command::Client;
+        use crate::cli::Command::Policy;
+        use clap::Parser as _;
+
+        let example = ErrorCode::PolicyDenied
+            .explain()
+            .lines()
+            .find(|line| line.trim_start().starts_with("kronik policy test "))
+            .unwrap();
+        let cli = crate::Cli::try_parse_from(example.split_whitespace()).unwrap();
+        let Client(Policy(PolicyCommand::Test { proposal, rules })) = cli.command else {
+            panic!("expected a policy test: {example}");
+        };
+        assert_eq!(proposal, "p-7h3k");
+        assert_eq!(rules.as_deref(), Some(Path::new("rules.toml")));
+    }
+
+    #[test]
     fn policy_lines_name_every_fired_rule_or_the_outcome() {
         let mut out = String::new();
         policy_lines(
