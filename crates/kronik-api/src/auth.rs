@@ -219,6 +219,7 @@ mod tests {
         assert!(agent.has(need("GET", "/v1/actors")));
         assert!(agent.has(need("POST", "/v1/forks/f-1/replay")));
         assert_eq!(need("POST", "/v1/previews"), Scope::Fork);
+        assert_eq!(need("DELETE", "/v1/previews/p-1"), Scope::Fork);
         assert!(agent.has(need("POST", "/v1/proposals")));
         assert!(!agent.has(need("POST", "/v1/proposals/p-1/approve")));
         assert!(!agent.has(need("POST", "/v1/proposals/p-1/promote")));
@@ -226,6 +227,7 @@ mod tests {
         assert_eq!(need("POST", "/v1/deployments/1/rollback"), Scope::Promote);
         assert_eq!(need("POST", "/v1/deployments/1/watch"), Scope::Promote);
         assert_eq!(need("POST", "/v1/watches/w-1/stop"), Scope::Promote);
+        assert_eq!(need("POST", "/v1/deployments/1/rebase"), Scope::Propose);
         assert!(!agent.has(need("POST", "/v1/grants")));
         assert!(!agent.has(need("PUT", "/v1/policy")));
         assert_eq!(need("POST", "/v1/policy/test"), Scope::Read);

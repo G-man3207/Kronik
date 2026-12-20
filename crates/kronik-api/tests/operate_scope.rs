@@ -1,13 +1,15 @@
 //! An `operate` token is not `admin`. `POST /v1/keys/rewrap` and
 //! `PUT /v1/secrets/{name}/link` are admin because their match arms say so;
 //! the same match's default is `operate`. This test is the one that fails
-//! if either arm is deleted.
+//! if either arm is deleted. The same holds for the `propose` arm of
+//! `POST /v1/deployments/{epoch}/rebase` and the `fork` arm of
+//! `DELETE /v1/previews/{id}`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
 
-use common::{start_node, wasm};
+use common::{call, start_node, wasm};
 use kronik_api::auth::Scope;
 use kronik_api::tokens::{Change, TokenStore};
 use kronik_api::{Api, ApiRequest};
@@ -155,4 +157,69 @@ async fn an_operate_token_cannot_deploy_roll_back_or_start_a_watch() {
         assert_eq!(node.committed_head(), before, "{path} wrote to the log");
     }
     assert!(node.store().db().deployments().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_operate_token_cannot_propose_a_rebase_or_delete_a_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let (node, api, secret) = api_with_operate_token(dir.path()).await;
+    let proposals = Arc::new(
+        kronik_fork::proposal::Proposals::open(node.clone(), dir.path().to_path_buf()).unwrap(),
+    );
+    let api = api.with_proposals(proposals.clone());
+    let (s, v) = call(
+        &api,
+        "POST",
+        "/v1/deployments",
+        json!({"wasm_base64": wasm("counter"), "reason": "deploy"}),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    let epoch = v["deployment"]["epoch"].as_u64().unwrap();
+    let (s, v) = call(
+        &api,
+        "POST",
+        "/v1/proposals",
+        json!({"wasm_base64": [wasm("counter-step2")], "reason": "propose"}),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    let (s, v) = call(
+        &api,
+        "POST",
+        "/v1/previews",
+        json!({"proposal": v["proposal"]["id"], "reason": "preview"}),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    let preview = v["preview"]["id"].as_str().unwrap().to_owned();
+
+    let before = node.committed_head();
+    let listed = proposals.list().await;
+    let previews = proposals.previews().await;
+    assert_scope_missing(
+        &api,
+        &secret,
+        "propose",
+        "POST",
+        &format!("/v1/deployments/{epoch}/rebase"),
+        json!({"reason": "undo"}),
+    )
+    .await;
+    assert_scope_missing(
+        &api,
+        &secret,
+        "fork",
+        "DELETE",
+        &format!("/v1/previews/{preview}"),
+        json!({"reason": "delete"}),
+    )
+    .await;
+    assert_eq!(node.committed_head(), before, "a refusal wrote to the log");
+    assert_eq!(proposals.list().await, listed, "a refusal wrote a proposal");
+    assert_eq!(
+        proposals.previews().await,
+        previews,
+        "a refusal deleted the preview"
+    );
 }
