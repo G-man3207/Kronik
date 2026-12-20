@@ -1635,8 +1635,12 @@ carries the request, including its body and headers, in the clear. Turn TLS
 on to protect it. The cluster port stays mutually authenticated TLS either way.
 
 A follower's forward is a hop, not another client
-([ADR 0183](../adr/0183-a-member-forward-is-not-the-client.md)). It appends
-the address it accepted and sets `X-Kronik-Forward`, which the leader checks
+([ADR 0183](../adr/0183-a-member-forward-is-not-the-client.md)). It drops
+the headers of the client's connection: `Connection`, `Keep-Alive`,
+`Transfer-Encoding`, `TE`, `Trailer`, `Upgrade` and every `Proxy-*` header,
+such as `Proxy-Authorization`. It sends the body it read with a
+`Content-Length` of its own. It appends the address it accepted and sets
+`X-Kronik-Forward`, which the leader checks
 with the cluster key against the TCP source it sees and that appended
 address. On a match, the appended address is the peer: the subject is
 accepted only when that address is in `trusted_proxies`. The hop is exempt

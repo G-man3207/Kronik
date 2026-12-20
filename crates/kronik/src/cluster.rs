@@ -5698,6 +5698,10 @@ fn refuses_long_lived(
         || kronik_gateway::is_sse_route(routes.iter().map(|(m, p)| (m.as_str(), p.as_str())), path)
 }
 
+/// Sends a client's request on to the leader of shard 0 without the headers
+/// of the client's connection, which [`kronik_core::http::hop_by_hop`]
+/// names: the body is read whole, and hyper sets its `Content-Length` again
+/// (#2141).
 async fn forward(
     gateway: Arc<FollowerGateway>,
     req: hyper::Request<hyper::body::Incoming>,
@@ -5730,15 +5734,14 @@ async fn forward(
         Ok(b) => b,
         Err(e) => return error_response(e),
     };
-    for h in [
-        "connection",
-        "keep-alive",
-        "transfer-encoding",
-        "upgrade",
-        "te",
-        "trailer",
-    ] {
-        parts.headers.remove(h);
+    let hop: Vec<_> = parts
+        .headers
+        .keys()
+        .filter(|name| kronik_core::http::hop_by_hop(name.as_str()))
+        .cloned()
+        .collect();
+    for name in hop {
+        parts.headers.remove(name);
     }
     let client = append_client(&mut parts.headers, peer.ip()).then_some(peer.ip());
     let req = hyper::Request::from_parts(parts, Full::new(body));
