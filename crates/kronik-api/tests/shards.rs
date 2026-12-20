@@ -1293,6 +1293,99 @@ async fn a_resend_on_another_shard_answers_scrubbed() {
     assert!(!v.to_string().contains(SECRET), "{v}");
 }
 
+/// #2150: shard 1's node built an output matcher from the whole inventory
+/// shard 0 sends, for every read of one of its actors. It keeps one while
+/// the names and values sent are the same: fifty reads build at most one,
+/// and none when a change leaves the inventory as it was, as the delete
+/// does, whose value stays in it. A secret set, set again or deleted on
+/// shard 0 is in the scrub of the next read, which is the scrub of shard
+/// 0's own answer for the same bytes.
+#[tokio::test]
+async fn reads_of_another_shard_under_one_inventory_compile_one_matcher() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use kronik_effects::http::output_compiles_on_thread;
+
+    fn stored(inspect: &Value) -> String {
+        let state = inspect["state"].as_array().unwrap();
+        let entry = state.iter().find(|e| e["key"] == "stored").unwrap();
+        let bytes = STANDARD.decode(entry["base64"].as_str().unwrap()).unwrap();
+        String::from_utf8(bytes).unwrap()
+    }
+    let (dir0, dir1) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let node0 = start_node(dir0.path()).await;
+    let node1 = start_local(
+        Env::real(tokio::runtime::Handle::current()),
+        dir1.path(),
+        NodeConfig {
+            shard: 1,
+            ..NodeConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+    let (local, remote) = (Api::new(node0.clone()), Api::new(node1.clone()));
+    for (owner, actor) in [(&local, "counter/zero"), (&remote, "counter/one")] {
+        let deploy = json!({"wasm_base64": wasm("counter"), "reason": "deploy"});
+        let (s, v) = call(owner, "POST", "/v1/deployments", deploy).await;
+        assert_eq!(s, 200, "{v}");
+        let store = json!({
+            "name": "store",
+            "base64": STANDARD.encode("alpha-2150 beta-2150 gamma-2150"),
+            "reason": "retain the bytes"
+        });
+        let path = format!("/v1/actors/{actor}/messages");
+        let (s, v) = call(owner, "POST", &path, store).await;
+        assert_eq!(s, 200, "{v}");
+    }
+    let api = Api::new(node0.clone()).with_shards(Arc::new(Shards {
+        nodes: vec![node0, node1],
+        records: AtomicUsize::new(0),
+    }));
+
+    for (method, name, body, scrubbed) in [
+        (
+            "PUT",
+            "first",
+            json!({"text": "alpha-2150", "reason": "add"}),
+            "[secret:first] beta-2150 gamma-2150",
+        ),
+        (
+            "PUT",
+            "second",
+            json!({"text": "beta-2150", "reason": "add another"}),
+            "[secret:first] [secret:second] gamma-2150",
+        ),
+        (
+            "PUT",
+            "first",
+            json!({"text": "gamma-2150", "reason": "update"}),
+            "[secret:first] [secret:second] [secret:first]",
+        ),
+        (
+            "DELETE",
+            "second",
+            json!({"reason": "retire"}),
+            "[secret:first] [secret:second] [secret:first]",
+        ),
+    ] {
+        let (s, v) = call(&api, method, &format!("/v1/secrets/{name}"), body).await;
+        assert_eq!(s, 200, "{method} {name}: {v}");
+        let (s, own) = settled(&api, "GET", "/v1/actors/counter/zero", Value::Null).await;
+        assert_eq!(s, 200, "{method} {name}: {own}");
+        assert_eq!(stored(&own), scrubbed, "{method} {name}");
+
+        let before = output_compiles_on_thread();
+        for _ in 0..50 {
+            let (s, v) = settled(&api, "GET", "/v1/actors/counter/one", Value::Null).await;
+            assert_eq!(s, 200, "{method} {name}: {v}");
+            assert_eq!(stored(&v), scrubbed, "{method} {name}");
+        }
+        let built = output_compiles_on_thread() - before;
+        assert!(built <= 1, "{method} {name}: {built} matchers built");
+    }
+}
+
 /// A resend of another shard's dead letter whose reply is over the JSON
 /// output limit says that its turn has run, as a local resend does: the
 /// shard's node answers so, and shard 0 passes the answer on (#1716).

@@ -626,6 +626,9 @@ pub struct Node {
     config: Mutex<ConfigHistory>,
     pub(crate) secrets: Option<Arc<SecretStore>>,
     pub(crate) secret_runtime: Option<Arc<crate::secrets::SecretRuntime>>,
+    /// The output matcher of the inventory shard 0's API last sent with a
+    /// read of this shard ([`Node::sent_scrubber`]).
+    pub(crate) sent_scrubber: crate::scrub::SentScrubber,
     effect_slots: Arc<Semaphore>,
     key_source: Option<Arc<kronik_privacy::key_source::KeySource>>,
     publication: Arc<Mutex<()>>,
@@ -1177,6 +1180,7 @@ impl Node {
             config: Mutex::new(history),
             secrets,
             secret_runtime,
+            sent_scrubber: Default::default(),
             effect_slots: Arc::new(Semaphore::new(64)),
             key_source,
             publication,

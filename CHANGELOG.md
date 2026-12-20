@@ -6,6 +6,21 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Cluster: a read of another shard builds the secret-scrub matcher once
+  per inventory, not once per read (#2150).** Shard 0's API sends a read of
+  another shard's actor, its history, a turn, a trace or a page of dead
+  letters to the member that leads the shard, with its scrub inventory. That
+  shard's node built an output matcher from the whole inventory for every
+  answer, which costs more the more secrets are retained: with 100 secrets
+  such a read took twice as long as a read of shard 0's own actor. The node
+  now keeps the matcher while the names and values it is sent are the same,
+  and builds another when a secret is set or set again. What a read answers
+  is the same, and so is the 64 MiB limit of a read with its inventory
+  (#1740). See
+  [ADR 0214](docs/adr/0214-a-shard-keeps-the-matcher-of-the-inventory-it-is-sent.md)
+  and
+  [performance](docs/perf.md#a-secret-scrub-matcher-per-read-of-another-shard-issue-2150).
+
 - **Admin UI: Enter in the logout reason no longer signs you out (#2157).**
   It moves focus to **Sign out**, keeping the reason, **Dry run** setting
   and current view. Press Enter or Space on the button to submit.

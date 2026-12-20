@@ -1776,6 +1776,17 @@ impl Node {
             .scrubber
             .get(snapshot)
     }
+    /// The output matcher of `sent`, the inventory shard 0's API sends with
+    /// a read of this shard (#2150). The node keeps one while the names and
+    /// values it is sent are the same, as [`Node::certified_scrubber`] does
+    /// for its own inventory, so a read does not build it from the whole
+    /// inventory each time.
+    pub fn sent_scrubber(
+        &self,
+        sent: &[(String, Arc<Zeroizing<Vec<u8>>>)],
+    ) -> Result<Arc<CompiledScrubber<'static>>, ScrubError> {
+        self.sent_scrubber.get(sent)
+    }
     /// [`Node::certified_scrubber`] as a [`LogScrubber`]. A matcher that
     /// cannot be built withholds every field, as one built per item does.
     pub(crate) fn log_scrubber(&self, snapshot: &CertifiedSecretSnapshot) -> LogScrubber<'static> {

@@ -776,3 +776,60 @@ fn a_kept_matcher_is_rebuilt_only_for_another_coverage() {
     ));
     assert!(Arc::ptr_eq(&next, &kept.get(&snapshot(2, b"two")).unwrap()));
 }
+
+/// #2150: the matcher a `SentScrubber` keeps is rebuilt only for other
+/// names or values than it was built from, in other allocations or not,
+/// and neither an empty inventory nor one too large to build replaces it.
+#[test]
+fn a_sent_matcher_is_rebuilt_only_for_another_inventory() {
+    fn sent(secrets: &[(&str, &[u8])]) -> Vec<(String, Arc<zeroize::Zeroizing<Vec<u8>>>)> {
+        secrets
+            .iter()
+            .map(|(name, value)| {
+                let value = Arc::new(zeroize::Zeroizing::new(value.to_vec()));
+                ((*name).to_owned(), value)
+            })
+            .collect()
+    }
+    let scrub = |plan| LogScrubber::compiled(Some(plan)).text("one two");
+    let built = kronik_effects::http::output_compiles_on_thread;
+    let kept = SentScrubber::default();
+    let before = built();
+    let first = kept.get(&sent(&[("needle", b"one")])).unwrap();
+    for _ in 0..3 {
+        let again = kept.get(&sent(&[("needle", b"one")])).unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+    }
+    assert_eq!(built() - before, 1);
+    assert_eq!(scrub(first.clone()), "[secret:needle] two");
+
+    let mut last = first;
+    for (inventory, scrubbed) in [
+        (sent(&[("needle", b"two")]), "one [secret:needle]"),
+        (sent(&[("thread", b"two")]), "one [secret:thread]"),
+        (
+            sent(&[("thread", b"two"), ("needle", b"one")]),
+            "[secret:needle] [secret:thread]",
+        ),
+        (sent(&[("needle", b"one")]), "[secret:needle] two"),
+    ] {
+        let before = built();
+        let next = kept.get(&inventory).unwrap();
+        assert!(!Arc::ptr_eq(&last, &next), "{scrubbed}");
+        assert_eq!(scrub(next.clone()), scrubbed);
+        assert!(Arc::ptr_eq(&next, &kept.get(&inventory).unwrap()));
+        assert_eq!(built() - before, 1, "{scrubbed}");
+        last = next;
+    }
+
+    assert_eq!(scrub(kept.get(&[]).unwrap()), "one two");
+    let bytes = vec![b'x'; MAX_SECRET_PATTERN_BYTES + 1];
+    assert!(matches!(
+        kept.get(&sent(&[("needle", &bytes)])),
+        Err(ScrubError::PatternLimit)
+    ));
+    let before = built();
+    let held = kept.get(&sent(&[("needle", b"one")])).unwrap();
+    assert!(Arc::ptr_eq(&last, &held));
+    assert_eq!(built() - before, 0);
+}
