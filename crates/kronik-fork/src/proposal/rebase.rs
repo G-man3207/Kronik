@@ -547,6 +547,8 @@ impl Proposals {
             .map_or(0, |c| c.turns().len() as u64);
         if dry_run {
             return Ok(PromoteResult {
+                cluster: None,
+                diff_hash: meta.diff_hash.clone(),
                 epoch: self.node.epoch() + 1,
                 lsn: 0,
                 verified_through_lsn: live.index.to_lsn,
@@ -693,6 +695,8 @@ impl Proposals {
         self.node.snapshot_after_rebase().await;
         Ok(PromoteResult {
             epoch,
+            cluster: None,
+            diff_hash: meta.diff_hash.clone(),
             lsn,
             verified_through_lsn: verified,
             unverified_inputs: 0,

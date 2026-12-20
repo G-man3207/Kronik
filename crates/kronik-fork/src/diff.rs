@@ -149,8 +149,7 @@ pub struct ShardCoverage {
 }
 
 impl ShardCoverage {
-    /// What a replay on `node` covers: the history of its own shard, until
-    /// replays are distributed (M18). A single node has that one only.
+    /// Coverage of a local replay, including saved shard-only proposals.
     pub fn of(node: &kronik_sched::Node) -> ShardCoverage {
         ShardCoverage {
             count: node.cluster_shards().unwrap_or(1),

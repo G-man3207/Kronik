@@ -1,5 +1,6 @@
 use super::*;
-use crate::replay::cluster::distributed::{Pool, Work};
+use crate::replay::Progress;
+use crate::replay::cluster::distributed::{Pool, Purpose, Work};
 use kronik_blob::{BlobStore, StoreConfig};
 use kronik_core::authority::{AuthLease, Authority, Principal};
 use kronik_core::env::BoxFuture;
@@ -77,6 +78,7 @@ async fn execute(
 ) -> Result<Vec<u8>, ReplayError> {
     let work = Work::decode(&body)?;
     assert_eq!(work.member(), member);
+    assert_eq!(work.purpose(), Purpose::Replay);
     assert_eq!((work.leader(), work.term()), (pool.leader, pool.term));
     assert_eq!(work.no_pii(), h.privacy.no_pii);
     work.execute(
@@ -160,6 +162,217 @@ async fn independent(code: &CodeStore) -> History {
         }
     }
     history(inputs, &[], code).await
+}
+
+#[tokio::test]
+async fn sampled_jobs_match_the_whole_diff_and_verify_only_replayed_windows() {
+    let code = &code();
+    let h = &independent(code).await;
+    let fork = replay(h, code, "counter-step2", Point::Lsn(0)).await;
+    let sample = fork.sampled(0.5).await.unwrap();
+    assert_eq!(sample.len(), 3);
+    let rules = RuleSet::defaults();
+    let (authority, _) = operator(Principal::Token("reviewer".into()));
+    for (mode, purpose) in [
+        (Mode::Isolated, Purpose::Fork),
+        (Mode::Both, Purpose::Propose),
+        (Mode::Continuous, Purpose::Promote),
+    ] {
+        let options = DiffOptions {
+            mode,
+            sample: 0.5,
+            ..Default::default()
+        };
+        let expected = fork.diff(options.clone(), &rules).await.unwrap();
+        for members in [&[1][..], &[3, 1, 2]] {
+            let pool = &pool(h, members, &authority);
+            let progress = Progress::default();
+            let results = fork
+                .distributed_job(
+                    pool,
+                    code,
+                    &options,
+                    purpose,
+                    Some(&progress),
+                    |member, body| async move {
+                        let work = Work::decode(&body)?;
+                        assert_eq!(work.purpose(), purpose);
+                        assert_eq!(work.principal(), Principal::Token("reviewer".into()));
+                        assert_eq!(work.member(), member);
+                        assert_eq!(work.ends()?, h.heads);
+                        work.execute(
+                            &h.source(&|s| Some(h.heads[s as usize])),
+                            code,
+                            None,
+                            |_| None,
+                            pool.authority,
+                        )
+                        .await
+                    },
+                )
+                .await
+                .unwrap();
+            let n = |value: &AtomicU64| value.load(Ordering::Relaxed);
+            let trees = results.isolated.unwrap_or_default();
+            if mode.isolated() {
+                isolated(&trees, &sample);
+            }
+            let selected = if mode.isolated() { 3 } else { 0 };
+            let full = if mode.continuous() { 6 } else { 0 };
+            assert_eq!(
+                (n(&progress.isolated_done), n(&progress.isolated_total)),
+                (selected, selected)
+            );
+            assert_eq!(
+                (n(&progress.continuous_done), n(&progress.continuous_total)),
+                (full, full)
+            );
+            let actual = fork
+                .compare(
+                    options.clone(),
+                    &rules,
+                    trees,
+                    results.continuous.unwrap_or_default(),
+                )
+                .unwrap();
+            assert_eq!(actual.bytes, expected.bytes);
+            assert_eq!(actual.hash, expected.hash);
+            assert_eq!(actual.policy, expected.policy);
+            assert!(actual.diff.base.shards.is_none());
+            for window in actual.diff.base.cluster.unwrap().windows {
+                assert_eq!(
+                    window.verified_through_lsn,
+                    if mode.continuous() {
+                        window.to_lsn
+                    } else {
+                        window.fork_lsn
+                    }
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn revoking_the_original_authority_stops_a_partly_merged_sample() {
+    let code = &code();
+    let h = &independent(code).await;
+    let fork = replay(h, code, "counter-step2", Point::Lsn(0)).await;
+    let (authority, issuer) = operator(Principal::Token("reviewer".into()));
+    let pool = &pool(h, &[2, 3], &authority);
+    let progress = Progress {
+        gate: Some(Arc::new(tokio::sync::Semaphore::new(1))),
+        ..Default::default()
+    };
+    let options = DiffOptions {
+        mode: Mode::Isolated,
+        sample: 0.5,
+        ..Default::default()
+    };
+    let run = fork.distributed_job(
+        pool,
+        code,
+        &options,
+        Purpose::Propose,
+        Some(&progress),
+        |_, body| async move {
+            Work::decode(&body)?
+                .execute(
+                    &h.source(&|s| Some(h.heads[s as usize])),
+                    code,
+                    None,
+                    |_| None,
+                    pool.authority,
+                )
+                .await
+        },
+    );
+    let revoke = async {
+        while progress.isolated_done.load(Ordering::Relaxed) == 0 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(progress.isolated_total.load(Ordering::Relaxed), 3);
+        assert_eq!(progress.isolated_done.load(Ordering::Relaxed), 1);
+        issuer.revoke();
+    };
+    let (result, ()) =
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(run, revoke) })
+            .await
+            .unwrap();
+    assert!(matches!(result, Err(ReplayError::Unavailable(_))));
+}
+
+#[tokio::test]
+async fn dry_run_code_reaches_a_cold_worker_and_inherited_sends_need_no_root_permits() {
+    let h = &reversed(&code()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = build_engine(PoolSize::instances(8)).unwrap();
+    let coordinator = CodeStore::new(engine.clone(), Some(dir.path().into())).unwrap();
+    let worker = &CodeStore::new(engine, Some(dir.path().into())).unwrap();
+    let bytes = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/guests/counter-relay.wasm"
+    ))
+    .unwrap();
+    let (hash, program) = coordinator.check(&bytes).unwrap();
+    let fork = h
+        .capture(Start::At(Point::Time(10)), Point::Head)
+        .await
+        .into_replay(
+            "trial",
+            &coordinator,
+            &[(
+                "counter".into(),
+                ForkKind {
+                    hash,
+                    program,
+                    schema_version: 0,
+                },
+            )],
+            None,
+            |_| None,
+        )
+        .unwrap();
+    let expected = fork.sampled(0.5).await.unwrap();
+    assert!(!expected.is_empty());
+    let progress = Progress {
+        gate: Some(Arc::new(tokio::sync::Semaphore::new(0))),
+        ..Default::default()
+    };
+    let (authority, _) = operator(Principal::Local);
+    let pool = &pool(h, &[2], &authority);
+    let options = DiffOptions {
+        mode: Mode::Isolated,
+        sample: 0.5,
+        ..Default::default()
+    };
+    let run = fork.distributed_job(
+        pool,
+        &coordinator,
+        &options,
+        Purpose::Propose,
+        Some(&progress),
+        |_, body| async move {
+            Work::decode(&body)?
+                .execute(
+                    &h.source(&|s| Some(h.heads[s as usize])),
+                    worker,
+                    None,
+                    |_| None,
+                    pool.authority,
+                )
+                .await
+        },
+    );
+    let results = tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .unwrap()
+        .unwrap();
+    isolated(&results.isolated.unwrap(), &expected);
+    assert_eq!(progress.isolated_total.load(Ordering::Relaxed), 0);
+    assert_eq!(progress.isolated_done.load(Ordering::Relaxed), 0);
+    assert!(worker.bytes(&hash).is_err());
+    assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
 }
 
 #[tokio::test]

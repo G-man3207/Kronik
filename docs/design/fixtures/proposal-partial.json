@@ -1,0 +1,46 @@
+{
+  "id": "p-0123456789ab",
+  "fork": "p-0123456789ab",
+  "status": "approved",
+  "fork_lsn": 12,
+  "verified_through_lsn": 18,
+  "diff_hash": "b3:0f5467ec055b958a050669d82a98fca984de8e8810849eeaef35d9cb7d6a11fc",
+  "policy": {
+    "outcome": "require_approval",
+    "fired": [{"name": "whole-cluster", "action": "require_approval"}],
+    "errors": []
+  },
+  "summary": {
+    "root_inputs": 2,
+    "replayed": 2,
+    "sample": 1.0,
+    "turns_prod": 2,
+    "turns_fork": 2,
+    "divergent_turns": 0,
+    "origins": 0,
+    "consequences": 0,
+    "exact": 0,
+    "approximate": 0,
+    "synthetic": 0,
+    "live": 0,
+    "forked": 0,
+    "pii_masked": 0,
+    "pii_unverified": 0,
+    "unverifiable": 0,
+    "confidence": 1.0,
+    "verified_through_lsn": 18,
+    "changed": false
+  },
+  "kinds": [{"kind": "counter", "code_hash": "b3:06d907243ec0", "schema_version": 0}],
+  "unchanged": [],
+  "approval_requests": [],
+  "warnings": ["the replay covers only shard 0 of the cluster's 2 shards: the diff, and any policy evaluation of it, leaves out the actors of the other shards, and where actors of different shards send to or call each other, the diff can show differences the code did not make"],
+  "approvals": [{
+    "lsn": 19,
+    "diff_hash": "b3:0f5467ec055b958a050669d82a98fca984de8e8810849eeaef35d9cb7d6a11fc",
+    "verified_through_lsn": 18,
+    "token_id": "unix:uid=1000",
+    "reason": "Reviewed the two roots on shard 0",
+    "wall_time_ms": 1750330456789
+  }]
+}

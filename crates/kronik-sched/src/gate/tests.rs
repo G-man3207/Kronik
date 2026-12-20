@@ -1,5 +1,3 @@
-#[path = "../../tests/common/revocable.rs"]
-mod common;
 use std::sync::atomic::Ordering;
 
 use kronik_core::env::Env;
@@ -7,7 +5,7 @@ use kronik_core::ids::ActorRef;
 use kronik_proto::log::v1 as pb;
 
 use super::*;
-use crate::test_support::{COUNTER, audit};
+use crate::test_support::{COUNTER, audit, revocable as common};
 use crate::{NodeConfig, SwitchHold, start_local};
 
 /// A node with counter deployed; `hold.arrived` counts the turns that start.

@@ -362,8 +362,7 @@ impl Node {
         self.sharded().map(|link| link.shards())
     }
 
-    /// NOT_IMPLEMENTED for what a cluster of more than one shard cannot do
-    /// yet: replay is shard 0's (docs/design/m16-cluster.md §9).
+    /// Refuses a state rebase on a cluster of more than one shard.
     pub(crate) fn sharded_refusal(&self, record: &Record) -> Result<(), ApiError> {
         match record {
             Record::StateRebase(_) => self.check_rebase_shards(),
@@ -411,8 +410,9 @@ impl Node {
 
     /// Copies a configuration record of shard 0 (one [`copied_epoch`]
     /// names) into this shard's log and installs it, as the switch of shard
-    /// 0 did; `None` when this shard has its epoch already. Turns start
-    /// under it once its barrier has committed.
+    /// 0 did; `None` when this shard has its epoch already. A cluster
+    /// promotion records this shard's verified LSN and unverified inputs.
+    /// Turns start under the new epoch once its barrier has committed.
     pub async fn copy_config(&self, record: Record) -> Result<Option<Lsn>, ApiError> {
         let epoch = copied_epoch(&record).ok_or_else(|| {
             ApiError::new(
@@ -430,31 +430,55 @@ impl Node {
             ));
         }
         self.check_alive()?;
-        let _deploy = self.deploy_lock.clone().lock_owned().await;
+        let deploy = self.deploy_lock.clone().lock_owned().await;
         let current = self.epoch.load(Ordering::Acquire);
         if epoch <= current {
             return Ok(None);
         }
-        let installs = match &record {
-            Record::Deployment(d) => {
-                let (code, kinds) = (self.code.clone(), d.kinds.clone());
-                self.env
-                    .blocking("compile", move || {
-                        kinds
-                            .into_iter()
-                            .map(|v| {
-                                let hash = CodeHash::from_slice(&v.code_hash)
-                                    .ok_or_else(|| internal("a deployment with a bad code hash"))?;
-                                let program = code.get(&hash).map_err(internal)?;
-                                Ok((v, program, hash))
-                            })
-                            .collect::<Result<Vec<_>, ApiError>>()
-                    })
-                    .await
-                    .ok_or_else(|| internal("the compile worker stopped"))??
+        if let Record::Deployment(mut d) = record {
+            if !d.verified_shards.is_empty() {
+                d.verified_through_lsn =
+                    self.cluster_verified_lsn(&d.verified_shards, d.verified_through_lsn)?;
             }
-            _ => Vec::new(),
-        };
+            let (code, kinds) = (self.code.clone(), d.kinds.clone());
+            let installs = self
+                .env
+                .blocking("compile", move || {
+                    kinds
+                        .into_iter()
+                        .map(|v| {
+                            let hash = CodeHash::from_slice(&v.code_hash)
+                                .ok_or_else(|| internal("a deployment with a bad code hash"))?;
+                            let program = code.get(&hash).map_err(internal)?;
+                            Ok((v, program, hash))
+                        })
+                        .collect::<Result<Vec<_>, ApiError>>()
+                })
+                .await
+                .ok_or_else(|| internal("the compile worker stopped"))??;
+            let gate = self.gate.switch().await;
+            let commits = if d.verified_shards.is_empty() {
+                None
+            } else {
+                Some(
+                    self.hold_promotion(&mut d, &OperationOrigin::Internal)
+                        .await?,
+                )
+            };
+            return self
+                .finish_switch(
+                    deploy,
+                    gate,
+                    commits,
+                    Record::Deployment(d),
+                    installs,
+                    epoch,
+                    false,
+                    OperationOrigin::Internal,
+                )
+                .await
+                .map(Some);
+        }
         self.prepare_secret_copy(&record).await?;
         // A turn's record is sealed and appended under this fence: one after
         // a `PrivacyMode` is sealed by it, and one after an `Erasure` knows
@@ -494,27 +518,19 @@ impl Node {
             }
         };
         let mut erased = None;
-        match record {
-            Record::Deployment(d) => {
-                lock(&self.config).push(Record::Deployment(d));
-                self.install_code(installs, epoch);
+        match &record {
+            Record::PrivacyMode(m) => {
+                self.sealer.set_on(m.mode == pb::PrivacyState::On as i32);
             }
-            other => {
-                match &other {
-                    Record::PrivacyMode(m) => {
-                        self.sealer.set_on(m.mode == pb::PrivacyState::On as i32);
-                    }
-                    Record::Erasure(e) => {
-                        self.sealer.forget(&e.subject);
-                        self.erasure_applied(&e.subject, e.key_version, lsn, epoch);
-                        erased = self.me();
-                    }
-                    _ => {}
-                }
-                lock(&self.config).push(other);
-                self.publish_secret_config_epoch(|| self.epoch.store(epoch, Ordering::Release));
+            Record::Erasure(e) => {
+                self.sealer.forget(&e.subject);
+                self.erasure_applied(&e.subject, e.key_version, lsn, epoch);
+                erased = self.me();
             }
+            _ => {}
         }
+        lock(&self.config).push(record);
+        self.publish_secret_config_epoch(|| self.epoch.store(epoch, Ordering::Release));
         drop(fence);
         if let Some(node) = erased {
             // In the background: the barrier waits for this copy, not for

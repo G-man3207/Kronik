@@ -13,7 +13,7 @@ use std::sync::atomic::AtomicBool;
 use kronik_core::env::Env;
 
 use super::*;
-use crate::test_support::{COUNTER, audit, env};
+use crate::test_support::{COUNTER, audit, env, revocable};
 use crate::{BlobsConfig, SwitchHold, start_local};
 
 #[path = "../../../tests/common/leader.rs"]
@@ -517,6 +517,7 @@ async fn a_message_behind_a_migration_in_doubt_did_not_run_here() {
 #[derive(Default)]
 struct Port {
     batches: std::sync::Mutex<Vec<Vec<String>>>,
+    barrier: AtomicU64,
 }
 
 impl ClusterLink for Port {
@@ -529,7 +530,7 @@ impl ClusterLink for Port {
     }
 
     fn barrier_epoch(&self) -> u64 {
-        0
+        self.barrier.load(Ordering::SeqCst)
     }
 
     fn run(
@@ -590,6 +591,233 @@ impl ClusterLink for Port {
     fn gateway(&self, _call: GatewayCall) -> BoxFuture<'static, Result<GatewayAnswer, ApiError>> {
         Box::pin(async { Err(internal("no gateway here")) })
     }
+}
+
+async fn promotion(dir: &std::path::Path) -> (Arc<Node>, Arc<Port>, CodeSwitch) {
+    let port = Arc::new(Port::default());
+    let config = NodeConfig {
+        cluster: Some(crate::Cluster {
+            link: port.clone(),
+            code: crate::shared_code(dir, 2).unwrap(),
+            permits: Arc::new(Semaphore::new(2)),
+            snapshots: Arc::new(Semaphore::new(1)),
+            keystore: Arc::default(),
+        }),
+        ..NodeConfig::default()
+    };
+    let zero = start_local(env(), dir, config).await.unwrap();
+    zero.deploy(
+        &std::fs::read(COUNTER).unwrap(),
+        audit(),
+        false,
+        zero.local_operator_authority().unwrap(),
+    )
+    .await
+    .unwrap();
+    let version = zero.deployed("counter").unwrap();
+    let switch = CodeSwitch {
+        kinds: vec![version.clone()],
+        pinned: vec![version],
+        cause: pb::DeploymentCause::Promote,
+        verified_through_lsn: zero.applied_lsn(),
+        proposal_id: "cross-shard".into(),
+        rollback_of_epoch: 0,
+    };
+    (zero, port, switch)
+}
+
+fn latest_deployment(node: &Node) -> (Lsn, pb::Deployment) {
+    node.store().db().deployments().unwrap().pop().unwrap()
+}
+
+#[tokio::test]
+async fn copied_promotion_counts_local_roots_through_the_switch_and_only_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (zero, port, switch) = promotion(dir.path()).await;
+    let hold = Arc::new(SwitchHold::default());
+    let config = NodeConfig {
+        shard: 1,
+        cluster: zero.cfg.cluster.clone(),
+        test_hold_switch: Some(hold.clone()),
+        ..NodeConfig::default()
+    };
+    let one = crate::start_shard(env(), &dir.path().join("shards/1"), config, None)
+        .await
+        .unwrap();
+    one.copy_config(Record::Deployment(latest_deployment(&zero).1))
+        .await
+        .unwrap();
+    let current = zero.epoch();
+    port.barrier.store(current, Ordering::SeqCst);
+    let covered = answer(one.send(
+        ActorRef::new("counter", "covered").unwrap(),
+        pb::Message {
+            name: "increment".into(),
+            ..Default::default()
+        },
+        audit(),
+        false,
+        one.local_operator_authority().unwrap(),
+    ))
+    .await
+    .unwrap()
+    .unwrap();
+    let positions = vec![switch.verified_through_lsn, covered.turn_id.lsn];
+    let (epoch, lsn, gap) = zero
+        .switch_cluster_code(
+            switch,
+            positions.clone(),
+            current,
+            audit(),
+            false,
+            zero.local_operator_authority().unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!((epoch, gap), (current + 1, 0));
+    let (saved, deployment) = latest_deployment(&zero);
+    assert_eq!(saved, lsn);
+    assert_eq!(deployment.verified_through_lsn, positions[0]);
+    assert_eq!(deployment.verified_shards, positions);
+    assert_eq!(deployment.unverified_inputs, 0);
+
+    for invalid in [vec![positions[0]], vec![positions[0], u64::MAX]] {
+        let mut bad = deployment.clone();
+        bad.verified_shards = invalid;
+        let err = one.copy_config(Record::Deployment(bad)).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::ProposalStale);
+        assert_eq!(one.epoch(), current);
+    }
+
+    hold.park_turn_commit.store(true, Ordering::SeqCst);
+    let sent = queue(&one, None);
+    until(|| hold.turn_commit_parked.load(Ordering::SeqCst) == 1).await;
+    let copying = {
+        let one = one.clone();
+        let record = Record::Deployment(deployment.clone());
+        tokio::spawn(async move { one.copy_config(record).await })
+    };
+    until(|| {
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        std::pin::pin!(one.gate.commit())
+            .as_mut()
+            .poll(&mut context)
+            .is_pending()
+            || copying.is_finished()
+    })
+    .await;
+    assert!(!copying.is_finished());
+    hold.park_turn_commit.store(false, Ordering::SeqCst);
+    hold.turn_commit_release.add_permits(1);
+    let turn = answer(sent).await.unwrap().unwrap();
+    let copied = answer(copying).await.unwrap().unwrap().unwrap();
+    assert!(positions[1] < turn.turn_id.lsn && turn.turn_id.lsn < copied);
+    let (saved, local) = latest_deployment(&one);
+    assert_eq!(saved, copied);
+    assert_eq!(local.epoch, epoch);
+    assert_eq!(local.verified_shards, positions);
+    assert_eq!(local.verified_through_lsn, positions[1]);
+    assert_eq!(local.unverified_inputs, 1);
+    assert!(!one.barrier_allows(epoch));
+    port.barrier.store(epoch, Ordering::SeqCst);
+    assert!(one.barrier_allows(epoch));
+    assert_eq!(
+        one.copy_config(Record::Deployment(deployment.clone()))
+            .await
+            .unwrap(),
+        None
+    );
+
+    let mut legacy = deployment;
+    legacy.verified_shards.clear();
+    legacy.epoch += 1;
+    legacy.unverified_inputs = 7;
+    one.copy_config(Record::Deployment(legacy.clone()))
+        .await
+        .unwrap();
+    assert_eq!(latest_deployment(&one).1, legacy);
+}
+
+#[tokio::test]
+async fn cluster_promotion_requires_authority_current_pins_and_complete_coverage() {
+    let dir = tempfile::tempdir().unwrap();
+    let (zero, _, switch) = promotion(dir.path()).await;
+    let epoch = zero.epoch();
+    let through = switch.verified_through_lsn;
+    let covered = vec![through, 0];
+    let owner = || zero.local_operator_authority().unwrap();
+    let mut stale = switch.clone();
+    stale.pinned[0].code_hash.clear();
+    let mut ahead = switch.clone();
+    ahead.verified_through_lsn = u64::MAX;
+    for dry_run in [true, false] {
+        let err = zero
+            .switch_code(switch.clone(), audit(), dry_run, owner())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ProposalStale);
+        for (request, positions) in [
+            (switch.clone(), vec![]),
+            (switch.clone(), vec![through]),
+            (switch.clone(), vec![through, 0, 0]),
+            (switch.clone(), vec![through + 1, 0]),
+            (ahead.clone(), vec![u64::MAX, 0]),
+            (stale.clone(), covered.clone()),
+        ] {
+            let err = zero
+                .switch_cluster_code(request, positions, epoch, audit(), dry_run, owner())
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::ProposalStale);
+        }
+    }
+    let dry = zero
+        .switch_cluster_code(
+            switch.clone(),
+            covered.clone(),
+            epoch,
+            audit(),
+            true,
+            owner(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dry, (epoch + 1, 0, 0));
+    assert_eq!(zero.applied_lsn(), through);
+
+    let held = zero.deploy_lock.clone().lock_owned().await;
+    let authority = revocable::Revocable::new();
+    let mut revoked = std::pin::pin!(zero.switch_cluster_code(
+        switch.clone(),
+        covered.clone(),
+        epoch,
+        audit(),
+        false,
+        authority.lease()
+    ));
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(revoked.as_mut().poll(&mut context).is_pending());
+    authority.revoke();
+    assert_eq!(
+        answer(revoked).await.unwrap_err().code,
+        ErrorCode::Unauthenticated
+    );
+    let rollback = CodeSwitch {
+        cause: pb::DeploymentCause::Rollback,
+        rollback_of_epoch: epoch,
+        proposal_id: String::new(),
+        ..switch.clone()
+    };
+    let mut rollback = std::pin::pin!(zero.switch_code(rollback, audit(), false, owner()));
+    let mut promote =
+        std::pin::pin!(zero.switch_cluster_code(switch, covered, epoch, audit(), false, owner()));
+    assert!(rollback.as_mut().poll(&mut context).is_pending());
+    assert!(promote.as_mut().poll(&mut context).is_pending());
+    drop(held);
+    let (rolled_back, rejected) = tokio::join!(rollback, promote);
+    assert_eq!(rolled_back.unwrap().0, epoch + 1);
+    assert_eq!(rejected.unwrap_err().code, ErrorCode::ProposalStale);
+    assert_eq!(zero.epoch(), epoch + 1);
 }
 
 /// A message of `bytes` bytes to `counter/sink` on shard 1, as the outbox

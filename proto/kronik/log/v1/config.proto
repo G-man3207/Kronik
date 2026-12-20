@@ -26,6 +26,7 @@ message Deployment {
   // For rollbacks: the epoch whose kinds are restored.
   uint64 rollback_of_epoch = 8;
   Audit audit = 9;
+  repeated uint64 verified_shards = 10;
 }
 
 enum DeploymentCause {

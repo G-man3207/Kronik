@@ -22,7 +22,7 @@ use kronik_api::types::{
 };
 use kronik_core::error::{ApiError, ErrorCode};
 use kronik_core::http::percent_encode;
-use kronik_fork::diff::{Diff, Summary};
+use kronik_fork::diff::{ClusterCoverage, Diff, Summary};
 use kronik_fork::stubs::StubRule;
 use kronik_fork::watch::EVAL_ERROR;
 use serde_json::Value;
@@ -60,7 +60,8 @@ pub enum ForkCommand {
 #[derive(Debug, Args)]
 pub struct ForkCreateArgs {
     /// Where the fork starts: an LSN, `now`, or a logical time in RFC 3339,
-    /// e.g. 2026-10-25T10:00:00Z.
+    /// e.g. 2026-10-25T10:00:00Z. In a cluster an LSN anchors shard 0;
+    /// `now` and times apply to every shard.
     #[arg(long, value_name = "LSN|now|TIME")]
     at: String,
     /// The fork's name [default: generated].
@@ -255,7 +256,7 @@ impl ReplayOptionArgs {
 pub struct ReplayArgs {
     /// The fork.
     fork: String,
-    /// Replay the root inputs up to this main LSN [default: HEAD].
+    /// Replay up to this main LSN (shard 0 in a cluster) [default: HEAD].
     #[arg(long, value_name = "LSN")]
     to: Option<u64>,
     #[command(flatten)]
@@ -289,10 +290,10 @@ pub struct ProposeArgs {
     #[arg(required = true, value_name = "WASM_OR_DIR")]
     wasm: Vec<PathBuf>,
     /// How much recent traffic to replay, in logical time back from the
-    /// newest root input [default: 1h].
+    /// newest root input across all shards [default: 1h].
     #[arg(long, value_name = "DURATION", value_parser = units::parse_duration_ms)]
     window: Option<u64>,
-    /// Fork at this main LSN instead of a window back from HEAD.
+    /// Fork at this main LSN (shard 0 in a cluster) instead of a window.
     #[arg(long, value_name = "LSN", conflicts_with = "window")]
     at: Option<u64>,
     #[command(flatten)]
@@ -374,6 +375,7 @@ pub struct RollbackArgs {
     /// whose fork replays every root input since the deployment through
     /// the old code; its diff shows the old code's state and the effects
     /// that cannot be undone. `kronik approve` and `kronik promote` switch.
+    /// Not available with more than one shard.
     #[arg(long)]
     by_replay: bool,
     /// With --by-replay: `continuous` (default) or `both` (adds isolated
@@ -495,12 +497,22 @@ fn create(ctx: &Ctx, a: ForkCreateArgs) -> Result<ExitCode, Error> {
         if r.dry_run {
             let _ = writeln!(
                 out,
-                "Dry run: main can be forked at lsn {} as {}; nothing was written",
-                f.fork_lsn, f.name
+                "Dry run: main can be forked at {} {} as {}; nothing was written",
+                lsn_label(f.cluster.is_some()),
+                f.fork_lsn,
+                f.name
             );
+            cluster_lines(&mut out, f.cluster.as_ref(), None);
             out.push_str(&next(&[rerun]));
         } else {
-            let _ = writeln!(out, "Forked main at lsn {} -> fork {}", f.fork_lsn, f.name);
+            let _ = writeln!(
+                out,
+                "Forked main at {} {} -> fork {}",
+                lsn_label(f.cluster.is_some()),
+                f.fork_lsn,
+                f.name
+            );
+            cluster_lines(&mut out, f.cluster.as_ref(), None);
             let name = shell_quote(&f.name);
             out.push_str(&next(&[
                 format!("kronik fork deploy {name} <wasm> --reason \"...\""),
@@ -526,17 +538,24 @@ fn list(ctx: &Ctx) -> Result<ExitCode, Error> {
             .map(|f| {
                 vec![
                     f.name.clone(),
-                    f.fork_lsn.to_string(),
-                    f.verified_through_lsn.to_string(),
+                    list_position(f.fork_lsn, f.cluster.is_some()),
+                    list_position(f.verified_through_lsn, f.cluster.is_some()),
                     f.proposal_id.clone().unwrap_or_else(|| "-".to_owned()),
                 ]
             })
             .collect();
-        let mut out = format!("Main is at lsn {}.\n", first.head_lsn);
+        let label = lsn_label(r.forks.iter().any(|f| f.cluster.is_some()));
+        let mut out = format!("Main is at {label} {}.\n", first.head_lsn);
         out.push_str(&table(
             &["FORK", "FORK LSN", "VERIFIED THROUGH", "PROPOSAL"],
             rows,
         ));
+        for f in &r.forks {
+            if let Some(cluster) = &f.cluster {
+                let _ = writeln!(out, "{}:", f.name);
+                cluster_lines(&mut out, Some(cluster), f.diff_hash.as_deref());
+            }
+        }
         out.push_str(&next(&[format!(
             "kronik diff show {} --md",
             shell_quote(&first.name)
@@ -645,13 +664,15 @@ pub fn replay(ctx: &Ctx, a: ReplayArgs) -> Result<ExitCode, Error> {
     let diff = fetch_diff(ctx, &r.fork)?;
     let s = &r.summary;
     let mut out = format!(
-        "Replayed {} of {} root inputs in fork {} ({}), verified through lsn {}\n",
+        "Replayed {} of {} root inputs in fork {} ({}), verified through {} {}\n",
         int(&s["replayed"]),
         int(&s["root_inputs"]),
         r.fork,
         mode,
+        lsn_label(r.cluster.is_some()),
         int(&s["verified_through_lsn"])
     );
+    cluster_lines(&mut out, r.cluster.as_ref(), Some(&r.diff_hash));
     shards_line(&mut out, &diff);
     out.push_str(&diff_block(&diff));
     let name = shell_quote(&r.fork);
@@ -694,6 +715,7 @@ pub fn diff(ctx: &Ctx, c: DiffCommand) -> Result<ExitCode, Error> {
             );
         }
         shards_line(&mut out, &d);
+        cluster_lines(&mut out, d.base.cluster.as_ref(), None);
         out.push_str(&diff_block(&d));
         let mut nexts = vec![format!("kronik diff show {} --md", shell_quote(&name))];
         if let Some(hash) = &hash {
@@ -835,9 +857,11 @@ pub fn propose(ctx: &Ctx, a: ProposeArgs) -> Result<ExitCode, Error> {
         let _ = write!(rerun, " --reason {}", shell_quote(reason));
         let _ = writeln!(
             out,
-            "Dry run: the code can be proposed from lsn {}; nothing was written",
+            "Dry run: the code can be proposed from {} {}; nothing was written",
+            lsn_label(p.cluster.is_some()),
             p.fork_lsn
         );
+        cluster_lines(&mut out, p.cluster.as_ref(), Some(&p.diff_hash));
         summary_lines(&mut out, &p.summary);
         unchanged_lines(&mut out, &p.unchanged);
         warning_lines(&mut out, &p.warnings);
@@ -856,11 +880,16 @@ pub fn propose(ctx: &Ctx, a: ProposeArgs) -> Result<ExitCode, Error> {
         return Ok(ExitCode::SUCCESS);
     }
     let diff = fetch_diff(ctx, &p.fork)?;
-    let _ = writeln!(out, "Forked main at lsn {} -> fork {}", p.fork_lsn, p.fork);
+    let label = lsn_label(p.cluster.is_some());
+    let _ = writeln!(
+        out,
+        "Forked main at {label} {} -> fork {}",
+        p.fork_lsn, p.fork
+    );
     let s = &p.summary;
     let _ = writeln!(
         out,
-        "Replayed {} of {} root inputs ({}), verified through lsn {}",
+        "Replayed {} of {} root inputs ({}), verified through {label} {}",
         int(&s["replayed"]),
         int(&s["root_inputs"]),
         mode_text(a.options.mode),
@@ -875,9 +904,12 @@ pub fn propose(ctx: &Ctx, a: ProposeArgs) -> Result<ExitCode, Error> {
 /// A running proposal: its fork point and how far its replay has come.
 fn running_lines(p: &ProposalInfo) -> String {
     let mut out = format!(
-        "Proposal {} is running: its replay of main from lsn {} runs in the daemon\n",
-        p.id, p.fork_lsn
+        "Proposal {} is running: its replay of main from {} {} runs in the daemon\n",
+        p.id,
+        lsn_label(p.cluster.is_some()),
+        p.fork_lsn
     );
+    cluster_lines(&mut out, p.cluster.as_ref(), None);
     if let Some(line) = progress_line(p) {
         let _ = writeln!(out, "  Progress      {line}");
     }
@@ -1114,7 +1146,7 @@ pub fn proposals(ctx: &Ctx, c: ProposalsCommand) -> Result<ExitCode, Error> {
                         p.id.clone(),
                         p.status.clone(),
                         text(&p.policy["outcome"]),
-                        p.verified_through_lsn.to_string(),
+                        list_position(p.verified_through_lsn, p.cluster.is_some()),
                         kinds(&p.kinds),
                     ]
                 })
@@ -1123,6 +1155,12 @@ pub fn proposals(ctx: &Ctx, c: ProposalsCommand) -> Result<ExitCode, Error> {
                 &["PROPOSAL", "STATUS", "POLICY", "VERIFIED THROUGH", "CODE"],
                 rows,
             );
+            for p in &r.proposals {
+                if let Some(cluster) = &p.cluster {
+                    let _ = writeln!(out, "{}:", p.id);
+                    cluster_lines(&mut out, Some(cluster), Some(&p.diff_hash));
+                }
+            }
             out.push_str(&next(&[format!(
                 "kronik proposals show {}",
                 shell_quote(&first.id)
@@ -1145,6 +1183,7 @@ fn proposal_report(p: &ProposalInfo, diff: &Diff) -> String {
     }
     unchanged_lines(&mut out, &p.unchanged);
     warning_lines(&mut out, &p.warnings);
+    cluster_lines(&mut out, p.cluster.as_ref(), Some(&p.diff_hash));
     out.push_str(&diff_block(diff));
     out.push('\n');
     policy_lines(&mut out, &p.policy);
@@ -1152,7 +1191,8 @@ fn proposal_report(p: &ProposalInfo, diff: &Diff) -> String {
     for a in &p.approval_requests {
         let _ = writeln!(
             out,
-            "Approval requested at lsn {} by {} ({}):",
+            "Approval requested at {} {} by {} ({}):",
+            lsn_label(p.cluster.is_some()),
             a.lsn,
             a.token_id,
             if a.pending { "pending" } else { "answered" }
@@ -1175,7 +1215,14 @@ fn proposal_report(p: &ProposalInfo, diff: &Diff) -> String {
             if outcome == "require_approval"
                 && !p.approvals.iter().any(|a| a.diff_hash == p.diff_hash)
             {
-                cmds.push(format!("kronik approve {id} --reason \"...\""));
+                cmds.push(if p.cluster.is_some() {
+                    format!(
+                        "kronik approve {id} --diff-hash {} --reason \"...\"",
+                        shell_quote(&p.diff_hash)
+                    )
+                } else {
+                    format!("kronik approve {id} --reason \"...\"")
+                });
             }
             cmds.push(format!(
                 "kronik promote {id} --reason \"...\"   (catches up to HEAD first)"
@@ -1204,10 +1251,17 @@ fn code_changes(diff: &Diff) -> Vec<String> {
 
 /// The header of `diff show`: the fork, the window and the code.
 fn diff_header(d: &Diff) -> String {
-    let mut out = format!(
-        "Diff of fork {}: main lsn {} to {}\n",
-        d.fork, d.base.from_lsn, d.base.to_lsn
-    );
+    let mut out = match &d.base.cluster {
+        Some(cluster) => format!(
+            "Diff of fork {}: main across {} shards\n",
+            d.fork,
+            cluster.windows.len()
+        ),
+        None => format!(
+            "Diff of fork {}: main lsn {} to {}\n",
+            d.fork, d.base.from_lsn, d.base.to_lsn
+        ),
+    };
     for c in code_changes(d) {
         let _ = writeln!(out, "  {c}");
     }
@@ -1233,6 +1287,48 @@ fn live_and_forked(live: u64, forked: u64) -> String {
         let _ = write!(out, ", {forked} forked");
     }
     out
+}
+
+fn lsn_label(cluster: bool) -> &'static str {
+    if cluster { "shard 0 lsn" } else { "lsn" }
+}
+
+fn list_position(lsn: u64, cluster: bool) -> String {
+    if cluster {
+        format!("shard 0: {lsn}")
+    } else {
+        lsn.to_string()
+    }
+}
+
+fn cluster_lines(out: &mut String, cluster: Option<&ClusterCoverage>, hash: Option<&str>) {
+    let Some(c) = cluster else { return };
+    for w in &c.windows {
+        let _ = writeln!(
+            out,
+            "  Shard {:<8}lsn ({}, {}], verified through {}",
+            w.shard, w.fork_lsn, w.to_lsn, w.verified_through_lsn
+        );
+    }
+    if c.start_shortened {
+        out.push_str("  Window        start shortened for retention or consistency\n");
+    }
+    if c.end_shortened {
+        out.push_str("  Window        end shortened for consistency\n");
+    }
+    if let Some(hash) = hash.filter(|h| !h.is_empty()) {
+        let _ = writeln!(out, "  Diff hash     {hash}");
+    }
+}
+
+fn cross_shard_messages(out: &mut String, s: &Summary) {
+    if let Some(count) = s.inter_shard_messages_changed {
+        let _ = writeln!(
+            out,
+            "  Cross-shard   {count} {} changed",
+            plural(count, "message")
+        );
+    }
 }
 
 /// Which shards a diff covers, where no proposal's warnings say it.
@@ -1285,6 +1381,7 @@ fn diff_block(d: &Diff) -> String {
         ));
     }
     field(&mut out, "Causes", &causes, "");
+    cross_shard_messages(&mut out, s);
 
     let unchanged = d.responses.unchanged;
     let changed = d.responses.changed;
@@ -1460,6 +1557,7 @@ fn summary_lines(out: &mut String, summary: &Value) {
         )],
         "",
     );
+    cross_shard_messages(out, &s);
     pii_masked_field(out, &s, None);
 }
 
@@ -1568,6 +1666,7 @@ pub fn approve(ctx: &Ctx, a: ApproveArgs) -> Result<ExitCode, Error> {
                 "Dry run: proposal {} can be approved, for its diff {}; nothing was written",
                 ap.proposal_id, ap.diff_hash
             );
+            cluster_lines(&mut out, ap.cluster.as_ref(), None);
             // The real command names the diff the dry run validated, so it
             // is refused if the diff changes before it runs.
             out.push_str(&next(&[format!(
@@ -1578,15 +1677,22 @@ pub fn approve(ctx: &Ctx, a: ApproveArgs) -> Result<ExitCode, Error> {
         } else {
             let _ = writeln!(
                 out,
-                "Approved proposal {} at lsn {}, for its diff {}",
-                ap.proposal_id, ap.lsn, ap.diff_hash
+                "Approved proposal {} at {} {}, for its diff {}",
+                ap.proposal_id,
+                lsn_label(ap.cluster.is_some()),
+                ap.lsn,
+                ap.diff_hash
             );
-            field(
-                &mut out,
-                "Verified",
-                &[format!("through lsn {}", ap.verified_through_lsn)],
-                "",
-            );
+            if ap.cluster.is_some() {
+                cluster_lines(&mut out, ap.cluster.as_ref(), None);
+            } else {
+                field(
+                    &mut out,
+                    "Verified",
+                    &[format!("through lsn {}", ap.verified_through_lsn)],
+                    "",
+                );
+            }
             out.push_str(&next(&[format!(
                 "kronik promote {id} --reason \"...\"   (catches up to HEAD first)"
             )]));
@@ -1618,6 +1724,7 @@ pub fn promote(ctx: &Ctx, a: ProposalArgs) -> Result<ExitCode, Error> {
                 "Dry run: proposal {} can be promoted at epoch {}; nothing was written",
                 a.proposal, d.epoch
             );
+            cluster_lines(&mut out, d.cluster.as_ref(), d.diff_hash.as_deref());
             warning_lines(&mut out, &r.warnings);
             policy_lines(&mut out, &r.policy);
             out.push_str(&next(&[rerun]));
@@ -1651,22 +1758,28 @@ pub fn promote(ctx: &Ctx, a: ProposalArgs) -> Result<ExitCode, Error> {
         }
         let _ = writeln!(
             out,
-            "Promoted proposal {} at lsn {}, epoch {}",
-            a.proposal, d.lsn, d.epoch
+            "Promoted proposal {} at {} {}, epoch {}",
+            a.proposal, lsn_label(d.cluster.is_some()), d.lsn, d.epoch
         );
         warning_lines(&mut out, &r.warnings);
         switch_fields(&mut out, d);
-        field(
-            &mut out,
-            "Verified",
-            &[format!(
-                "through lsn {}; {} root {} after it ran on the old code only",
-                d.verified_through_lsn,
-                d.unverified_inputs,
-                plural(d.unverified_inputs, "input")
-            )],
-            "",
-        );
+        if d.cluster.is_some() {
+            cluster_lines(&mut out, d.cluster.as_ref(), d.diff_hash.as_deref());
+            let _ = writeln!(out, "  Shard 0 gap   {} root {} after verification ran on the old code only",
+                             d.unverified_inputs, plural(d.unverified_inputs, "input"));
+        } else {
+            field(
+                &mut out,
+                "Verified",
+                &[format!(
+                    "through lsn {}; {} root {} after it ran on the old code only",
+                    d.verified_through_lsn,
+                    d.unverified_inputs,
+                    plural(d.unverified_inputs, "input")
+                )],
+                "",
+            );
+        }
         // The switch happened, so an approval covered a require_approval.
         let mut policy = String::new();
         policy_lines(&mut policy, &r.policy);
@@ -2390,6 +2503,33 @@ mod tests {
             code_changes(&d),
             ["counter   b3:bf34162595e6 -> b3:06d907243ec0"]
         );
+    }
+
+    #[test]
+    fn cluster_review_distinguishes_the_end_from_the_verified_cut() {
+        let mut d = fixture("diff-cluster");
+        let mut shown = diff_header(&d);
+        let c = d.base.cluster.as_mut().unwrap();
+        c.start_shortened = true;
+        c.end_shortened = true;
+        for w in &mut c.windows {
+            w.verified_through_lsn = w.fork_lsn;
+        }
+        cluster_lines(&mut shown, Some(c), Some("b3:1234"));
+        shown.push_str(&diff_block(&d));
+        for line in [
+            "main across 3 shards",
+            "Shard 0       lsn (0, 2], verified through 0",
+            "Shard 1       lsn (0, 1], verified through 0",
+            "Shard 2       lsn (0, 1], verified through 0",
+            "start shortened",
+            "end shortened",
+            "Diff hash     b3:1234",
+            "2 messages changed",
+        ] {
+            assert!(shown.contains(line), "{shown}");
+        }
+        assert!(!shown.contains("only shard"), "{shown}");
     }
 
     #[test]

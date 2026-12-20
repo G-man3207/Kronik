@@ -218,3 +218,4 @@
 - [ADR 0217: Consistent replay windows across shards](adr/0217-cluster-replay-windows.md)
 - [ADR 0218: Distribute independent parts of a cluster fork](adr/0218-distributed-cluster-replay.md)
 - [ADR 0219: One diff for a cluster window](adr/0219-one-diff-for-a-cluster-window.md)
+- [ADR 0220: Promote only from a reviewed cluster cut](adr/0220-cluster-proposals.md)

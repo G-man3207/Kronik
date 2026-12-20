@@ -1266,6 +1266,8 @@ Next     kronik dead-letters resend main:6 --reason "..."
 
 With `--fork`, the message goes to the actor in a fork instead (M3): it
 runs under the fork's code, on the fork's state from the fork point on.
+A multi-shard replay fork refuses manual messages; use `kronik replay`
+to run the recorded traffic instead.
 A live effect leaves only as a GET without secret headers to a host in
 `[fork] live_allowlist` whose grant's effective delivery class is
 `replay-safe`. The output lists the turn's effects, with the version of
@@ -2128,6 +2130,13 @@ fork, and in every privacy mode its actors read each value tagged with a
 subject as a pseudonym (see
 [forks without personal data](https://github.com/G-man3207/Kronik/wiki/Privacy#forks-without-personal-data)).
 
+With several shards, `now` selects each shard's head and an RFC 3339
+time bounds every shard. An LSN anchors shard 0 and bounds the rest by
+its logical time. The result, including a dry run, lists each shard's
+actual fork point (`fork.cluster.windows` with `--json`). A boundary
+can move back to keep a cross-shard call together or to exclude a
+receipt whose send is outside the history.
+
 ```text
 $ kronik fork create --at 1 --name try --reason "try step 2"
 Forked main at lsn 1 -> fork try
@@ -2154,6 +2163,9 @@ Next     kronik replay try --reason "..."
 
 Lists the forks, those of proposals included (their name is the proposal
 id): where each starts and how far its replay has verified main.
+For a multi-shard fork, read the shard lines below the table for the
+individual windows (`forks[].cluster.windows`) and, after replay, the
+saved `diff_hash`. The main head in the table is shard 0's.
 
 ```text
 $ kronik fork list
@@ -2195,6 +2207,14 @@ time for the same fork. An omitted `--sample` is `[replay] sample` from
 that file, `100%` by default. `--ignore-header` and `--ignore-json-path`
 (JSONPath such as `$.a.b[*].c`) leave noise out of the comparison. The
 output is the diff in short, the same as `kronik diff show`.
+
+With several shards `--to` anchors shard 0, as `fork create --at` does.
+The result gives the diff hash and the window `(fork_lsn, to_lsn]` and
+`verified_through_lsn` per shard (`cluster.windows` in JSON). Check the
+verified positions, not just the end: if isolated replay alone skips a
+root input, every shard stays verified only through its start. Multi-shard
+replay uses recorded answers only: do not configure live GETs, stubs,
+simulators or copies of foreign actors.
 
 `--stub` gives canned answers to effects that have no recording, which
 otherwise fail closed. The file is TOML with `[[stub]]` tables, or a JSON
@@ -2294,6 +2314,13 @@ interpolated name is inline code ([ADR 0023](../adr/0023-diff-summary.md)).
 body keys and effect URLs' user info and queries as `[redacted]`
 ([security guide](../guides/security.md#the-log-is-sensitive)).
 
+- **Shard**: for a whole-cluster replay, each shard's local interval
+  `(fork_lsn, to_lsn]` and verified position, including idle shards.
+  `base.cluster` in JSON carries these `windows` and the `start_shortened`
+  and `end_shortened` flags. A `base.shards` warning instead identifies a
+  saved **partial** replay. A single-shard diff has neither marker.
+- **Cross-shard**: sends across shard boundaries that changed
+  (`summary.inter_shard_messages_changed`).
 - **Causes**: the origins, the first turns whose outcome differs although
   their input is the same as production's, and their consequences further
   down the same causal trees.
@@ -2371,8 +2398,8 @@ default; see `kronik replay`), writes the behavior diff and evaluates the
 policy. The replay options are those of `kronik replay`, `--stub` rule
 files included (stubbed effects count as synthetic). A denied
 proposal gets the status `rejected`. With `--dry-run` the replay runs and
-the policy is evaluated, but nothing is kept. A dry run can still send
-replay-safe GETs to hosts in `[fork] live_allowlist`. The **Grounding**
+the policy is evaluated, but nothing is kept. On one shard, a dry run can
+still send replay-safe GETs to hosts in `[fork] live_allowlist`. The **Grounding**
 line reports those calls as `live`. When the window reaches
 back before the oldest point the log and snapshots still hold (see
 [snapshots and retention](../guides/operations.md#snapshots-and-retention)),
@@ -2380,10 +2407,15 @@ the replay starts at the oldest usable snapshot and the output says so in a
 `Warning: retention cut the window ...` line (`warnings` in the JSON,
 `base.window_cut` in the diff).
 
-On a cluster of more than one shard the replay covers shard 0's history
-only, and the output says so in a `Warning: the replay covers only shard 0 ...`
-line, as does `kronik promote`'s (`warnings` in the JSON, `base.shards` in the
-diff); see [a cluster](../guides/operations.md#a-cluster).
+On several shards, `--window` counts back from the newest root input on
+**any** shard. `--at` anchors shard 0 as for `fork create`. The replay
+uses recordings only, even in a dry run. The proposed change is evaluated
+on the whole diff. Read `proposal.cluster.windows` for each shard's actual
+start, end and verified position, and `proposal.diff_hash` for the
+evaluated diff. The scalar LSNs represent shard 0. Check `start_shortened`
+and `end_shortened` under `cluster` for boundaries adjusted for consistency
+or retention. An old warning that the replay covers only shard 0 still
+means partial coverage; [propose again](../guides/operations.md#a-cluster).
 
 The checks run at once; the replay runs as a job in the daemon (M10,
 [ADR 0022](../adr/0022-proposal-jobs.md)), so a long replay survives the
@@ -2499,6 +2531,8 @@ Proposal p-998bf4826ae5   counter   b3:bf34162595e6 -> b3:06d907243ec0   (reject
 Lists the proposals with their status (`running`, `failed`, `evaluated`,
 `approved`, `promoted`, `rejected` or `stale`), the policy outcome and the
 code. `running` and `failed` come from `kronik propose --async` (M10).
+Multi-shard proposals list the individual shard windows and the hash
+of each completed diff below the table.
 
 ```text
 $ kronik proposals list
@@ -2554,6 +2588,9 @@ this shows the root inputs replayed so far, per replay mode; afterwards the
 proposal as `kronik proposals show` does; for a `failed` one its error
 (exit 1). With `--json` it prints the proposal object in every case, and
 exits 1 for a `failed` one too.
+On several shards the running job shows the chosen windows. Verified
+positions start at the fork points; progress counts are not verified
+LSNs. The completed proposal gives the verified positions and diff hash.
 
 ```text
 $ kronik proposal status p-3c1f0e8a9b27
@@ -2579,6 +2616,9 @@ the job failed; with `PROPOSAL_RUNNING` when `--timeout` runs out after
 the proposal was seen running; and with the transport's error
 (`UNAVAILABLE`) when the daemon was never reached. The job goes on either
 way. CI runs `kronik propose --async` and then this.
+The final multi-shard result has the same `cluster.windows` and `diff_hash`
+as `proposal status`. If the client disconnects, run `wait` again with the
+same id, not a second `propose`.
 
 ```text
 $ kronik proposal wait p-3c1f0e8a9b27 --timeout 45m
@@ -2604,6 +2644,8 @@ than whichever one is current by then, pass its hash with `--diff-hash`:
 another one by then, as after a real promote caught it up and was refused,
 the approval is refused with `APPROVAL_DIFF_MISMATCH` and nothing is
 recorded, a dry run alike.
+For a multi-shard proposal, `approval.cluster.windows` gives the windows
+of the approved hash. The suggested command includes `--diff-hash`.
 
 ```text
 $ kronik promote p-246d24b5ec78 --reason "ship it"
@@ -2648,7 +2690,7 @@ arrived since the proposal run through the new code too, until the gap is
 at most 2 seconds of logical time (`PROPOSAL_STALE` after 5 minutes). Then
 the policy is evaluated again on the whole diff (`POLICY_DENIED`,
 `APPROVAL_REQUIRED`), and one deployment switches the code of every kind
-in the proposal, with one epoch and one LSN; turns that start after it run
+in the proposal, with one epoch and one LSN per shard; turns that start after it run
 the new code of every kind, and turns that arrive while it is being
 written wait for it. `Verified` says how many root inputs arrived after
 the verified point and ran on the old code only. Every kind in the
@@ -2663,6 +2705,15 @@ through the new code, and its `verified_through_lsn` is the fork point.
 Propose again with `--mode both` (the default), `--mode continuous` or
 `--sample 100%`
 ([ADR 0184](../adr/0184-an-isolated-sample-is-not-promoted.md)).
+
+With several shards, catch-up checks the gap on **each** shard. Both a
+dry run and a switch show `deployment.cluster.windows` and the hash of
+the diff evaluated after catch-up (`deployment.diff_hash`). A dry run
+does not replace the saved diff. `Shard 0 gap` (`deployment.unverified_inputs`)
+counts old-code-only root inputs on shard 0, not across the cluster.
+Each shard records its own count at the switch. A saved partial proposal
+cannot be promoted as a whole-cluster one: on `PROPOSAL_STALE`, create
+and review a fresh proposal.
 
 Turns already running when the switch lands finish with the old code, and
 such a turn can still call a kind the switch changed: old caller, new
@@ -2698,7 +2749,9 @@ added one (a system proposal with a new actor kind) is refused with
 kinds, propose their earlier components together, `kronik propose
 <earlier components> --reason "..."`, and promote that; the added kind
 keeps running, and a later proposal can change its code.
-`--by-replay` (M13, [design](../design/m13-rebase.md)) rolls back also
+
+`--by-replay` is refused on a cluster of more than one shard. On one
+shard, `--by-replay` (M13, [design](../design/m13-rebase.md)) rolls back also
 after a schema change, without losing data: it creates a rebase proposal
 `r-<12 hex>` whose fork starts just before the deployment (before any
 migration) and replays every root input since then through the old code.
@@ -4044,12 +4097,18 @@ route needs:
 | `inspect_blob` | `read` | `kronik blobs inspect`: a blob's state, size and roots; `verify` checks its file |
 | `list_connections` | `read` | WebSocket and SSE connections, or one by `id`; closing one is an operator's command |
 | `blob_gc_plan` | `read` | `kronik blobs gc --dry-run`: the blob files without a root, each with why; `verify` checks the pins (`drift`) |
-| `create_fork`, `send_to_fork` | `fork` | Forks, without personal data for a token without `pii:read`, and messages into them |
+| `create_fork`, `send_to_fork` | `fork` | Forks, without personal data for a token without `pii:read`; messages into local forks only |
 | `propose_change` | `propose` | Replays recent traffic through new code; the proposal, its diff summary and the next commands |
 | `get_diff` | `read` | The whole behavior diff of a proposal or a fork |
 | `request_approval` | `propose` | A pending request, with the exact `kronik approve` command for a human |
 | `promote`, `rollback` | `promote` | Switch code; promote runs catch-up first; `rollback` with `by_replay` creates a rebase proposal and needs `propose` and `pii:read` instead of `promote` |
 | `explain` | `read` | `kronik explain`: concepts, error codes and the agent guide |
+
+On several shards, read `fork.cluster`, `proposal.cluster`, `base.cluster`
+in the diff, `request.cluster` and `deployment.cluster` for the windows
+on **every** shard. The scalar LSNs and `deployment.unverified_inputs`
+describe shard 0 only. Pass on the reviewed `diff_hash` and the command
+in `request.command`. `rollback` with `by_replay` needs a single shard.
 
 Tools that change something require `reason`. All of them but
 `send_to_fork` also accept `dry_run`. A failed call returns the API's error

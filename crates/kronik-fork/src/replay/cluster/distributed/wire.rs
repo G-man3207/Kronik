@@ -57,6 +57,10 @@ pub(super) struct Request {
     pub width: u32,
     #[prost(bool, tag = "19")]
     pub local: bool,
+    #[prost(enumeration = "Purpose", optional, tag = "20")]
+    pub purpose: Option<i32>,
+    #[prost(double, tag = "21")]
+    pub sample: f64,
 }
 
 #[derive(Message)]
@@ -169,6 +173,8 @@ mod tests {
             version: VERSION,
             engine: kronik_runtime::ENGINE_VERSION.into(),
             attempt: vec![1; 16],
+            purpose: Some(Purpose::Propose as i32),
+            sample: 0.5,
             shards: vec![0],
             ..Default::default()
         };
@@ -177,6 +183,16 @@ mod tests {
         assert!(
             matches!(Work::decode(&request.encode_to_vec()).map(|w| w.principal()), Ok(Principal::Token(name)) if name == "operator")
         );
+        for purpose in [None, Some(-1)] {
+            request.purpose = purpose;
+            assert!(Work::decode(&request.encode_to_vec()).is_err());
+        }
+        request.purpose = Some(Purpose::Propose as i32);
+        for sample in [0.0, -0.5, 1.1, f64::NAN] {
+            request.sample = sample;
+            assert!(Work::decode(&request.encode_to_vec()).is_err());
+        }
+        request.sample = 1.0;
         request.local = true;
         assert!(Work::decode(&request.encode_to_vec()).is_err());
         request.local = false;

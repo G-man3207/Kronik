@@ -269,7 +269,7 @@ pub struct SendArgs {
     /// Send the message to the actor in this fork instead of main: it runs
     /// under the fork's code. A live effect leaves only as a GET without
     /// secret headers to a `[fork] live_allowlist` host whose grant is
-    /// `replay-safe`. No dry run.
+    /// `replay-safe`. No dry run. Not available on a multi-shard replay fork.
     #[arg(long, conflicts_with = "dry_run")]
     fork: Option<String>,
     #[command(flatten)]

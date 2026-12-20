@@ -758,11 +758,13 @@ fn open_proposals(
     node: &Arc<kronik_sched::Node>,
     data_dir: &Path,
     config: &Config,
+    cluster: Option<&crate::cluster::Cluster>,
     test_replay_permits: Option<PathBuf>,
 ) -> anyhow::Result<Arc<kronik_fork::proposal::Proposals>> {
     let mut proposals =
         kronik_fork::proposal::Proposals::open(node.clone(), data_dir.to_path_buf())
             .map_err(|e| anyhow::anyhow!("loading proposals: {}", e.message))?
+            .with_cluster(cluster.and_then(|c| c.coordinator(config.retention.history.0)))
             .with_live_allowlist(config.fork.live_allowlist.clone())
             .with_model(
                 config
@@ -996,6 +998,7 @@ async fn serve(args: ServeArgs, config: Config, mut early: Early) -> anyhow::Res
         &node,
         &data_dir,
         &config,
+        cluster.as_ref(),
         args.test_replay_permits.clone(),
     )?;
     // Preview forks (M11): expired ones go, also those that expired while

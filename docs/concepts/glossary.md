@@ -227,6 +227,8 @@ A branch of the system's history from an LSN. Milestone M3.
 
 A fork is a branch of the system's history from an LSN, with its own state and its own log from there on. Its state is built from the nearest snapshot plus the log up to the fork point, and its configuration (deployments, grants, limits and policy) is the one at the fork point plus what changes in the fork. A fork makes no live effects (I7) but one: a fetch without a stub is denied, except a GET without secret headers to a host in `[fork] live_allowlist` whose grant's effective delivery class is `replay-safe`, which goes out live. With `--no-pii` (M8), a fork has no access to the keys of sealed values. Fork is one of Kronik's five concepts.
 
+With several shards a fork has a position on every shard. `--at now` uses each shard's head, a logical time bounds all shards, and an LSN anchors shard 0. The fork points account for messages and calls between shards. Multi-shard replay uses recordings and does not send live requests.
+
     kronik fork create --at now --name try-1 --reason "try a fix"
     kronik fork list
 
@@ -330,7 +332,9 @@ See also: [`deployment`](#deployment), [`lsn`](#lsn).
 
 A fork with a diff: the result of kronik propose. Milestone M3.
 
-A proposal is the result of `kronik propose`: a fork, a replay of real root inputs through the new code, a behavior diff and a policy outcome. It carries `verified_through_lsn`, the last LSN in main whose root inputs have run through its code. The policy lets it through, requires an approval (`kronik approve`) or denies it. `kronik promote` first runs catch-up on the traffic since the proposal, evaluates the policy again on the whole diff, and then switches the code. A proposal is a fork with a diff. On a cluster of more than one shard it covers shard 0 only, and its `warnings` say so.
+A proposal is the result of `kronik propose`: a fork, a replay of real root inputs through the new code, a behavior diff and a policy outcome. It carries `verified_through_lsn`, the last LSN in main whose root inputs have run through its code. The policy lets it through, requires an approval (`kronik approve`) or denies it. `kronik promote` first runs catch-up on the traffic since the proposal, evaluates the policy again on the whole diff, and then switches the code.
+
+With several shards, read `cluster.windows` for the fork point, end and verified LSN on each shard. The scalar LSNs are shard 0's only. A saved proposal that warns it replayed only shard 0 still has partial coverage: propose again.
 
     kronik propose ./dist/billing.wasm --window 1h --reason "Apply EU VAT"
     kronik diff show p-7h3k --md
@@ -344,6 +348,8 @@ See also: [`behavior-diff`](#behavior-diff), [`grounding`](#grounding), [`fork`]
 What changes in responses, effects, state, errors and resources. Milestone M3.
 
 The behavior diff is the difference in responses, effects, state, errors and resources between production and a fork for the same root inputs. It is written as JSON (`kronik.diff/v1`) and rendered as Markdown, origins first: an origin is the first turn in a causal tree that differs despite identical input, and differences further down the tree are its consequences. Identity replay, the same code through the same history, must always give an empty diff.
+
+On a cluster, `base.cluster.windows` describes every shard, including idle ones. `base.shards` means partial coverage instead. Neither is present for a single-shard replay.
 
     kronik diff show p-7h3k --md
 

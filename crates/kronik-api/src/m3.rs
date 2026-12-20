@@ -5,6 +5,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use kronik_core::error::{ApiError, ErrorCode};
 use kronik_core::time::parse_rfc3339;
+use kronik_fork::cluster::Point;
 use kronik_fork::diff::{DiffOptions, Mode};
 use kronik_fork::proposal::{Proposal, Proposals, ProposeRequest as Propose};
 use kronik_fork::watch::{Watch, Watches};
@@ -119,27 +120,28 @@ fn kinds_detail<'a>(kinds: impl IntoIterator<Item = &'a pb::KindVersion>) -> Str
         .join(",")
 }
 
-fn proposal_info(p: &Proposal, props: &Proposals) -> ProposalInfo {
+fn proposal_info(p: Proposal, props: &Proposals) -> ProposalInfo {
     ProposalInfo {
         approval_requests: Vec::new(),
         approvals: Vec::new(),
-        id: p.id.clone(),
-        fork: p.fork.clone(),
-        status: p.status.clone(),
-        fork_lsn: p.fork_lsn,
-        verified_through_lsn: p.verified_through_lsn,
-        diff_hash: p.diff_hash.clone(),
-        policy: p.policy.clone(),
-        summary: p.summary.clone(),
-        kinds: kinds_json(&p.kinds),
-        unchanged: kinds_json(&p.unchanged),
-        warnings: props.warnings(p),
+        warnings: props.warnings(&p),
         progress: props.progress(&p.id).map(|g| ProposalProgress {
             isolated_done: g.isolated_done,
             isolated_total: g.isolated_total,
             continuous_done: g.continuous_done,
             continuous_total: g.continuous_total,
         }),
+        id: p.id,
+        fork: p.fork,
+        status: p.status,
+        fork_lsn: p.fork_lsn,
+        verified_through_lsn: p.verified_through_lsn,
+        cluster: p.cluster,
+        diff_hash: p.diff_hash,
+        policy: p.policy,
+        summary: p.summary,
+        kinds: kinds_json(&p.kinds),
+        unchanged: kinds_json(&p.unchanged),
         error: p.error.as_ref().map(ApiError::to_json),
         rebase: p.rebase.as_ref().map(|r| RebaseView {
             rolled_back_epoch: r.rolled_back_epoch,
@@ -227,21 +229,12 @@ impl Api {
         })
     }
 
-    async fn fork_point(&self, at: &ForkPoint) -> Result<u64> {
+    async fn fork_lsn(&self, at: Point) -> Result<u64> {
         let head = self.node.applied_lsn();
         match at {
-            ForkPoint::Lsn(l) => Ok(*l),
-            ForkPoint::Text(t) if t == "now" => Ok(head),
-            ForkPoint::Text(t) => {
-                let ms = parse_rfc3339(t).ok_or_else(|| {
-                    bad(format!(
-                        "at must be an LSN, \"now\" or an RFC 3339 time, not {t:?}"
-                    ))
-                })?;
-                // The last LSN whose turn ran at or before that logical time.
-                // Segment marks skip segments that cannot hold it (#197). A
-                // configuration-only segment keeps the previous mark, so the
-                // read walks back to the turn (#217).
+            Point::Lsn(lsn) => Ok(lsn),
+            Point::Head => Ok(head),
+            Point::Time(ms) => {
                 let segments = self.node.store().db().segments().map_err(internal)?;
                 kronik_fork::window::last_lsn_at_or_before(self.node.reader(), &segments, head, ms)
                     .await
@@ -253,18 +246,29 @@ impl Api {
     async fn fork_create(&self, req: &AuthorizedRequest, caller: &Caller) -> Result<ApiResponse> {
         let r: ForkCreateRequest = json(&req.body)?;
         reason(&r.reason)?;
-        let lsn = self.fork_point(&r.at).await?;
-        let (p, dry_run) = self
-            .proposals()?
-            .create_fork(
-                r.name.clone(),
-                lsn,
-                no_pii(r.no_pii, caller),
-                self.audit(req, r.reason.clone()).await,
-                r.dry_run,
-                req.authority.clone(),
-            )
-            .await?;
+        let at = match r.at {
+            ForkPoint::Lsn(lsn) => Point::Lsn(lsn),
+            ForkPoint::Text(t) if t == "now" => Point::Head,
+            ForkPoint::Text(t) => Point::Time(parse_rfc3339(&t).ok_or_else(|| {
+                bad(format!(
+                    "at must be an LSN, \"now\" or an RFC 3339 time, not {t:?}"
+                ))
+            })?),
+        };
+        let props = self.proposals()?;
+        let masked = no_pii(r.no_pii, caller);
+        let audit = self.audit(req, r.reason.clone()).await;
+        let authority = req.authority.clone();
+        let (p, dry_run) = if self.node.cluster_shards().is_some_and(|count| count > 1) {
+            props
+                .create_fork_at(r.name, at, masked, audit, r.dry_run, authority)
+                .await?
+        } else {
+            let lsn = self.fork_lsn(at).await?;
+            props
+                .create_fork(r.name, lsn, masked, audit, r.dry_run, authority)
+                .await?
+        };
         if !dry_run {
             let details = [
                 ("at", p.fork_lsn.to_string()),
@@ -278,6 +282,7 @@ impl Api {
             fork: ForkInfo {
                 name: p.id,
                 fork_lsn: p.fork_lsn,
+                cluster: p.cluster,
                 no_pii: p.options.no_pii,
                 proposal_id: None,
             },
@@ -292,11 +297,13 @@ impl Api {
             .await
             .into_iter()
             .map(|p| ForkEntry {
-                name: p.fork.clone(),
+                name: p.fork,
                 fork_lsn: p.fork_lsn,
                 head_lsn: head,
-                proposal_id: (!p.plain_fork).then(|| p.id.clone()),
+                proposal_id: (!p.plain_fork).then_some(p.id),
                 verified_through_lsn: p.verified_through_lsn,
+                diff_hash: (p.cluster.is_some() && !p.diff_hash.is_empty()).then_some(p.diff_hash),
+                cluster: p.cluster,
             })
             .collect();
         ok(&ForksResponse { forks })
@@ -361,6 +368,7 @@ impl Api {
             fork: p.id,
             summary: p.summary,
             diff_hash: p.diff_hash,
+            cluster: p.cluster,
         })
     }
 
@@ -434,7 +442,7 @@ impl Api {
         if dry_run {
             return self.ok_scrubbed_committed(ProposeResponse {
                 dry_run,
-                proposal: proposal_info(&p, props),
+                proposal: proposal_info(p, props),
             });
         }
         let p = if r.run_async {
@@ -444,7 +452,7 @@ impl Api {
         };
         self.ok_scrubbed_committed(ProposeResponse {
             dry_run,
-            proposal: proposal_info(&p, props),
+            proposal: proposal_info(p, props),
         })
     }
 
@@ -453,7 +461,7 @@ impl Api {
         let proposals = props
             .list()
             .await
-            .iter()
+            .into_iter()
             .filter(|p| !p.plain_fork)
             .map(|p| proposal_info(p, props))
             .collect();
@@ -462,7 +470,9 @@ impl Api {
 
     async fn proposal(&self, id: &str, caller: &Caller) -> Result<ApiResponse> {
         let props = self.proposals()?;
-        let mut info = proposal_info(&props.get(id).await?, props);
+        let mut p = props.get(id).await?;
+        let mut approved = p.approved.take();
+        let mut info = proposal_info(p, props);
         let token_id = |value: String| approval_token_id(value, caller.has(Scope::PiiRead));
         info.approval_requests = props
             .approval_requests(id)?
@@ -486,9 +496,15 @@ impl Api {
                     &audit.token_id,
                     caller.has(Scope::PiiRead),
                 )?;
+                let diff_hash = format!("b3:{}", kronik_core::ids::hex(&approval.diff_hash));
+                let cluster = approved
+                    .as_mut()
+                    .filter(|a| a.lsn == lsn && a.diff_hash == diff_hash)
+                    .and_then(|a| a.cluster.take());
                 Ok(ReviewedApproval {
                     lsn,
-                    diff_hash: format!("b3:{}", kronik_core::ids::hex(&approval.diff_hash)),
+                    diff_hash,
+                    cluster,
                     verified_through_lsn: approval.verified_through_lsn,
                     token_id: token_id(audit.token_id),
                     reason: audit.reason,
@@ -518,6 +534,7 @@ impl Api {
                 proposal_id: id.to_owned(),
                 diff_hash: p.diff_hash,
                 verified_through_lsn: p.verified_through_lsn,
+                cluster: p.cluster,
                 lsn,
                 command,
             },
@@ -862,6 +879,7 @@ impl Api {
                 proposal_id: id.to_owned(),
                 diff_hash: a.diff_hash,
                 verified_through_lsn: verified,
+                cluster: a.cluster,
                 lsn: a.lsn,
             },
         })
@@ -887,6 +905,8 @@ impl Api {
                 effective_lsn: 0,
                 verified_through_lsn: p.verified_through_lsn,
                 unverified_inputs: p.unverified_inputs,
+                diff_hash: p.cluster.is_some().then_some(p.diff_hash),
+                cluster: p.cluster,
                 kinds: p.kinds.iter().map(kind_json).collect(),
             },
             policy: p.policy,
@@ -943,7 +963,7 @@ impl Api {
         }
         self.ok_scrubbed_committed(ProposeResponse {
             dry_run,
-            proposal: proposal_info(&p, props),
+            proposal: proposal_info(p, props),
         })
     }
 
@@ -970,6 +990,8 @@ impl Api {
                 effective_lsn: 0,
                 verified_through_lsn: 0,
                 unverified_inputs: 0,
+                diff_hash: None,
+                cluster: None,
                 kinds: kinds.iter().map(kind_json).collect(),
             },
         })
@@ -1204,6 +1226,7 @@ mod tests {
             lsn: 1,
             diff_hash: "b3:00".into(),
             verified_through_lsn: 1,
+            cluster: None,
             token_id: approval_token_id(owner.clone(), false),
             reason: "reviewed".into(),
             wall_time_ms: 1,

@@ -197,6 +197,32 @@
     "DiffValue": {
       "description": "A value on one side: a state value, a header, a body or part of one, an SQL row; null when that side has none. A blob body (M25) is `{\"blob\": \"b3:…\", \"size\": N}`: its identity and size, never its bytes or its subject. A value with a subject is never shown, nor is the subject id: a state value, body or header value is `{\"redacted\": true, \"subject\": \"s:<12 hex>\", \"hash\": \"k:<16 hex>\"}`, a value in an SQL row `\"[redacted:s:<12 hex>:k:<16 hex>]\"`. `s:` is a keyed hash of the subject id (equal subjects give equal ones), `k:` a keyed hash of the subject and the value; both are `-` when the diff was built without the master key (`kronik upgrade check`). In a `--no-pii` fork, what a turn that used SQL produced is redacted under the subject `[sql]`, shown as is. For a caller without `pii:read`, a response's, frame's or effect's body value that is not one of those, and a credential header's value, is `\"[redacted]\"` (a header's list of values keeps its length)."
     },
+    "DiffCluster": {
+      "description": "Closed cuts for all shards, including idle shards, in shard number order. The scalar LSNs alongside this object describe shard 0 only.",
+      "type": "object",
+      "required": ["start_shortened", "end_shortened", "windows"],
+      "additionalProperties": false,
+      "properties": {
+        "start_shortened": { "type": "boolean", "description": "The requested start was adjusted for retention or consistency." },
+        "end_shortened": { "type": "boolean", "description": "The end was moved back for consistency." },
+        "windows": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "description": "Local LSNs in (fork_lsn, to_lsn]. Verification stays at fork_lsn before replay or when isolated replay alone skips any root.",
+            "type": "object",
+            "required": ["shard", "fork_lsn", "to_lsn", "verified_through_lsn"],
+            "additionalProperties": false,
+            "properties": {
+              "shard": { "$ref": "#/$defs/DiffCount" },
+              "fork_lsn": { "$ref": "#/$defs/DiffCount" },
+              "to_lsn": { "$ref": "#/$defs/DiffCount" },
+              "verified_through_lsn": { "$ref": "#/$defs/DiffCount" }
+            }
+          }
+        }
+      }
+    },
     "DiffBase": {
       "description": "Where the fork starts and which root inputs ran. With cluster coverage the scalar positions describe shard 0.",
       "not": { "required": ["cluster", "shards"] },
@@ -244,31 +270,7 @@
             }
           }
         },
-        "cluster": {
-          "description": "Whole-cluster replay. Both cuts are closed under dependencies. Windows include idle shards in shard number order.",
-          "type": "object",
-          "required": ["start_shortened", "end_shortened", "windows"],
-          "additionalProperties": false,
-          "properties": {
-            "start_shortened": { "type": "boolean" },
-            "end_shortened": { "type": "boolean" },
-            "windows": {
-              "type": "array",
-              "minItems": 1,
-              "items": {
-                "type": "object",
-                "required": ["shard", "fork_lsn", "to_lsn", "verified_through_lsn"],
-                "additionalProperties": false,
-                "properties": {
-                  "shard": { "$ref": "#/$defs/DiffCount" },
-                  "fork_lsn": { "$ref": "#/$defs/DiffCount" },
-                  "to_lsn": { "$ref": "#/$defs/DiffCount" },
-                  "verified_through_lsn": { "$ref": "#/$defs/DiffCount" }
-                }
-              }
-            }
-          }
-        },
+        "cluster": { "$ref": "#/$defs/DiffCluster" },
         "shards": {
           "description": "Partial coverage only. The diff does not cover the actors of the other shards and can show differences the code did not make where actors of different shards send to or call each other.",
           "type": "object",

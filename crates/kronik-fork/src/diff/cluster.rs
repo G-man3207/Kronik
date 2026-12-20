@@ -7,14 +7,14 @@ use crate::replay::production_store;
 use kronik_policy::{Evaluation, RuleSet};
 
 /// The two closed cuts, in shard number order.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterCoverage {
     pub start_shortened: bool,
     pub end_shortened: bool,
     pub windows: Vec<ShardWindow>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShardWindow {
     pub shard: u32,
     pub fork_lsn: Lsn,
@@ -22,7 +22,7 @@ pub struct ShardWindow {
     pub verified_through_lsn: Lsn,
 }
 
-/// A comparison and the policy evaluated on its canonical bytes. Not a proposal.
+/// A comparison and the policy evaluated on its canonical bytes.
 pub struct ClusterDiff {
     pub diff: Diff,
     pub bytes: Vec<u8>,
@@ -38,7 +38,22 @@ impl ClusterReplay {
         options: DiffOptions,
         rules: &RuleSet,
     ) -> Result<ClusterDiff, ReplayError> {
-        check_options(&options).map_err(ReplayError::Host)?;
+        self.check_cluster_options(&options)?;
+        let trees = if options.mode.isolated() {
+            self.sampled(options.sample).await?
+        } else {
+            Vec::new()
+        };
+        let shards = if options.mode.continuous() {
+            self.continuous().await?
+        } else {
+            Vec::new()
+        };
+        self.compare(options, rules, trees, shards)
+    }
+
+    pub(crate) fn check_cluster_options(&self, options: &DiffOptions) -> Result<(), ReplayError> {
+        check_options(options).map_err(ReplayError::Host)?;
         if options.no_pii && !self.setups[0].index.no_pii {
             return Err(ReplayError::Host(
                 "no_pii requires a masked cluster window".into(),
@@ -53,25 +68,26 @@ impl ClusterReplay {
                 "cluster replay requires recorded-only dispatch".into(),
             ));
         }
-        let trees = if options.mode.isolated() {
-            self.sampled(options.sample).await?
-        } else {
-            Vec::new()
-        };
-        let shards = if options.mode.continuous() {
-            self.continuous().await?
-        } else {
-            Vec::new()
-        };
-        self.compare(options, rules, trees, shards)
+        Ok(())
     }
 
     pub(crate) fn compare(
+        &self,
+        options: DiffOptions,
+        rules: &RuleSet,
+        trees: Vec<ClusterTree>,
+        shards: Vec<ShardResult>,
+    ) -> Result<ClusterDiff, ReplayError> {
+        self.compare_with(options, rules, trees, shards, |_| {})
+    }
+
+    pub(crate) fn compare_with(
         &self,
         mut options: DiffOptions,
         rules: &RuleSet,
         mut trees: Vec<ClusterTree>,
         mut shards: Vec<ShardResult>,
+        mut retain: impl FnMut(&mut Vec<ForkTurn>),
     ) -> Result<ClusterDiff, ReplayError> {
         let first = &self.setups[0];
         options.no_pii = first.index.no_pii;
@@ -125,6 +141,7 @@ impl ClusterReplay {
                 append_turns(&mut fork, turns, index);
             }
             acc.compare(&prod, &sql_tagged(&fork), Some(anchor), true);
+            retain(&mut fork);
         }
         if mode.isolated() && options.sample == 1.0 && replayed != roots {
             return Err(ReplayError::Unavailable(
@@ -169,6 +186,7 @@ impl ClusterReplay {
                 )?);
             }
             state.sort_unstable_by(|a, b| a.actor.cmp(&b.actor));
+            retain(&mut fork);
         }
         let verified = mode.continuous() || replayed == roots;
         let windows = indexes
@@ -187,7 +205,7 @@ impl ClusterReplay {
             .collect();
         let report = Report {
             fork: &first.fork,
-            proposal_id: None,
+            proposal_id: first.fork.starts_with("p-").then_some(&first.fork),
             indexes: &indexes,
             code: self.code.clone(),
             options,

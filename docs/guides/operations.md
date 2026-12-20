@@ -881,7 +881,7 @@ stays the same when it is replayed again.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `max_gap` | `"2s"` | Promotion first lets the fork's continuous replay catch up with production until it is at most this far behind, in logical time |
+| `max_gap` | `"2s"` | Promotion first lets the fork's replay catch up with production until it is at most this far behind in logical time on each shard |
 | `catch_up_timeout` | `"300s"` | If it hasn't caught up by then, promotion fails with `PROPOSAL_STALE` |
 
 ### [rebase]
@@ -1744,15 +1744,61 @@ can name a different turn. The trace shows only the turns indexed on
 the requested shard, so a call to another shard can have its caller
 and callee in separate traces.
 
-A fork and its replay (`kronik propose`, `replay`, `promote`'s catch-up) have
-shard 0's history only, until replays are distributed (M18). `kronik propose`
-and `promote` say so: `Warning: the replay covers only shard 0 of the
-cluster's 256 shards ...` (`warnings` in their JSON, and the diff's
-`base.shards`, with the `count` of shards and those `replayed`). Neither the
-diff nor the policy evaluation covers the actors of the other shards, and the
-unverified inputs that `promote` counts are shard 0's. Where actors of different shards send to
-or call each other, the diff can show differences with the same code. A rule
-can hold every such proposal for an approval:
+**Reviewing a change on several shards.** `kronik fork create`, `replay`
+and `propose` choose a position on every shard. `--at now` uses each
+shard's head. An RFC 3339 time bounds each shard's logical time. A number
+(`--at` or `replay --to`) bounds shard 0 and uses its logical time to
+bound the others: it does **not** mean the same LSN everywhere.
+`propose --window` counts back from the newest root input on any shard.
+Kronik moves the boundaries back where necessary so they do not split a
+call or include receipt of a message without its send. Traffic between
+shards is not counted again as new root inputs. Multi-shard replay uses
+recordings, not live GETs, stubs, simulators or copies of foreign actors.
+You cannot send a manual message into a multi-shard replay fork.
+
+Read **every** `Shard` line in `kronik proposal status <id>` or `kronik
+diff show <id>`. The JSON proposal's `cluster` and the diff's
+`base.cluster` give the same `windows`, in shard order, including idle
+shards. For instance:
+
+```text
+  Shard 0       lsn (40, 40], verified through 40
+  Shard 1       lsn (19, 26], verified through 26
+```
+
+Shard 0 had no traffic here. Shard 1 was checked after LSN 19 through 26.
+Each window has `shard`, `fork_lsn`, `to_lsn` and `verified_through_lsn`.
+The scalar LSNs outside `cluster` describe **shard 0 only**. Check
+`start_shortened` and `end_shortened`: consistency can move either cut,
+and retention can shorten the requested window. Before replay completes,
+the verified positions are the starts. If isolated replay alone skips a
+root, they stay there on **all** shards. For promotion use `--mode both`,
+`--mode continuous` or an unsampled isolated replay.
+
+If the client disconnects, find the job with `kronik proposals list` and
+resume following it with `kronik proposal wait <id>`. Review the saved
+diff and pass its hash to `kronik approve <id> --diff-hash <hash> --reason
+"..."`. `kronik promote <id> --dry-run --reason "..."` checks catch-up
+and policy without saving the result or switching code. A real promotion
+checks every shard again, even if shard 0 has not moved. Review the new
+diff if approval is required again. If history has expired, the gap did
+not close in time or the proposal is stale, resolve the cause and propose
+again. Never treat missing shard evidence as an empty diff.
+
+One epoch switches the cluster. Each shard's `Deployment` records its
+own verified position and count of root inputs between that position
+and the switch. `Shard 0 gap` (`deployment.unverified_inputs` in JSON)
+is **not** the cluster total. `deployment.cluster.windows` gives all
+verified positions and `deployment.diff_hash` identifies the diff the
+policy checked. `rollback --by-replay` is unavailable with several shards.
+
+Saved partial diffs still have `base.shards` (`count`, `replayed`), not
+`base.cluster`. The warning that the replay covers only shard 0 still
+applies: other actors were omitted, and traffic across shards can show
+differences the code did not make. An old approval is not proof of
+whole-cluster coverage. Promotion refuses a partial proposal with
+`PROPOSAL_STALE`; propose again. The existing policy test for partial
+coverage still works:
 
 ```toml
 [[rule]]
@@ -1762,7 +1808,7 @@ action = "require_approval"
 ```
 
 [Shipping](#shipping-to-object-storage) and `kronik restore` have shard 0
-only as well (#1185). The member that leads shard 0 uploads shard 0's log,
+only (#1185). The member that leads shard 0 uploads shard 0's log,
 snapshots and blobs, with the deployed code; the logs, snapshots, actor
 databases and blobs of the shards above 0 (`<data_dir>/shards/<s>/`) reach
 no bucket. A restore brings back the actors the node had before `cluster
@@ -2949,7 +2995,8 @@ When a proposal's `--window` reaches back before the oldest point still
 kept, or before the history window, the fork starts at the oldest point it
 may take and the proposal says so: `Warning: retention cut the window ...`
 in `kronik propose`, `warnings` in its JSON and `base.window_cut` in the
-diff.
+diff. With several shards, check `base.cluster.start_shortened` and the
+individual `fork_lsn` values in `base.cluster.windows`.
 
 The same window is how far back a fork, a replay or a proposal may start:
 `history` of logical time back from the newest record. A fork point older

@@ -287,6 +287,22 @@ async fn saved_windows_bind_the_history_and_require_every_group_even_when_idle()
     w.save(dir.path()).unwrap();
     let heads = |s: u32| Some(h.heads[s as usize]);
     let mut history = h.source(&heads);
+    let early = history
+        .capture(Start::At(Point::Time(0)), Point::Time(10))
+        .await
+        .unwrap();
+    assert!(
+        !history
+            .within_gap(&early.saved, Duration::from_millis(89))
+            .await
+            .unwrap()
+    );
+    assert!(
+        history
+            .within_gap(&early.saved, Duration::from_millis(90))
+            .await
+            .unwrap()
+    );
     let reopened = history.reopen(dir.path()).await.unwrap();
     assert_eq!(reopened.end.positions, [0, 2, 0]);
     assert_eq!(reopened.shards[1].roots.len(), 2);
@@ -295,6 +311,12 @@ async fn saved_windows_bind_the_history_and_require_every_group_even_when_idle()
     history.cluster_id = "three";
     history.history = Duration::from_millis(1);
     assert!(history.reopen(dir.path()).await.is_err());
+    assert!(
+        history
+            .resume(early.saved.clone(), Some(Point::Head))
+            .await
+            .is_err()
+    );
     let short = history
         .capture(Start::Window(100), Point::Head)
         .await
@@ -304,6 +326,12 @@ async fn saved_windows_bind_the_history_and_require_every_group_even_when_idle()
     let missing = h.source(&|s| if s == 2 { None } else { Some(0) });
     assert!(
         missing
+            .resume(early.saved.clone(), Some(Point::Head))
+            .await
+            .is_err()
+    );
+    assert!(
+        missing
             .capture(Start::Window(100), Point::Head)
             .await
             .is_err()
@@ -311,6 +339,12 @@ async fn saved_windows_bind_the_history_and_require_every_group_even_when_idle()
     write(101);
     let error = h.source(&heads).reopen(dir.path()).await.err().unwrap();
     assert!(error.message.contains("different history"));
+    assert!(
+        h.source(&heads)
+            .resume(w.saved, Some(Point::Head))
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]

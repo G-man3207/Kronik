@@ -1,6 +1,15 @@
 //! Deploys, routes, pins and code switches.
 use super::*;
 
+enum SwitchCheck {
+    Ordinary,
+    Watch(u64),
+    Cluster {
+        expected_epoch: u64,
+        verified_shards: Vec<Lsn>,
+    },
+}
+
 impl Node {
     /// `kronik deploy` of a kind without history.
     pub async fn deploy(
@@ -82,6 +91,7 @@ impl Node {
             effective_lsn: 0,
             verified_through_lsn: 0,
             unverified_inputs: 0,
+            verified_shards: Vec::new(),
             cause: pb::DeploymentCause::Deploy as i32,
             proposal_id: String::new(),
             rollback_of_epoch: 0,
@@ -288,7 +298,31 @@ impl Node {
             audit,
             dry_run,
             OperationOrigin::Request(authority),
-            None,
+            SwitchCheck::Ordinary,
+        )
+        .await
+    }
+
+    /// Promotes on shard 0 at the configuration epoch used for policy judgment.
+    /// `verified_shards` is indexed by shard; the returned LSN and gap are shard 0's.
+    pub async fn switch_cluster_code(
+        &self,
+        switch: CodeSwitch,
+        verified_shards: Vec<u64>,
+        expected_epoch: u64,
+        audit: pb::Audit,
+        dry_run: bool,
+        authority: AuthLease,
+    ) -> Result<(u64, Lsn, u64), ApiError> {
+        self.switch_code_impl(
+            switch,
+            audit,
+            dry_run,
+            OperationOrigin::Request(authority),
+            SwitchCheck::Cluster {
+                expected_epoch,
+                verified_shards,
+            },
         )
         .await
     }
@@ -338,30 +372,29 @@ impl Node {
         switch.cause = pb::DeploymentCause::Rollback;
         audit.token_id.clear();
         audit.token_id.push_str("kronik");
-        let watched = Some(switch.rollback_of_epoch);
-        self.switch_code_impl(switch, audit, false, OperationOrigin::Internal, watched)
+        let check = SwitchCheck::Watch(switch.rollback_of_epoch);
+        self.switch_code_impl(switch, audit, false, OperationOrigin::Internal, check)
             .await
     }
 
-    /// Main's root inputs with `after < lsn <= through`: what a `Deployment`
-    /// at `through` leaves unverified (docs/design/m3-fork.md §8).
-    async fn root_inputs_between(&self, after: Lsn, through: Lsn) -> Result<u64, ApiError> {
-        if through <= after {
-            return Ok(0);
+    pub(super) fn cluster_verified_lsn(
+        &self,
+        verified_shards: &[Lsn],
+        zero: Lsn,
+    ) -> Result<Lsn, ApiError> {
+        if self
+            .cluster_shards()
+            .is_some_and(|n| n as usize == verified_shards.len())
+            && verified_shards.first() == Some(&zero)
+            && let Some(&verified) = verified_shards.get(self.cfg.shard as usize)
+        {
+            return Ok(verified);
         }
-        let mut roots = 0u64;
-        self.reader
-            .read(after + 1, through, |c| {
-                if let Record::TurnRecord(t) = &c.record
-                    && causal::is_root_input(t)
-                {
-                    roots += 1;
-                }
-                Ok(())
-            })
-            .await
-            .map_err(log_err)?;
-        Ok(roots)
+        Err(ApiError::new(
+            ErrorCode::ProposalStale,
+            "the proposal's verified positions do not cover the current cluster",
+        )
+        .with_hint("Propose again with a replay covering every shard."))
     }
 
     /// The turn-commit half of a promote, giving up when the request that
@@ -393,25 +426,52 @@ impl Node {
         })
     }
 
-    /// The root inputs a promote of `switch` leaves behind through
-    /// `through`: none for any other cause.
-    async fn unverified_inputs(&self, switch: &CodeSwitch, through: Lsn) -> Result<u64, ApiError> {
-        if switch.cause != pb::DeploymentCause::Promote {
-            return Ok(0);
+    pub(super) async fn hold_promotion(
+        &self,
+        deployment: &mut pb::Deployment,
+        origin: &OperationOrigin,
+    ) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>, ApiError> {
+        let commits = self.hold_turn_commits(origin).await?;
+        let through = self.log_barrier().await?;
+        let after = deployment.verified_through_lsn;
+        let mut seen = after;
+        let mut roots = 0;
+        if after < through {
+            self.reader
+                .read(after + 1, through, |c| {
+                    seen += 1;
+                    if let Record::TurnRecord(t) = &c.record
+                        && causal::is_root_input(t)
+                    {
+                        roots += 1;
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(log_err)?;
         }
-        self.root_inputs_between(switch.verified_through_lsn, through)
-            .await
+        if !deployment.verified_shards.is_empty() && seen != through {
+            return Err(ApiError::new(
+                ErrorCode::ProposalStale,
+                format!(
+                    "shard {} cannot establish the promotion gap from verified LSN {after} \
+                     through its log head {through}",
+                    self.cfg.shard
+                ),
+            )
+            .with_hint("Check the shard's retained history and propose again."));
+        }
+        deployment.unverified_inputs = roots;
+        Ok(commits)
     }
 
-    /// `watched`: a watch's rollback, of the deployment that must still be
-    /// the last one of every pinned kind.
     async fn switch_code_impl(
         &self,
         switch: CodeSwitch,
         audit: pb::Audit,
         dry_run: bool,
         origin: OperationOrigin,
-        watched: Option<u64>,
+        check: SwitchCheck,
     ) -> Result<(u64, Lsn, u64), ApiError> {
         origin.check()?;
         // Promote and rollback: needed in an incident, also on a full disk.
@@ -420,9 +480,45 @@ impl Node {
             OperationOrigin::Internal => self.deploy_lock.clone().lock_owned().await,
             OperationOrigin::Request(authority) => self.lock_deploy_authorized(authority).await?,
         };
-        if let Some(epoch) = watched {
-            self.check_last_deployment(epoch, &switch.pinned)?;
-        }
+        let current = self.epoch();
+        let promote = switch.cause == pb::DeploymentCause::Promote;
+        let verified_shards = match check {
+            SwitchCheck::Cluster {
+                expected_epoch,
+                verified_shards,
+            } => {
+                if !promote || self.cfg.shard != 0 {
+                    return Err(ApiError::new(
+                        ErrorCode::BadRequest,
+                        "a cluster promotion must be submitted on shard 0",
+                    ));
+                }
+                if current != expected_epoch {
+                    return Err(ApiError::new(
+                        ErrorCode::ProposalStale,
+                        format!(
+                            "configuration changed from epoch {expected_epoch} to {current} \
+                             after policy evaluation"
+                        ),
+                    )
+                    .with_hint("Run promote again to evaluate the current configuration."));
+                }
+                self.cluster_verified_lsn(&verified_shards, switch.verified_through_lsn)?;
+                verified_shards
+            }
+            SwitchCheck::Ordinary if promote && self.sharded().is_some() => {
+                return Err(ApiError::new(
+                    ErrorCode::ProposalStale,
+                    "a cluster promotion needs verified positions for every shard",
+                )
+                .with_hint("Propose again with a replay covering every shard."));
+            }
+            SwitchCheck::Ordinary => Vec::new(),
+            SwitchCheck::Watch(epoch) => {
+                self.check_last_deployment(epoch, &switch.pinned)?;
+                Vec::new()
+            }
+        };
         self.check_pins(&switch.pinned)?;
         self.check_set_routes(&switch.kinds)?;
         let mut installs = Vec::with_capacity(switch.kinds.len());
@@ -436,48 +532,35 @@ impl Node {
             let program = self.code.get(&hash).map_err(internal)?;
             installs.push((v.clone(), program, hash));
         }
-        let epoch = self.epoch.load(Ordering::Acquire) + 1;
-        if dry_run {
-            if switch.cause != pb::DeploymentCause::Promote {
-                return Ok((epoch, 0, 0));
-            }
-            // The same barrier the switch would take, so for the same state
-            // this projects what the Deployment would record.
-            let commits = self.hold_turn_commits(&origin).await?;
-            let through = self.log_barrier().await?;
-            let unverified_inputs = self.unverified_inputs(&switch, through).await?;
-            drop(commits);
-            return Ok((epoch, 0, unverified_inputs));
-        }
-        let gate = match &origin {
-            OperationOrigin::Internal => self.gate.switch().await,
-            OperationOrigin::Request(authority) => self.switch_authorized(authority).await?,
-        };
-        // A promote is ordered against record appends, not running turns: an
-        // append already under way gets its LSN and is counted, and one that
-        // arrives later gets its LSN above the Deployment (issue #126). The
-        // gate is what keeps a new turn from starting here.
-        let commits = if switch.cause == pb::DeploymentCause::Promote {
-            Some(self.hold_turn_commits(&origin).await?)
-        } else {
+        let epoch = current + 1;
+        let gate = if dry_run {
             None
-        };
-        let unverified_inputs = if commits.is_some() {
-            let through = self.log_barrier().await?;
-            self.unverified_inputs(&switch, through).await?
         } else {
-            0
+            Some(match &origin {
+                OperationOrigin::Internal => self.gate.switch().await,
+                OperationOrigin::Request(authority) => self.switch_authorized(authority).await?,
+            })
         };
-        let record = pb::Deployment {
+        let mut record = pb::Deployment {
             epoch,
             kinds: switch.kinds,
             effective_lsn: 0,
             verified_through_lsn: switch.verified_through_lsn,
-            unverified_inputs,
+            unverified_inputs: 0,
+            verified_shards,
             cause: switch.cause as i32,
             proposal_id: switch.proposal_id,
             rollback_of_epoch: switch.rollback_of_epoch,
             audit: Some(audit),
+        };
+        let commits = if promote {
+            Some(self.hold_promotion(&mut record, &origin).await?)
+        } else {
+            None
+        };
+        let unverified_inputs = record.unverified_inputs;
+        let Some(gate) = gate else {
+            return Ok((epoch, 0, unverified_inputs));
         };
         let lsn = self
             .finish_switch(

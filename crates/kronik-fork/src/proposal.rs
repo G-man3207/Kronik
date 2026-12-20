@@ -29,11 +29,13 @@ use prost::Message as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::diff::{self, DiffOptions, ShardCoverage};
+use crate::cluster::{Coordinator, Point, Saved, Start, Topology};
+use crate::diff::{self, ClusterCoverage, DiffOptions, ShardCoverage};
 use crate::index::ProductionIndex;
 use crate::replay::{self, Continuous, ForkKind, ReplaySetup, TreeResult};
 use crate::{CodeEntry, fork_kinds, markdown, sample};
 
+mod cluster;
 mod copies;
 pub mod preview;
 mod rebase;
@@ -84,6 +86,10 @@ pub struct Approved {
     /// before this field) cannot be checked and fails closed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sampled: Option<BTreeSet<Lsn>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster: Option<ClusterCoverage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_sampled: Option<BTreeSet<(u32, Lsn)>>,
 }
 
 /// A promotion as the proposal remembers it.
@@ -138,6 +144,12 @@ pub struct Proposal {
     /// `None` for a proposal saved before this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shards: Option<ShardCoverage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster: Option<ClusterCoverage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<Saved>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_sampled: Option<BTreeSet<(u32, Lsn)>>,
     /// Why a `failed` proposal failed (M10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ApiError>,
@@ -231,6 +243,13 @@ impl Proposal {
         self.summary = summary;
         self.verified_through_lsn = d.summary.verified_through_lsn;
         self.sampled = None;
+        self.cluster_sampled = None;
+        if self.manifest.is_some() && self.cluster != d.base.cluster {
+            self.status = "stale".into();
+            self.manifest = None;
+            self.shards = Some(ShardCoverage::of(node));
+            self.cluster = None;
+        }
         Ok(true)
     }
 
@@ -340,6 +359,10 @@ impl Live {
 /// Every proposal of the node.
 pub struct Proposals {
     node: Arc<Node>,
+    cluster: Option<Arc<dyn Coordinator>>,
+    /// The member port admits one assignment per member. Each job uses
+    /// the same pool, starting with the leader.
+    replay_pool: tokio::sync::Mutex<()>,
     data: PathBuf,
     workers: usize,
     /// `[fork] live_allowlist`.
@@ -382,6 +405,7 @@ struct Job {
 /// What `propose` checked and chose before the replay.
 struct Prepared {
     id: String,
+    cluster: Option<(Topology, Saved)>,
     fork_lsn: Lsn,
     head: Lsn,
     kinds: Vec<pb::KindVersion>,
@@ -580,6 +604,8 @@ impl Proposals {
             .collect();
         Ok(Proposals {
             node,
+            cluster: None,
+            replay_pool: tokio::sync::Mutex::new(()),
             data,
             workers,
             live_allowlist: Vec::new(),
@@ -597,6 +623,11 @@ impl Proposals {
             preview_budgets: std::sync::Mutex::new(BTreeMap::new()),
             gate: None,
         })
+    }
+
+    pub fn with_cluster(mut self, cluster: Option<Arc<dyn Coordinator>>) -> Self {
+        self.cluster = cluster;
+        self
     }
 
     /// Test hook: each isolated root input of a proposal job's replay waits
@@ -722,32 +753,8 @@ impl Proposals {
         if self.get_any(fork).await.is_err() {
             return Ok(None);
         }
-        if let Some((_, root, _)) = isolated_id(turn_id) {
-            let Some(text) =
-                turn_index::isolated_lines(self.node.env(), &self.dir(fork), root).await
-            else {
-                return Ok(None);
-            };
-            let mut turns = Vec::new();
-            for line in text.lines() {
-                let v: Value = serde_json::from_str(line).map_err(internal)?;
-                if v["root_lsn"].as_u64() != Some(root) {
-                    continue;
-                }
-                let bytes = base64::engine::general_purpose::STANDARD
-                    .decode(v["record"].as_str().unwrap_or_default())
-                    .map_err(internal)?;
-                let record = pb::TurnRecord::decode(bytes.as_slice()).map_err(internal)?;
-                turns.push((v["id"].as_str().unwrap_or_default().to_owned(), 0, record));
-            }
-            let Some(target) = turns
-                .iter()
-                .find(|(i, _, _)| i == turn_id)
-                .map(|t| t.2.clone())
-            else {
-                return Ok(None);
-            };
-            return Ok(Some(ForkTree { target, turns }));
+        if rest.contains(':') || isolated_id(turn_id).is_some() {
+            return self.saved_tree(fork, turn_id).await;
         }
         let Ok(lsn) = rest.parse::<Lsn>() else {
             return Ok(None);
@@ -1096,6 +1103,24 @@ impl Proposals {
         Ok((d, bytes, hash))
     }
 
+    fn overrides(&self, kinds: &[pb::KindVersion]) -> Result<Vec<(String, ForkKind)>, ApiError> {
+        let mut new = Vec::with_capacity(kinds.len());
+        for v in kinds {
+            let hash = CodeHash::from_slice(&v.code_hash)
+                .ok_or_else(|| internal(format!("kind {:?}: bad code hash", v.kind)))?;
+            let program = self.node.code().get(&hash).map_err(internal)?;
+            new.push((
+                v.kind.clone(),
+                ForkKind {
+                    hash,
+                    program,
+                    schema_version: v.schema_version,
+                },
+            ));
+        }
+        Ok(new)
+    }
+
     /// Replays `(fork_lsn, to]` for a proposal (a rebase's when `rebase`);
     /// a dry run calls no model. `no_copies`: why this replay starts no
     /// copies of foreign actors (M14).
@@ -1116,21 +1141,8 @@ impl Proposals {
     ) -> Result<Live, ApiError> {
         crate::ensure_fork_retained(&self.node, &self.data, fork_lsn).await?;
         let index = Arc::new(self.index(fork_lsn, to, options.no_pii).await?);
-        let code = self.node.code().clone();
-        let mut new = Vec::with_capacity(kinds.len());
-        for v in kinds {
-            let hash = CodeHash::from_slice(&v.code_hash)
-                .ok_or_else(|| internal(format!("kind {:?}: bad code hash", v.kind)))?;
-            let program = code.get(&hash).map_err(internal)?;
-            new.push((
-                v.kind.clone(),
-                ForkKind {
-                    hash,
-                    program,
-                    schema_version: v.schema_version,
-                },
-            ));
-        }
+        let code = self.node.code();
+        let new = self.overrides(kinds)?;
         let fc = fork_kinds(
             &index,
             fork_lsn,
@@ -1378,21 +1390,7 @@ impl Proposals {
         audit: pb::Audit,
         authority: AuthLease,
     ) -> Result<Proposal, ApiError> {
-        let running = Proposal {
-            id: p.id.clone(),
-            fork: p.id.clone(),
-            status: "running".into(),
-            fork_lsn: p.fork_lsn,
-            created_lsn: p.head,
-            verified_through_lsn: p.fork_lsn,
-            options: p.options.clone(),
-            kinds: p.kinds.iter().map(encode_kind).collect(),
-            reason: p.reason.clone(),
-            unchanged: p.unchanged.iter().map(encode_kind).collect(),
-            window_cut: p.window_cut.clone(),
-            shards: Some(ShardCoverage::of(&self.node)),
-            ..Default::default()
-        };
+        let running = self.initial(&p);
         let details: BTreeMap<String, String> = [
             (
                 "kinds".into(),
@@ -1530,36 +1528,60 @@ impl Proposals {
         authority: AuthLease,
     ) -> Result<Prepared, ApiError> {
         diff::check_options(&req.options).map_err(|m| ApiError::new(ErrorCode::BadRequest, m))?;
-        let options = self.with_allowlist(&req.options);
+        let options = if self.cluster.is_some() {
+            req.options
+        } else {
+            self.with_allowlist(&req.options)
+        };
         if req.wasm.is_empty() {
             return Err(ApiError::new(ErrorCode::BadRequest, "no components given"));
         }
-        let head = self.node.applied_lsn();
-        let (fork_lsn, window_cut) = match req.at {
-            Some(at) if at > head => {
-                return Err(ApiError::new(
-                    ErrorCode::BadRequest,
-                    format!("at {at} is after HEAD ({head})"),
-                ));
-            }
-            Some(at) if at < self.fork_floor()? => {
-                return Err(ApiError::new(
-                    ErrorCode::BadRequest,
-                    format!(
-                        "at {at} is before main's state rebase at lsn {}",
-                        self.fork_floor()?
-                    ),
-                ));
-            }
-            Some(at) => (at, None),
-            None => {
-                let (lsn, cut) = self
-                    .fork_point(head, req.window_ms.unwrap_or(3_600_000))
-                    .await?;
-                (lsn.max(self.fork_floor()?), cut)
-            }
+        let cluster = if let Some(member) = self.cluster.as_deref() {
+            let topology = member.topology()?;
+            let start = req.at.map_or_else(
+                || Start::Window(req.window_ms.unwrap_or(3_600_000)),
+                |lsn| Start::At(Point::Lsn(lsn)),
+            );
+            let window = self
+                .cluster_run(&topology, options.no_pii)?
+                .capture(start, Point::Head)
+                .await?;
+            Some((topology, window.saved))
+        } else {
+            None
         };
-        crate::ensure_fork_retained(&self.node, &self.data, fork_lsn).await?;
+        let (head, fork_lsn, window_cut) = if let Some((_, saved)) = &cluster {
+            let (fork, end) = saved.zero();
+            (end, fork, None)
+        } else {
+            let head = self.node.applied_lsn();
+            let (fork, cut) = match req.at {
+                Some(at) if at > head => {
+                    return Err(ApiError::new(
+                        ErrorCode::BadRequest,
+                        format!("at {at} is after HEAD ({head})"),
+                    ));
+                }
+                Some(at) if at < self.fork_floor()? => {
+                    return Err(ApiError::new(
+                        ErrorCode::BadRequest,
+                        format!(
+                            "at {at} is before main's state rebase at lsn {}",
+                            self.fork_floor()?
+                        ),
+                    ));
+                }
+                Some(at) => (at, None),
+                None => {
+                    let (lsn, cut) = self
+                        .fork_point(head, req.window_ms.unwrap_or(3_600_000))
+                        .await?;
+                    (lsn.max(self.fork_floor()?), cut)
+                }
+            };
+            crate::ensure_fork_retained(&self.node, &self.data, fork).await?;
+            (head, fork, cut)
+        };
         // One fork for every changed component. A component is skipped only
         // when main runs its code now and ran it at the fork point too (M9,
         // ADR 0012): the fork runs a kind outside the set with its code at
@@ -1630,6 +1652,7 @@ impl Proposals {
         let workers = self.replay_workers(req.workers);
         Ok(Prepared {
             id,
+            cluster,
             fork_lsn,
             head,
             kinds,
@@ -1651,6 +1674,11 @@ impl Proposals {
         authority: AuthLease,
     ) -> Result<Proposal, ApiError> {
         let id = &p.id;
+        if let Some((topology, saved)) = &p.cluster {
+            return self
+                .execute_cluster(p, topology, saved, progress, dry_run, authority)
+                .await;
+        }
         let dry = dry_run.then_some(copies::DRY_RUN);
         let mut live = self
             .replay(
@@ -1669,23 +1697,13 @@ impl Proposals {
             }
         }
         let meta = Proposal {
-            id: id.clone(),
-            fork: id.clone(),
             status: if denied { "rejected" } else { "evaluated" }.into(),
-            fork_lsn: p.fork_lsn,
-            created_lsn: p.head,
             verified_through_lsn: d.summary.verified_through_lsn,
             diff_hash: hash,
             policy,
             summary: serde_json::to_value(&d.summary).map_err(internal)?,
             sampled: Some(live.sampled()),
-            options: p.options.clone(),
-            kinds: p.kinds.iter().map(encode_kind).collect(),
-            reason: p.reason.clone(),
-            unchanged: p.unchanged.iter().map(encode_kind).collect(),
-            window_cut: p.window_cut.clone(),
-            shards: Some(ShardCoverage::of(&self.node)),
-            ..Default::default()
+            ..self.initial(p)
         };
         if dry_run {
             return Ok(meta);
@@ -1819,6 +1837,8 @@ impl Proposals {
                     outcome: meta.policy["outcome"].as_str().unwrap_or("deny").to_owned(),
                     targets: changed_targets(&d).into_iter().collect(),
                     sampled,
+                    cluster: d.base.cluster,
+                    cluster_sampled: meta.cluster_sampled.clone(),
                 });
                 if meta.status == "evaluated" {
                     meta.status = "approved".into();
@@ -1868,7 +1888,7 @@ impl Proposals {
             return Ok(d.to_bytes());
         }
         let policy = (!meta.policy.is_null()).then_some(&meta.policy);
-        Ok(markdown::render(&d, policy).into_bytes())
+        Ok(cluster::markdown(markdown::render(&d, policy), &d, &bytes))
     }
 
     /// The short Markdown summary of a fork's or proposal's diff, without
@@ -1883,7 +1903,11 @@ impl Proposals {
             .grants()
             .filter_map(|g| g.capability.strip_prefix("http:"))
             .collect();
-        Ok(markdown::summary(&d, policy, &grants).into_bytes())
+        Ok(cluster::markdown(
+            markdown::summary(&d, policy, &grants),
+            &d,
+            &bytes,
+        ))
     }
 
     async fn diff_bytes(
@@ -1981,10 +2005,14 @@ impl Proposals {
         let policy = evaluate(&self.node, &bytes)?;
         let mut approved = Approved {
             lsn: 0,
+            cluster_sampled: (meta.diff_hash == current)
+                .then(|| meta.cluster_sampled.clone())
+                .flatten(),
             diff_hash: current,
             outcome: policy["outcome"].as_str().unwrap_or("deny").to_owned(),
             targets,
             sampled,
+            cluster: d.base.cluster,
         };
         if dry_run {
             return Ok((approved, verified));
@@ -2118,6 +2146,14 @@ impl Proposals {
                  kronik propose <wasm> --mode both --reason \"...\"",
             ));
         }
+        if entry.meta.rebase.is_none()
+            && (entry.meta.cluster.is_some()
+                || entry.meta.manifest.is_some()
+                || self.node.cluster_shards().is_some_and(|count| count > 1)
+                || entry.meta.shards.as_ref().is_some_and(|s| s.count > 1))
+        {
+            return self.promote_cluster(entry, audit, dry_run, authority).await;
+        }
         let fork_lsn = entry.meta.fork_lsn;
         if let Err(e) = crate::ensure_fork_retained(&self.node, &self.data, fork_lsn).await {
             if e.code != ErrorCode::BadRequest {
@@ -2196,24 +2232,7 @@ impl Proposals {
         // verified point either: catch-up moves it, outside the deploy lock,
         // past a promote that would then pass the check. A kind main already
         // runs the proposed code for is pinned to that.
-        let mut pinned = entry.meta.unchanged_versions()?;
-        let at_fork = live.index.kinds_at(entry.meta.created_lsn);
-        pinned.extend(kinds.iter().map(|k| {
-            if self
-                .node
-                .deployed(&k.kind)
-                .is_some_and(|d| d.code_hash == k.code_hash)
-            {
-                return k.clone();
-            }
-            at_fork
-                .get(&k.kind)
-                .cloned()
-                .unwrap_or_else(|| pb::KindVersion {
-                    kind: k.kind.clone(),
-                    ..Default::default()
-                })
-        }));
+        let pinned = self.pins(&entry.meta, &kinds, &live.index)?;
         // The same check as the switch's, once before catch-up: a stale
         // proposal fails before it replays (the switch's check, under the
         // deploy lock, stays authoritative).
@@ -2313,6 +2332,8 @@ impl Proposals {
         Ok(PromoteResult {
             epoch,
             lsn,
+            cluster: None,
+            diff_hash: meta.diff_hash.clone(),
             verified_through_lsn: verified,
             unverified_inputs: unverified,
             kinds,
@@ -2430,9 +2451,37 @@ impl Proposals {
         dry_run: bool,
         authority: AuthLease,
     ) -> Result<(Proposal, bool), ApiError> {
+        self.create_fork_at(
+            name,
+            Point::Lsn(fork_lsn),
+            no_pii,
+            audit,
+            dry_run,
+            authority,
+        )
+        .await
+    }
+
+    pub async fn create_fork_at(
+        self: &Arc<Self>,
+        name: Option<String>,
+        at: Point,
+        no_pii: bool,
+        audit: pb::Audit,
+        dry_run: bool,
+        authority: AuthLease,
+    ) -> Result<(Proposal, bool), ApiError> {
         let this = self.clone();
         self.node.authorized_effect(authority, move || async move {
             let head = this.node.applied_lsn();
+            let (fork_lsn, manifest) = if let Some(member) = this.cluster.as_deref() {
+                let topology = member.topology()?;
+                let window = this.cluster_run(&topology, no_pii)?.capture(Start::At(at), at).await?;
+                (window.start.positions[0], Some(window.saved))
+            } else {
+            let Point::Lsn(fork_lsn) = at else {
+                return Err(ApiError::new(ErrorCode::BadRequest, "expected a local fork LSN"));
+            };
             if fork_lsn > head {
                 return Err(ApiError::new(
                     ErrorCode::BadRequest,
@@ -2449,6 +2498,8 @@ impl Proposals {
             // Before a name is allocated or a directory is written, including
             // dry-run: a point outside the window must write nothing.
             crate::ensure_fork_retained(&this.node, &this.data, fork_lsn).await?;
+            (fork_lsn, None)
+            };
             let name = match name {
                 Some(n) => {
                     let ok = n.len() <= 63
@@ -2490,6 +2541,9 @@ impl Proposals {
                 },
                 reason: audit.reason,
                 plain_fork: true,
+                cluster: manifest.as_ref().map(|s| s.coverage(false)),
+                shards: manifest.as_ref().map(cluster::shards),
+                manifest,
                 ..Default::default()
             };
             if dry_run {
@@ -2587,11 +2641,17 @@ impl Proposals {
             .authorized_effect(authority.clone(), move || async move {
                 diff::check_options(&options)
                     .map_err(|m| ApiError::new(ErrorCode::BadRequest, m))?;
-                let mut options = this.with_allowlist(&options);
                 let head = this.node.applied_lsn();
                 let mut entries = this.entries.lock().await;
                 let entry = Self::fork_entry(&mut entries, &name)?;
+                let mut options = options;
                 options.no_pii = entry.meta.options.no_pii;
+                if entry.meta.manifest.is_some() {
+                    return this
+                        .replay_cluster_fork(entry, to, options, workers, authority)
+                        .await;
+                }
+                let options = this.with_allowlist(&options);
                 let to = to.unwrap_or(head);
                 if to > head || to < entry.meta.fork_lsn {
                     return Err(ApiError::new(
@@ -2660,6 +2720,12 @@ impl Proposals {
                 // Its state is the preview's, behind the preview's own lock.
                 if entry.meta.preview.is_some() {
                     return Err(preview::not_a_fork(&name));
+                }
+                if entry.meta.manifest.is_some() {
+                    return Err(ApiError::new(
+                        ErrorCode::NotImplemented,
+                        "a replay across shards has no live fork for interactive messages",
+                    ));
                 }
                 if entry.meta.rebase.is_some() {
                     // Its continuous turns become main's state when promoted.
@@ -2747,7 +2813,7 @@ impl Proposals {
         dry_run: bool,
         authority: AuthLease,
     ) -> Result<(Lsn, String, Proposal), ApiError> {
-        let meta = self.get(id).await?;
+        let mut meta = self.get(id).await?;
         if let Some(e) = unfinished(&meta) {
             return Err(e);
         }
@@ -2757,7 +2823,19 @@ impl Proposals {
                 format!("proposal {id} is already promoted"),
             ));
         }
-        let mut command = format!("kronik approve {id} --reason '...'");
+        let bytes = std::fs::read(self.dir(id).join("diff.json")).map_err(internal)?;
+        let d: diff::Diff = serde_json::from_slice(&bytes).map_err(internal)?;
+        meta.diff_hash = diff::diff_hash(&bytes);
+        meta.verified_through_lsn = d.summary.verified_through_lsn;
+        meta.cluster = d.base.cluster;
+        let mut command = if meta.cluster.is_some() {
+            format!(
+                "kronik approve {id} --diff-hash {} --reason '...'",
+                meta.diff_hash
+            )
+        } else {
+            format!("kronik approve {id} --reason '...'")
+        };
         let masked = ["pii_masked", "pii_unverified"]
             .iter()
             .map(|k| meta.summary[*k].as_u64().unwrap_or(0))
@@ -2771,10 +2849,6 @@ impl Proposals {
         if dry_run {
             return Ok((0, command, meta));
         }
-        // The hash and the verified LSN of one file (#1708): a promote may
-        // replace it once `get` let go of the proposal.
-        let bytes = std::fs::read(self.dir(id).join("diff.json")).map_err(internal)?;
-        let d: diff::Diff = serde_json::from_slice(&bytes).map_err(internal)?;
         let lsn = self
             .node
             .record_approval(
@@ -3034,6 +3108,8 @@ fn sample_ids(d: &diff::Diff) -> BTreeSet<String> {
 #[derive(Debug, Clone)]
 pub struct PromoteResult {
     pub epoch: u64,
+    pub cluster: Option<ClusterCoverage>,
+    pub diff_hash: String,
     pub lsn: Lsn,
     pub verified_through_lsn: Lsn,
     pub unverified_inputs: u64,
@@ -3106,6 +3182,8 @@ mod tests {
             outcome: "require_approval".into(),
             targets: vec!["counter POST /counter/{key}/{op}".into()],
             sampled: sampled.map(|roots| roots.iter().copied().collect()),
+            cluster: None,
+            cluster_sampled: None,
         }
     }
 
@@ -3154,6 +3232,47 @@ mod tests {
             &BTreeSet::from(["other".into()])
         ));
         assert!(!approval_holds(&a, "deny", "b3:new", &covered, &changed));
+    }
+
+    #[test]
+    fn approval_distinguishes_the_same_lsn_on_two_shards_and_new_targets() {
+        let mut d: diff::Diff = serde_json::from_slice(include_bytes!(
+            "../../../docs/design/fixtures/diff-cluster.json"
+        ))
+        .unwrap();
+        let mut a = approval(None);
+        a.cluster = d.base.cluster.clone();
+        a.cluster_sampled = Some(BTreeSet::from([(1, 1)]));
+        a.targets = changed_targets(&d).into_iter().collect();
+        let both = BTreeSet::from([(1, 1), (2, 1)]);
+        assert!(cluster::covers(&a, &d, "b3:new", &both));
+        assert!(!cluster::covers(
+            &a,
+            &d,
+            "b3:new",
+            &BTreeSet::from([(2, 1)])
+        ));
+        d.grounding.push(diff::GroundingRow {
+            kind: "http".into(),
+            method: "POST".into(),
+            host: "another".into(),
+            route: "/".into(),
+            approximate: 1,
+            exact: 0,
+            synthetic: 0,
+            synthetic_by: BTreeMap::new(),
+            live: 0,
+            forked: 0,
+            confidence: 0.0,
+        });
+        assert!(!cluster::covers(&a, &d, "b3:new", &both));
+        a.targets = changed_targets(&d).into_iter().collect();
+        assert!(cluster::covers(&a, &d, "b3:new", &both));
+        a.outcome = "allow".into();
+        assert!(!cluster::covers(&a, &d, &a.diff_hash, &both));
+        a.outcome = "require_approval".into();
+        a.cluster = None;
+        assert!(!cluster::covers(&a, &d, &a.diff_hash, &both));
     }
 
     /// An answer from a foreign actor's copy is below exact (ADR 0020), so

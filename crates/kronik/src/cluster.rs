@@ -43,6 +43,7 @@ use crate::cli::Mutation;
 use crate::config::Config;
 
 mod blobs;
+mod coordinator;
 pub(crate) mod drain;
 mod replay;
 pub(crate) mod roll;
@@ -1007,11 +1008,14 @@ async fn append_records(
 /// command: those of the membership book that `serve` keeps. A member that
 /// has not served yet has an empty book, and none.
 pub(crate) fn member_pinned(data: &Path) -> std::io::Result<BTreeSet<kronik_core::ids::ActorRef>> {
-    let book = match std::fs::read(data.join(DIR).join("members")) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
-        Err(e) => return Err(e),
-    };
+    match replay_pinned(data) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        other => other,
+    }
+}
+
+fn replay_pinned(data: &Path) -> std::io::Result<BTreeSet<kronik_core::ids::ActorRef>> {
+    let book = std::fs::read(data.join(DIR).join("members"))?;
     let pinned = kronik_cluster::member::pinned_in(&book).map_err(std::io::Error::other)?;
     let actors = pinned.iter().map(kronik_core::ids::ActorRef::from_pb);
     Ok(actors.collect())
@@ -3423,6 +3427,15 @@ impl Handler for MemberHandler {
         path: String,
         body: Bytes,
     ) -> BoxFuture<'static, (u16, Bytes)> {
+        if let (coordinator::HEADS, Some(from)) = (path.as_str(), from) {
+            let member = self.member.get().cloned();
+            return Box::pin(async move {
+                match member {
+                    Some(member) => coordinator::serve_heads(&member, from, &body),
+                    None => (503, Bytes::from_static(b"starting")),
+                }
+            });
+        }
         if let (replay::PATH, Some(from)) = (path.as_str(), from) {
             let Some(ctx) = self.replay.get().cloned() else {
                 return Box::pin(async { (503, Bytes::from_static(b"starting")) });
@@ -6974,7 +6987,7 @@ mod tests {
 
     /// The first member of a new cluster of one shard, as `cluster init`
     /// leaves `dir`, running alone: it leads shard 0.
-    async fn first_member(dir: &Path) -> (Arc<Member>, MemberFile) {
+    pub(super) async fn first_member(dir: &Path) -> (Arc<Member>, MemberFile) {
         let file = MemberFile {
             cluster_id: "c1a57e25".to_owned(),
             node: 1,

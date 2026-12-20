@@ -724,22 +724,14 @@ ADR 0171 records the decisions; this is how they run.
   whole over the cluster port: the leader of shard 0 holds it in memory,
   and a body over 63 MiB is `PAYLOAD_TOO_LARGE` whatever the kind's upload
   size (#1327). Streaming it to that member is not built.
-- With more than one shard, `kronik propose` replays shard 0's history only
-  (#1076, M18), and says so: `warnings` of the proposal and the promote,
-  `base.shards` in the diff. [ADR 0217](../adr/0217-cluster-replay-windows.md)
-  defines how to save and reopen consistent cuts across shards. Selecting
-  those cuts does not yet change which turns a proposal replays.
-  Its fork runs no turn of another shard as
-  production did. A message or call to another shard's actor runs that
-  actor in the fork without its state, and a turn whose input came from
-  another shard does not run, so the diff can show differences at those
-  places with the same code. [ADR 0216](../adr/0216-delivery-and-execution-in-a-cluster-fork.md)
-  decides how a cluster fork orders delivery and execution. The fork
-  engine replays sends, calls and compensations across shards on one
-  member. Its [whole-cluster comparison](m3-fork.md#4-comparison) groups
-  changes across shards and evaluates policy once, with a verified position
-  for each shard in `base.cluster.windows`. Distributed replay and proposal
-  coverage remain separate work (#1076).
+- With more than one shard, `kronik fork create` and `kronik propose`
+  save consistent [cuts](../adr/0217-cluster-replay-windows.md) and
+  [distribute replay](../adr/0218-distributed-cluster-replay.md). A
+  [single diff](m3-fork.md#4-comparison) groups changes across shards and
+  evaluates policy once. `kronik promote` checks every shard, even when
+  shard 0 is idle. See [ADR 0220](../adr/0220-cluster-proposals.md).
+  Saved shard-0-only proposals keep their warnings and cannot switch a
+  cluster. Rollback by replay still requires a single shard.
 - With more than one shard, `[ship]` uploads shard 0 only and `kronik
   restore` brings back shard 0's actors only (#1185): one shipper runs, on
   the member that leads shard 0, over `branches/main`, and nothing uploads

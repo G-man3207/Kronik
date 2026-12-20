@@ -1,5 +1,4 @@
-//! Proposals on a cluster of several shards (#1076): a replay covers shard
-//! 0's history only, and whatever shows its result says so.
+//! Saved partial proposals and full-cluster promotion.
 
 // Test helpers outside #[test] functions may unwrap too.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
@@ -107,10 +106,27 @@ async fn a_proposal_says_that_it_covers_shard_0_only() {
     let props = open(&two, dir.path());
     let prop = props.get(&prop.id).await.unwrap();
     said(&props.warnings(&prop));
-    let dry = props.promote(&prop.id, audit(), true, owner(&two)).await;
-    said(&dry.unwrap().warnings);
-    let promoted = props.promote(&prop.id, audit(), false, owner(&two)).await;
-    said(&promoted.unwrap().warnings);
+    let epoch = two.zero.epoch();
+    props
+        .approve(
+            &prop.id,
+            audit(),
+            false,
+            Some(&prop.diff_hash),
+            None,
+            owner(&two),
+        )
+        .await
+        .unwrap();
+    for dry in [true, false] {
+        let err = props
+            .promote(&prop.id, audit(), dry, owner(&two))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ProposalStale);
+        assert_eq!(two.zero.epoch(), epoch);
+        said(&props.warnings(&props.get(&prop.id).await.unwrap()));
+    }
 }
 
 /// A rule can hold back what was only verified in part.
@@ -186,9 +202,11 @@ async fn a_rollback_via_replay_is_refused_up_front() {
     let dir = tempdir();
     let two = start(dir.path()).await;
     let props = open(&two, dir.path());
+    two.link.shards.store(1, Ordering::SeqCst);
     let (prop, _) = props.propose(request(), owner(&two)).await.unwrap();
     let promoted = props.promote(&prop.id, audit(), false, owner(&two)).await;
     promoted.unwrap();
+    two.link.shards.store(2, Ordering::SeqCst);
     two.copy().await;
     let rebase = |dry_run| {
         let req = RebaseRequest {

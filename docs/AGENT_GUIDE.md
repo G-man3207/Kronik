@@ -107,8 +107,9 @@ already runs, and ran at the fork point, is skipped and listed in
 `NOTHING_TO_PROPOSE`.
 If such a kind changes code before you promote, promote answers
 `PROPOSAL_STALE`: propose again.
-Optionally add `window_ms`, how much recent traffic to replay (one hour by
-default). Kronik forks, replays every root input of the window through your
+Optionally add `window_ms`, how much logical time to replay back from the
+newest root input on any shard (one hour by default). Alternatively, `at`
+names an LSN on shard 0. Kronik forks, replays the window through your
 code, evaluates the policy, and returns:
 
 - `proposal.id`, such as `p-7h3k2a9c1d0e`. You need it for everything that
@@ -145,6 +146,16 @@ code, evaluates the policy, and returns:
   A human with `pii:read` re-runs the proposal to see the real behaviour
   before approving.
 
+- `proposal.cluster`, when present: check **every** entry in `windows`.
+  Each gives `shard`, the local range `(fork_lsn, to_lsn]` and the actual
+  `verified_through_lsn`. Idle shards are included. Scalar LSNs outside
+  `cluster` refer to shard 0 only. Tell the reviewer if `start_shortened`
+  or `end_shortened` is true. In isolated mode alone, skipping a root
+  leaves every shard verified only through its fork point. Propose with
+  `both`, `continuous` or `sample: 1.0` to promote. Multi-shard replay
+  uses recordings, never live GETs.
+- `proposal.diff_hash`: keep the hash of the diff you reviewed. It
+  identifies the whole diff, not just the shard-0 range or the summary.
 - `proposal.warnings`, when present: what you must know about how it was
   verified. "retention cut the window" means less history was replayed
   than `window_ms` asked for; "the replay covers only shard 0" means the diff
@@ -160,6 +171,11 @@ code, evaluates the policy, and returns:
 Call `get_diff` with `{"proposal": "<id>"}` for the whole diff
 (`kronik.diff/v1`). Read it in this order:
 
+- `base.cluster`: compare the windows with `proposal.cluster`.
+  `summary.inter_shard_messages_changed` counts changed sends across
+  shards. `base.shards` instead means a **partial** replay: an approval
+  of that older diff cannot authorize a whole-cluster switch. Propose
+  again. Do not infer full coverage from a missing warning.
 - `errors.introduced`: turns that fail in the fork but committed in
   production. Anything above 0 is a regression, and the default policy
   denies it.
@@ -210,7 +226,11 @@ Unless your token has `pii:read`, the diff shows `[redacted]` for:
   you might see `https://[redacted]@api.example.com/v1/me?[redacted]` or
   `https://api.example.com/v1/me#[redacted]`.
 
-To try one input by hand, call `create_fork` with
+`create_fork` reports `fork.cluster.windows` for a multi-shard fork, even
+in a dry run. `send_to_fork` is refused on such a fork: use `propose_change`
+to replay actual traffic across shards.
+
+To try one input by hand on one shard, call `create_fork` with
 `{"at": "now", "reason": "..."}`. Then call `send_to_fork` with
 `{"fork": "<name>", "actor": "kind/key", "name": "<message>", "text": "...",
 "reason": "..."}`. This runs one message against the fork's code and state
@@ -240,6 +260,13 @@ diff. Promote first replays the traffic that arrived since your proposal
 (catch-up) and evaluates the policy again; an approval applies to the diff
 it was given for.
 
+For a multi-shard proposal, compare `request.diff_hash` and
+`request.cluster` with the hash and windows you reviewed. If they differ,
+read the new diff before asking for approval. Pass on the command with
+`--diff-hash` intact. After catch-up, `deployment.diff_hash` and
+`deployment.cluster.windows` identify what passed policy.
+`deployment.unverified_inputs` counts shard 0 only, not the cluster.
+
 If the outcome is `allow`, the proposal can be promoted without an approval.
 `promote` needs the `promote` scope, which a person normally holds, so hand
 over the command in `next` the same way. If the outcome is `deny`, fix the
@@ -257,6 +284,7 @@ gets `SCOPE_MISSING` and a human creates it): a rebase proposal `r-...` whose di
 the effects that cannot be undone; it needs a human's approval, then
 `promote`. `mode` and `threads` are arguments of that replay only: without
 `by_replay: true` they are refused with `BAD_REQUEST`, and nothing switches.
+`by_replay: true` is refused on a cluster of more than one shard.
 
 ## Large bodies and blobs
 
@@ -318,7 +346,7 @@ deletes what nothing keeps, and the bytes are for an operator
 | `inspect_blob` | `read` | A blob's state, size and what keeps it, by its hash; never its bytes |
 | `list_connections` | `read` | WebSocket and SSE connections, or one by `id`; closing one is an operator's command |
 | `blob_gc_plan` | `read` | The blob files nothing keeps, with why (`loose`, `released`, `out-of-retention`, `erased`); deletes nothing |
-| `create_fork`, `send_to_fork` | `fork` | Forks and messages into them; only a secretless `GET` whose grant is `replay-safe`, to an allowlisted host, leaves |
+| `create_fork`, `send_to_fork` | `fork` | Create forks; send messages into local forks only |
 | `propose_change` | `propose` | Replays recent traffic through new code; returns the proposal and its diff summary |
 | `get_diff` | `read` | The whole behavior diff of a proposal or a fork |
 | `request_approval` | `propose` | A pending request with the exact command for a human |

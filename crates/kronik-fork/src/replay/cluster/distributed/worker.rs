@@ -19,6 +19,8 @@ impl Work {
         if r.version != VERSION
             || r.engine != kronik_runtime::ENGINE_VERSION
             || r.attempt.len() != 16
+            || r.purpose.is_none_or(|p| !Purpose::is_valid(p))
+            || !(r.sample > 0.0 && r.sample <= 1.0)
             || !assignment
             || r.local == r.token.is_some()
             || r.token.as_ref().is_some_and(String::is_empty)
@@ -42,6 +44,14 @@ impl Work {
     }
     pub fn fork(&self) -> &str {
         &self.request.fork
+    }
+    pub fn purpose(&self) -> Purpose {
+        self.request.purpose()
+    }
+    pub fn ends(&self) -> Result<Vec<u64>, ReplayError> {
+        serde_json::from_slice(&self.request.manifest)
+            .map(crate::cluster::Saved::ends)
+            .map_err(unavailable)
     }
     pub fn no_pii(&self) -> bool {
         self.request.no_pii
@@ -138,7 +148,11 @@ impl Work {
                 replay.execute_shards(&request.shards, &mut reply).await?;
             } else {
                 let trees = replay
-                    .isolated_on(request.lane as usize, request.width as usize, 1.0)
+                    .isolated_on(
+                        request.lane as usize,
+                        request.width as usize,
+                        request.sample,
+                    )
                     .await?;
                 reply.isolated = trees
                     .into_iter()

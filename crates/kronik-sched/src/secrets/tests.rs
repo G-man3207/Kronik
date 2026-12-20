@@ -1,17 +1,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
 
-// The shared revocable test authority, as `src/gate/tests.rs` includes it.
-#[allow(clippy::duplicate_mod)]
-#[path = "../../tests/common/revocable.rs"]
-mod revocable;
-
 use super::*;
 use kronik_core::env::{BoxFuture, Clock, HttpRequest, HttpResponse, Net, NetError};
 use kronik_privacy::secret_backend::config::Definition;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 use tokio::sync::Semaphore;
 
-use crate::test_support::env;
+use crate::test_support::{env, revocable};
 
 fn audit() -> pb::Audit {
     pb::Audit {

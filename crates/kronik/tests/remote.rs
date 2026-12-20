@@ -503,6 +503,107 @@ fn proposal_json(status: &str) -> String {
     p.to_string()
 }
 
+#[test]
+fn promote_shows_the_catch_up_diff_but_only_claims_the_shard_zero_gap() {
+    let url = fake_api(|n, _| {
+        let diff: Value = serde_json::from_str(include_str!(
+            "../../../docs/design/fixtures/diff-cluster.json"
+        ))
+        .unwrap();
+        Some((200, serde_json::json!({
+            "dry_run": n == 0,
+            "deployment": {
+                "epoch": 5, "lsn": 10, "effective_lsn": 0, "kinds": [],
+                "verified_through_lsn": 2, "unverified_inputs": 1,
+                "cluster": diff["base"]["cluster"], "diff_hash": format!("b3:{}", "ab".repeat(32))
+            },
+            "policy": {"outcome": "allow", "fired": [], "errors": []}
+        }).to_string()))
+    });
+    let args = [
+        "promote",
+        "p-000000000001",
+        "--reason",
+        "reviewed",
+        "--dry-run",
+    ];
+    for call in [&args[..], &args[..4]] {
+        let output = remote(&[("KRONIK_URL", &url)], call);
+        assert!(output.status.success(), "{output:?}");
+        let shown = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            shown.contains("Shard 2       lsn (0, 1], verified through 1"),
+            "{shown}"
+        );
+        assert!(shown.contains("Diff hash     b3:abab"), "{shown}");
+        if call.contains(&"--dry-run") {
+            assert!(shown.contains("nothing was written"), "{shown}");
+        } else {
+            assert!(shown.contains("Shard 0 gap   1 root input"), "{shown}");
+        }
+    }
+}
+
+#[test]
+fn status_and_wait_report_a_nonzero_shard_advancing() {
+    let url = fake_api(|n, line| {
+        let mut diff: Value = serde_json::from_str(include_str!(
+            "../../../docs/design/fixtures/diff-cluster.json"
+        ))
+        .unwrap();
+        diff.as_object_mut().unwrap().remove("expected_policy");
+        if line.contains("/diff ") {
+            return Some((200, diff.to_string()));
+        }
+        let mut proposal: Value =
+            serde_json::from_str(&proposal_json(if n == 0 { "running" } else { "evaluated" }))
+                .unwrap();
+        proposal["cluster"] = diff["base"]["cluster"].take();
+        proposal["fork_lsn"] = 0.into();
+        if n == 0 {
+            proposal["verified_through_lsn"] = 0.into();
+            for w in proposal["cluster"]["windows"].as_array_mut().unwrap() {
+                w["verified_through_lsn"] = 0.into();
+            }
+        } else {
+            proposal["summary"] = diff["summary"].take();
+            proposal["verified_through_lsn"] = 2.into();
+            proposal["diff_hash"] = format!("b3:{}", "ab".repeat(32)).into();
+            proposal["policy"] =
+                serde_json::json!({"outcome": "require_approval", "fired": [], "errors": []});
+        }
+        Some((200, proposal.to_string()))
+    });
+    let env = [("KRONIK_URL", url.as_str())];
+    let id = "p-000000000001";
+    let status = remote(&env, &["proposal", "status", id]);
+    assert!(status.status.success(), "{status:?}");
+    let status = String::from_utf8(status.stdout).unwrap();
+    assert!(
+        status.contains("Shard 1       lsn (0, 1], verified through 0"),
+        "{status}"
+    );
+    assert!(!status.contains("Diff hash"), "{status}");
+
+    let done = remote(&env, &["proposal", "wait", id]);
+    assert!(done.status.success(), "{done:?}");
+    let done = String::from_utf8(done.stdout).unwrap();
+    assert!(
+        done.contains("Shard 1       lsn (0, 1], verified through 1"),
+        "{done}"
+    );
+    assert!(
+        done.contains("kronik approve p-000000000001 --diff-hash b3:abab"),
+        "{done}"
+    );
+
+    let json = remote(&env, &["--json", "proposal", "wait", id]);
+    assert!(json.status.success(), "{json:?}");
+    let value: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(value["cluster"]["windows"][1]["verified_through_lsn"], 1);
+    assert_eq!(value["verified_through_lsn"], 2);
+}
+
 /// M3: a daemon that accepts and never answers ends `proposal wait` at its
 /// timeout instead of hanging.
 #[test]

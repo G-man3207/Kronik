@@ -8,8 +8,8 @@ use std::marker::Send;
 use std::task::Poll;
 
 use super::*;
-use crate::Mode;
 use crate::cluster::privacy_stamp;
+use crate::diff::{DiffOptions, Mode};
 use kronik_core::authority::Principal;
 pub(super) use wire::{Action, Change, Finish};
 use wire::{Component, Dependency, Output, Overlay, Reply, Request, Turns};
@@ -17,8 +17,17 @@ pub use worker::Work;
 
 /// Private to the authenticated member port.
 pub const PATH: &str = "/fork/replay";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const MAX_WORKERS: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
+#[repr(i32)]
+pub enum Purpose {
+    Replay = 0,
+    Fork = 1,
+    Propose = 2,
+    Promote = 3,
+}
 
 /// `current` checks that this member is still leader in this term. Members
 /// are in placement order and may include the leader itself.
@@ -134,7 +143,13 @@ impl ClusterReplay {
         Ok(())
     }
 
-    fn request(&self, pool: &Pool<'_>, code: &CodeStore) -> Result<Request, ReplayError> {
+    fn request(
+        &self,
+        pool: &Pool<'_>,
+        code: &CodeStore,
+        purpose: Purpose,
+        sample: f64,
+    ) -> Result<Request, ReplayError> {
         let token = match pool.authority.principal() {
             Some(Principal::Local) => None,
             Some(Principal::Token(name)) => Some(name),
@@ -162,6 +177,8 @@ impl ClusterReplay {
             attempt: vec![0; 16],
             local: token.is_none(),
             token,
+            purpose: Some(purpose as i32),
+            sample,
             fork: setup.fork.clone(),
             manifest: serde_json::to_vec(&self.saved).map_err(unavailable)?,
             engine: kronik_runtime::ENGINE_VERSION.into(),
@@ -187,7 +204,34 @@ impl ClusterReplay {
     where
         F: Future<Output = Result<Vec<u8>, ReplayError>> + Send,
     {
+        self.distributed_job(
+            pool,
+            code,
+            &DiffOptions {
+                mode,
+                ..Default::default()
+            },
+            Purpose::Replay,
+            None,
+            rpc,
+        )
+        .await
+    }
+
+    pub(crate) async fn distributed_job<F>(
+        &self,
+        pool: &Pool<'_>,
+        code: &CodeStore,
+        options: &DiffOptions,
+        purpose: Purpose,
+        progress: Option<&Progress>,
+        rpc: impl Fn(u64, Vec<u8>) -> F + Sync,
+    ) -> Result<Results, ReplayError>
+    where
+        F: Future<Output = Result<Vec<u8>, ReplayError>> + Send,
+    {
         pool.check()?;
+        self.check_cluster_options(options)?;
         if pool.members.is_empty()
             || pool.members.len() > MAX_WORKERS
             || pool.members.iter().collect::<BTreeSet<_>>().len() != pool.members.len()
@@ -196,18 +240,24 @@ impl ClusterReplay {
                 "cluster replay needs one to eight distinct members",
             ));
         }
-        let mut request = self.request(pool, code)?;
+        let mut request = self.request(pool, code, purpose, options.sample)?;
         self.check_inputs(&request.secrets, request.sealing)?;
         let run = async {
             let mut results = Results {
                 continuous: None,
                 isolated: None,
             };
-            if mode.continuous() {
-                results.continuous = Some(self.distribute_shards(pool, &mut request, &rpc).await?);
+            if options.mode.continuous() {
+                results.continuous = Some(
+                    self.distribute_shards(pool, &mut request, progress, &rpc)
+                        .await?,
+                );
             }
-            if mode.isolated() {
-                results.isolated = Some(self.distribute_trees(pool, &mut request, &rpc).await?);
+            if options.mode.isolated() {
+                results.isolated = Some(
+                    self.distribute_trees(pool, &mut request, progress, &rpc)
+                        .await?,
+                );
             }
             self.check_inputs(&request.secrets, request.sealing)?;
             pool.check()?;
@@ -224,18 +274,39 @@ impl ClusterReplay {
         &self,
         pool: &Pool<'_>,
         request: &mut Request,
+        progress: Option<&Progress>,
         rpc: &impl Fn(u64, Vec<u8>) -> F,
     ) -> Result<Vec<ClusterTree>, ReplayError>
     where
         F: Future<Output = Result<Vec<u8>, ReplayError>> + Send,
     {
+        let mut inputs = 0;
         let roots: Vec<_> = self
-            .trees(&self.stores()?, 1.0)?
+            .trees(&self.stores()?, request.sample)?
             .into_iter()
-            .map(|((_, root), tree)| self.anchor(&root, &tree).map(|anchor| (root, anchor)))
+            .map(|((_, root), tree)| {
+                let input =
+                    progress.is_some() && tree.inputs.iter().any(|(_, _, p)| p.key.path.is_empty());
+                inputs += u64::from(input);
+                self.anchor(&root, &tree)
+                    .map(|anchor| (root, anchor, input))
+            })
             .collect::<Result<_, _>>()?;
         if roots.is_empty() {
             return Ok(Vec::new());
+        }
+        let wait_for_input = async || {
+            if let Some(gate) = progress.and_then(|p| p.gate.as_ref())
+                && let Ok(permit) = gate.acquire().await
+            {
+                permit.forget();
+            }
+        };
+        if let Some(progress) = progress
+            && inputs > 0
+        {
+            progress.isolated_total.fetch_add(inputs, Ordering::Relaxed);
+            wait_for_input().await;
         }
         let width = pool.members.len().min(roots.len());
         request.width = width as u32;
@@ -253,7 +324,7 @@ impl ClusterReplay {
             lanes.push(reply.isolated.into_iter());
         }
         let mut results = Vec::with_capacity(roots.len());
-        for (i, (root, anchor)) in roots.into_iter().enumerate() {
+        for (i, (root, anchor, input)) in roots.into_iter().enumerate() {
             let tree = lanes[i % width]
                 .next()
                 .ok_or_else(|| unavailable("missing replay tree"))?;
@@ -265,6 +336,13 @@ impl ClusterReplay {
                 anchor,
                 shards: tree.shards.into_iter().map(|s| s.turns).collect(),
             });
+            if input && let Some(progress) = progress {
+                progress.isolated_done.fetch_add(1, Ordering::Relaxed);
+                inputs -= 1;
+                if inputs > 0 {
+                    wait_for_input().await;
+                }
+            }
         }
         Ok(results)
     }
@@ -273,11 +351,18 @@ impl ClusterReplay {
         &self,
         pool: &Pool<'_>,
         request: &mut Request,
+        progress: Option<&Progress>,
         rpc: &impl Fn(u64, Vec<u8>) -> F,
     ) -> Result<Vec<ShardResult>, ReplayError>
     where
         F: Future<Output = Result<Vec<u8>, ReplayError>> + Send,
     {
+        if let Some(progress) = progress {
+            let inputs = self.setups.iter().map(|s| s.index.roots.len() as u64).sum();
+            progress
+                .continuous_total
+                .fetch_add(inputs, Ordering::Relaxed);
+        }
         let stores = self.stores()?;
         let mut groups = Groups((0..stores.len()).collect());
         for (i, shard) in self.shards(&stores, None).into_iter().enumerate() {
@@ -327,7 +412,15 @@ impl ClusterReplay {
                 .into_iter()
                 .zip(stores)
                 .zip(&self.setups)
-                .map(|((output, store), setup)| output.restore(store, setup))
+                .map(|((output, store), setup)| {
+                    let result = output.restore(store, setup)?;
+                    if let Some(progress) = progress {
+                        progress
+                            .continuous_done
+                            .fetch_add(result.index.roots.len() as u64, Ordering::Relaxed);
+                    }
+                    Ok(result)
+                })
                 .collect();
         }
     }

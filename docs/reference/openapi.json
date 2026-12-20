@@ -134,6 +134,9 @@
       },
       "ApprovalInfo": {
         "properties": {
+          "cluster": {
+            "$ref": "#/components/schemas/DiffCluster"
+          },
           "diff_hash": {
             "type": "string"
           },
@@ -161,6 +164,9 @@
       },
       "ApprovalRequest": {
         "properties": {
+          "cluster": {
+            "$ref": "#/components/schemas/DiffCluster"
+          },
           "command": {
             "type": "string"
           },
@@ -2152,50 +2158,7 @@
             "type": "string"
           },
           "cluster": {
-            "additionalProperties": false,
-            "description": "Whole-cluster replay. Both cuts are closed under dependencies. Windows include idle shards in shard number order.",
-            "properties": {
-              "end_shortened": {
-                "type": "boolean"
-              },
-              "start_shortened": {
-                "type": "boolean"
-              },
-              "windows": {
-                "items": {
-                  "additionalProperties": false,
-                  "properties": {
-                    "fork_lsn": {
-                      "$ref": "#/components/schemas/DiffCount"
-                    },
-                    "shard": {
-                      "$ref": "#/components/schemas/DiffCount"
-                    },
-                    "to_lsn": {
-                      "$ref": "#/components/schemas/DiffCount"
-                    },
-                    "verified_through_lsn": {
-                      "$ref": "#/components/schemas/DiffCount"
-                    }
-                  },
-                  "required": [
-                    "shard",
-                    "fork_lsn",
-                    "to_lsn",
-                    "verified_through_lsn"
-                  ],
-                  "type": "object"
-                },
-                "minItems": 1,
-                "type": "array"
-              }
-            },
-            "required": [
-              "start_shortened",
-              "end_shortened",
-              "windows"
-            ],
-            "type": "object"
+            "$ref": "#/components/schemas/DiffCluster"
           },
           "fork_lsn": {
             "$ref": "#/components/schemas/DiffCount",
@@ -2326,6 +2289,55 @@
           "consequences",
           "root_inputs",
           "samples"
+        ],
+        "type": "object"
+      },
+      "DiffCluster": {
+        "additionalProperties": false,
+        "description": "Closed cuts for all shards, including idle shards, in shard number order. The scalar LSNs alongside this object describe shard 0 only.",
+        "properties": {
+          "end_shortened": {
+            "description": "The end was moved back for consistency.",
+            "type": "boolean"
+          },
+          "start_shortened": {
+            "description": "The requested start was adjusted for retention or consistency.",
+            "type": "boolean"
+          },
+          "windows": {
+            "items": {
+              "additionalProperties": false,
+              "description": "Local LSNs in (fork_lsn, to_lsn]. Verification stays at fork_lsn before replay or when isolated replay alone skips any root.",
+              "properties": {
+                "fork_lsn": {
+                  "$ref": "#/components/schemas/DiffCount"
+                },
+                "shard": {
+                  "$ref": "#/components/schemas/DiffCount"
+                },
+                "to_lsn": {
+                  "$ref": "#/components/schemas/DiffCount"
+                },
+                "verified_through_lsn": {
+                  "$ref": "#/components/schemas/DiffCount"
+                }
+              },
+              "required": [
+                "shard",
+                "fork_lsn",
+                "to_lsn",
+                "verified_through_lsn"
+              ],
+              "type": "object"
+            },
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "start_shortened",
+          "end_shortened",
+          "windows"
         ],
         "type": "object"
       },
@@ -5192,6 +5204,16 @@
       },
       "ForkEntry": {
         "properties": {
+          "cluster": {
+            "$ref": "#/components/schemas/DiffCluster"
+          },
+          "diff_hash": {
+            "description": "The saved whole-cluster diff's hash, once replay finishes.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "fork_lsn": {
             "format": "uint64",
             "minimum": 0,
@@ -5227,6 +5249,9 @@
       },
       "ForkInfo": {
         "properties": {
+          "cluster": {
+            "$ref": "#/components/schemas/DiffCluster"
+          },
           "fork_lsn": {
             "format": "uint64",
             "minimum": 0,
@@ -5263,7 +5288,7 @@
             "type": "string"
           }
         ],
-        "description": "`at`: an LSN, `\"now\"`, or an RFC 3339 time (logical time)."
+        "description": "`at`: an LSN (shard 0 in a cluster), `\"now\"`, or an RFC 3339 logical time."
       },
       "ForkTurnResponse": {
         "description": "A turn run in a fork (`POST /v1/forks/{name}/actors/{kind}/{key}/messages`).",
@@ -6997,7 +7022,7 @@
             "description": "Set for a rollback via replay (M13)."
           },
           "warnings": {
-            "description": "What the operator should know about the switch, such as a kind whose\nnew code does not handle connections while it holds open ones (M24),\nor the shards of a cluster that were not verified.",
+            "description": "What the operator should know about the switch, such as a kind whose\nnew code does not handle connections while it holds open ones (M24).",
             "items": {
               "type": "string"
             },
@@ -7027,6 +7052,9 @@
               "$ref": "#/components/schemas/ReviewedApproval"
             },
             "type": "array"
+          },
+          "cluster": {
+            "$ref": "#/components/schemas/DiffCluster"
           },
           "diff_hash": {
             "type": "string"
@@ -7115,7 +7143,7 @@
             "type": "integer"
           },
           "warnings": {
-            "description": "What a reader must know about how the proposal was verified, e.g.\nthat retention cut its window short, or that only shard 0 of a\ncluster of several shards was replayed.",
+            "description": "Limits on verification, such as retention cutting the window short\nor a saved partial proposal covering only shard 0.",
             "items": {
               "type": "string"
             },
@@ -7191,6 +7219,7 @@
           },
           "at": {
             "default": null,
+            "description": "A main LSN (shard 0 in a cluster) instead of a duration.",
             "format": "uint64",
             "minimum": 0,
             "type": [
@@ -7280,6 +7309,7 @@
           },
           "window_ms": {
             "default": null,
+            "description": "Duration back from the newest root input across all shards.",
             "format": "uint64",
             "minimum": 0,
             "type": [
@@ -7480,6 +7510,7 @@
           },
           "to_lsn": {
             "default": null,
+            "description": "Inclusive upper bound on main (shard 0 in a cluster). Defaults to HEAD.",
             "format": "uint64",
             "minimum": 0,
             "type": [
@@ -7512,6 +7543,9 @@
       },
       "ReplayResponse": {
         "properties": {
+          "cluster": {
+            "$ref": "#/components/schemas/DiffCluster"
+          },
           "diff_hash": {
             "type": "string"
           },
@@ -7843,6 +7877,10 @@
       },
       "ReviewedApproval": {
         "properties": {
+          "cluster": {
+            "$ref": "#/components/schemas/DiffCluster",
+            "description": "Present only when the windows of this exact approval are still available."
+          },
           "diff_hash": {
             "type": "string"
           },
@@ -8971,6 +9009,16 @@
       },
       "SwitchInfo": {
         "properties": {
+          "cluster": {
+            "$ref": "#/components/schemas/DiffCluster"
+          },
+          "diff_hash": {
+            "description": "Hash of the whole-cluster diff evaluated after catch-up.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "effective_lsn": {
             "description": "0 means \"at its own LSN\".",
             "format": "uint64",
@@ -8994,6 +9042,7 @@
             "type": "integer"
           },
           "unverified_inputs": {
+            "description": "Root inputs after verification and before the switch. On a cluster this\ncounts shard 0 only; each shard records its own gap in its Deployment.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -14526,7 +14575,7 @@
             "browserSession": []
           }
         ],
-        "summary": "Run one message in a fork",
+        "summary": "Run one message in a local fork, not a multi-shard replay fork",
         "x-kronik-scope": "fork"
       }
     },
@@ -16310,7 +16359,7 @@
             "browserSession": []
           }
         ],
-        "summary": "Switch to a proposal's code, after catch-up",
+        "summary": "Switch to a proposal's code after catch-up and policy evaluation on every shard",
         "x-kronik-scope": "promote"
       }
     },
