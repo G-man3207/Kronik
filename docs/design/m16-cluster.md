@@ -726,14 +726,15 @@ ADR 0171 records the decisions; this is how they run.
   size (#1327). Streaming it to that member is not built.
 - With more than one shard, `kronik propose` replays shard 0's history only
   (#1076, M18), and says so: `warnings` of the proposal and the promote,
-  `base.shards` in the diff. Its fork runs no turn of another shard as
+  `base.shards` in the diff. [ADR 0217](../adr/0217-cluster-replay-windows.md)
+  defines how to save and reopen consistent cuts across shards. Selecting
+  those cuts does not yet change which turns a proposal replays.
+  Its fork runs no turn of another shard as
   production did. A message or call to another shard's actor runs that
   actor in the fork without its state, and a turn whose input came from
   another shard does not run, so the diff can show differences at those
   places with the same code. [ADR 0216](../adr/0216-delivery-and-execution-in-a-cluster-fork.md)
   proposes how a cluster fork orders delivery and execution.
-  [ADR 0217](../adr/0217-cluster-replay-windows.md) defines how to save and
-  reopen its two consistent cuts. Selecting those cuts does not run the fork.
 - With more than one shard, `[ship]` uploads shard 0 only and `kronik
   restore` brings back shard 0's actors only (#1185): one shipper runs, on
   the member that leads shard 0, over `branches/main`, and nothing uploads
