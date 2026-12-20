@@ -2,7 +2,7 @@
 """Finite M29 real-binary proof, with a real SNAT hop and no published ports.
 
 KRONIK_BIN must name an already-built Linux binary. The already-present official
-debian:13-slim image uses the host's public /usr, /lib and /lib64 read-only as a
+Debian image pinned in IMAGE uses the host's public /usr, /lib and /lib64 read-only as a
 fixture toolchain. Nothing is downloaded, built or installed. Requires root and
 a local Docker daemon with isolated bridge networking. On a host that filters
 bridged traffic, it adds an ACCEPT for its own LAN bridge to DOCKER-USER for the
@@ -32,7 +32,7 @@ sys.dont_write_bytecode = True
 from kronikd import wait_for  # noqa: E402
 
 CAP = 1_048_576
-IMAGE = "debian:13-slim"
+IMAGE = "debian@sha256:f6b08b09a05725f9431502d3b5714f5c4576e82c1a84fa1debe0c24a7e0c3ec4"
 PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 DROP = ["/usr/bin/setpriv", "--bounding-set=-all", "--inh-caps=-all", "--ambient-caps=-all"]
 URL = "https://controller.test:8443"
