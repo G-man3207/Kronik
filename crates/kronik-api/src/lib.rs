@@ -3301,6 +3301,11 @@ mod tests {
         assert_eq!(decode_path("a%2Bb").as_deref(), Some("a+b"));
         assert_eq!(decode_path("a%20b").as_deref(), Some("a b"));
         assert_eq!(decode_path("a%2").as_deref(), None);
+        assert_eq!(decode_path("a%+A").as_deref(), None);
+        assert_eq!(
+            Query::parse("n=%+A").err().map(|e| e.code),
+            Some(ErrorCode::BadRequest)
+        );
         let q = Query::parse("cursor=a+b&n=a%2Bb").unwrap();
         assert_eq!(q.get("cursor"), Some("a b"));
         assert_eq!(q.get("n"), Some("a+b"));

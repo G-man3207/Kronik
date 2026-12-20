@@ -329,6 +329,7 @@ mod tests {
         for value in [
             "NEEDLE%",
             "NEEDLE%zz",
+            "NEEDLE%+9",
             "NEEDLE%FF",
             "NEEDLE%0D%0Ax-injected: 1",
         ] {
