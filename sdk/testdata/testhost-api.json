@@ -1,0 +1,29 @@
+{
+  "cases": [
+    {
+      "request": {"method": "POST", "path": "/v1/grants", "body": {"kind": "a", "capability": "secret:s", "reason": ""}},
+      "answer": {
+        "status": 400,
+        "body": {"error": {"code": "REASON_REQUIRED", "docs": "kronik explain REASON_REQUIRED", "hint": "Add --reason with a short explanation.", "message": "every mutation needs a non-empty reason"}}
+      }
+    },
+    {
+      "request": {"method": "POST", "path": "/v1/grants", "body": {"kind": "a", "capability": "secret:s", "reason": "test"}},
+      "answer": {
+        "status": 200,
+        "body": {"dry_run": false, "grant": {"capability": "secret:s", "delivery": null, "epoch": 1, "in_forks": "recorded", "kind": "a", "lsn": 2, "rate": null, "reason": "test"}}
+      }
+    },
+    {
+      "request": {"method": "GET", "path": "/v1/grants?kind=a"},
+      "answer": {
+        "status": 200,
+        "body": {"grants": [{"capability": "secret:s", "delivery": null, "epoch": 1, "in_forks": "recorded", "kind": "a", "lsn": 2, "rate": null, "reason": "test"}]}
+      }
+    },
+    {
+      "request": {"method": "GET", "path": "/v1/grants", "query": "kind=b"},
+      "answer": {"status": 200, "body": {"grants": []}}
+    }
+  ]
+}

@@ -404,9 +404,13 @@ export class TestHost {
     return value === undefined ? undefined : (JSON.parse(new TextDecoder().decode(value)) as T);
   }
 
-  /** Any request to the daemon's API, as `kronik` sends it over its socket (`/v1/...`): the status and the JSON body. */
-  async api(method: string, path: string, body?: unknown): Promise<ApiAnswer> {
-    const answer = await this.#call<ApiAnswer>({ op: 'api', method, path, body });
+  /**
+   * Any request to the daemon's API, as `kronik` sends it over its socket
+   * (`/v1/...`): the status and the JSON body. `path` may carry a query after
+   * `?`; the host appends `query`, such as `limit=10&after=x`, to it.
+   */
+  async api(method: string, path: string, body?: unknown, options: { query?: string } = {}): Promise<ApiAnswer> {
+    const answer = await this.#call<ApiAnswer>({ op: 'api', method, path, query: options.query, body });
     return { status: answer.status, body: answer.body };
   }
 

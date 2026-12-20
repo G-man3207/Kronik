@@ -329,9 +329,12 @@ class TestHost:
         value = self.state(actor).get(key)
         return None if value is None else json.loads(value)
 
-    def api(self, method, path, body=None):
-        """Any request to the daemon's API, as `kronik` sends it over its socket (`/v1/...`)."""
-        answer = self._call({"op": "api", "method": method, "path": path, "body": body})
+    def api(self, method, path, body=None, query=None):
+        """Any request to the daemon's API, as `kronik` sends it over its socket (`/v1/...`).
+
+        `path` may carry a query after `?`; the host appends `query`, such as `limit=10&after=x`, to it.
+        """
+        answer = self._call({"op": "api", "method": method, "path": path, "query": query, "body": body})
         return ApiAnswer(answer["status"], answer.get("body"))
 
     def _api(self, method, path, body=None):

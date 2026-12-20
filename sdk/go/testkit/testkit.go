@@ -431,10 +431,18 @@ func (h *TestHost) StateJSON(actor, key string, v any) bool {
 }
 
 // API sends any request to the daemon's API, as kronik sends it over its
-// socket (/v1/...); body (if not nil) is sent as JSON.
+// socket (/v1/..., with a query after ? if it has one); body (if not nil) is
+// sent as JSON.
 func (h *TestHost) API(method, path string, body any) APIAnswer {
 	h.t.Helper()
-	request := map[string]any{"op": "api", "method": method, "path": path}
+	return h.APIWithQuery(method, path, "", body)
+}
+
+// APIWithQuery is API with a query, such as "limit=10&after=x", which the
+// host appends to one in path.
+func (h *TestHost) APIWithQuery(method, path, query string, body any) APIAnswer {
+	h.t.Helper()
+	request := map[string]any{"op": "api", "method": method, "path": path, "query": query}
 	if body != nil {
 		request["body"] = body
 	}
