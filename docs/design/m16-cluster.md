@@ -745,7 +745,8 @@ ADR 0171 records the decisions; this is how they run.
   `nightly` workflow, each against a cluster of its own of three members in
   containers on one runner (`scripts/cluster-docker.py`); the run's `cluster`
   artifact keeps each script's output and every member's journal. On real
-  machines they run by hand.
+  machines they run by hand, and so does `scripts/cluster-m16.py`, which
+  checks the brief's criteria that the others do not (§10).
 - `scripts/verify-cluster-migration.py`, in `scripts/ci.sh ts`, makes the
   data that the published v0.1.0 binary wrote into member 1 of three on one
   machine, with 16 shards. The released log stays an unchanged prefix of
@@ -753,3 +754,36 @@ ADR 0171 records the decisions; this is how they run.
   member that leads shard 0 after it, and its actors stay on shard 0 (#2005).
   It passed with a release build of d2927f44 (v0.7.0-dev) on 2026-12-19.
   Accepting the criterion is the maintainers' decision.
+
+## 10. On three VPSs
+
+The brief's eight criteria were checked on 2026-12-20 with a release build of
+42f2a162 (v0.7.0-dev, engine `kronik-0.7.0-dev+wasmtime-50.0.5`) on three
+VPSs (#2009). Each VPS has 4 vCPUs and 8 GB, one runs Ubuntu 26.04 and two
+Debian 13, and each ran one member in a Debian 13 container with systemd, the
+root service, a network namespace of its own and its data on the VPS's disk:
+other work used the VPSs' own service meanwhile. The VPSs reach each other in
+about 1 ms over a private network, and the machine that ran the scripts
+reached them in about 25 ms. Each run got a cluster of 16 shards of its own,
+formed as the operations guide's "A cluster" says, with the guests, limits and
+grants of `scripts/cluster-docker.py`.
+
+| Criterion | Check | Result |
+| --- | --- | --- |
+| Three nodes form a cluster; actors over the shards | `cluster-m16.py`, `distribution` | Twice: the shards led 6, 5 and 5 by the members; 48 counters on all 16 shards, at least 12 on each member's |
+| A node killed under load: nothing acknowledged lost; turns in progress resumed from the replicated `TurnBegin` | `cluster-m16.py`, `failover`; `cluster-failover.py`, `cluster-retention.py`, `cluster-privacy.py`, `cluster-secrets.py`, `cluster-connections.py` | Twice: forwards at 20/s while a member that led five shards and then the leader of shard 0 were killed and kept down for 20 s, 1,346 and 1,441 forwards, each answered once and each sender's and receiver's counter right. The three fetches held in progress at each kill (12 in all) each arrived again from another member with the same `idempotency-key`, and each ran in one turn. The other scripts passed |
+| Messages between shards exactly once when the leader changes in a delivery | the same forwards; `cluster-partition.py`; `cluster-slow-call.py` | Exactly once in every run. The partition test ran four times with 2,000 forwards: in the first, one attempt of 2,503 waited 3.05 s, over its 3 s bound, for a `NOT_LEADER` that the new leader of shard 0 gave for shard 8, whose leader had not changed; the others' longest waits were 1.03, 1.13 and 1.76 s |
+| Two kinds switched at one epoch | `cluster-m16.py`, `epoch` | Four promotes of `counter` and `notes` under load on 14 to 16 shards each: the last turn of the old code of either kind began 125, 419, 275 and 396 ms before the first of the new |
+| Logical time with a leader 30 s behind | `cluster-m16.py`, `clock` | One member's clock 30.2 s behind while it led all 16 shards, then 29.8 s ahead and drained: 2,546 forwards and 5,188 turns, no actor's logical time back, no receipt before its sending |
+| `--rate 2/s` across three nodes | `cluster-m16.py`, `rate` | Twice: 30 fetches from counters on every member's shards arrived from all three, at most 2 in any 1 s, 1.61 a second |
+| Partitions, clock jumps and broken disks on real VMs | `cluster-partition.py`; `clock`; `disk`; after `failover`, `clock` and `disk`, the logs | Above, and: writes failed for 35 s on the disk of the member that led shard 0 and five more; it stopped with "fatal storage failure", was repaired with fsck and caught up; 1,100 forwards exactly once. Every member's copies of every shard's log matched at the 4,481, 4,787, 13,866 and 3,645 LSNs that they shared. The simulator's half runs in CI (§9) |
+| A v0.1 node becomes a member, its history unchanged | `verify-cluster-migration.py` (#2005) | Passed with the same build, on one machine as the script does |
+
+`cluster-lists.py` and `cluster-leave.py` passed as well. Not covered: the
+members ran in containers, not as the VPSs' own service; nothing measured
+throughput (M32); the partition test's slow wait has no diagnosis yet; and
+neither does a `kronik propose` that, in development on one machine with the
+short retention of `cluster-docker.py`, stopped following its proposal with
+`SECRET_UNAVAILABLE` while the proposal ran on (`cluster-m16.py` follows it
+again with `kronik proposal wait`). Accepting M16 is the maintainers'
+decision.
