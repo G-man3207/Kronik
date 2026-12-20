@@ -26,6 +26,15 @@ pub enum UpgradeCommand {
     /// On a cluster member this checks its copy of every shard, and writes
     /// one report for each. The reports are local to the member.
     Check(CheckArgs),
+    /// Change every member of a cluster to the binary at --binary, one
+    /// member at a time and the leader of shard 0 last.
+    ///
+    /// Each member is drained, checked with `kronik upgrade check`, switched
+    /// and found healthy before its drain ends and the next one begins. A
+    /// failed step stops the roll and rolls back the members it switched.
+    /// Runs on a member whose daemon runs, as root, and reaches the other
+    /// members' hosts with ssh. Needs --reason; --dry-run prints the plan.
+    Roll(crate::cluster::roll::RollArgs),
 }
 
 #[derive(Debug, Args)]

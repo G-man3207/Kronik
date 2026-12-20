@@ -9,13 +9,15 @@ never parses the human output. A client command prints the JSON API's
 response body unchanged, so its schema is that of the operation it calls,
 as in [openapi.json](openapi.json), the OpenAPI 3.1 description that
 `GET /v1/openapi.json` serves. `explain`, `doctor`, `init`, `build`,
-`restore`, `upgrade check`, `node drain` and `audit verify` answer
-themselves. A command that fails prints the [`Error`](#error) object
+`restore`, `upgrade check`, `upgrade roll`, `node drain` and `audit verify`
+answer themselves. A command that fails prints the [`Error`](#error) object
 instead and exits 1. These commands also exit 1 for an outcome that is
 not an error, and then print their own object, not `Error`:
 
 - `upgrade check`: its report, when a verified difference remains (`code`
   is `ENGINE_UPGRADE_DIVERGED`);
+- `upgrade roll`: its result, when a step failed (`outcome` is
+  `rolled_back` or `stopped`, and `error` says why);
 - `audit verify`: its report, when it is not `complete`;
 - `doctor`: its report, when a check failed;
 - `proposal status` and `proposals show`: the proposal, when its `status`
@@ -56,6 +58,7 @@ below it was is unknown, and `frames_written` is null.
 | `kronik userns status` | [`UsernsReport`](#usernsreport), from the CLI itself |
 | `kronik restore` | [`RestoreOutput`](#restoreoutput), from the CLI itself |
 | `kronik upgrade check` | [`UpgradeCheckOutput`](#upgradecheckoutput), from the CLI itself |
+| `kronik upgrade roll` | [`RollOutput`](#rolloutput), from the CLI itself |
 | `kronik cluster init` | no JSON: it prints the new cluster's id and refuses --json |
 | `kronik cluster token` | no JSON: it prints the token and refuses --json |
 | `kronik cluster join` | no JSON: it prints the member id it joined as and refuses --json |
@@ -8383,6 +8386,229 @@ below it was is unknown, and `frames_written` is null.
     "capability",
     "epoch",
     "lsn"
+  ],
+  "type": "object"
+}
+```
+
+### RollAction
+
+```json
+{
+  "description": "What a step does.",
+  "oneOf": [
+    {
+      "const": "drain",
+      "description": "`kronik node drain`.",
+      "type": "string"
+    },
+    {
+      "const": "check",
+      "description": "`kronik upgrade check` on the member's host, with the binary that the\nstep switches to.",
+      "type": "string"
+    },
+    {
+      "const": "switch",
+      "description": "The service stops, its binary is replaced, and it starts.",
+      "type": "string"
+    },
+    {
+      "const": "health",
+      "description": "Every member answers, the member runs the engine, and every shard\nhas a leader that every voter has caught up with, for five seconds.",
+      "type": "string"
+    },
+    {
+      "const": "undrain",
+      "description": "`kronik node drain --end`.",
+      "type": "string"
+    }
+  ]
+}
+```
+
+### RollMember
+
+```json
+{
+  "description": "A member of the cluster, as the roll found it and left it.",
+  "properties": {
+    "drained": {
+      "description": "Whether the roll leaves it drained. Only a roll that `stopped` does.",
+      "type": "boolean"
+    },
+    "engine": {
+      "description": "The engine of the binary its service runs when the roll ends. After\na switch that failed, the engine that the switch was to.",
+      "type": "string"
+    },
+    "engine_before": {
+      "description": "The engine of its daemon when the roll began.",
+      "type": "string"
+    },
+    "host": {
+      "description": "Where the roll runs the member's commands: `local`, or the host that\n`ssh` reaches.",
+      "type": "string"
+    },
+    "led_shards": {
+      "description": "The shards it led when the roll began.",
+      "items": {
+        "format": "uint64",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "type": "array"
+    },
+    "member_id": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "member_id",
+    "host",
+    "engine_before",
+    "engine",
+    "drained",
+    "led_shards"
+  ],
+  "type": "object"
+}
+```
+
+### RollOutcome
+
+```json
+{
+  "description": "How the roll ended.",
+  "oneOf": [
+    {
+      "const": "planned",
+      "description": "A dry run: nothing was changed.",
+      "type": "string"
+    },
+    {
+      "const": "completed",
+      "description": "Every member runs `to_engine`.",
+      "type": "string"
+    },
+    {
+      "const": "rolled_back",
+      "description": "A step failed, and every member that the roll had switched runs\n`from_engine` again. No member is drained.",
+      "type": "string"
+    },
+    {
+      "const": "stopped",
+      "description": "A step of the rollback failed too: `members` says where each member\nis, and `rollback_error` why.",
+      "type": "string"
+    }
+  ]
+}
+```
+
+### RollOutput
+
+```json
+{
+  "description": "`kronik upgrade roll`'s `--json` output.",
+  "properties": {
+    "binary": {
+      "description": "The new binary, at this path on every member's host.",
+      "type": "string"
+    },
+    "cluster_id": {
+      "type": "string"
+    },
+    "dry_run": {
+      "description": "Whether this was a dry run, which changed nothing.",
+      "type": "boolean"
+    },
+    "error": {
+      "$ref": "#/components/schemas/Error",
+      "description": "The failure that stopped the roll, as the error JSON."
+    },
+    "from_engine": {
+      "description": "The engine of the members that the roll changes, when it began.",
+      "type": "string"
+    },
+    "installed": {
+      "description": "The binary that every member's service runs, which the roll\nreplaces. The binary it replaced stays next to it, with\n`.before-roll` appended to its name.",
+      "type": "string"
+    },
+    "members": {
+      "description": "The members in the roll's order, the leader of shard 0 last.",
+      "items": {
+        "$ref": "#/components/schemas/RollMember"
+      },
+      "type": "array"
+    },
+    "outcome": {
+      "$ref": "#/components/schemas/RollOutcome"
+    },
+    "rollback_error": {
+      "$ref": "#/components/schemas/Error",
+      "description": "The failure that stopped the rollback, as the error JSON."
+    },
+    "steps": {
+      "description": "What the roll did, in order, its rollback included.",
+      "items": {
+        "$ref": "#/components/schemas/RollStep"
+      },
+      "type": "array"
+    },
+    "to_engine": {
+      "description": "The engine of `binary`.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "dry_run",
+    "cluster_id",
+    "from_engine",
+    "to_engine",
+    "binary",
+    "installed",
+    "outcome",
+    "members",
+    "steps",
+    "error",
+    "rollback_error"
+  ],
+  "type": "object"
+}
+```
+
+### RollStep
+
+```json
+{
+  "description": "One step on one member.",
+  "properties": {
+    "action": {
+      "$ref": "#/components/schemas/RollAction"
+    },
+    "detail": {
+      "description": "What came of it, or why it failed.",
+      "type": "string"
+    },
+    "member_id": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "ok": {
+      "type": "boolean"
+    },
+    "rollback": {
+      "description": "Whether the step belongs to the rollback.",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "member_id",
+    "action",
+    "rollback",
+    "ok",
+    "detail"
   ],
   "type": "object"
 }

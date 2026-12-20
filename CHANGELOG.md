@@ -6,6 +6,24 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **`kronik upgrade roll` changes a cluster's binary one member at a time
+  (M19, #2003).** Run it as root on a member, with the new binary at
+  `--binary` on every member's host. It drains each member in turn, the
+  leader of shard 0 last, runs `kronik upgrade check` with the new binary
+  there, installs it in place of the old one, which it keeps as
+  `<binary>.before-roll`, restarts the service, and waits until the member
+  and every shard are healthy before it ends the drain and goes on. It
+  reaches the other members' hosts with `ssh`. A check that does not pass,
+  or a member that is not healthy within three minutes, stops the roll,
+  which then puts the old binary back on the members it switched by the
+  same steps and exits 1 with the failure. `--dry-run` prints the plan, and
+  `--json` every step and the outcome. While the members run two engines,
+  a member that refused a shard for its engine no longer takes it back
+  when a leader hands it over: before, such a shard went back and forth
+  between the two and was without a leader for seconds at a time. See
+  [Cluster members](docs/guides/operations.md#cluster-members) and
+  [ADR 0212](docs/adr/0212-roll-an-engine-change-member-by-member.md).
+
 - **A follower of an installed cluster stores a deployment's code
   (#2087).** Under the root unit's `UMask=0007` the daemon creates
   `<data>/code` group-writable, and a follower refused to store there the
@@ -349,8 +367,7 @@ until the v1.0 compatibility promise takes effect.
   another shard or another log, also on a single node. A report allows one
   change of engines: the start refuses it once the log holds an engine
   change after the record it replayed through, so a report that is left
-  from an earlier change cannot be used again. `kronik upgrade roll` is
-  not built. See [Cluster
+  from an earlier change cannot be used again. See [Cluster
   members](docs/guides/operations.md#cluster-members) and
   [ADR 0203](docs/adr/0203-each-shard-admits-an-engine-on-its-own-check.md).
 

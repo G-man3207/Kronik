@@ -44,6 +44,7 @@ use crate::config::Config;
 
 mod blobs;
 pub(crate) mod drain;
+pub(crate) mod roll;
 mod snapshots;
 
 const DIR: &str = "cluster";
@@ -3993,6 +3994,9 @@ struct LeaveMember {
 struct LeaveReplica {
     shard_id: u32,
     local: LeaveGroup,
+    /// Set by the shard's leader: whether a voter lacks what it committed.
+    #[serde(default)]
+    under_replicated: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]

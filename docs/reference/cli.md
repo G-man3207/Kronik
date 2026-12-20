@@ -82,7 +82,7 @@ Every mutation (`deploy`, `send`, `dead-letters resend`, `grant`, `revoke`,
 `export rewind`, `fleet enroll`, `fleet revoke`,
 `events webhooks replay`, `connections close`,
 `blobs gc`, `cluster init`, `cluster join`, `cluster leave`,
-`node drain`) requires `--reason`,
+`node drain`, `upgrade roll`) requires `--reason`,
 which the history records with the change, and supports `--dry-run`, which
 checks the request and writes nothing (I12). `replay` writes only in its
 fork, and `send --fork` only in the fork; both require `--reason` and have
@@ -93,7 +93,8 @@ prints the plan or the result and writes nothing. `cluster init`, `cluster
 join`, `cluster leave` and `node drain` check the reason before they write or
 send anything, and refuse one over 4096 bytes with `BAD_REQUEST`; the record
 that adds, removes or drains the member keeps it, with `unix:uid=<n>` of the
-user who ran the command, and their dry runs print the plan. The leader of
+user who ran the command, and their dry runs print the plan. `upgrade roll`
+checks its reason the same way, and the drains it records keep it. The leader of
 shard 0 refuses a join, leave or drain whose audit has a blank or over-long
 reason, or a token id other than `unix:uid=<n>`, and records nothing for it
 ([ADR 0171](../adr/0171-shards-a-node-per-led-shard.md#amendment-2026-12-08-reason-and-dry-run-of-the-membership-commands)).
@@ -552,7 +553,8 @@ report. A shard's replay is of its own log: an input that an actor of
 another shard sent starts from its recording and counts among the root
 inputs, and a call to another shard gets its recorded answer. The reports
 are local, not replicated, and each is of one shard and one log.
-`kronik upgrade roll` (M19) is not built.
+[`kronik upgrade roll`](#kronik-upgrade-roll) runs this check on each member
+in turn.
 
 When run as root against a nonroot installation, the check reads the key
 as root and then drops to the directory's owner, who checks the directory's
@@ -648,6 +650,104 @@ Upgrade check passed: kronik-0.1.0-dev+wasmtime-50.0.0 -> kronik-0.3.0+wasmtime-
   Report        /var/lib/kronik/upgrade/kronik-0.3.0+wasmtime-50.0.0.json
 Next     kronik serve --data-dir /var/lib/kronik
 ```
+
+## kronik upgrade roll
+
+`kronik upgrade roll --binary <PATH> --reason <REASON> [--window 6h] [--config <PATH>] [--dry-run]`
+
+Changes every member of a cluster to the binary at `--binary`, one member at
+a time (M19; [ADR 0212](../adr/0212-roll-an-engine-change-member-by-member.md)).
+Run it as root on a member whose daemon runs. Copy the new binary to the
+same path on every member's host first: the roll copies no binary.
+
+The roll runs the host's part of each step with `sh` on this member's host
+and with `ssh -o BatchMode=yes <host>` on the others. `<host>` is the host of
+the address that the member advertises (`kronik cluster status`), so ssh
+from this host to each other one must log in as root without a password and
+know the host's key. Give it another user, port or key in ssh's own
+configuration. Every member must run as `kronik.service`, which `kronik serve
+--init` installs, from the binary that runs the roll, at the same path on
+every host, and with its configuration at `--config`'s path.
+
+Before it changes anything, the roll asks every member and every host. It
+refuses with `UNAVAILABLE` when a member does not answer, or a shard has no
+leader or a voter behind its leader, and it asks again for five seconds
+first. It refuses with `BAD_REQUEST` when a member is drained, when a
+service runs another binary than this one or a daemon another engine than
+its binary's, when the binaries at `--binary` are not all of one engine, or
+when the members that do not run that engine run more than one other. A
+member that runs the new engine already is skipped, so a roll that stopped
+can be run again. When every member runs it, the roll has nothing to do and
+succeeds. A host that does not answer, has no binary at `--binary` or has
+no running `kronik.service` is `BAD_REQUEST` and names the member.
+
+The members go in the order of their ids, the leader of shard 0 last. For
+each member, the roll:
+
+1. drains it, as [`kronik node drain`](#kronik-node-drain) does, with the
+   roll's reason;
+2. runs `<PATH> --json upgrade check --window <WINDOW>` on its host
+   ([`kronik upgrade check`](#kronik-upgrade-check)), which must exit 0 and
+   pass for every shard. The reports stay on that host;
+3. switches it: copies its binary to `<binary>.before-roll`, stops
+   `kronik.service`, installs `--binary` in its place, and starts the
+   service;
+4. checks its health while it is drained;
+5. ends its drain;
+6. checks its health again.
+
+A health check passes when, five seconds in a row, every member answers,
+the member's daemon runs the new engine, every member knows whether it is
+drained, a drained member leads no shard, and every shard has a leader with
+every voter caught up. It fails after three minutes, saying what was wrong
+last. The next member begins only once the member before it is healthy with
+its drain ended.
+
+When a step fails, no other member is switched, and the roll rolls back with
+the binary it kept at `<binary>.before-roll`. If a member that the roll
+switched had its drain ended, every member still on the old engine first
+runs that binary's own check, so that it can lead the shards that switched
+engines. The member that failed has its drain ended if the roll had not
+switched it. Then each member that the roll switched, the last first, is
+drained, checked with the kept binary, switched back, found healthy, and has
+its drain ended. The command then exits 1 with the code of the failure that
+stopped it, for example `ENGINE_UPGRADE_DIVERGED` from a check, and the hint
+says that the roll was rolled back. When a step of the rollback fails too,
+the rollback stops there: the error names both failures, and the hint each
+member's engine and whether it is drained. Go on by hand as [Cluster
+members](../guides/operations.md#cluster-members) says, or run the roll again
+with the binary that every member should run.
+
+The text has one line for each step as it ends:
+
+```text
+member 2: drain: drained; it handed over shards 2, 5, 8, 11, 14
+member 2: check: `kronik upgrade check` passed for 16 shards: 412 turns replayed
+member 2: switch: /usr/local/bin/kronik is kronik-0.8.0+wasmtime-51.0.0, and the service started
+member 2: health check: healthy on kronik-0.8.0+wasmtime-51.0.0: every shard has a leader and every voter has caught up
+member 2: end of the drain: its drain ended
+member 2: health check: healthy on kronik-0.8.0+wasmtime-51.0.0: every shard has a leader and every voter has caught up
+...
+Every member of cluster 5a1c0e7d93b2f4a8 runs kronik-0.8.0+wasmtime-51.0.0 (members 2, 3, 1, in that order). The old binary is kept at /usr/local/bin/kronik.before-roll on each member's host that the roll switched.
+```
+
+`--dry-run` makes the same checks, prints the plan, and changes nothing:
+
+```text
+Dry run: members 2, 3, 1 of cluster 5a1c0e7d93b2f4a8 would change from kronik-0.7.0+wasmtime-50.0.5 to kronik-0.8.0+wasmtime-51.0.0, one at a time:
+  member 2 (192.0.2.2): leads shards 2, 5, 8, 11, 14
+  member 3 (192.0.2.3): leads shards 3, 6, 9, 12, 15
+  member 1 (local): leads shards 0-1, 4, 7, 10, 13
+For each: `kronik node drain`, `kronik upgrade check` with /opt/kronik-0.8.0, the switch of /usr/local/bin/kronik (kept as /usr/local/bin/kronik.before-roll), a health check, and the end of the drain.
+Nothing was written.
+```
+
+With `--json`, the command prints one [`RollOutput`](json.md#rolloutput): the
+engines, the members in their order, every step with `rollback` and `ok`,
+and `outcome`: `planned` for a dry run, `completed`, `rolled_back`, or
+`stopped` when the rollback failed too. A roll that did not complete prints
+it too, with `error` and, when the rollback failed, `rollback_error`, and
+exits 1.
 
 ## kronik cluster init
 

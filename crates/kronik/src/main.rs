@@ -63,8 +63,8 @@ enum Command {
     /// Restore a data directory from object storage. Needs no daemon, and
     /// writes no log record.
     Restore(restore::RestoreArgs),
-    /// Check this binary against a data directory before switching to it.
-    /// Needs no daemon.
+    /// Check this binary against a data directory before switching to it,
+    /// or roll a new binary over the members of a cluster.
     #[command(subcommand)]
     Upgrade(upgrade::UpgradeCommand),
     /// Kronik as a cluster of members (M16).
@@ -117,6 +117,9 @@ fn run() -> ExitCode {
         Command::Restore(args) => return restore::run(args, cli.client.json),
         Command::Upgrade(upgrade::UpgradeCommand::Check(args)) => {
             return upgrade::check(args, cli.client.json);
+        }
+        Command::Upgrade(upgrade::UpgradeCommand::Roll(args)) => {
+            return cluster::roll::run(args, cli.client.json);
         }
         Command::Cluster(command) => return cluster::run(command, cli.client.json),
         Command::Node(command) => return cluster::drain::run(command, cli.client.json),

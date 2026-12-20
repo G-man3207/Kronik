@@ -726,9 +726,9 @@ ADR 0171 records the decisions; this is how they run.
   shard 0: a follower's gateway forwards neither upgrades nor streams, and a
   change of that leader closes every connection. A foreign actor's `/data`
   stays on the member that ran it.
-- An engine change is admitted shard by shard (item 15), and nothing rolls
-  it over the members: `kronik upgrade roll`, its health checks and its
-  rollback are not built (M19, #2003). Members do not tell each other their
+- An engine change is admitted shard by shard (item 15), and `kronik
+  upgrade roll` changes the members one at a time, with health checks and a
+  rollback (M19, #2003, ADR 0212). Members do not tell each other their
   engines, so a leader can hand a shard to a member that refuses it, and
   `kronik cluster status` does not show a shard whose leader refuses it.
 - Placing the votes does not limit storage to the voters: every member
