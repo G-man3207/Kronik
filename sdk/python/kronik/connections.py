@@ -5,7 +5,7 @@
 from dataclasses import dataclass
 
 from .errors import KronikError, explain_topic, variant_tag
-from .http import Request, parse_json, text, to_json
+from .http import Request, parse_json, text, to_bytes, to_json
 
 _BYTES = (bytes, bytearray, memoryview)
 
@@ -34,7 +34,7 @@ class Frame:
     @staticmethod
     def binary(data):
         """A binary frame (WebSocket only: sending one on an SSE stream traps)."""
-        return Frame("binary", bytes(data))
+        return Frame("binary", to_bytes(data, text=False))
 
     @staticmethod
     def event(data, event="", id=""):

@@ -14,7 +14,7 @@ from kronik._export import connection_closed, connection_frame, handle, open_con
 from kronik.connections import IncomingFrame, OpenRequest, closed_of, send_now_failure, to_wit_frame  # noqa: E402
 from kronik.ctx import actor_ref, wit_message  # noqa: E402
 from kronik.errors import explain_topic, host_error, variant_tag  # noqa: E402
-from kronik.http import Message, Request, encode_body, parse_json, to_json  # noqa: E402
+from kronik.http import Message, Request, encode_body, parse_json, to_bytes, to_json  # noqa: E402
 from kronik.sql import SqlRows, from_sql, has_order_by, to_sql  # noqa: E402
 
 
@@ -252,13 +252,14 @@ class BodyTest(unittest.TestCase):
 
     def test_state_and_crypto_values_are_text_or_bytes(self):
         # Review M15 N3: an int is no value (bytes(3) would be three NULs).
-        from kronik.ctx import _utf8
-
-        self.assertEqual(_utf8("é"), "é".encode())
-        self.assertEqual(_utf8(bytearray(b"ab")), b"ab")
+        self.assertEqual(to_bytes("é"), "é".encode())
+        self.assertEqual(to_bytes(bytearray(b"ab")), b"ab")
+        self.assertEqual(to_bytes(memoryview(b"ab"), text=False), b"ab")
         for bad in [3, 5.0, None, ["x"]]:
             with self.assertRaises(TypeError):
-                _utf8(bad)
+                to_bytes(bad)
+        with self.assertRaisesRegex(TypeError, "expected bytes, not str"):
+            to_bytes("x", text=False)
 
     def test_encode_body(self):
         self.assertEqual(encode_body(b"\x00"), (b"\x00", "application/octet-stream"))
@@ -403,6 +404,11 @@ class ConnectionsTest(unittest.TestCase):
         self.assertEqual(Frame.text("hi"), Frame("text", "hi"))
         self.assertEqual(Frame.json({"n": 1}), Frame("text", '{"n":1}'))
         self.assertEqual(Frame.binary(bytearray(b"ab")), Frame("binary", b"ab"))
+        self.assertEqual(Frame.binary(memoryview(b"ab")), Frame("binary", b"ab"))
+        self.assertEqual(Frame.binary(b"ab"), Frame("binary", b"ab"))
+        for bad in [5, "ab", None]:
+            with self.assertRaisesRegex(TypeError, "expected bytes"):
+                Frame.binary(bad)
         self.assertEqual(Frame.event({"seq": 7}, id=7), Frame("event", '{"seq":7}', "", "7"))
         self.assertEqual(to_wit_frame("hi", conn), conn.Frame_Text("hi"))
         self.assertEqual(to_wit_frame(b"\x01", conn), conn.Frame_Binary(b"\x01"))
@@ -578,6 +584,25 @@ class BlobTests(unittest.TestCase):
             self.assertEqual(e.exception.kind, "blob.finished")
         self.assertEqual(blobs.calls, [("write", MIB), ("write", MIB), ("drop",)])
         self.assertEqual(blobs.store, {})
+
+    def test_put_and_write_take_bytes_or_text_but_not_an_int(self):
+        blobs = FakeBlobs()
+        b = Ctx(blob_host(blobs)).blobs
+        for data in [b"ab", bytearray(b"ab"), memoryview(b"ab"), "ab"]:
+            self.assertEqual(blobs.store[b.put(data).hash], b"ab")
+        w = b.writer()
+        for data in [b"a", bytearray(b"b"), memoryview(b"c"), "é"]:
+            w.write(data)
+        blobs.calls.clear()
+        stored = dict(blobs.store)
+        for bad in [5, None, 2.0]:
+            with self.assertRaisesRegex(TypeError, "expected str or bytes"):
+                b.put(bad)
+            with self.assertRaisesRegex(TypeError, "expected str or bytes"):
+                w.write(bad)
+        self.assertEqual(blobs.calls, [])
+        self.assertEqual(blobs.store, stored)
+        self.assertEqual(blobs.store[w.finish().hash], "abcé".encode())
 
     def test_a_large_put_that_fails_drops_its_writer(self):
         blobs = FakeBlobs()
