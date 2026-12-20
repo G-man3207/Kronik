@@ -6,6 +6,15 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Cluster: a follower's forward drops every hop-by-hop header (#2141).**
+  A follower of shard 0 removed a short list of its own before it forwarded
+  a gateway request to the leader, so `Proxy-Authorization`,
+  `Proxy-Connection` and any other `Proxy-*` header reached the leader's
+  gateway and the turn of the actor. It now drops the headers of the rule
+  the gateway applies to an actor's response: `Connection`, `Keep-Alive`,
+  `Transfer-Encoding`, `TE`, `Trailer`, `Upgrade`, every `Proxy-*` header,
+  and `Content-Length`, which it sets again from the body it read.
+
 - **Testkits: an API request can carry a query (#2140).** The test host's
   `api` operation passed `path` to the API as it was, so
   `host.api("GET", "/v1/audit?limit=10")` asked for a route called
