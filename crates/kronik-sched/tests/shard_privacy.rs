@@ -10,7 +10,6 @@ mod shards;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
 use kronik_core::error::{ApiError, ErrorCode};
 use kronik_core::ids::ActorRef;
@@ -247,11 +246,16 @@ async fn a_value_written_across_an_erasure_waits_for_its_copy() {
     for (key, subject) in [("one-a", "user:1"), ("one-b", "user:9")] {
         erase(&two, subject).await.unwrap();
         let m = message("note", "said before", Some(subject));
+        let refused = two.link.keys_refused.load(Ordering::SeqCst);
         let written = {
             let node = two.one.clone();
             tokio::spawn(async move { send(&node, key, m).await })
         };
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        until(
+            "shard 0's refusal of the subject's key, or the write's end",
+            || written.is_finished() || two.link.keys_refused.load(Ordering::SeqCst) > refused,
+        )
+        .await;
         assert!(!written.is_finished(), "{subject}: {written:?}");
         assert!(turns(&two.one, key).await.is_empty());
         two.copy().await;
