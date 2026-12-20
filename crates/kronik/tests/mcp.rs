@@ -487,6 +487,10 @@ async fn over_streamable_http(daemon: &Daemon) {
     );
     let guide = read("kronik://agent-guide").await;
     assert!(guide.starts_with("# Kronik for agents"), "{guide}");
+    let out = daemon.cli(&["--json", "explain", "agent"]);
+    assert!(out.status.success(), "{out:?}");
+    let topic: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(topic["text"], guide.trim());
     for tool in TOOLS {
         assert!(
             guide.contains(&format!("`{tool}`")),
