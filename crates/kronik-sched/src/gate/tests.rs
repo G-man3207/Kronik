@@ -57,6 +57,16 @@ async fn settle() {
     tokio::time::sleep(Duration::from_millis(200)).await;
 }
 
+async fn wait_for_parked_commit(hold: &SwitchHold) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while hold.turn_commit_parked.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the turn did not reach its commit");
+}
+
 /// Polls `request` once, which must leave it pending (queued behind a
 /// drain or a held lock), revokes `authority`, and returns the error the
 /// request then ends with within 5 s, which must be `Unauthenticated`.
@@ -170,56 +180,24 @@ async fn a_turn_running_in_the_drain_is_not_quiet() {
     let (node, hold) = node(dir.path()).await;
     let drain = node.drain(Duration::from_secs(5)).await.unwrap();
     assert!(drain.check_quiet().is_ok());
-    let before = hold.arrived.load(Ordering::SeqCst);
-    let input = pb::Input {
-        kind: Some(pb::input::Kind::Message(pb::MessageInput {
-            source: pb::MessageSource::Call as i32,
-            msg: Some(pb::Message {
-                name: "spin".into(),
-                content_type: "text/plain".into(),
-                body: Some(pb::Sealable::new_plain(None, b"20000000")),
-                ..Default::default()
-            }),
-            message_id: "spin".into(),
-            ..Default::default()
-        })),
-    };
-    let reply = node.enqueue_call(
-        ActorRef::parse("counter/s").unwrap(),
-        input,
-        kronik_core::causal::root("spin".to_string()),
-        0,
-        node.born_now(),
-    );
-    // While the callee turn runs, the pause is not quiet. The turn running is
-    // what ends the wait; the attempts only bound a turn that never starts,
-    // and are far more than a loaded machine needs to schedule it.
-    let mut seen = None;
-    for _ in 0..30_000 {
-        if let Err(e) = drain.check_quiet() {
-            seen = Some(e);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
-    assert!(
-        hold.arrived.load(Ordering::SeqCst) > before,
-        "the callee turn started"
-    );
-    let err = seen.expect("check_quiet never saw the running turn");
-    assert_eq!(
-        err.code,
-        kronik_core::error::ErrorCode::ProposalStale,
-        "{err}"
-    );
-    let _ = tokio::time::timeout(Duration::from_secs(30), reply).await;
-    for _ in 0..12_000 {
-        if drain.check_quiet().is_ok() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    assert!(drain.check_quiet().is_ok(), "quiet once the turn ended");
+
+    hold.park_turn_commit.store(true, Ordering::SeqCst);
+    let reply = call(&node, 1);
+    wait_for_parked_commit(&hold).await;
+    let err = drain.check_quiet().unwrap_err();
+    assert_eq!(err.code, ErrorCode::ProposalStale, "{err}");
+
+    let ended = node.gate.changed.notified();
+    hold.park_turn_commit.store(false, Ordering::SeqCst);
+    hold.turn_commit_release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let turn = reply.await.unwrap().unwrap();
+        assert!(turn.committed(), "{turn:?}");
+        ended.await;
+    })
+    .await
+    .expect("the callee turn did not finish");
+    drain.check_quiet().expect("quiet once the turn ended");
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -814,13 +792,7 @@ async fn a_promote_waits_for_a_running_turn_and_counts_it() {
             .await
         })
     };
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while hold.turn_commit_parked.load(Ordering::SeqCst) == 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_for_parked_commit(&hold).await;
 
     // The switch itself is not what holds the promote: its Deployment may
     // install as soon as this promote gets that far.
