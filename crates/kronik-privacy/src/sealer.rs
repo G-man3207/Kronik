@@ -1187,6 +1187,18 @@ impl Sealer {
         }
     }
 
+    /// The erasures visible to readers, including a shared replica's copy.
+    /// A copy not yet installed is not an empty erasure history.
+    pub fn observed_erasures(&self) -> Result<Vec<crate::keystore::ErasureInfo>, PrivacyError> {
+        if let Keys::Shared { copy, .. } = &self.keys {
+            return copy
+                .get()
+                .ok_or_else(|| PrivacyError::KeyMissing("erasure history is unavailable".into()))?
+                .erasures();
+        }
+        self.erasures()
+    }
+
     /// Erases a subject (§6.1): its keys first, durably; returns the last
     /// erased version (0 when it had none).
     pub fn erase(&self, subject: &str, wall_ms: u64) -> Result<u32, PrivacyError> {
@@ -1381,6 +1393,7 @@ mod tests {
             KeyAnswer::Erased => panic!("reported as erased"),
             KeyAnswer::Found(_) => panic!("returned a key"),
         };
+        assert!(shard.observed_erasures().is_err());
         let access = shard.blob_key_access();
         unavailable(access.identity_key("user:1", version));
         unavailable(access.seal_key("user:1", version));
@@ -1392,6 +1405,7 @@ mod tests {
             shard.blob_key_access().identity_key("user:1", version),
             KeyAnswer::Erased
         ));
+        assert_eq!(shard.observed_erasures().unwrap(), own.erasures().unwrap());
         assert!(matches!(
             Sealer::plain().blob_key_access().identity_key("user:1", 2),
             KeyAnswer::Missing

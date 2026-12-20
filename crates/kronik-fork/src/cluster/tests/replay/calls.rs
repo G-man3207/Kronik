@@ -195,6 +195,50 @@ async fn a_new_orphan_on_the_return_path_is_counted_once_across_modes() {
 }
 
 #[tokio::test]
+async fn distributed_callbacks_and_in_flight_compensation_use_the_proposed_callee() {
+    let code = code();
+    let b = actor(2);
+    let mut logs = recording(
+        &code,
+        vec![
+            input(
+                &caller(),
+                10,
+                "call-fail",
+                &format!("{b} increment increment"),
+            ),
+            input(&caller(), 30, "call", &format!("{b} call")),
+            input(&actor(1), 40, "increment", ""),
+        ],
+    )
+    .await;
+    logs[2][1].logical_time_ms = 20;
+    let h = history_of(logs);
+    for (at, expected) in [(Point::Lsn(0), b"4"), (Point::Time(10), b"3")] {
+        let replay = fork(&h, &code, "counter-step2", at).await;
+        let shards = replay.continuous().await.unwrap();
+        let trees = replay.isolated().await.unwrap();
+        let origin = &shards[0].turns;
+        let callee = shards[2].turns.last().unwrap();
+        let outer = origin.last().unwrap();
+        assert_eq!(response(outer), "reply reply 2");
+        check_source(outer, callee, 2);
+        check_source(callee, &origin[origin.len() - 2], 0);
+        assert!(shards[0].store.db().orphans(false).unwrap().is_empty());
+        assert_eq!(
+            shards[2]
+                .store
+                .db()
+                .kv_get("counter", &b.key, "n")
+                .unwrap()
+                .unwrap(),
+            expected
+        );
+        distributed::assert_both(&h, &code, &replay, &shards, &trees).await;
+    }
+}
+
+#[tokio::test]
 async fn a_failed_caller_keeps_one_orphan_until_its_remote_compensation_commits() {
     let code = code();
     let b = actor(2);

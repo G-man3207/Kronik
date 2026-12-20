@@ -1,6 +1,7 @@
-//! One member's cluster fork. Delivery and execution have different orders (ADR 0216).
+//! Cluster forks. Delivery and execution have different orders (ADR 0216).
 
 mod calls;
+pub mod distributed;
 
 pub(super) use calls::Call;
 use std::collections::{BTreeSet, VecDeque};
@@ -21,6 +22,9 @@ pub struct ClusterReplay {
     pub(crate) end_shortened: bool,
     pub(crate) routing: ShardView,
     positions: Vec<Vec<(u64, Lsn)>>,
+    saved: crate::cluster::Saved,
+    privacy_stamp: blake3::Hash,
+    proposed: Vec<(String, CodeHash, u32)>,
 }
 
 /// A continuous result, one per shard in shard number order.
@@ -54,6 +58,13 @@ impl ClusterWindow {
             || kronik_proto::validate_source_branch(fork).is_err()
         {
             return Err(ReplayError::Host("invalid cluster fork name".into()));
+        }
+        let mut proposed = Vec::with_capacity(new.len());
+        for (name, kind) in new {
+            if kind.program.hash() != kind.hash {
+                return Err(ReplayError::Host("cluster component hash mismatch".into()));
+            }
+            proposed.push((name.clone(), kind.hash, kind.schema_version));
         }
         let routing = ShardView {
             shard: 0,
@@ -118,6 +129,9 @@ impl ClusterWindow {
             end_shortened: self.end.shortened,
             routing,
             positions,
+            saved: self.saved,
+            privacy_stamp: self.privacy_stamp,
+            proposed,
         })
     }
 }
@@ -173,7 +187,17 @@ struct Shard {
     runner: Arc<Runner>,
     receipts: VecDeque<Receipt>,
     last: Lsn,
+    assigned: bool,
+    journal: Option<Vec<distributed::Change>>,
 }
+
+#[derive(Default)]
+struct Tree {
+    inputs: Vec<(usize, Vec<u64>, Box<Pending>)>,
+    sends: Vec<Send>,
+}
+
+type Edge = (usize, usize);
 
 impl Shard {
     fn first(&self) -> Lsn {
@@ -183,21 +207,60 @@ impl Shard {
         self.receipts.front().map_or(queued, |r| queued.min(r.lsn))
     }
 
-    fn ack(&self, destination: u32, id: String) -> Result<(), ReplayError> {
-        let store = &self.runner.store;
-        store.apply(&[Committed {
-            lsn: store.applied.get() + 1,
-            pos: Position {
-                segment: 0,
-                offset: 0,
-            },
-            record: Record::OutboxDelivered(pb::OutboxDelivered {
-                shard: destination,
-                message_ids: vec![id],
-            }),
-        }])?;
+    fn ack(&mut self, destination: u32, id: String) -> Result<(), ReplayError> {
+        let ack = pb::OutboxDelivered {
+            shard: destination,
+            message_ids: vec![id],
+        };
+        self.note(|| distributed::Action::Ack(ack.clone()));
+        apply_ack(&self.runner.store, ack)
+    }
+
+    fn finish(
+        &mut self,
+        input: &pb::MessageInput,
+        actor: &pb::ActorRef,
+        committed: bool,
+    ) -> Result<(), ReplayError> {
+        self.note(|| {
+            distributed::Action::Finish(Box::new(distributed::Finish {
+                input: pb::MessageInput {
+                    source: input.source,
+                    message_id: input.message_id.clone(),
+                    compensates: input.compensates.clone(),
+                    ..Default::default()
+                },
+                actor: actor.clone(),
+                committed,
+            }))
+        });
+        self.runner
+            .store
+            .db()
+            .finish_fork_call(input, actor, committed)?;
         Ok(())
     }
+
+    fn note(&mut self, action: impl FnOnce() -> distributed::Action) {
+        if let Some(journal) = &mut self.journal {
+            journal.push(distributed::Change {
+                after: self.runner.store.applied.get(),
+                action: Some(action()),
+            });
+        }
+    }
+}
+
+fn apply_ack(store: &Store, ack: pb::OutboxDelivered) -> Result<(), ReplayError> {
+    store.apply(&[Committed {
+        lsn: store.applied.get() + 1,
+        pos: Position {
+            segment: 0,
+            offset: 0,
+        },
+        record: Record::OutboxDelivered(ack),
+    }])?;
+    Ok(())
 }
 
 impl ClusterReplay {
@@ -303,21 +366,15 @@ impl ClusterReplay {
                 runner,
                 receipts,
                 last: index.fork_lsn,
+                assigned: true,
+                journal: None,
             });
         }
         shards
     }
 
-    /// Run all roots against cumulative fork state.
-    pub async fn continuous(&self) -> Result<Vec<ShardResult>, ReplayError> {
-        let stores = self.stores()?;
-        let mut shards = self.shards(&stores, None);
-        for (i, shard) in shards.iter().enumerate() {
-            let index = &self.setups[i].index;
-            for r in &index.roots {
-                shard.runner.push(vec![r.lsn], root_pending(r));
-            }
-            shard.runner.queue_pending(index.fork_lsn)?;
+    fn prepare(&self, stores: &[Arc<Store>]) -> Result<Vec<Send>, ReplayError> {
+        for (i, store) in stores.iter().enumerate() {
             let unacked: BTreeSet<_> = self
                 .start
                 .unacknowledged
@@ -326,15 +383,50 @@ impl ClusterReplay {
                 .map(|(_, id)| id.as_str())
                 .collect();
             if !unacked.is_empty() {
-                let mailbox = stores[i].db().mailbox()?;
+                let mailbox = store.db().mailbox()?;
                 for row in mailbox {
                     if unacked.contains(row.message_id.as_str()) {
-                        shard.ack(self.routing.owner(&row.to), row.message_id)?;
+                        apply_ack(
+                            store,
+                            pb::OutboxDelivered {
+                                shard: self.routing.owner(&row.to),
+                                message_ids: vec![row.message_id],
+                            },
+                        )?;
                     }
                 }
             }
         }
-        self.run(&mut shards, self.inherited(&stores)?).await?;
+        self.inherited(stores)
+    }
+
+    async fn cumulative(
+        &self,
+        shards: &mut [Shard],
+        stores: &[Arc<Store>],
+    ) -> Result<Option<Edge>, ReplayError> {
+        for (i, shard) in shards.iter_mut().enumerate() {
+            if !shard.assigned {
+                shard.receipts.clear();
+                lock(&shard.runner.queue).clear();
+                continue;
+            }
+            let index = &self.setups[i].index;
+            for r in &index.roots {
+                shard.runner.push(vec![r.lsn], root_pending(r));
+            }
+            shard.runner.queue_pending(index.fork_lsn)?;
+        }
+        let mut sends = self.prepare(stores)?;
+        sends.retain(|s| shards[s.order.1 as usize].assigned);
+        self.run(shards, sends).await
+    }
+
+    /// Run all roots against cumulative fork state.
+    pub async fn continuous(&self) -> Result<Vec<ShardResult>, ReplayError> {
+        let stores = self.stores()?;
+        let mut shards = self.shards(&stores, None);
+        self.cumulative(&mut shards, &stores).await?;
         Ok(shards
             .into_iter()
             .enumerate()
@@ -348,12 +440,11 @@ impl ClusterReplay {
             .collect())
     }
 
-    /// Replay each root, including its remote descendants, on disposable overlays.
-    pub async fn isolated(&self) -> Result<Vec<ClusterTree>, ReplayError> {
-        self.sampled(1.0).await
-    }
-
-    pub(crate) async fn sampled(&self, fraction: f64) -> Result<Vec<ClusterTree>, ReplayError> {
+    fn trees(
+        &self,
+        stores: &[Arc<Store>],
+        fraction: f64,
+    ) -> Result<BTreeMap<(u64, String), Tree>, ReplayError> {
         let selected = (fraction < 1.0).then(|| {
             let roots = self.setups.iter().flat_map(|s| &s.index.roots);
             crate::sample::select(roots, &self.setups[0].fork, fraction)
@@ -361,12 +452,6 @@ impl ClusterReplay {
                 .map(|r| r.causal_key.root.as_str())
                 .collect::<BTreeSet<_>>()
         });
-        #[derive(Default)]
-        struct Tree {
-            inputs: Vec<(usize, Vec<u64>, Box<Pending>)>,
-            sends: Vec<Send>,
-        }
-        let stores = self.stores()?;
         let mut trees = BTreeMap::<(u64, String), Tree>::new();
         for (i, setup) in self.setups.iter().enumerate() {
             let index = &setup.index;
@@ -401,15 +486,52 @@ impl ClusterReplay {
                 }
             }
         }
-        for send in self.inherited(&stores)? {
+        for send in self.inherited(stores)? {
             trees
                 .entry((0, send.pending.key.root.clone()))
                 .or_default()
                 .sends
                 .push(send);
         }
+        Ok(trees)
+    }
+
+    fn anchor(&self, root: &str, tree: &Tree) -> Result<(u32, Lsn), ReplayError> {
+        self.setups
+            .iter()
+            .enumerate()
+            .find_map(|(i, s)| s.index.root_turn_lsn(root).map(|lsn| (i as u32, lsn)))
+            .or_else(|| tree.sends.first().map(|s| (s.order.1, s.order.2)))
+            .or_else(|| {
+                tree.inputs
+                    .first()
+                    .map(|(i, order, _)| (*i as u32, order[0]))
+            })
+            .ok_or_else(|| ReplayError::Host("empty cluster tree".into()))
+    }
+
+    /// Replay each root, including its remote descendants, on disposable overlays.
+    pub async fn isolated(&self) -> Result<Vec<ClusterTree>, ReplayError> {
+        self.sampled(1.0).await
+    }
+
+    pub(crate) async fn sampled(&self, fraction: f64) -> Result<Vec<ClusterTree>, ReplayError> {
+        self.isolated_on(0, 1, fraction).await
+    }
+
+    async fn isolated_on(
+        &self,
+        lane: usize,
+        width: usize,
+        fraction: f64,
+    ) -> Result<Vec<ClusterTree>, ReplayError> {
+        let stores = self.stores()?;
+        let trees = self.trees(&stores, fraction)?;
         let mut results = Vec::new();
-        for ((time, root), tree) in trees {
+        for ((time, root), tree) in trees.into_iter().skip(lane).step_by(width) {
+            if results.len() % 64 == 63 {
+                tokio::task::yield_now().await;
+            }
             for (setup, store) in self.setups.iter().zip(&stores) {
                 let mut through = store.applied.get();
                 while time > 0
@@ -423,18 +545,7 @@ impl ClusterReplay {
                 }
                 advance(store, &setup.index, through)?;
             }
-            let anchor = self
-                .setups
-                .iter()
-                .enumerate()
-                .find_map(|(i, s)| s.index.root_turn_lsn(&root).map(|lsn| (i as u32, lsn)))
-                .or_else(|| tree.sends.first().map(|s| (s.order.1, s.order.2)))
-                .or_else(|| {
-                    tree.inputs
-                        .first()
-                        .map(|(i, order, _)| (*i as u32, order[0]))
-                })
-                .ok_or_else(|| ReplayError::Host("empty cluster tree".into()))?;
+            let anchor = self.anchor(&root, &tree)?;
             let mut shards = self.shards(&stores, Some((&root, anchor.0, anchor.1)));
             for (i, order, p) in tree.inputs {
                 let runner = &shards[i].runner;
@@ -464,12 +575,25 @@ impl ClusterReplay {
         Ok(results)
     }
 
-    async fn run(&self, shards: &mut [Shard], mut sends: Vec<Send>) -> Result<(), ReplayError> {
+    async fn run(
+        &self,
+        shards: &mut [Shard],
+        mut sends: Vec<Send>,
+    ) -> Result<Option<Edge>, ReplayError> {
         let mut delivered = BTreeSet::new();
         let mut calls = calls::Calls::new();
         let mut pending = BTreeMap::new();
+        let mut steps = 0u8;
         loop {
+            steps = steps.wrapping_add(1);
+            if steps == 0 {
+                tokio::task::yield_now().await;
+            }
             for send in sends.drain(..) {
+                let to = self.routing.owner(&send.pending.actor) as usize;
+                if !shards[to].assigned {
+                    return Ok(Some((send.order.1 as usize, to)));
+                }
                 pending.entry(send.order).or_insert(send.pending);
             }
             let mut ready = None;
@@ -529,7 +653,7 @@ impl ClusterReplay {
                         "unresolved cluster receive order".into(),
                     ))
                 } else {
-                    Ok(())
+                    Ok(None)
                 };
             };
             let shard = &mut shards[i];
@@ -550,14 +674,19 @@ impl ClusterReplay {
                 queue.pop_first()
             };
             if let Some(next) = next {
-                calls.step(self, shards, i, next, &mut sends).await?;
+                if matches!(next.1, Queued::Erasure(..)) {
+                    shard.note(|| distributed::Action::Erase(next.0[0]));
+                }
+                if let Some(edge) = calls.step(self, shards, i, next, &mut sends).await? {
+                    return Ok(Some(edge));
+                }
             }
         }
     }
 
     async fn deliver(
         &self,
-        shards: &[Shard],
+        shards: &mut [Shard],
         send: Send,
         delivered: &mut BTreeSet<String>,
     ) -> Result<(), ReplayError> {
@@ -580,11 +709,7 @@ impl ClusterReplay {
         }
         if m.source() == pb::MessageSource::Call {
             let Some((_, recorded)) = runner.matched(&p.key, &p.actor) else {
-                shards[from as usize].runner.store.db().finish_fork_call(
-                    m,
-                    &p.actor.to_pb(),
-                    false,
-                )?;
+                shards[from as usize].finish(m, &p.actor.to_pb(), false)?;
                 return Ok(());
             };
             if recorded.random_seed.is_empty()

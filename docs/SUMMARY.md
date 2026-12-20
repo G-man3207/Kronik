@@ -215,4 +215,6 @@
 - [ADR 0214: A shard's node keeps the scrub matcher of the inventory it is sent](adr/0214-a-shard-keeps-the-matcher-of-the-inventory-it-is-sent.md)
 - [ADR 0215: Restore terminal echo on interruption of a secret prompt](adr/0215-restore-echo-on-interrupt.md)
 - [ADR 0216: Delivery and execution in a cluster fork](adr/0216-delivery-and-execution-in-a-cluster-fork.md)
+- [ADR 0217: Consistent replay windows across shards](adr/0217-cluster-replay-windows.md)
+- [ADR 0218: Distribute independent parts of a cluster fork](adr/0218-distributed-cluster-replay.md)
 - [ADR 0219: One diff for a cluster window](adr/0219-one-diff-for-a-cluster-window.md)

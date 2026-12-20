@@ -258,22 +258,28 @@ pub struct Progress {
 }
 
 /// A turn the fork ran.
-#[derive(Debug, Clone)]
+#[derive(Clone, PartialEq, prost::Message)]
 pub struct ForkTurn {
     /// `<fork>:<lsn>` (continuous) or `<fork>:r<root_lsn>.<n>` (isolated).
+    #[prost(string, tag = "1")]
     pub id: String,
+    #[prost(message, required, tag = "2")]
     pub record: pb::TurnRecord,
     /// The LSN it was applied at in its store (the fork log's LSN in
     /// continuous replay).
+    #[prost(uint64, tag = "3")]
     pub lsn: Lsn,
     /// The matched production turn.
+    #[prost(uint64, optional, tag = "4")]
     pub prod_lsn: Option<Lsn>,
     /// It read a pseudonym or an erased value, or is [`ForkTurn::sql`]
     /// (`--no-pii` forks): a difference is `pii-masked`, not a divergence
     /// (M8 §9).
+    #[prost(bool, tag = "5")]
     pub masked: bool,
     /// It read a pseudonym or an erased value: it did not run on real
     /// data, so failing where production committed is no introduced error.
+    #[prost(bool, tag = "6")]
     pub pseudonyms: bool,
     /// It met erased data: its recording holds a value whose subject was
     /// erased, it read an erased state value, or erased data shaped what it
@@ -283,18 +289,21 @@ pub struct ForkTurn {
     /// recording, not the guest's input, is the only truth, so a difference
     /// from production is `unverifiable` rather than divergent (S-16, ADR
     /// 0109; [`crate::taint`]).
+    #[prost(bool, tag = "7")]
     pub erased: bool,
     /// `--no-pii` forks: it used SQL, called a turn that did, or was sent
     /// by one. Its reply and record are concealed even though subject-tagged
     /// text and blob cells in the actor database are pseudonyms: a value
     /// copied into a name, key or URL is not tracked. Implies `masked`; see
     /// [`crate::privacy::conceal_turn`].
+    #[prost(bool, tag = "8")]
     pub sql: bool,
     /// Its values may hold personal data, in any fork: its input was tagged
     /// or came from such a turn, it read tagged state, used SQL, recorded a
     /// tagged effect value, used a secret, or called a turn that did. The
     /// model simulator declines for such turns and their consequences
     /// (ADR 0015).
+    #[prost(bool, tag = "9")]
     pub personal: bool,
 }
 

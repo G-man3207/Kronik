@@ -1,5 +1,6 @@
 mod calls;
 mod comparison;
+mod distributed;
 
 use super::*;
 use crate::diff::{ContinuousView, DiffInput, build};
@@ -340,6 +341,7 @@ async fn new_and_redirected_sends_follow_their_cause_and_failed_turns_send_nothi
             .any(|t| t.shards[1].len() == 2 && t.shards[2].len() == 1)
     );
     assert_eq!(isolated.iter().map(|t| t.shards[2].len()).sum::<usize>(), 1);
+    distributed::assert_both(&h, &code, &fork, &shards, &isolated).await;
 }
 
 #[tokio::test]
@@ -482,13 +484,15 @@ async fn isolated_rolls_back_both_shards_including_sql_migrations() {
             |_| None,
         )
         .unwrap();
-    for tree in fork.isolated().await.unwrap() {
+    let trees = fork.isolated().await.unwrap();
+    for tree in &trees {
         assert_eq!(response(&tree.shards[1][0]), "1");
         assert_eq!(tree.shards[0].len(), 2);
         assert!(!tree.shards[0][0].record.sql_schema.is_empty());
         assert_eq!(response(&tree.shards[0][1]), "1");
     }
     let shards = fork.continuous().await.unwrap();
+    distributed::assert_both(&h, &code, &fork, &shards, &trees).await;
     assert_eq!(shards[0].turns.len(), 3);
     assert_eq!(response(&shards[0].turns[2]), "2");
     assert_eq!(response(&shards[1].turns[1]), "2");
@@ -537,15 +541,8 @@ async fn pending_messages_are_masked_and_an_intervening_erasure_tombstones_the_i
     sealer
         .seal_record(&mut received, &|b| b.fill(4), 3)
         .unwrap();
+    let mut erasure = None;
     for erased in [false, true] {
-        let erasure = erased.then(|| {
-            Record::Erasure(pb::Erasure {
-                epoch: 1,
-                subject: "user:1".into(),
-                key_version: sealer.erase("user:1", 2).unwrap(),
-                ..Default::default()
-            })
-        });
         for i in 0..3 {
             let mut rows = vec![];
             if i == 1 {
@@ -562,6 +559,7 @@ async fn pending_messages_are_masked_and_an_intervening_erasure_tombstones_the_i
         let fork = replay(&h, &code, "counter", Point::Time(1)).await;
         let shards = fork.continuous().await.unwrap();
         let trees = fork.isolated().await.unwrap();
+        distributed::assert_both(&h, &code, &fork, &shards, &trees).await;
         let inherited = trees
             .iter()
             .find(|t| t.root == format!("{}-1", a.key))
@@ -613,6 +611,14 @@ async fn pending_messages_are_masked_and_an_intervening_erasure_tombstones_the_i
                 !text.contains("private") && !text.contains("user:1"),
                 "{text}"
             );
+        }
+        if !erased {
+            erasure = Some(Record::Erasure(pb::Erasure {
+                epoch: 1,
+                subject: "user:1".into(),
+                key_version: distributed::erase_before_reply(&h, &code, &fork, "user:1").await,
+                ..Default::default()
+            }));
         }
     }
 }
@@ -730,6 +736,8 @@ async fn the_fork_never_uses_live_effects_or_a_recorded_remote_call_answer() {
             .contains("protected-query")
     );
     assert!(!crate::markdown::render(&d, None).contains("protected-query"));
+    let trees = fork.isolated().await.unwrap();
+    distributed::assert_both(&h, &code, &fork, &shards, &trees).await;
     let h = History::new([0, 1, 0]);
     log(h.data.path(), 0, &[]);
     log(
@@ -746,6 +754,7 @@ async fn the_fork_never_uses_live_effects_or_a_recorded_remote_call_answer() {
     let fork = replay(&h, &code, "counter", Point::Lsn(0)).await;
     let shards = fork.continuous().await.unwrap();
     let trees = fork.isolated().await.unwrap();
+    distributed::assert_both(&h, &code, &fork, &shards, &trees).await;
     assert_eq!(trees.len(), 1);
     for (caller, callee) in [
         (&shards[1].turns, &shards[2].turns),
