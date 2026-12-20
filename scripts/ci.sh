@@ -66,9 +66,10 @@ server_deps = {"h2", "http-body-util", "hyper", "hyper-util", "rustls", "tokio-r
 cluster_server = {"dep:" + name for name in server_deps} | {"tokio/io-util", "tokio/net", "tokio/rt", "tokio/time"}
 bad = []
 for p in json.load(sys.stdin)["packages"]:
-    if p["name"] in allowed:
+    package = p["name"]
+    if package in allowed:
         continue
-    cluster = p["name"] == "kronik-cluster"
+    cluster = package == "kronik-cluster"
     if cluster and (set(p["features"].get("server", [])) != cluster_server or
                     p["features"].get("default") or
                     any("server" in items for name, items in p["features"].items() if name != "server")):
@@ -77,11 +78,11 @@ for p in json.load(sys.stdin)["packages"]:
         if d["name"] == "tokio" and d["kind"] is None:
             if cluster and (set(d["features"]) != {"sync", "macros"} or d["uses_default_features"]):
                 bad.append("kronik-cluster: normal tokio dependency must use only sync/macros")
-            bad += [f"{p["name"]}: tokio feature {f}" for f in banned & set(d["features"])]
+            bad += [f"{package}: tokio feature {f}" for f in banned & set(d["features"])]
         if cluster and d["kind"] is None and d["name"] in server_deps and not d["optional"]:
-            bad.append(f"kronik-cluster: {d["name"]} must be optional behind server")
+            bad.append("kronik-cluster: " + d["name"] + " must be optional behind server")
     for feature, items in p["features"].items():
-        bad += [f"{p["name"]}[{feature}]: {i}" for i in items
+        bad += [f"{package}[{feature}]: {i}" for i in items
                 if i.split("/")[0] == "tokio" and i.split("/")[-1] in banned
                 and not (cluster and feature == "server" and i in cluster_server)]
 for b in bad:

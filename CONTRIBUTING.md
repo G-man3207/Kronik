@@ -15,10 +15,12 @@ request can be merged.
 
 ## Build and test
 
-You need [rustup](https://rustup.rs) and
+You need [rustup](https://rustup.rs),
 [cargo-deny](https://github.com/EmbarkStudios/cargo-deny)
-(`cargo install --locked cargo-deny`). The Rust toolchain is pinned in
-`rust-toolchain.toml`, and rustup installs it on first use.
+(`cargo install --locked cargo-deny`) and Python 3.11 or later as `python3`,
+which `scripts/ci.sh`, the commit hook and the scripts they run use. The Rust
+toolchain is pinned in `rust-toolchain.toml`, and rustup installs it on first
+use.
 
 Default Cargo API mutation and real CLI audit tests also run the existing
 in-repo TLS/code/PKCE/JWT provider. Prepare Python 3.11+ with the pinned
