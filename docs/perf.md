@@ -2239,6 +2239,58 @@ test `Env`'s file system: a trace of a child in the middle of a tree of
 two, and one of the root its first 2 000 children, each segment opened
 once; a trace of a tree of four turns reads each of them once.
 
+## A first sighting read each table twice per column and value (issue #2051)
+
+The first write that presents a secret value replaces it in every user cell
+of the actor's SQL database, inside the turn
+([ADR 0158](adr/0158-sql-secret-scrub-scans-once.md)). That scan ran two
+`UPDATE` statements per column and value, one for text cells and one for
+blob cells, and `instr` cannot use an index, so each statement read the
+whole table: a table of 8 columns was read 16 times for one secret. The
+scan runs at SQL end of the turn, on the turn's task, with the actor's
+connection held.
+
+The scan now reads each table once per value to find the columns that hold
+it in a text cell or a blob cell, and runs only those columns' statements
+for that cell type. A statement over cells that hold no value changes no
+row, so the replaced bytes and the changeset are the same, its rows in the
+same order (ADR 0158, amendment of 2026-12-20). A table whose probe would
+be longer than SQLite's 1 MiB statement limit, or would have more than
+about 1 000 columns, runs every statement as before.
+
+### Results (2026-12-20)
+
+Release builds of `kronik-store`'s unit tests at `main` (`01f7fac0`) and of
+the same commit with the change, on a machine of the gate machine's type
+(AMD EPYC Genoa, 4 vCPU). A throwaway test filled a table of 8 columns, 6
+text and 2 blob, with 200 000 rows in an actor database on tmpfs (53 MiB,
+and a WAL of the same size). It then timed SQL end of a turn that inserted
+one row and revealed new secrets: the scrub and the capture of the
+changeset. Each time is the median of 9 turns, and the range is that of
+three alternating runs.
+
+| | Before | After |
+| --- | ---: | ---: |
+| One secret, in no cell: reads of the table | 16 | 1 |
+| The same: time | 352 to 367 ms | 111 to 113 ms |
+| One secret, in one text cell: reads of the table | 16 | 2 |
+| The same: time | 356 to 367 ms | 137 to 139 ms |
+| Five secrets, in no cell: reads of the table | 80 | 5 |
+| The same: time | 1.80 to 1.82 s | 0.54 to 0.56 s |
+
+The database was in memory, so a read cost its tests of the cells more than
+its pages: the probe still runs `typeof` and `instr` on every text and blob
+cell, once per value, and that is most of what the turn still takes. A
+table that does not fit in memory was not measured.
+
+`crates/kronik-store/src/sql/tests.rs` counts the rows the scan reads with
+SQLite's full-scan step counter: a table of 8 columns is read once for one
+new secret, not 16 times, twice for two, and twice for a secret in one text
+cell, the probe and that column's text statement. It also scrubs the same
+tables with and without the probe and compares the cells and the
+changesets byte for byte, and checks that a table too wide for the probe
+still runs every statement.
+
 ## M32 benchmark and regression contract
 
 The M32 targets are unchanged:
