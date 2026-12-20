@@ -6,6 +6,13 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The admin UI's Approve and Resend buttons say when a click commits
+  (#2046).** With Dry run unchecked, Approve is named `Approve p-…: record
+  my approval` and Resend `Resend <id>: production effects may run`, as
+  Promote already names the proposal and says production will change. A
+  keyboard or screen-reader user no longer hears the dry run's name on a
+  button that records an approval or resends an input.
+
 - **Place shard voters across failure zones (M17, #1998).** `kronik cluster
   init` and `join` accept `--zone`. With at least three distinct labeled
   zones, each shard converges to three voters in three different zones.
