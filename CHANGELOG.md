@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Export streams share their cursor saves (#2065).** Every export
+  stream of a data directory keeps its cursor in `<data>/export.json`, and
+  each save rewrote and fsynced the whole file, one save at a time. A
+  webhook saves twice per record, so W webhooks at R records per second
+  made about 2·W·R rewrites and twice as many fsyncs per second. Saves
+  that arrive while the file is being written now share the next rewrite:
+  eight webhooks that each delivered the same 200 records took about
+  1 600 rewrites instead of 3 200, and caught up sooner. A save still
+  returns only once the file that holds it is durable, and the file's
+  format is unchanged. See
+  [ADR 0208](docs/adr/0208-export-cursor-changes-share-a-replacement.md).
+
 - **An export batch no longer lists the log to look for a retention gap
   (#2066).** Before each batch of an OTel or audit export or a webhook, and
   every second while a sink asked for a retry, the follower listed and

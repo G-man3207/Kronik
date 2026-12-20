@@ -380,6 +380,97 @@ async fn failed_save_request_and_advance_never_publish_through_another_stream() 
     }
 }
 
+/// Streams that acknowledge records at the same time share each manifest
+/// replacement and its fsyncs: eight streams of 25 records each take one
+/// round per record, not one per stream and record (#2065). Every file
+/// system call yields first, as a real fsync would, so that the other
+/// streams queue their changes while a replacement runs.
+#[tokio::test]
+async fn concurrent_streams_share_manifest_replacements() {
+    const STREAMS: usize = 8;
+    const RECORDS: u64 = 25;
+    let dir = tempfile::tempdir().unwrap();
+    let mut env = env();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    env.fs = hooked(env.fs.clone(), move |call| {
+        seen.lock().unwrap().push(call.clone());
+        Then::Wait(Box::pin(async {
+            tokio::task::yield_now().await;
+            Ok(())
+        }))
+    });
+    let cursors = Arc::new(Cursors::load(env.clone(), dir.path()).await.unwrap());
+    let tasks: Vec<_> = (0..STREAMS)
+        .map(|stream| {
+            let cursors = cursors.clone();
+            tokio::spawn(async move {
+                let name = format!("events-{stream}");
+                for lsn in 1..=RECORDS {
+                    cursors.advance(&name, entry(lsn, [0; 16])).await.unwrap();
+                }
+            })
+        })
+        .collect();
+    for task in tasks {
+        task.await.unwrap();
+    }
+    let calls = calls.lock().unwrap().clone();
+    let count = |call: fn(&FsCall) -> bool| calls.iter().filter(|seen| call(seen)).count();
+    let replacements = count(|call| matches!(call, FsCall::Rename { .. }));
+    assert!(
+        replacements <= RECORDS as usize + 1,
+        "{replacements} replacements for {STREAMS} streams of {RECORDS} records"
+    );
+    assert_eq!(
+        count(|call| matches!(call, FsCall::SyncData(_))),
+        replacements
+    );
+    assert_eq!(
+        count(|call| matches!(call, FsCall::SyncDir(_))),
+        replacements
+    );
+    let restored = Cursors::load(env, dir.path()).await.unwrap();
+    for stream in 0..STREAMS {
+        assert_eq!(
+            restored.get(&format!("events-{stream}")),
+            Some(entry(RECORDS, [0; 16]))
+        );
+    }
+}
+
+/// A change its round cannot apply fails alone, and a later change of the
+/// same stream in that round builds on the earlier ones.
+#[tokio::test]
+async fn a_stale_change_fails_alone_in_a_shared_round() {
+    let dir = tempfile::tempdir().unwrap();
+    let cursors = Cursors::load(env(), dir.path()).await.unwrap();
+    cursors.save("audit", entry(10, [0; 16])).await.unwrap();
+    let (traces, stale, audit, rewind) = tokio::join!(
+        cursors.advance("traces", entry(5, [0; 16])),
+        cursors.advance("audit", entry(9, [0; 16])),
+        cursors.advance("audit", entry(11, [0; 16])),
+        cursors.request_rewind("audit", A, 4),
+    );
+    assert_eq!(traces.unwrap().lsn, 5);
+    assert_eq!(stale.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(audit.unwrap().lsn, 11);
+    let rewind = rewind.unwrap();
+    assert_eq!(
+        rewind,
+        Rewind {
+            generation: A,
+            to: 4,
+            through: 11
+        }
+    );
+    let restored = Cursors::load(env(), dir.path()).await.unwrap();
+    assert_eq!(restored.get("traces").unwrap().lsn, 5);
+    let durable = restored.get("audit").unwrap();
+    assert_eq!(durable.lsn, 11);
+    assert_eq!(durable.pending_rewind(), Some(rewind));
+}
+
 #[tokio::test]
 async fn failed_temporary_unlink_leaves_cache_and_other_stream_unchanged() {
     let dir = tempfile::tempdir().unwrap();

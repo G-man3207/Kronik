@@ -28,6 +28,7 @@ make any skipped source range explicit.
   Acknowledgement merges newer requests rather than overwriting them.
   The first checkpoint for a new generation is exactly at its cut; pending
   replay clears only when that same generation reaches its replay head.
+  Changes queued while a replacement runs share the next one (ADR 0208).
 - **Owned rewind.** `Stream::rewind` runs in an owned `Env` task, so caller
   cancellation cannot lose a request. Audit intent precedes the effect;
   failure records an event and stable error code. New requests wake retry

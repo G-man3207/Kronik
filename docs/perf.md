@@ -2425,6 +2425,55 @@ in `crates/kronik-otel/src/follow.rs` counts the same through the test
 log is listed once a batch and once more, and once more again after the
 oldest segments are deleted.
 
+## Every export cursor save rewrote the manifest on its own (issue #2065)
+
+Every export stream of a data directory keeps its cursor in
+`<data>/export.json`. Each save replaced the whole file, with a file fsync
+and a directory fsync, under one lock that all streams shared. A webhook
+saves twice per record, its pending page before the POST and its cursor
+after the acknowledgement, so W webhooks at R records a second needed
+2·W·R replacements a second, one at a time.
+
+A save is now queued, and the writer that holds the lock takes every
+queued save as one round and replaces the file once for all of them
+(ADR 0208). A save still returns only once a durable file holds it.
+
+### Results (2026-12-20)
+
+Debug builds of `kronik` at `main` (`2cc85c36`) and of the same commit with
+the change, on a development machine with eight vCPUs that other builds
+shared. The data directory was on the machine's ext4 disk. A throwaway
+script ran each daemon with eight webhooks to a local receiver that
+acknowledged every POST, and counted the renames onto `export.json` with
+inotify. Each record was a token created through the API.
+
+- **Backlog:** eight parallel clients committed 200 records with no
+  webhook configured, then the daemon restarted with the eight webhooks,
+  which each delivered the 204 events from the start of the log.
+- **Live:** the eight webhooks were configured while the clients committed
+  the 200 records.
+
+| | Before | After |
+| --- | ---: | ---: |
+| Backlog: POSTs | 1 632 | 1 632 |
+| Backlog: replacements of `export.json` (three runs) | 3 304 each | 1 592 to 1 682 |
+| Backlog: time to catch up | 14.6 to 17.1 s | 7.7 to 11.9 s |
+| Live: POSTs | 1 600 | 1 600 |
+| Live: replacements of `export.json` (two runs) | 3 200 each | 1 552 and 1 638 |
+
+Before the change every save was a replacement: two for each POST, and the
+saves of the webhooks' start. After it, a round held two saves on average
+in these runs, because a debug build's follower spends most of a record
+preparing and posting it rather than waiting for its save. With more
+streams or a slower disk, more saves wait while a replacement runs, and
+the next round takes all of them.
+
+`concurrent_streams_share_manifest_replacements` in
+`crates/kronik-otel/tests/cursor.rs` counts the same through the test
+`Env`'s file system: eight streams that each save 25 checkpoints at once
+take at most 26 replacements, each with one file fsync and one directory
+fsync. Before the change they took 200.
+
 ## M32 benchmark and regression contract
 
 The M32 targets are unchanged:
