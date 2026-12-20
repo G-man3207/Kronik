@@ -77,6 +77,7 @@ entries are defined in [Concepts](concepts/glossary.md).
 | [`KVM_UNAVAILABLE`](#kvm_unavailable) | 503 | M7 | KVM is not available on this host |
 | [`MASTER_KEY_MISMATCH`](#master_key_mismatch) | 409 | M2 | The master key or wrapped source does not match this data directory |
 | [`MASTER_KEY_MISSING`](#master_key_missing) | 409 | M2 | The master key is missing, and the data directory holds encrypted stores |
+| [`METHOD_NOT_ALLOWED`](#method_not_allowed) | 405 | M6 | The admin route does not accept this HTTP method |
 | [`NOTHING_TO_PROPOSE`](#nothing_to_propose) | 409 | M10 | Main already runs every component of the proposal |
 | [`NOT_IMPLEMENTED`](#not_implemented) | 501 | M1 | Not available in this version |
 | [`NOT_LEADER`](#not_leader) | 503 | M16 | This cluster member does not lead the log the request needs |
@@ -939,6 +940,16 @@ Restore the original file/env material, or restore the original KMS envelope wit
 For KMS custody, restore the matching `[keys] wrapped_file` (default `<data_dir>/keys/master.wrapped`) together with the matching `[keys] source` and provider key reference. `KRONIK_MASTER_KEY` and a raw `master_key_file` are not fallbacks: they conflict with a KMS source and must not be substituted for its envelope.
 
 See also: [`MASTER_KEY_MISMATCH`](#master_key_mismatch), [`KEY_SOURCE_UNAVAILABLE`](#key_source_unavailable), [`KEY_PROTECTION_UNAVAILABLE`](#key_protection_unavailable).
+
+## METHOD_NOT_ALLOWED
+
+HTTP status 405, milestone M6. The admin route does not accept this HTTP method.
+
+Default hint: Use one of the methods listed in the response's `Allow` header.
+
+The admin listener recognizes the path, but not the method for that path. Unlike `BAD_REQUEST`, the request is well formed. The `Allow` response header lists the methods the path accepts.
+
+Use `GET` for `/metrics` and `/healthz`, even if the monitor normally probes with `HEAD`. For an embedded UI asset, use `GET` for the content or `HEAD` for the headers alone.
 
 ## NOTHING_TO_PROPOSE
 
