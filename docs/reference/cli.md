@@ -2131,7 +2131,10 @@ kind with no code as `(undeployed kind)`. It never shows a URL path or an effect
 a body, a header, a state key or value, an SQL row, an effect's fields, an
 error message or an actor's key, whatever the privacy mode, and every
 interpolated name is inline code ([ADR 0023](../adr/0023-diff-summary.md)).
-`--md` and `--summary` exclude each other and `--json`.
+`--md` and `--summary` exclude each other and `--json`. A token without
+`pii:read` gets the diff with credential headers, plain body values, JSON
+body keys and effect URLs' user info and queries as `[redacted]`
+([security guide](../guides/security.md#the-log-is-sensitive)).
 
 - **Causes**: the origins, the first turns whose outcome differs although
   their input is the same as production's, and their consequences further

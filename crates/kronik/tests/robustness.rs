@@ -521,8 +521,9 @@ fn credentials_in_a_turn_need_pii_read() {
     }
 }
 
-/// A proposal whose diff has a cookie and a token in a response's headers:
-/// `counter` has no respond route, so the fork answers otherwise.
+/// A proposal whose diff has a cookie and a token in a response's headers
+/// and a token in its body: `counter` has no respond route, so the fork
+/// answers otherwise.
 fn propose_over_credentials(s: &Serve) -> String {
     s.deploy("counter-respond");
     let (status, _, _) = request(
@@ -530,7 +531,7 @@ fn propose_over_credentials(s: &Serve) -> String {
         "POST",
         "/counter/a/respond",
         "",
-        "200\nset-cookie: session=c00kie-v4lue\nx-refresh-token: r3fresh-v4lue\n\nok",
+        "200\nset-cookie: session=c00kie-v4lue\nx-refresh-token: r3fresh-v4lue\n\nb0dy-t0ken",
     );
     assert_eq!(status, 200);
     let out = s.cli(&["--json", "propose", &guest("counter"), "--reason", "test"]);
@@ -539,8 +540,8 @@ fn propose_over_credentials(s: &Serve) -> String {
     proposed["proposal"]["id"].as_str().unwrap().to_owned()
 }
 
-/// A fork's diff shows the credentials in responses only with `pii:read`,
-/// as JSON and as Markdown.
+/// A fork's diff shows the credentials and bodies of responses only with
+/// `pii:read`, as JSON and as Markdown.
 #[test]
 fn credentials_in_a_diff_need_pii_read() {
     let s = Serve::start();
@@ -562,29 +563,37 @@ fn credentials_in_a_diff_need_pii_read() {
     );
     for format in ["json", "md"] {
         let read = get(&reader, format);
-        for secret in ["c00kie-v4lue", "r3fresh-v4lue"] {
+        for secret in ["c00kie-v4lue", "r3fresh-v4lue", "b0dy-t0ken"] {
             assert!(!read.contains(secret), "{format} {secret}: {read}");
         }
         assert!(read.contains("[redacted]"), "{format}: {read}");
         let pii = get(&auditor, format);
-        for secret in ["c00kie-v4lue", "r3fresh-v4lue"] {
+        for secret in ["c00kie-v4lue", "r3fresh-v4lue", "b0dy-t0ken"] {
             assert!(pii.contains(secret), "{format} {secret}: {pii}");
         }
     }
 }
 
 /// `policy test` runs the caller's own rules: without `pii:read` on the
-/// redacted diff, so a rule that guesses a hidden cookie gets the same
-/// outcome right or wrong. With `pii:read` the rule sees the values.
+/// redacted diff, so a rule that guesses a hidden cookie or body gets the
+/// same outcome right or wrong. With `pii:read` the rule sees the values.
 #[test]
 fn policy_test_cannot_guess_hidden_credentials() {
     let s = Serve::start();
     let id = propose_over_credentials(&s);
-    let outcome = |token: &str, guess: &str| {
-        let when = format!(
+    let cookie_rule = |guess: &str| {
+        format!(
             "diff.responses.items.exists(r, r.headers.exists(h, h.name == 'set-cookie' \
              && h.prod.exists(v, string(v).startsWith('{guess}'))))"
-        );
+        )
+    };
+    let body_rule = |guess: &str| {
+        format!(
+            "diff.responses.items.exists(r, r.body.exists(b, \
+             string(b.prod).startsWith('{guess}')))"
+        )
+    };
+    let outcome = |token: &str, when: String| {
         let rules = format!("[[rule]]\nname = \"guess\"\nwhen = \"{when}\"\naction = \"deny\"\n");
         let body = serde_json::json!({"proposal": id, "rules_toml": rules}).to_string();
         let (status, _, body) = request(
@@ -602,12 +611,18 @@ fn policy_test_cannot_guess_hidden_credentials() {
         s.token("reader", "read"),
         s.token("auditor", "read,pii:read"),
     );
-    assert_eq!(
-        outcome(&reader, "session=c00k"),
-        outcome(&reader, "session=zzzz")
-    );
-    assert_eq!(outcome(&auditor, "session=c00k"), "deny");
-    assert_eq!(outcome(&auditor, "session=zzzz"), "allow");
+    let guesses = [
+        (cookie_rule("session=c00k"), cookie_rule("session=zzzz")),
+        (body_rule("b0dy"), body_rule("zzzz")),
+    ];
+    for (right, wrong) in guesses {
+        assert_eq!(
+            outcome(&reader, right.clone()),
+            outcome(&reader, wrong.clone())
+        );
+        assert_eq!(outcome(&auditor, right), "deny");
+        assert_eq!(outcome(&auditor, wrong), "allow");
+    }
 }
 
 /// A valid key of 256 bytes is too long for a file name as such; the actor's

@@ -776,7 +776,11 @@ impl Diff {
     /// For a caller without `pii:read`: the values of credential headers
     /// (`kronik_core::http::credential_header`) in the responses' and the
     /// effects' differences read `[redacted]`, as in a turn's JSON. A list of
-    /// values keeps its shape, so that policy rules see the same types.
+    /// values keeps its shape, so that policy rules see the same types. So do
+    /// the body values and JSON keys of responses, frames and effects, other
+    /// than what the diff shows of a blob, a sealed value or a subject's
+    /// value, and the user info, query and fragment of an effect's URL
+    /// (#2057).
     pub fn redact_credentials(&mut self) {
         let hide = |v: &mut Value| match v {
             Value::Null => {}
@@ -790,16 +794,105 @@ impl Diff {
             hide(&mut h.prod);
             hide(&mut h.fork);
         }
-        let fields = self.effects.items.iter_mut().flat_map(|e| &mut e.fields);
-        for f in fields.filter(|f| {
-            f.field
-                .strip_prefix("header:")
-                .is_some_and(kronik_core::http::credential_header)
-        }) {
-            hide(&mut f.prod);
-            hide(&mut f.fork);
+        let bodies = self.responses.items.iter_mut().map(|r| &mut r.body);
+        let frames = self.frames.iter_mut().flat_map(|f| &mut f.items);
+        let data = frames.flat_map(|i| &mut i.frames).map(|c| &mut c.data);
+        for op in bodies.chain(data).flatten() {
+            if !op.path.is_empty() {
+                op.path = op.path.split('/').skip(1).map(|_| "/[redacted]").collect();
+            }
+            hide_plain(&mut op.prod);
+            hide_plain(&mut op.fork);
+        }
+        for f in self.effects.items.iter_mut().flat_map(|e| &mut e.fields) {
+            match f.field.as_str() {
+                "url" => {
+                    hide_url(&mut f.prod);
+                    hide_url(&mut f.fork);
+                }
+                "body" => {
+                    hide_plain(&mut f.prod);
+                    hide_plain(&mut f.fork);
+                }
+                field
+                    if field
+                        .strip_prefix("header:")
+                        .is_some_and(kronik_core::http::credential_header) =>
+                {
+                    hide(&mut f.prod);
+                    hide(&mut f.fork);
+                }
+                _ => {}
+            }
         }
     }
+}
+
+/// Whether a diff value shows nothing a caller without `pii:read` may not
+/// see: null, a blob's reference ([`blob_json`]), a sealed value or a
+/// subject's redacted value ([`sealable_json`], [`redacted`]).
+fn shows_no_value(v: &Value) -> bool {
+    let hex = |v: Option<&Value>, prefix: &str, len: usize| {
+        v.and_then(Value::as_str)
+            .and_then(|s| s.strip_prefix(prefix))
+            .is_some_and(|h| h.len() == len && h.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    let unkeyed = |v: Option<&Value>| v.and_then(Value::as_str) == Some("-");
+    let Value::Object(o) = v else {
+        return v.is_null();
+    };
+    match o.len() {
+        1 => o.get("sealed") == Some(&Value::Bool(true)),
+        2 => o.get("size").is_some_and(Value::is_u64) && hex(o.get("blob"), "b3:", 64),
+        3 => {
+            let subject = o.get("subject");
+            let hash = o.get("hash");
+            o.get("redacted") == Some(&Value::Bool(true))
+                && (hex(subject, "s:", 12)
+                    || unkeyed(subject)
+                    || subject.and_then(Value::as_str) == Some(SQL_CONCEALED))
+                && (hex(hash, "k:", 16) || unkeyed(hash))
+        }
+        _ => false,
+    }
+}
+
+/// A body value without a subject reads `[redacted]` ([`Diff::redact_credentials`]).
+fn hide_plain(v: &mut Value) {
+    if !shows_no_value(v) {
+        *v = json!("[redacted]");
+    }
+}
+
+/// An effect's URL without the values a caller without `pii:read` may not
+/// see: its user info, and its query or fragment, each `[redacted]` when
+/// present. A subject's URL is already redacted.
+fn hide_url(v: &mut Value) {
+    if let Value::String(url) = v {
+        *v = Value::String(url_without_credentials(url));
+    }
+}
+
+fn url_without_credentials(url: &str) -> String {
+    let (scheme, rest) = url.split_at(url.find("://").map_or(0, |i| i + 3));
+    let (rest, tail) = match rest.find(['?', '#']) {
+        Some(i) => (&rest[..i], Some(&rest[i..=i])),
+        None => (rest, None),
+    };
+    let authority = rest.find('/').unwrap_or(rest.len());
+    let mut out = scheme.to_owned();
+    match rest[..authority].rfind('@') {
+        Some(at) => {
+            out.push_str("[redacted]");
+            out.push_str(&rest[at..]);
+        }
+        None => out.push_str(rest),
+    }
+    if let Some(separator) = tail {
+        out.push_str(separator);
+        out.push_str("[redacted]");
+    }
+    out
 }
 
 /// `blake3(bytes)` as `b3:<64 hex>`.
@@ -4108,6 +4201,137 @@ mod tests {
         assert_eq!(code_status(None, Some(&a)), "new");
         assert_eq!(code_status(Some(&a), Some(&b)), "changed");
         assert_eq!(code_status(Some(&a), Some(&a)), "unchanged");
+    }
+
+    /// #2057: without `pii:read` the diff shows no plain body value or JSON
+    /// key of a response, a frame or an effect, nor an effect URL's user
+    /// info, query or fragment, and a rule of the caller's own cannot find
+    /// them. What it shows of a blob or a subject's value stays.
+    #[test]
+    fn redacted_diffs_hide_plain_bodies_json_keys_and_url_queries() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/design/fixtures/diff-counter-plus-2.json"
+        );
+        let mut d: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let subject =
+            json!({"redacted": true, "subject": "s:0123456789ab", "hash": "k:0123456789abcdef"});
+        let blob = json!({"blob": format!("b3:{}", "ab".repeat(32)), "size": 7});
+        d["responses"]["items"] = json!([{
+            "root_lsn": 1201, "route": "POST /users/{id}", "turn_prod": "main:1201",
+            "turn_fork": "p-000000000002:r1201.0", "status": {"prod": 200, "fork": 200},
+            "headers": [],
+            "body": [
+                {"op": "replace", "path": "/users/alice@example.com/name", "prod": "Alice", "fork": "Alicia"},
+                {"op": "add", "path": "/session", "prod": null, "fork": {"token": "json-t0ken"}},
+                {"op": "replace", "path": "", "prod": "Bearer resp-t0ken", "fork": subject},
+                {"op": "replace", "path": "", "prod": blob, "fork": {"base64": "YmFzZS10MGtlbg=="}},
+                {"op": "replace", "path": "", "prod": {"blob": "blob-t0ken", "size": 1},
+                 "fork": {"redacted": true, "subject": "user:alice", "hash": "b3:0"}}
+            ]
+        }]);
+        d["effects"] = json!({"added": 0, "removed": 0, "changed": 1, "items": [{
+            "change": "changed", "kind": "http.fetch", "method": "GET", "host": "api.example.com",
+            "route": "/v1/{}", "grounding": "approximate", "turn_prod": "main:1201",
+            "turn_fork": "p-000000000002:r1201.0",
+            "fields": [
+                {"field": "url",
+                 "prod": "https://bob:hunter2@api.example.com/v1/me?access_token=q-t0ken&email=alice%40example.com",
+                 "fork": "https://api.example.com/v1/me#frag-t0ken"},
+                {"field": "header:authorization", "prod": "Bearer hdr-t0ken", "fork": null},
+                {"field": "header:accept", "prod": "text/plain", "fork": "application/json"},
+                {"field": "body", "prod": "{\"email\":\"alice@example.com\"}", "fork": blob}
+            ]
+        }]});
+        d["frames"] = json!({
+            "inputs": {"open": 1, "frame": 0, "close": 0}, "unchanged": 0, "changed": 1,
+            "skipped": 0, "sent": {"prod": 1, "fork": 1}, "send_now": {"recorded": 0, "modeled": 0},
+            "items": [{"root_lsn": 1201, "input": "open /chat", "turn_prod": "main:1201",
+                "turn_fork": "p-000000000002:r1201.0", "open": null,
+                "frames": [{"index": 0, "change": "changed", "targets": 1, "connections": ["c1"],
+                    "kind": {"prod": "text", "fork": "text"}, "event": null,
+                    "data": [{"op": "replace", "path": "/to/alice@example.com",
+                              "prod": "frame-t0ken", "fork": 3}]}]}]
+        });
+        d.as_object_mut().unwrap().remove("expected_policy");
+        let mut diff: Diff = serde_json::from_value(d).unwrap();
+        let rules = kronik_policy::RuleSet::parse_toml(
+            r#"[[rule]]
+name = "url-query"
+when = "diff.effects.items.exists(e, e.fields.exists(f, f.field == 'url' && f.prod.contains('access_token=q-t0')))"
+action = "deny"
+
+[[rule]]
+name = "json-key"
+when = "diff.responses.items.exists(r, r.body.exists(b, b.path.contains('alice@')))"
+action = "deny"
+
+[[rule]]
+name = "response-body"
+when = "diff.responses.items.exists(r, r.body.exists(b, b.prod == 'Bearer resp-t0ken'))"
+action = "deny"
+"#,
+        )
+        .unwrap();
+        let fired = |d: &Diff| {
+            let e = rules.evaluate(&serde_json::to_value(d).unwrap());
+            assert!(e.errors.is_empty(), "{e:?}");
+            e.fired.into_iter().map(|f| f.name).collect::<Vec<_>>()
+        };
+        assert_eq!(fired(&diff), ["url-query", "json-key", "response-body"]);
+
+        diff.redact_credentials();
+        assert!(fired(&diff).is_empty());
+        let shown = String::from_utf8(diff.to_bytes()).unwrap();
+        for marker in ["t0ken", "alice", "Alice", "bob", "hunter2", "YmFzZS10"] {
+            assert!(!shown.contains(marker), "{marker}: {shown}");
+        }
+        let hidden = json!("[redacted]");
+        let ops: Vec<(&str, &Value, &Value)> = diff.responses.items[0]
+            .body
+            .iter()
+            .map(|b| (b.path.as_str(), &b.prod, &b.fork))
+            .collect();
+        assert_eq!(
+            ops,
+            [
+                ("/[redacted]/[redacted]/[redacted]", &hidden, &hidden),
+                ("/[redacted]", &Value::Null, &hidden),
+                ("", &hidden, &subject),
+                ("", &blob, &hidden),
+                ("", &hidden, &hidden),
+            ]
+        );
+        let fields: Vec<(&str, &Value, &Value)> = diff.effects.items[0]
+            .fields
+            .iter()
+            .map(|f| (f.field.as_str(), &f.prod, &f.fork))
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                (
+                    "url",
+                    &json!("https://[redacted]@api.example.com/v1/me?[redacted]"),
+                    &json!("https://api.example.com/v1/me#[redacted]")
+                ),
+                ("header:authorization", &hidden, &Value::Null),
+                (
+                    "header:accept",
+                    &json!("text/plain"),
+                    &json!("application/json")
+                ),
+                ("body", &hidden, &blob),
+            ]
+        );
+        let frame = &diff.frames.as_ref().unwrap().items[0].frames[0].data[0];
+        assert_eq!(
+            (frame.path.as_str(), &frame.prod, &frame.fork),
+            ("/[redacted]/[redacted]", &hidden, &hidden)
+        );
+        for url in ["https://api.example.com/v1/a@b", "/relative/path"] {
+            assert_eq!(url_without_credentials(url), url);
+        }
     }
 
     /// H12, M3: a redacted value's hash is keyed per subject (not the

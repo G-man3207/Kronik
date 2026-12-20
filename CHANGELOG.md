@@ -6,6 +6,19 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A diff hides bodies and URL queries from a caller without `pii:read`
+  (#2057).** `GET /v1/forks/{name}/diff`, `GET /v1/proposals/{id}/diff`
+  (JSON and Markdown, so `kronik diff show` and MCP `get_diff`) and
+  `POST /v1/policy/test` redacted only credential headers for a token
+  without `pii:read`, the default agent token's case. The query string of an
+  effect's URL, a body without a subject and the keys of a JSON body showed
+  as recorded, and a rule of the caller's own could probe them. Such a
+  caller now gets `[redacted]` for every body value of a response, a
+  connection frame and an HTTP effect, other than a blob's reference and a
+  subject's redacted value, for each key and index of a JSON body's path,
+  and for the user info, query and fragment of an effect's URL. A token
+  with `pii:read` sees the diff as before.
+
 - **A turn builds its secret matchers once, not once per effect or frame
   (#2053).** Each fetch, a streamed fetch twice, and each call built the
   matcher of the secrets the turn had revealed or used, and each `send-now`
