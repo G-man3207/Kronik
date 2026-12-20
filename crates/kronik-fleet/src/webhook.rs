@@ -223,8 +223,8 @@ impl Host {
         self.node.native_secret_snapshot_with_publication()
     }
 
-    /// The disclosure check of a pending batch. It reads no record, so it
-    /// holds none of this node's segments (#1535).
+    /// The disclosure check of a pending batch. It reads no record, and a
+    /// reader holds no segment (#1535, #2064).
     async fn capture_actor(&self, original: &AuthLease) -> Result<Arc<ShardReader>, String> {
         original
             .check()
@@ -232,7 +232,7 @@ impl Host {
         let reader = tokio::select! {
             biased;
             () = original.cancelled() => return Err("execution_revoked".into()),
-            reader = self.node.capture_disclosure_reader() => reader,
+            reader = self.node.capture_system_export_reader() => reader,
         }
         .map(Arc::new)
         .map_err(|error| error.code.as_str().to_owned())?;

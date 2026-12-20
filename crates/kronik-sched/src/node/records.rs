@@ -3,7 +3,7 @@
 use super::*;
 use kronik_core::authority::Authority as _;
 use kronik_core::ids::SourcePos;
-use kronik_log::{CapturedLogReadset, Position};
+use kronik_log::Position;
 use prost::Message as _;
 use std::future::Future;
 
@@ -25,10 +25,12 @@ pub struct ShardRecordPage {
 }
 
 /// The constructor is private and requires the actual native writer binding.
-/// Held files are source data, never user authority or a complete census.
+/// It holds no segment: a page holds the files of its own range while it
+/// reads them (#2064). Held files are source data, never user authority or
+/// a complete census.
 pub struct ShardReader {
-    readset: CapturedLogReadset,
-    /// Opens what lies before `readset`, which starts at the resume.
+    /// The segment listing that gave `point.retained_from`, ascending.
+    starts: Vec<Lsn>,
     log: kronik_log::LogReader,
     execution: Arc<crate::native_execution::NativeExecution>,
     epoch: Arc<AtomicU64>,
@@ -286,32 +288,23 @@ impl ShardReader {
             Ok(records.len() < max_records && bytes < max_encoded_bytes)
         };
         let read = async {
-            if start < self.readset.from() {
-                let last = through
-                    .min(start.saturating_add(u64::try_from(max_records - 1).unwrap_or(u64::MAX)));
-                let held = self.log.capture_readset(start, last).await?;
-                if held.retained_from().is_none_or(|first| first > start) {
-                    return Err(LogError::Io(std::io::Error::new(
-                        std::io::ErrorKind::NotFound,
-                        format!("retention deleted lsn {start} after the reader was captured"),
-                    )));
-                }
-                return held
-                    .read_while_with_namespace(start, last, &mut consume)
-                    .await;
-            }
+            let last = through
+                .min(start.saturating_add(u64::try_from(max_records - 1).unwrap_or(u64::MAX)));
+            let held = self
+                .log
+                .capture_listed_readset(&self.starts, start, last)
+                .await?;
             if let Some(resume) = self.resume
                 && resume.lsn == start
             {
-                let anchored = self
-                    .readset
+                let anchored = held
                     .read_from_offset(
                         Position {
                             segment: resume.segment,
                             offset: resume.offset,
                         },
                         resume.lsn,
-                        through,
+                        last,
                         &mut consume,
                     )
                     .await?;
@@ -319,8 +312,7 @@ impl ShardReader {
                     return Ok(());
                 }
             }
-            self.readset
-                .read_while_with_namespace(start, through, &mut consume)
+            held.read_while_with_namespace(start, last, &mut consume)
                 .await
         };
         tokio::select! {
@@ -353,43 +345,12 @@ impl Node {
     }
 
     /// As [`Self::capture_system_export_reader`], resuming at `resume` when
-    /// the caller has the next record's file offset. The applied head is one
-    /// `read_at`. The snapshot lock is not held across either read.
+    /// the caller has the next record's file offset. The capture lists the
+    /// log once and reads the applied head with one `read_at`; it opens no
+    /// other segment. The snapshot lock is not held across either read.
     pub fn capture_export_reader(
         self: &Arc<Self>,
         resume: Option<ExportResume>,
-    ) -> impl Future<Output = Result<ShardReader, ApiError>> + Send + 'static {
-        self.capture_reader(resume, resume.map_or(1, |point| point.lsn))
-    }
-
-    /// As [`Self::capture_export_reader`], for a caller that has the next
-    /// LSN to read but no file offset to resume at. The capture reads the
-    /// head and holds the segments from `from` on, none before, and the
-    /// point still reports the oldest record the log retains. A page before
-    /// `from` captures a readset of its own.
-    pub fn capture_export_reader_from(
-        self: &Arc<Self>,
-        from: Lsn,
-    ) -> impl Future<Output = Result<ShardReader, ApiError>> + Send + 'static {
-        self.capture_reader(None, from)
-    }
-
-    /// A reader of this node's applied head that holds none of its segments:
-    /// the disclosure check of a batch that another shard's node read, which
-    /// this node does not page (ADR 0176, #1535). A page of this node's log
-    /// still reads, opening only the segments it reaches.
-    pub fn capture_disclosure_reader(
-        self: &Arc<Self>,
-    ) -> impl Future<Output = Result<ShardReader, ApiError>> + Send + 'static {
-        self.capture_reader(None, Lsn::MAX)
-    }
-
-    /// The readset holds the segments from `from`, or none when `from` is
-    /// past the applied head.
-    fn capture_reader(
-        self: &Arc<Self>,
-        resume: Option<ExportResume>,
-        from: Lsn,
     ) -> impl Future<Output = Result<ShardReader, ApiError>> + Send + 'static {
         let captured = (|| {
             self.native_execution.check()?;
@@ -446,17 +407,8 @@ impl Node {
                 let through = head.map(|(lsn, _)| lsn).unwrap_or(0);
                 (through, head)
             };
-            let (branch, retained_from, readset) = if through == 0 {
-                let readset = node
-                    .reader
-                    .capture_readset(1, 0)
-                    .await
-                    .map_err(source_error)?;
-                (
-                    node.reader.branch().to_owned(),
-                    readset.retained_from().unwrap_or(0),
-                    readset,
-                )
+            let (branch, retained_from, starts) = if through == 0 {
+                (node.reader.branch().to_owned(), 0, Vec::new())
             } else {
                 let (_, pos) = head.ok_or_else(|| {
                     ApiError::new(
@@ -483,7 +435,6 @@ impl Node {
                 actual
                     .validate()
                     .map_err(|error| ApiError::new(ErrorCode::StorageCorrupt, error.to_string()))?;
-                let from = from.max(1).min(through.saturating_add(1));
                 let starts = node.reader.starts().await.map_err(source_error)?;
                 let retained_from = starts.first().copied().ok_or_else(|| {
                     ApiError::new(
@@ -491,15 +442,10 @@ impl Node {
                         "the native applied source has no retained segment",
                     )
                 })?;
-                let readset = node
-                    .reader
-                    .capture_listed_readset(&starts, from, through)
-                    .await
-                    .map_err(source_error)?;
-                (branch, retained_from, readset)
+                (branch, retained_from, starts)
             };
             let reader = ShardReader {
-                readset,
+                starts,
                 log: node.reader.clone(),
                 execution,
                 epoch,

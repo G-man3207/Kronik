@@ -2324,7 +2324,7 @@ async fn wait_applied(node: &Node, shard: Option<&dyn ShardLog>, lsn: Lsn) {
 
 /// This node's reader for a batch of the followed log. Another shard's
 /// records come from that shard's node, and this node's reader is only their
-/// disclosure check, so it holds none of this node's segments (#1535): an
+/// disclosure check, which reads none of this node's segments (#1535): an
 /// offset in another shard's log is no place in this node's.
 async fn capture(
     node: &Arc<Node>,
@@ -2332,7 +2332,7 @@ async fn capture(
     resume: Option<ExportResume>,
 ) -> Result<ShardReader, ApiError> {
     match shard {
-        Some(_) => node.capture_disclosure_reader().await,
+        Some(_) => node.capture_system_export_reader().await,
         None => node.capture_export_reader(resume).await,
     }
 }
