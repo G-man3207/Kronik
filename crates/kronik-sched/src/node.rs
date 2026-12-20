@@ -1018,6 +1018,9 @@ impl Node {
         {
             tracing::warn!(error = %e, "deleting the saved responses past the TTL failed");
         }
+        if let Err(e) = store.db().expire_orphans(opened.first_lsn) {
+            tracing::warn!(error = %e, "deleting the orphans resolved before the log failed");
+        }
         // Data written by another engine needs a passing `kronik upgrade
         // check` first (docs/design/m6-storage.md §7).
         let upgrade = Self::upgrade_at_start(&env, &config, &store, &reader).await?;
