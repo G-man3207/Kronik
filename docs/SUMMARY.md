@@ -213,3 +213,4 @@
 - [ADR 0212: Roll an engine change member by member](adr/0212-roll-an-engine-change-member-by-member.md)
 - [ADR 0213: A NULL in a primary key fails the statement that writes it](adr/0213-a-null-primary-key-fails-the-statement.md)
 - [ADR 0214: A shard's node keeps the scrub matcher of the inventory it is sent](adr/0214-a-shard-keeps-the-matcher-of-the-inventory-it-is-sent.md)
+- [ADR 0215: Restore terminal echo on interruption of a secret prompt](adr/0215-restore-echo-on-interrupt.md)

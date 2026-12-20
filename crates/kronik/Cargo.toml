@@ -40,6 +40,7 @@ kronik-sched = { workspace = true }
 kronik-ship = { workspace = true }
 kronik-testhost = { workspace = true }
 kronik-ui = { workspace = true }
+libc = { workspace = true }
 # `kronik mcp`: an MCP stdio server proxying to the daemon's /mcp over the
 # API socket (ADR 0008).
 rmcp = { workspace = true, features = ["server", "transport-io", "client", "transport-streamable-http-client-unix-socket"] }
@@ -76,8 +77,6 @@ rcgen = { workspace = true }
 boon = { workspace = true }
 # The admin endpoint's tests count the secret-scrub matchers it builds (#1938).
 kronik-effects = { workspace = true, features = ["test-util"] }
-# The explicit isolation drivers (tests/isolation_fixture.rs) call getuid and friends.
-libc = { workspace = true }
 # The echo-off test of `secret set` opens a pseudo-terminal.
 rustix = { workspace = true, features = ["pty"] }
 sha2 = { workspace = true }

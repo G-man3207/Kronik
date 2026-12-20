@@ -6,6 +6,11 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Ctrl-C at a secret prompt restores terminal echo (#2161).** Cancelling
+  `kronik secret set` or `kronik secret restore` no longer leaves the next
+  command invisible. Ctrl-C, `SIGTERM` and `SIGHUP` discard the unfinished
+  line without sending it to the daemon.
+
 - **Admin UI: a dead letter has its own address and page title (#2160).**
   Reloading or sharing the address opens the same letter, even beyond the
   first 50. If the letter is missing, the view says which id it could not

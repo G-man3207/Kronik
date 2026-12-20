@@ -1505,6 +1505,100 @@ fn deploy_names_the_grants_a_component_asks_for() {
 }
 
 #[test]
+fn the_secret_prompt_restores_the_terminal_even_when_interrupted() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::os::unix::process::ExitStatusExt as _;
+
+    use rustix::fs::{Mode, OFlags};
+    use rustix::process::{Pid, Signal, kill_process};
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    use rustix::termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr};
+
+    let dir = tempfile::tempdir().unwrap();
+    let d = Daemon::start(dir.path());
+    let mut user = std::fs::File::from(openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap());
+    grantpt(&user).unwrap();
+    unlockpt(&user).unwrap();
+    let name = ptsname(&user, Vec::new()).unwrap();
+    let tty = rustix::fs::open(
+        &name,
+        OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .unwrap();
+    let modes = || tcgetattr(&tty).unwrap().local_modes;
+    assert!(modes().contains(LocalModes::ECHO));
+    let mut run = |args: &[&str], access: OFlags, input: &[u8], signal: Option<Signal>| {
+        let before = modes();
+        let stdin = rustix::fs::open(&name, access | OFlags::NOCTTY, Mode::empty()).unwrap();
+        let (mut reader, stderr) = UnixStream::pair().unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut child = Command::new(KRONIK)
+            .arg("--socket")
+            .arg(d.socket())
+            .args(["--json", "secret"])
+            .args(args)
+            .args(["--reason", "terminal input"])
+            .env_remove("KRONIK_TOKEN")
+            .stdin(stdin)
+            .stderr(OwnedFd::from(stderr))
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        const PROMPT: &[u8] = b"Value of secret api-key (not shown): ";
+        let mut shown = [0; PROMPT.len()];
+        reader.read_exact(&mut shown).unwrap();
+        assert_eq!(shown, PROMPT);
+        if !access.contains(OFlags::NONBLOCK) {
+            assert_eq!(modes(), before - LocalModes::ECHO);
+            user.write_all(input).unwrap();
+            if let Some(signal) = signal {
+                kill_process(Pid::from_child(&child), signal).unwrap();
+            }
+        }
+        if let Err(e) = std::io::copy(&mut reader, &mut std::io::sink()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("secret prompt did not exit: {args:?} {signal:?}: {e}");
+        }
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(modes(), before, "{args:?} {signal:?}");
+        assert_eq!(out.status.signal(), signal.map(Signal::as_raw), "{out:?}");
+        out
+    };
+
+    let set = &["set", "api-key"];
+    for signal in [Signal::INT, Signal::TERM, Signal::HUP] {
+        run(set, OFlags::RDWR, b"unfinished", Some(signal));
+    }
+    let restore = &["restore", "api-key", "--version", "1"];
+    run(restore, OFlags::RDWR, b"unfinished", Some(Signal::INT));
+    let eof: Out = run(set, OFlags::RDWR, b"\x04", None).into();
+    assert_json_error(&eof, "BAD_REQUEST");
+    assert_eq!(eof.json()["error"]["message"], "the secret value is empty");
+    let error: Out = run(set, OFlags::RDONLY | OFlags::NONBLOCK, b"", None).into();
+    assert_json_error(&error, "BAD_REQUEST");
+    assert!(
+        error
+            .stdout
+            .contains("reading the secret from stdin failed")
+    );
+    let list = || d.run(&["--json", "secret", "list"]).json();
+    assert_eq!(list()["secrets"], json!([]));
+    let stored = run(set, OFlags::RDWR, b"accepted\n", None);
+    assert!(stored.status.success(), "{stored:?}");
+    assert_eq!(list()["secrets"][0]["version"], 1);
+
+    let mut quiet = tcgetattr(&tty).unwrap();
+    quiet.local_modes -= LocalModes::ECHO;
+    tcsetattr(&tty, OptionalActions::Now, &quiet).unwrap();
+    run(set, OFlags::RDWR, b"unfinished", Some(Signal::INT));
+}
+
+#[test]
 fn m2_commands_against_a_daemon() {
     let dir = tempfile::tempdir().unwrap();
     let d = Daemon::start(dir.path());
