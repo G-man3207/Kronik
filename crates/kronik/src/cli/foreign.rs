@@ -302,15 +302,7 @@ fn absolute_image(image: &str) -> Result<String, Error> {
     let Some(rest) = image.strip_prefix("oci-layout:") else {
         return Ok(image.to_owned());
     };
-    let (path, digest) = match rest.rsplit_once("@sha256:") {
-        Some((d, h)) => (d, Some(h)),
-        None => (rest, None),
-    };
-    // `<dir>:<ref name>`, split at the first `:` as skopeo's `oci:` does.
-    let (dir, reference) = match path.split_once(':') {
-        Some((d, r)) => (d, Some(r)),
-        None => (path, None),
-    };
+    let (dir, reference, digest) = kronik_foreign::image::split_layout(rest);
     let abs = std::fs::canonicalize(Path::new(dir)).map_err(|e| {
         local(
             ErrorCode::ImageInvalid,
@@ -322,8 +314,8 @@ fn absolute_image(image: &str) -> Result<String, Error> {
     if let Some(r) = reference {
         let _ = write!(out, ":{r}");
     }
-    if let Some(h) = digest {
-        let _ = write!(out, "@sha256:{h}");
+    if let Some(d) = digest {
+        let _ = write!(out, "@{d}");
     }
     Ok(out)
 }
@@ -634,6 +626,21 @@ mod tests {
             .ok()
             .unwrap();
         assert!(named.ends_with(":echo:dev"), "{named}");
+        let colon = dir.path().join("images:cache");
+        std::fs::create_dir(&colon).unwrap();
+        let rel = pathdiff(&colon, &cwd);
+        let digest = format!("sha256:{}", "ab".repeat(32));
+        let img = absolute_image(&format!("oci-layout:{rel}@{digest}"))
+            .ok()
+            .unwrap();
+        assert_eq!(
+            kronik_foreign::ImageRef::parse(&img).unwrap(),
+            kronik_foreign::ImageRef::Layout {
+                dir: std::fs::canonicalize(&colon).unwrap(),
+                digest: Some(digest),
+                reference: None
+            }
+        );
     }
 
     /// `path` relative to `base` through the root (`../../tmp/x`).
