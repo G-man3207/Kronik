@@ -17,6 +17,11 @@ this one reaches as `ssh SOURCE` and `ssh RESTORED`, and the bucket must be
 one that both reach. Each gets the binary, this script and the counter in
 /var/tmp/<name of WORKDIR>, which must not exist there.
 
+WORKDIR here must not exist unless a demo made it, and then it is deleted
+first. With KRONIK_DEMO_RESET=1 any other WORKDIR is deleted too, except /,
+a directory right below it, and $HOME, this checkout or a directory that
+holds one of them.
+
 The source serves with shipping on, stores a secret, counts INCREMENTS
 (300) requests, takes a snapshot, stores the secret's second version and
 counts on. One request before the snapshot and one after it carry the
@@ -373,8 +378,7 @@ drill() {
         source_dir="$dir/source"
         restored_dir="$dir/restored"
     fi
-    rm -rf "$dir"
-    mkdir -p "$dir"
+    demo_workdir "$dir"
     export VPS_RESTORE_SECRET_1 VPS_RESTORE_SECRET_2
     VPS_RESTORE_SECRET_1="drill-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
     VPS_RESTORE_SECRET_2="drill-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
