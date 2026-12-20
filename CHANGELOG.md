@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **SQL end of a turn that reveals a new secret reads each table once per
+  value (#2051).** The first write that presents a secret value replaces
+  it in every cell of the actor's SQL database. That scan ran two
+  statements per column and value, each a full read of the table: 16 reads
+  of a table of 8 columns for one secret, and the turn waited for all of
+  them. It now reads each table once per value to find the columns that
+  hold it, and runs only their statements. On a table of 200,000 rows, a
+  turn that revealed one new secret took 111 ms instead of 360 ms, and one
+  that revealed five 0.55 s instead of 1.8 s. The replaced cells and the
+  recorded changeset are byte for byte the same as before.
+
 - **A trace of a turn in a large causal tree reads a bounded part of it
   (#2052).** `GET /v1/turns/{id}/trace`, behind `kronik trace`, MCP
   `trace_turn` and the admin UI's turn view, read every turn of the tree

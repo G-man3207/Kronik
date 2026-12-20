@@ -1756,6 +1756,195 @@ fn the_first_write_that_sees_a_secret_scrubs_untouched_cells() {
     assert_eq!(again.values, rows.values);
 }
 
+/// #2051: the first sighting reads a table once per value to find the
+/// columns that hold one, then runs the passes of those columns only. The
+/// passes alone read a table twice per column and value: 16 times for 8
+/// columns and one secret. A full scan steps forward once per row after the
+/// first.
+#[test]
+fn a_first_sighting_reads_each_row_once_per_value() {
+    const ROWS: u64 = 100;
+    let api: (&str, &[u8]) = ("api", b"sk-live-0123456789");
+    let bin: (&str, &[u8]) = ("bin", &[0x00, 0xff, 0x10, 0x80]);
+    let reads = |probe: bool, secrets: &[(&str, &[u8])], held: Option<&str>| {
+        let mut a = actor("scan-reads");
+        a.scrub_without_probe = !probe;
+        let schema = ["CREATE TABLE wide (c1 TEXT, c2 TEXT, c3 TEXT, c4 TEXT, \
+                       c5 TEXT, c6 BLOB, c7 BLOB, c8 TEXT)"];
+        commit_ok(&mut a, &opts(1, 1, true), &schema, 1);
+        a.begin_turn(&opts(2, 2, false)).unwrap();
+        for i in 1..ROWS {
+            let text = Value::Text(format!("cell {i}"));
+            let blob = Value::Blob(format!("blob {i}").into_bytes());
+            a.execute(
+                "INSERT INTO wide VALUES (?1, ?1, ?1, ?1, ?1, ?2, ?2, ?1)",
+                &[text, blob],
+            )
+            .unwrap();
+        }
+        if let Some(cell) = held {
+            a.execute(
+                "UPDATE wide SET c3 = ?1 WHERE rowid = 50",
+                &[Value::Text(cell.into())],
+            )
+            .unwrap();
+        }
+        let seed = a.end_turn(true).unwrap();
+        a.apply(&seed, 2, &BTreeSet::new()).unwrap();
+        a.begin_turn(&opts(3, 3, false)).unwrap();
+        a.execute("INSERT INTO wide (c1) VALUES ('new')", &[])
+            .unwrap();
+        let changed = a.scrub(secrets).unwrap();
+        let reads = a.last_scrub_fullscan_steps;
+        a.end_turn(false).unwrap();
+        (reads, changed)
+    };
+    let read = ROWS - 1;
+    assert_eq!(
+        reads(false, &[api], None),
+        (16 * read, 0),
+        "the passes alone"
+    );
+    assert_eq!(reads(true, &[api], None), (read, 0), "one secret");
+    assert_eq!(reads(true, &[api, bin], None), (2 * read, 0), "two secrets");
+    assert_eq!(
+        reads(true, &[api], Some("x-sk-live-0123456789-y")),
+        (2 * read, 1),
+        "the probe and the text pass of c3"
+    );
+}
+
+/// #2051: a table whose probe would be longer than SQLite allows a statement
+/// runs every pass, each a full scan of three rows, and the secret is still
+/// replaced.
+#[test]
+fn a_table_too_wide_to_probe_runs_every_pass() {
+    const COLUMNS: u64 = 200;
+    let mut a = actor("scan-too-wide");
+    let name = |i: u64| format!("c{i}_{}", "x".repeat(1_000));
+    let cols: Vec<String> = (0..COLUMNS).map(|i| format!("{} TEXT", name(i))).collect();
+    let schema = format!("CREATE TABLE wide ({})", cols.join(", "));
+    let last = name(COLUMNS - 1);
+    let insert = format!("INSERT INTO wide ({last}) VALUES ('x-sk-live-0123456789-y')");
+    commit_ok(&mut a, &opts(1, 1, true), &[&schema], 1);
+    commit_ok(&mut a, &opts(2, 2, false), &[&insert, &insert], 2);
+    a.begin_turn(&opts(3, 3, false)).unwrap();
+    a.execute(
+        &format!("INSERT INTO wide ({}) VALUES ('new')", name(0)),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(a.scrub(&[("api", b"sk-live-0123456789")]).unwrap(), 2);
+    assert_eq!(a.last_scrub_fullscan_steps, 2 * COLUMNS * 2);
+    let cells = a
+        .query(&format!("SELECT {last} FROM wide WHERE rowid < 3"), &[])
+        .unwrap();
+    a.end_turn(false).unwrap();
+    let scrubbed = vec![Value::Text("x-[secret:api]-y".into())];
+    assert_eq!(cells.values, [scrubbed.clone(), scrubbed]);
+}
+
+/// #2051: the probe skips only passes that change no row. With it and
+/// without it, a first sighting changes the same cells and records the same
+/// changesets, byte for byte. (A changed row's old image holds the value, as
+/// ADR 0158 accepts.) The session orders a table's rows by their
+/// first change, so the rows here hold values in earlier columns at higher
+/// rowids, in the same hash bucket. A WITHOUT ROWID table is updated in
+/// index order, the values are wiped, and one is not UTF-8. A foreign key
+/// action writes a blob that holds a secret into a later column after the
+/// probe read it: that column still runs its passes.
+#[test]
+fn the_probe_records_the_same_changesets_byte_for_byte() {
+    let api: (&str, &[u8]) = ("api", b"sk-live-0123456789");
+    let bin: (&str, &[u8]) = ("bin", &[0x00, 0xff, 0x10, 0x80]);
+    let hunter: (&str, &[u8]) = ("a", b"hunter2");
+    let edge: (&str, &[u8]) = ("b", b"a]yz");
+    let secrets = [api, bin, hunter, edge];
+    let hex: String = api.1.iter().map(|b| format!("{b:02x}")).collect();
+    let schema = [
+        "CREATE TABLE wide (a TEXT, b BLOB, c TEXT, d TEXT, _subject TEXT)".to_string(),
+        "CREATE INDEX wide_c ON wide(c)".to_string(),
+        "CREATE TABLE keyed (k TEXT PRIMARY KEY, v TEXT, w BLOB) WITHOUT ROWID".to_string(),
+        "CREATE INDEX keyed_v ON keyed(v)".to_string(),
+        format!(
+            "CREATE TABLE fk (k TEXT PRIMARY KEY, ref BLOB DEFAULT x'{hex}' \
+             REFERENCES fk(k) ON UPDATE SET DEFAULT DEFERRABLE INITIALLY DEFERRED)"
+        ),
+    ];
+    let schema: Vec<&str> = schema.iter().map(String::as_str).collect();
+    let held = |kind: usize| match kind % 4 {
+        0 => Value::Text("x-sk-live-0123456789-y".into()),
+        1 => Value::Text("hunter2yz".into()),
+        2 => Value::Blob([&[0x01][..], bin.1, &[0x02]].concat()),
+        _ => Value::Blob(b"pre-sk-live-0123456789-post".to_vec()),
+    };
+    let run = |probe: bool| {
+        let mut a = actor("probe-same");
+        a.scrub_without_probe = !probe;
+        commit_ok(&mut a, &opts(1, 1, true), &schema, 1);
+        a.begin_turn(&opts(2, 2, false)).unwrap();
+        for j in 0..32_usize {
+            let mut row: Vec<Value> = (0..4)
+                .map(|c| Value::Text(format!("plain {j} {c}")))
+                .collect();
+            row[3 - j % 4] = held(j / 4);
+            row.push(Value::Integer(1 + 4096 * j as i64));
+            a.execute(
+                "INSERT INTO wide (a, b, c, d, rowid) VALUES (?1, ?2, ?3, ?4, ?5)",
+                &row,
+            )
+            .unwrap();
+            a.execute(
+                "INSERT INTO keyed VALUES (?1, ?2, ?3)",
+                &[
+                    Value::Text(format!("k{:02}", 31 - j)),
+                    if j % 3 == 0 {
+                        held(j)
+                    } else {
+                        Value::Text(format!("v{j}"))
+                    },
+                    if j % 5 == 0 { held(j + 2) } else { Value::Null },
+                ],
+            )
+            .unwrap();
+        }
+        a.execute(
+            "INSERT INTO fk VALUES ('x-sk-live-0123456789', 'x-sk-live-0123456789')",
+            &[],
+        )
+        .unwrap();
+        let seed = a.end_turn(true).unwrap();
+        a.apply(&seed, 2, &BTreeSet::new()).unwrap();
+        a.begin_turn(&opts(3, 3, false)).unwrap();
+        a.execute("INSERT INTO wide (a) VALUES ('new')", &[])
+            .unwrap();
+        let changed = a.scrub(&secrets).unwrap();
+        let mut cells = Vec::new();
+        for sql in [
+            "SELECT a, b, c, d FROM wide ORDER BY rowid",
+            "SELECT k, v, w FROM keyed",
+            "SELECT k, ref FROM fk",
+        ] {
+            cells.extend(a.query(sql, &[]).unwrap().values.into_iter().flatten());
+        }
+        (changed, cells, a.end_turn(true).unwrap().changesets)
+    };
+    let probed = run(true);
+    assert_eq!(probed, run(false));
+    let (changed, cells, _) = probed;
+    assert!(changed > 32, "{changed} cells changed");
+    for (_, value) in secrets {
+        for cell in &cells {
+            let bytes = match cell {
+                Value::Text(s) => s.as_bytes(),
+                Value::Blob(b) => b,
+                _ => continue,
+            };
+            assert!(!holds(bytes, value), "{cell:?} kept {value:?}");
+        }
+    }
+}
+
 /// #198: once a secret has been seen, SQL end of a one-row update does not
 /// scan a large table, and a text or blob cell that turn wrote loses the secret.
 #[test]

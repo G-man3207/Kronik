@@ -1,7 +1,7 @@
 # 0158. A SQL secret is scanned once, then only in rows the turn wrote
 
 - **Status:** Accepted
-- **Date:** 2026-11-18, amended 2026-12-07 (a replaced database reloads scan memory) and 2026-12-10 (a marker that contains another secret; scrub leaves `_subject`)
+- **Date:** 2026-11-18, amended 2026-12-07 (a replaced database reloads scan memory), 2026-12-10 (a marker that contains another secret; scrub leaves `_subject`) and 2026-12-20 (a read per value finds the columns to scan)
 
 ## Context
 
@@ -97,3 +97,24 @@ now skips a `_subject` column in any ASCII case: erasure and the split find
 the row by that value. The other cells of the row are still scrubbed. A
 subject identifier that contains a secret stays in the subject column and in
 the changeset, as the changeset's subject already does. Issue #1455.
+
+## Amendment (2026-12-20): a read per value finds the columns to scan
+
+The scan of a first sighting ran two `UPDATE` statements per column and
+value, one for text cells and one for blob cells, and each read the whole
+table: 16 reads of a table of 8 columns for one secret. It now reads each
+table once per value to find the columns that hold the value in a text cell
+or a blob cell, and runs only the statements of those columns and cell
+types. A statement over cells that hold no value changes no row, and the
+statements before it in its column changed none either, so the replaced
+bytes and the changeset, its rows in the same order, are those of every
+statement. A table whose probe would pass SQLite's limits, about 1 000
+columns or a statement over 1 MiB, runs every statement.
+
+One `UPDATE` per table that tests every column was not taken. The session
+orders a table's rows by their first change, so it would record the same
+changes in another order, and the identity replay of `kronik upgrade check`
+compares a turn's changeset bytes. A foreign key action can write a column
+after the read; when the schema has an action other than `NO ACTION` or
+`RESTRICT`, a statement that changed a row makes the table's later columns
+run every statement. Issue #2051.

@@ -305,6 +305,27 @@ fn scrub_marker(name: &str, call: &[(&str, &[u8])]) -> (String, bool) {
     }
 }
 
+/// A scrub's passes over a column, in order: each secret's value with its
+/// marker, then, when a value of the call has a `[` or `]`, a wipe of every
+/// value of the call (#1454).
+fn scrub_passes<'a>(
+    secrets: &[(&str, &'a [u8])],
+    call: &[(&str, &'a [u8])],
+) -> Vec<(&'a [u8], String, bool)> {
+    let edge = call
+        .iter()
+        .any(|(_, value)| value.iter().any(|b| matches!(b, b'[' | b']')));
+    let replaces = secrets.iter().map(|(name, value)| {
+        let (marker, wipe) = scrub_marker(name, call);
+        (*value, marker, wipe)
+    });
+    let wipes = call
+        .iter()
+        .filter(|_| edge)
+        .map(|(_, value)| (*value, SCRUB_WIPE.to_string(), true));
+    replaces.chain(wipes).collect()
+}
+
 /// Eponymous virtual tables that expose physical state.
 const DENIED_TABLES: &[&str] = &["dbstat", "sqlite_dbpage", "sqlite_stmt"];
 
@@ -582,6 +603,9 @@ pub struct SqlActor {
     /// Full-scan steps of the last `scrub`. A seen secret must not scan.
     #[cfg(test)]
     pub last_scrub_fullscan_steps: u64,
+    /// Runs every pass of a table scan, as before the probe (#2051).
+    #[cfg(test)]
+    pub scrub_without_probe: bool,
 }
 
 fn sql_err(e: rusqlite::Error, shared: &Mutex<Shared>) -> SqlError {
@@ -782,6 +806,8 @@ impl SqlActor {
             pending_scrub: None,
             #[cfg(test)]
             last_scrub_fullscan_steps: 0,
+            #[cfg(test)]
+            scrub_without_probe: false,
         })
     }
 
@@ -1260,6 +1286,11 @@ impl SqlActor {
         Ok(changed)
     }
 
+    /// Scrubs every row of `table`. Each pass reads the whole table, so the
+    /// passes run only over the cells [`Self::scrub_hits`] found a value in.
+    /// A foreign key action can write a later column of a row a pass
+    /// changed, after the probe read it: once a pass changes a row of a
+    /// schema with such an action, the later columns run every pass.
     fn scrub_one_table(
         &mut self,
         table: &str,
@@ -1267,11 +1298,123 @@ impl SqlActor {
         call: &[(&str, &[u8])],
     ) -> Result<u64, String> {
         let cols = self.table_columns(table)?;
+        let hits = self.scrub_hits(table, &cols, &scrub_passes(secrets, call))?;
+        let actions = hits.iter().flatten().any(|hit| *hit) && self.foreign_key_actions()?;
+        let mut forced = false;
         let mut changed = 0u64;
-        for col in &cols {
-            changed += self.scrub_column(table, col, secrets, call, &mut [])?;
+        for (col, hit) in cols.iter().zip(hits) {
+            let streams = if forced { [true; 2] } else { hit };
+            let n = self.scrub_column(table, col, secrets, call, &mut [], streams)?;
+            forced |= actions && n > 0;
+            changed += n;
         }
         Ok(changed)
+    }
+
+    /// Which of `cols` hold a value of `passes`, as `[text, blob]`: a text
+    /// cell that holds it as text, or a blob cell that holds its bytes, as
+    /// the passes' `WHERE` tests. One read of the table per value, where the
+    /// passes read it twice per value and column (#2051).
+    ///
+    /// A text pass changes only text cells, a blob pass only blob cells, and
+    /// a pass over one column leaves the others. When no cell of a column
+    /// and type holds a value, each of its passes changes no row, so
+    /// skipping them leaves the same cells and the same changeset, rows in
+    /// the same order.
+    ///
+    /// Only a row that holds a value runs the aggregates, which cost more
+    /// than the tests. A value that is not UTF-8 has no text pass, and its
+    /// text test binds NULL, which matches no cell. A probe past SQLite's
+    /// limits (about 1 000 columns, or SQL over 1 MiB) is not run, and every
+    /// pass runs.
+    fn scrub_hits(
+        &mut self,
+        table: &str,
+        cols: &[String],
+        passes: &[(&[u8], String, bool)],
+    ) -> Result<Vec<[bool; 2]>, String> {
+        #[cfg(test)]
+        if self.scrub_without_probe {
+            return Ok(vec![[true; 2]; cols.len()]);
+        }
+        let mut hits = vec![[false; 2]; cols.len()];
+        let probed: Vec<usize> = (0..cols.len())
+            .filter(|&i| !is_subject_column(&cols[i]))
+            .collect();
+        if probed.is_empty() {
+            return Ok(hits);
+        }
+        let (mut tests, mut filter) = (Vec::new(), Vec::new());
+        for &i in &probed {
+            let col = quote_ident(&cols[i]);
+            tests.push(format!(
+                "max(typeof({col}) = 'text' AND instr({col}, ?1) > 0)"
+            ));
+            tests.push(format!(
+                "max(typeof({col}) = 'blob' AND instr({col}, ?2) > 0)"
+            ));
+            filter.push(format!(
+                "CASE typeof({col}) WHEN 'text' THEN instr({col}, ?1) \
+                 WHEN 'blob' THEN instr({col}, ?2) END > 0"
+            ));
+        }
+        let sql = format!(
+            "SELECT {} FROM {} WHERE {}",
+            tests.join(", "),
+            quote_ident(table),
+            filter.join(" OR ")
+        );
+        let fits = |limit, n: usize| {
+            self.conn
+                .limit(limit)
+                .is_ok_and(|max| usize::try_from(max).is_ok_and(|max| n <= max))
+        };
+        if !fits(Limit::SQLITE_LIMIT_COLUMN, tests.len())
+            || !fits(Limit::SQLITE_LIMIT_EXPR_DEPTH, filter.len() + 8)
+            || !fits(Limit::SQLITE_LIMIT_SQL_LENGTH, sql.len())
+        {
+            return Ok(vec![[true; 2]; cols.len()]);
+        }
+        let mut values: Vec<&[u8]> = passes.iter().map(|(value, ..)| *value).collect();
+        values.sort_unstable();
+        values.dedup();
+        lock(&self.shared).host = true;
+        let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
+        for value in values {
+            let text = std::str::from_utf8(value).map_or(Value::Null, |t| Value::Text(t.into()));
+            let row: Vec<Option<bool>> = stmt
+                .query_row(rusqlite::params![text, value], |r| {
+                    (0..tests.len()).map(|i| r.get(i)).collect()
+                })
+                .map_err(|e| e.to_string())?;
+            for (&i, found) in probed.iter().zip(row.chunks(2)) {
+                hits[i][0] |= found[0] == Some(true);
+                hits[i][1] |= found[1] == Some(true);
+            }
+        }
+        #[cfg(test)]
+        {
+            self.last_scrub_fullscan_steps = self.last_scrub_fullscan_steps.saturating_add(
+                u64::try_from(stmt.get_status(StatementStatus::FullscanStep)).unwrap_or(0),
+            );
+        }
+        Ok(hits)
+    }
+
+    /// Whether a foreign key has an action other than NO ACTION or RESTRICT.
+    /// [`Self::set_triggers`] leaves actions on, so the update of a pass, or
+    /// the delete of a REPLACE conflict, can write other cells.
+    fn foreign_key_actions(&self) -> Result<bool, String> {
+        lock(&self.shared).host = true;
+        self.conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_schema s, pragma_foreign_key_list(s.name) f \
+                 WHERE s.type = 'table' AND (f.on_update NOT IN ('NO ACTION', 'RESTRICT') \
+                 OR f.on_delete NOT IN ('NO ACTION', 'RESTRICT')))",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())
     }
 
     fn scrub_row(
@@ -1284,7 +1427,7 @@ impl SqlActor {
         let cols = self.table_columns(table)?;
         let mut changed = 0u64;
         for col in &cols {
-            changed += self.scrub_column(table, col, secrets, call, key)?;
+            changed += self.scrub_column(table, col, secrets, call, key, [true; 2])?;
         }
         Ok(changed)
     }
@@ -1302,6 +1445,8 @@ impl SqlActor {
     /// `_subject`, in any ASCII case, is left as it is, as pseudonymization
     /// leaves it: erasure and the per-subject split find the row by it, and
     /// a rewrite of it fails the turn as a move to another subject (#1455).
+    ///
+    /// `streams` says whether the text passes and the blob passes run.
     fn scrub_column(
         &mut self,
         table: &str,
@@ -1309,8 +1454,9 @@ impl SqlActor {
         secrets: &[(&str, &[u8])],
         call: &[(&str, &[u8])],
         key: &mut [(String, Value)],
+        streams: [bool; 2],
     ) -> Result<u64, String> {
-        if is_subject_column(col) {
+        if is_subject_column(col) || streams == [false; 2] {
             return Ok(0);
         }
         let names: Vec<String> = key.iter().map(|(name, _)| quote_ident(name)).collect();
@@ -1327,19 +1473,10 @@ impl SqlActor {
         let table = quote_ident(table);
         let col = quote_ident(col);
         let mut changed = 0u64;
-        let edge = call
-            .iter()
-            .any(|(_, value)| value.iter().any(|b| matches!(b, b'[' | b']')));
-        let replaces = secrets.iter().map(|(name, value)| {
-            let (marker, wipe) = scrub_marker(name, call);
-            (*value, marker, wipe)
-        });
-        let wipes = call
-            .iter()
-            .filter(|_| edge)
-            .map(|(_, value)| (*value, SCRUB_WIPE.to_string(), true));
-        for (value, marker, wipe) in replaces.chain(wipes) {
-            if let Ok(text) = std::str::from_utf8(value) {
+        for (value, marker, wipe) in scrub_passes(secrets, call) {
+            if streams[0]
+                && let Ok(text) = std::str::from_utf8(value)
+            {
                 let assign = if wipe {
                     "?2".to_string()
                 } else {
@@ -1351,6 +1488,9 @@ impl SqlActor {
                 );
                 let head = [Value::Text(text.to_owned()), Value::Text(marker.clone())];
                 changed += self.exec_scrub(&sql, head, key)?;
+            }
+            if !streams[1] {
+                continue;
             }
             // A blob needle makes instr() compare bytes. The host's replace
             // answers a blob, byte for byte. A wipe binds a blob so the cell
