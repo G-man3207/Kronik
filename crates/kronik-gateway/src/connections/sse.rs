@@ -3,7 +3,8 @@
 //! the body of its `200 text/event-stream` response.
 //!
 //! The driver sends encoded chunks into a channel that the response body
-//! reads. A frame counts as written when hyper has taken it from the
+//! reads; the streams that share a frame send the same chunk, encoded once
+//! (#2151). A frame counts as written when hyper has taken it from the
 //! channel, which the driver learns when it gets room for the next chunk.
 //! The stream ends after the actor's close, or at once on a host close (a
 //! graceful stop sends a `retry:` of 2 to 8 s first, spread per stream, so
@@ -21,6 +22,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use bytes::Bytes;
 use kronik_core::sync::lock;
 use kronik_proto::log::v1 as pb;
 use kronik_sched::connections::{FinishGuard, Hub, Outgoing, RESTART_CODE, Transport};
@@ -42,10 +44,11 @@ pub fn retry_after_restart(conn: &str) -> Vec<u8> {
 }
 
 /// One SSE event of a frame: `id:` and `event:` when not empty, then one
-/// `data:` line per line of the data (CRLF and CR become LF), then an empty
-/// line. A text frame is an event with only data. An `event` or `id` holds
-/// no line break (the runtime refuses one); any that slipped in would end
-/// the field, so it becomes a space.
+/// `data:` line per line of the data (CRLF and CR become LF, in a copy
+/// that only data with a CR needs), then an empty line. A text frame is an
+/// event with only data. An `event` or `id` holds no line break (the
+/// runtime refuses one); any that slipped in would end the field, so it
+/// becomes a space.
 pub fn encode(frame: &pb::Frame) -> Vec<u8> {
     let data = String::from_utf8_lossy(
         frame
@@ -53,8 +56,7 @@ pub fn encode(frame: &pb::Frame) -> Vec<u8> {
             .as_ref()
             .and_then(pb::Sealable::plain)
             .unwrap_or_default(),
-    )
-    .into_owned();
+    );
     let one_line = |s: &str| s.replace(['\r', '\n', '\0'], " ");
     let mut out = String::with_capacity(data.len() + 32);
     if frame.kind == pb::frame::Kind::Event as i32 {
@@ -69,7 +71,11 @@ pub fn encode(frame: &pb::Frame) -> Vec<u8> {
             out.push('\n');
         }
     }
-    let data = data.replace("\r\n", "\n").replace('\r', "\n");
+    let data = if data.contains('\r') {
+        data.replace("\r\n", "\n").replace('\r', "\n").into()
+    } else {
+        data
+    };
     for line in data.split('\n') {
         out.push_str("data: ");
         out.push_str(line);
@@ -105,7 +111,7 @@ impl SseTransport {
 
 /// What waiting for room in the body gave.
 enum Room<'a> {
-    Permit(mpsc::Permit<'a, Vec<u8>>),
+    Permit(mpsc::Permit<'a, Bytes>),
     /// The host closed the connection meanwhile.
     HostClose,
     /// The body is gone: the client left.
@@ -117,7 +123,7 @@ enum Room<'a> {
 /// Waits at most `limit` for room for the next chunk, noticing a host
 /// close meanwhile (other wakes, for new frames, wait on).
 async fn room<'a>(
-    out: &'a mpsc::Sender<Vec<u8>>,
+    out: &'a mpsc::Sender<Bytes>,
     transport: &SseTransport,
     limit: Duration,
 ) -> Room<'a> {
@@ -143,7 +149,7 @@ async fn room<'a>(
 
 /// Streams connection `conn` into `out` until it ends, then reports the
 /// end to the hub.
-pub async fn drive(hub: Arc<Hub>, conn: String, out: mpsc::Sender<Vec<u8>>) {
+pub async fn drive(hub: Arc<Hub>, conn: String, out: mpsc::Sender<Bytes>) {
     // Reports the end however this task ends: the hub has the actor's or
     // the host's cause, else the client left (1006, as SSE always records
     // a client's end, §4.8).
@@ -163,7 +169,7 @@ pub async fn drive(hub: Arc<Hub>, conn: String, out: mpsc::Sender<Vec<u8>>) {
                     hub.written(&conn, prev);
                 }
                 if code == RESTART_CODE {
-                    permit.send(retry_after_restart(&conn));
+                    permit.send(retry_after_restart(&conn).into());
                 }
             }
             break 'run;
@@ -175,7 +181,9 @@ pub async fn drive(hub: Arc<Hub>, conn: String, out: mpsc::Sender<Vec<u8>>) {
                         if let Some(prev) = unconfirmed.take() {
                             hub.written(&conn, prev);
                         }
-                        permit.send(encode(&frame));
+                        permit.send(
+                            frame.wire(pb::ConnectionProtocol::Sse, |frame| encode(frame).into()),
+                        );
                         unconfirmed = Some(seq);
                     }
                     Room::HostClose => continue 'run,
@@ -208,7 +216,7 @@ pub async fn drive(hub: Arc<Hub>, conn: String, out: mpsc::Sender<Vec<u8>>) {
                                 if let Some(prev) = unconfirmed.take() {
                                     hub.written(&conn, prev);
                                 }
-                                permit.send(HEARTBEAT.to_vec());
+                                permit.send(Bytes::from_static(HEARTBEAT));
                             }
                             Room::HostClose => {}
                             Room::Gone => break 'run,
@@ -244,6 +252,10 @@ mod tests {
         assert_eq!(e, b"id: 7\nevent: message\ndata: {\"a\":1}\n\n");
         let e = encode(&frame(pb::frame::Kind::Event, "a\r\nb\rc\nd", "", ""));
         assert_eq!(e, b"data: a\ndata: b\ndata: c\ndata: d\n\n");
+        let e = encode(&frame(pb::frame::Kind::Event, "a\n\nb", "", ""));
+        assert_eq!(e, b"data: a\ndata: \ndata: b\n\n");
+        let e = encode(&frame(pb::frame::Kind::Event, "a\r", "", ""));
+        assert_eq!(e, b"data: a\ndata: \n\n");
         // A text frame is an event with only data; empty data is one line.
         let e = encode(&frame(pb::frame::Kind::Text, "hi", "ignored", "9"));
         assert_eq!(e, b"data: hi\n\n");

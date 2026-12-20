@@ -53,7 +53,7 @@ use kronik_gateway::{Gateway, HttpRequest, HttpResponse};
 use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
 use kronik_sched::Node;
-use kronik_sched::connections::{Outgoing, Transport};
+use kronik_sched::connections::{Outgoing, SharedFrame, Transport};
 use prost::Message as _;
 use tokio::sync::{Notify, mpsc, oneshot};
 
@@ -192,7 +192,7 @@ pub(super) struct Socket {
 #[derive(Default)]
 struct SocketState {
     /// Written frames the client has not read.
-    buffer: VecDeque<(u64, Arc<pb::Frame>)>,
+    buffer: VecDeque<(u64, Arc<SharedFrame>)>,
     buffered: usize,
     /// Every seq written, in order (C4).
     written: Vec<u64>,

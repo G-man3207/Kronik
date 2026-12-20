@@ -755,6 +755,12 @@ numbering.
 - The hub's queue per connection holds encoded frames in `seq` order. The
   writer pops, writes and flushes each, then sets `frames_written = seq +
   1`.
+- A broadcast's targets share one frame in their queues, and its bytes on
+  the wire: the first writer of a protocol makes the payload of the
+  WebSocket message, or the chunk of the SSE event, and the others send
+  the same buffer (#2151). A broadcast copies its payload once for each
+  protocol among its targets, not once for each connection, and a client
+  gets the bytes it got before.
 - A committed frame never waits: it is queued at once. If the queue would
   then hold more than `outbound_queue_bytes` (1 MiB), the connection is a
   slow consumer: it is marked closing, its queue is dropped, and a close
