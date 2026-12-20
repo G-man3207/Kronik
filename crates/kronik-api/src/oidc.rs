@@ -2920,6 +2920,170 @@ mod tests {
         );
     }
 
+    const DISCOVERY_URL: &str = "https://issuer/.well-known/openid-configuration";
+
+    /// A provider that serves one discovery document and records every URL
+    /// a client asks it for.
+    #[derive(Clone)]
+    struct DiscoveryOnly {
+        document: Bytes,
+        requested: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl kronik_core::env::Net for DiscoveryOnly {
+        fn http(
+            &self,
+            request: HttpRequest,
+        ) -> kronik_core::env::BoxFuture<
+            'static,
+            Result<kronik_core::env::HttpResponse, kronik_core::env::NetError>,
+        > {
+            lock(&self.requested).push(request.url);
+            Box::pin(async {
+                Err(kronik_core::env::NetError::Connect(
+                    "unscoped provider HTTP is forbidden".into(),
+                ))
+            })
+        }
+
+        fn http_authorized(
+            &self,
+            request: HttpRequest,
+            _original: kronik_core::authority::AuthLease,
+        ) -> kronik_core::env::BoxFuture<
+            'static,
+            Result<kronik_core::env::HttpResponse, kronik_core::env::NetError>,
+        > {
+            let (status, body) = if request.url == DISCOVERY_URL {
+                (200, self.document.clone())
+            } else {
+                (404, Bytes::new())
+            };
+            lock(&self.requested).push(request.url);
+            Box::pin(async move {
+                Ok(kronik_core::env::HttpResponse {
+                    status,
+                    headers: Vec::new(),
+                    body,
+                })
+            })
+        }
+
+        fn with_tls(
+            &self,
+            _tls: TlsConfig,
+        ) -> Result<Arc<dyn kronik_core::env::Net>, kronik_core::env::NetError> {
+            Ok(Arc::new(self.clone()))
+        }
+    }
+
+    /// Reopens `configured`'s admitted profile from its startup file against
+    /// a provider serving `document`, and returns the URLs it requested.
+    async fn open_with_discovery(
+        configured: &BrowserAuth,
+        document: &serde_json::Value,
+    ) -> (Arc<BrowserAuth>, Vec<String>) {
+        let provider = DiscoveryOnly {
+            document: serde_json::to_vec(document).unwrap().into(),
+            requested: Arc::default(),
+        };
+        let mut env = configured.env.clone();
+        env.net = Arc::new(provider.clone());
+        let profile = configured.state().profile.clone().unwrap();
+        let revision = configured.state().revision.unwrap();
+        let auth = BrowserAuth::open(
+            env,
+            configured.tokens.clone(),
+            Some(Config {
+                issuer: "https://issuer".into(),
+                client_id: "ui".into(),
+                redirect_uri: "https://admin/v1/auth/callback".into(),
+                ca_file: None,
+                bindings: vec![Binding {
+                    subject: "stable-subject".into(),
+                    token: "reader".into(),
+                }],
+            }),
+            Some(Admission {
+                revision,
+                config: (*profile).clone(),
+            }),
+            configured.sealer.clone(),
+            true,
+        )
+        .await
+        .unwrap();
+        let requested = lock(&provider.requested).clone();
+        (auth, requested)
+    }
+
+    /// A provider is admitted only from a discovery document that names the
+    /// configured issuer, the code flow, RS256 and S256, and puts every
+    /// endpoint on the issuer's origin. Any other document admits none, and
+    /// nothing but the discovery document is requested (#2067).
+    #[tokio::test]
+    async fn only_a_conforming_same_origin_discovery_document_admits_the_provider() {
+        let (configured, _, _, _fixture) = fixture().await;
+        let conforming = serde_json::json!({
+            "issuer": "https://issuer",
+            "authorization_endpoint": "https://issuer/authorize",
+            "token_endpoint": "https://issuer/token",
+            "jwks_uri": "https://issuer/keys",
+            "response_types_supported": ["code"],
+            "id_token_signing_alg_values_supported": ["RS256"],
+            "code_challenge_methods_supported": ["S256"],
+        });
+        let (auth, requested) = open_with_discovery(&configured, &conforming).await;
+        assert_eq!(auth.availability(), (true, None));
+        assert!(auth.state().provider.is_some());
+        assert_eq!(requested, [DISCOVERY_URL]);
+        let login = auth.login("", PEER).unwrap();
+        assert_eq!(login.status, 303);
+        assert!(
+            login.headers.iter().any(|(name, value)| *name == "location"
+                && value.starts_with("https://issuer/authorize?"))
+        );
+
+        for (field, value) in [
+            ("issuer", serde_json::json!("https://evil.example")),
+            ("response_types_supported", serde_json::json!(["id_token"])),
+            (
+                "id_token_signing_alg_values_supported",
+                serde_json::json!(["RS384", "ES256"]),
+            ),
+            (
+                "code_challenge_methods_supported",
+                serde_json::json!(["plain"]),
+            ),
+            (
+                "authorization_endpoint",
+                serde_json::json!("https://evil.example/authorize"),
+            ),
+            (
+                "token_endpoint",
+                serde_json::json!("https://evil.example/token"),
+            ),
+            ("jwks_uri", serde_json::json!("https://evil.example/keys")),
+            ("jwks_uri", serde_json::json!("https://issuer:8443/keys")),
+        ] {
+            let mut document = conforming.clone();
+            document[field] = value;
+            let (auth, requested) = open_with_discovery(&configured, &document).await;
+            assert_eq!(
+                auth.availability(),
+                (false, Some(OidcReason::ProviderUnavailable)),
+                "{document}"
+            );
+            assert!(auth.state().provider.is_none(), "{document}");
+            assert_eq!(requested, [DISCOVERY_URL], "{document}");
+            assert_eq!(
+                auth.login("", PEER).err().unwrap().code,
+                ErrorCode::Unavailable,
+                "{document}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn same_source_refresh_never_upgrades_old_pending_or_session() {
         let (auth, credential, _, _fixture) = fixture().await;
