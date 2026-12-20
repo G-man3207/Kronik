@@ -420,7 +420,8 @@
         const body = { reason: reasonValue(reason), dry_run: dry.checked, ...options.fields };
         submit.disabled = true;
         $("error").hidden = true;
-        if (!body.dry_run) $("status").textContent = "Working…";
+        $("status").textContent = "Working…";
+        result.setAttribute("aria-busy", "true");
         try {
           // The view signal aborts on Refresh. A real POST must finish: the server may already have accepted it.
           const data = await request(path, { method: "POST", body, signal: body.dry_run ? controller?.signal : null });
@@ -461,7 +462,10 @@
           }
           if (!body.dry_run && options.onError) await options.onError(error);
           throw error;
-        } finally { submit.disabled = completed || !has(scope); }
+        } finally {
+          submit.disabled = completed || !has(scope);
+          result.setAttribute("aria-busy", "false");
+        }
         // Disabling the button dropped its focus to the document (#1182). Give it back,
         // or to the result when the form is done. Focus the user moved meanwhile stays.
         if (document.activeElement === document.body) (submit.disabled ? result.firstChild : submit).focus();
