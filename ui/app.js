@@ -892,41 +892,76 @@
   // built the resend form (#1722).
   let markResent = null;
 
-  async function deadlettersView(id, signal) {
+  async function deadlettersView(requestedId, signal) {
     const listing = section(content, "Dead letters", "deadletter-list");
     const selected = section(content, "Resend", "deadletter-detail");
+    selected.setAttribute("tabindex", "-1");
     let selectedLetter = null;
     let loads = 0;
+    function page(after) {
+      const query = new URLSearchParams({ limit: "50" });
+      if (after) query.set("after", after);
+      return request(`/v1/dead-letters?${query}`, { signal });
+    }
     // Only the latest load fills the list, selects from it or reports a
     // failure: an older page would undo a resend's reload (#1364, #1720).
     async function load(after, quiet) {
       const current = ++loads;
-      const query = new URLSearchParams({ limit: "50" });
-      if (after) query.set("after", after);
       listing.setAttribute("aria-busy", "true");
-      const data = await request(`/v1/dead-letters?${query}`, { signal }).catch((error) => {
+      let data, match;
+      try {
+        data = await page(after);
+        if (requestedId) {
+          const first = data;
+          while (current === loads) {
+            match = data.dead_letters.find((letter) => letter.id === requestedId);
+            if (match) break;
+            if (!data.next) {
+              data = first;
+              after = null;
+              break;
+            }
+            after = data.next;
+            data = await page(after);
+          }
+        }
+      } catch (error) {
         if (current !== loads) return;
-        listing.setAttribute("aria-busy", "false");
         throw error;
-      });
+      } finally {
+        if (current === loads) listing.setAttribute("aria-busy", "false");
+      }
       if (current !== loads) return;
-      listing.setAttribute("aria-busy", "false");
       const end = after && !data.dead_letters.length;
       if (!quiet) $("status").textContent = end ? "No further dead letters." : `Loaded ${data.dead_letters.length} dead letters.`;
       if (end) return noFurther(listing, "deadletters-next", "Failed inputs and uncertain outcomes");
       const restore = keepSectionFocus(listing);
       listing.replaceChildren(heading(listing, "Dead letters"));
-      table(listing, "Failed inputs and uncertain outcomes", [["ID", (letter) => button(letter.id, () => select(letter), { "data-testid": "deadletter-open" })], ["Actor", (letter) => letter.actor], ["Input", (letter) => `${letter.input.type}: ${letter.input.summary}`], ["Error", (letter) => `${letter.error_code}: ${letter.message}`], ["Resent as", (letter) => turnLink(letter.resent_as)]], data.dead_letters);
+      table(listing, "Failed inputs and uncertain outcomes", [["ID", (letter) => button(letter.id, () => choose(letter), { "data-testid": "deadletter-open" })], ["Actor", (letter) => letter.actor], ["Input", (letter) => `${letter.input.type}: ${letter.input.summary}`], ["Error", (letter) => `${letter.error_code}: ${letter.message}`], ["Resent as", (letter) => turnLink(letter.resent_as)]], data.dead_letters);
       if (after) listing.append(button("First dead letters", () => load(), { id: "deadletters-first" }));
       if (data.next) listing.append(button("Next dead letters", () => load(data.next), { id: "deadletters-next" }));
       restore();
-      if (id && !selectedLetter) {
-        const match = data.dead_letters.find((letter) => letter.id === id);
-        if (match) select(match);
+      if (requestedId) {
+        if (match) select(match, document.activeElement === document.body);
+        else {
+          selected.replaceChildren(heading(selected, `Dead letter ${requestedId} not found`));
+          notice(selected, "Check the link or choose a dead letter from the list." + (data.next ? " Use Next dead letters to see more." : ""));
+          selected.focus();
+        }
+        requestedId = null;
       }
+    }
+    function choose(letter) {
+      const hash = `#deadletters/${encodeURIComponent(letter.id)}`;
+      if (location.hash !== hash) {
+        history.pushState(null, "", hash);
+        updateLoginLinks();
+      }
+      select(letter);
     }
     function select(letter, focus = true) {
       selectedLetter = letter;
+      setTitle("deadletters", letter.id);
       selected.replaceChildren(heading(selected, `Dead letter ${letter.id}`), fields(letter));
       if (letter.resent_as) {
         selected.append(element("p", "Already resent as "), turnLink(letter.resent_as));
@@ -936,7 +971,6 @@
           await markResent(letter, away);
         }, `Resend ${letter.id}: production effects may run`, { done: "This input has been resent. Select its new turn to inspect the outcome.", refresh: "Refresh the Dead letters view to see whether the letter is marked resent." });
       }
-      selected.setAttribute("tabindex", "-1");
       if (focus) selected.focus();
     }
     // A resend whose form was replaced shows its letter, open again here, as
@@ -951,7 +985,7 @@
       }
       await load(undefined, true);
     };
-    selected.append(element("p", "Select a dead letter to review and resend it."));
+    if (!requestedId) selected.append(element("p", "Select a dead letter to review and resend it."));
     await load();
   }
 
@@ -990,6 +1024,10 @@
     else location.hash = hash;
   }
 
+  function setTitle(view, id) {
+    document.title = `Kronik · ${titles[view]}${id ? ` · ${id}` : ""}`;
+  }
+
   async function navigate(focus = true) {
     const gen = ++navGen;
     navRunning = gen;
@@ -1004,7 +1042,7 @@
     $("error").textContent = "";
     $("status").textContent = "Loading…";
     $("view-title").textContent = titles[view];
-    document.title = `Kronik · ${titles[view]}`;
+    setTitle(view);
     for (const key of Object.keys(titles)) {
       const link = $(`nav-${key}`);
       if (key === view) link.setAttribute("aria-current", "page");
@@ -1014,7 +1052,7 @@
     content.setAttribute("aria-busy", "true");
     try {
       const id = encoded ? decodeURIComponent(encoded) : null;
-      if (id) document.title += ` · ${id}`;
+      if (id && view !== "deadletters") setTitle(view, id);
       if (!has("read")) {
         notice(content, session?.authenticated ? "Missing read scope (or admin). Ask an operator for access." : "Sign in to load real data from the public API.");
         $("status").textContent = "Authentication and read scope are required.";

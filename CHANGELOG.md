@@ -6,6 +6,11 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Admin UI: a dead letter has its own address and page title (#2160).**
+  Reloading or sharing the address opens the same letter, even beyond the
+  first 50. If the letter is missing, the view says which id it could not
+  find and shows the first page.
+
 - **Cluster: a read of another shard builds the secret-scrub matcher once
   per inventory, not once per read (#2150).** Shard 0's API sends a read of
   another shard's actor, its history, a turn, a trace or a page of dead
