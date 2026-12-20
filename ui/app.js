@@ -214,7 +214,7 @@
     try { await action(); } catch (error) { report(error, status); }
   }
 
-  function clearAuth() {
+  function clearAuth({ keepStatus = false } = {}) {
     authVersion += 1;
     token = "";
     session = null;
@@ -222,7 +222,7 @@
     $("logout-reason").value = "";
     $("error").textContent = "";
     $("error").hidden = true;
-    $("status").textContent = "";
+    if (!keepStatus) $("status").textContent = "";
     controller?.abort();
     content.replaceChildren();
     content.setAttribute("aria-busy", "false");
@@ -1035,6 +1035,22 @@
     }
   }
 
+  function beginAuth(button, message) {
+    const heading = $("auth-title");
+    const status = $("status");
+    if (document.activeElement === button) heading.focus();
+    $("error").hidden = true;
+    status.textContent = message;
+    button.form.setAttribute("aria-busy", "true");
+    button.disabled = true;
+    return (target) => {
+      button.disabled = false;
+      button.form.setAttribute("aria-busy", "false");
+      if (status.textContent === message) status.textContent = "";
+      if (document.activeElement === heading || document.activeElement === document.body) target?.focus();
+    };
+  }
+
   $("token-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const supplied = $("bearer-token").value;
@@ -1042,25 +1058,22 @@
       report(new Error("The token has a space, control character or non-ASCII character. Copy it again from the output of kronik token create."), "Token not sent.");
       return;
     }
-    const connect = $("token-connect");
-    const focused = document.activeElement === connect;
-    connect.disabled = true;
+    const finish = beginAuth($("token-connect"), "Checking token…");
     let verified = false;
+    let target;
     try {
       verified = await checkSession(supplied);
       if (!verified) return;
       $("token-alternative").open = false;
-      await navigate();
+      await navigate(false);
+      target = $("view-title");
     } catch (error) {
-      if (!verified && session?.authenticated) {
-        report(error, "Token check failed. Your current session is unchanged.", false);
-      } else {
-        if (verified && token === supplied && error.name !== "AbortError") $("bearer-token").value = supplied;
-        report(error);
-      }
+      if (verified && token === supplied && error.name !== "AbortError") $("bearer-token").value = supplied;
+      const status = !verified && session?.authenticated ? "Token check failed. Your current session is unchanged." : undefined;
+      report(error, status, false);
+      target = $("error");
     } finally {
-      connect.disabled = false;
-      if (focused && document.activeElement === document.body) connect.focus();
+      finish(target);
     }
   });
 
@@ -1069,18 +1082,26 @@
     event.preventDefault();
     perform(async () => {
       const body = { reason: reasonValue($("logout-reason")), dry_run: $("logout-dry-run").checked };
-      $("logout-button").disabled = true;
+      const finish = beginAuth($("logout-button"), "Signing out…");
+      let target;
       try {
         if (!token) await request("/v1/auth/logout", { method: "POST", body, signal: null });
-        if (body.dry_run) $("status").textContent = "Logout dry run completed. You remain signed in.";
-        else {
-          clearAuth();
-          $("logout-reason").value = "";
+        if (body.dry_run) {
+          $("status").textContent = "Logout dry run completed. You remain signed in.";
+          target = $("logout-button");
+        } else {
+          clearAuth({ keepStatus: true });
           if (!await checkSession()) return;
-          await navigate();
+          await navigate(false);
           $("status").textContent = session?.authenticated ? "Bearer token discarded. An existing cookie session is still signed in." : "Signed out of this tab. Ordinary bearer tokens are not revoked.";
+          target = session?.authenticated ? $("view-title") : $("auth-title");
         }
-      } finally { $("logout-button").disabled = false; }
+      } catch (error) {
+        report(error, undefined, false);
+        target = $("error");
+      } finally {
+        finish(target);
+      }
     });
   });
 

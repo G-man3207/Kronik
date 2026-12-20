@@ -125,6 +125,8 @@ const cases = [
   { name: 'oidc-bearer-scope-missing', recipe: 'clear-oidc', session: (n) => n === 1 ? oidcSession() : forbidden(), actors: okActors },
   { name: 'bearer-actors-500', recipe: 'keep-bearer-load', session: (n) => n === 1 ? anonSession() : okSession(), actors: (n) => n === 1 ? unavailable() : okActors() },
   { name: 'bearer-success', recipe: 'connect-ok', session: (n) => n === 1 ? anonSession() : okSession(), actors: () => okActors() },
+  { name: 'token-held', recipe: 'held-auth', session: (n) => n === 1 ? anonSession() : n < 4 ? unavailable() : okSession(), actors: okActors },
+  { name: 'logout-held', recipe: 'held-auth', session: (n) => n === 1 ? oidcSession() : anonSession(), actors: okActors, logout: (n) => n === 1 ? unavailable() : { status: 200, body: { dry_run: n < 4 } } },
   { name: 'bearer-bad-character', recipe: 'correct-token', session: () => okSession(), actors: () => okActors() },
   { name: 'bearer-401', recipe: 'clear-connect', session: (n) => n === 1 ? anonSession() : denied(), actors: () => okActors() },
   { name: 'bearer-403', recipe: 'clear-connect', session: (n) => n === 1 ? anonSession() : invalid(403), actors: () => okActors() },
@@ -292,7 +294,8 @@ async function run() {
     await shownError();
     assert(status() === original && !logout.form.hidden && logout.value === 'End review', 'lost OIDC session or logout form');
     assert(kind.isConnected && kind.value === 'billing' && refresh(), 'view replaced');
-    assert(document.activeElement === focused && alternative.open && field().value === TOKEN, 'lost focus or typed token');
+    assert(document.activeElement === (focused === field() ? field() : errorBox()), 'wrong focus after failed verification');
+    assert(alternative.open && field().value === TOKEN, 'lost typed token');
     await release();
     refresh().click();
     await loaded();
@@ -317,6 +320,59 @@ async function run() {
     await waitFor(() => status().includes('Bearer token'), 'bearer');
     await loaded();
     assert(field().value === '' && !signedOut() && refresh(), 'successful connect kept the typed token');
+  } else if (recipe === 'held-auth') {
+    const connect = CASE === 'token-held';
+    const button = document.getElementById(connect ? 'token-connect' : 'logout-button');
+    const page = document.getElementById('status');
+    const pending = connect ? 'Checking token…' : 'Signing out…';
+    const dry = document.getElementById('logout-dry-run');
+    const elsewhere = document.getElementById('nav-history');
+    if (connect) {
+      await waitFor(signedOut, 'initial');
+      document.getElementById('token-alternative').open = true;
+      field().value = TOKEN;
+    } else {
+      await loaded();
+      document.getElementById('logout-reason').value = 'End review';
+    }
+    async function attempt(target, message) {
+      let announcements = 0;
+      const observer = new MutationObserver((changes) => {
+        for (const change of changes) {
+          for (const node of change.addedNodes) if (node.textContent === pending) announcements++;
+        }
+      });
+      observer.observe(page, { childList: true });
+      button.focus();
+      const pressed = await fetch('/press-enter?submit', { method: 'POST' });
+      assert(pressed.ok, 'press-enter failed');
+      await held('auth');
+      assert(button.disabled && button.form.getAttribute('aria-busy') === 'true', 'auth form not busy');
+      assert(page.textContent === pending && errorBox().hidden, 'wrong pending status: ' + page.textContent);
+      assert(document.activeElement !== document.body, 'lost focus while pending');
+      if (target === elsewhere) elsewhere.focus();
+      await release();
+      await waitFor(() => button.form.getAttribute('aria-busy') === 'false', 'auth form still busy');
+      observer.disconnect();
+      assert(announcements === 1, 'busy announcements: ' + announcements);
+      assert(!button.disabled && page.textContent.includes(message), 'final status: ' + page.textContent);
+      assert(document.activeElement === target, 'focus on ' + document.activeElement.id + ' instead of ' + target.id);
+    }
+    await attempt(errorBox(), 'Operation failed.');
+    assert(!errorBox().hidden && errorBox().textContent.includes('UNAVAILABLE'), 'missing auth error');
+    if (connect) {
+      await attempt(elsewhere, 'Operation failed.');
+      await attempt(document.getElementById('view-title'), 'History loaded.');
+      assert(!field().value && refresh(), 'token retry did not connect');
+    } else {
+      dry.checked = true;
+      await attempt(button, 'You remain signed in.');
+      await attempt(elsewhere, 'You remain signed in.');
+      dry.checked = false;
+      await attempt(document.getElementById('auth-title'), 'Signed out of this tab.');
+      assert(signedOut() && button.form.hidden && !refresh(), 'logout kept the session');
+    }
+    await accessible();
   } else if (recipe === 'correct-token') {
     await loaded();
     submit(TOKEN + '\\u200b');
@@ -589,6 +645,9 @@ function expects(item, seen) {
   if (item.recipe === 'keep-connect') return seen.session === 3 && bearer(seen.authorization[1]) && bearer(seen.authorization[2]) && seen.actors === 1 && bearer(seen.actorAuth[0]);
   if (item.recipe === 'keep-bearer-load') return seen.actors === 2 && bearer(seen.actorAuth[0]) && bearer(seen.actorAuth[1]);
   if (item.recipe === 'connect-ok') return seen.session === 2 && bearer(seen.authorization[1]) && seen.actors === 1 && bearer(seen.actorAuth[0]);
+  if (item.recipe === 'held-auth') return item.logout
+    ? none && seen.logout === 4 && seen.session === 2 && seen.actors === 1
+    : seen.session === 4 && seen.authorization.slice(1).every(bearer) && seen.actors === 1;
   if (item.recipe === 'correct-token') return seen.session === 2 && seen.actors === 2
     && seen.authorization.every((value, i) => i < 2 ? !value : bearer(value));
   if (item.recipe === 'clear-connect') return seen.actors === 0 && seen.session === 2 && bearer(seen.authorization[1]);
@@ -668,6 +727,7 @@ async function runCase(origin, item) {
 async function main() {
   if (!fs.existsSync(chromeBin)) throw new Error(`chrome not found: ${chromeBin}`);
   let current = null;
+  let heldAuth = null;
   const seen = { session: 0, actors: 0, proposal: 0, promote: 0, pages: 0, released: false, promoteAborted: false, promoteReplied: false, heldPromote: null, heldProposal: null, viewReleased: false, token: {}, authorization: [], actorAuth: [], proposalAuth: [], promoteAuth: [], promoteBodies: [], served: { session: 0, actors: 0 }, servedAuth: { session: [], actors: [] } };
   function replyHeld(held) {
     if (!held || held.res.writableEnded || held.res.destroyed) return;
@@ -702,12 +762,14 @@ async function main() {
     }
     if (req.method === 'GET' && url.pathname === '/held') {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-      res.end(JSON.stringify({ promote: seen.promoteBodies.length > 0, proposal: Boolean(seen.heldProposal) }));
+      res.end(JSON.stringify({ promote: seen.promoteBodies.length > 0, proposal: Boolean(seen.heldProposal), auth: Boolean(heldAuth) }));
       return;
     }
     if (req.method === 'POST' && url.pathname === '/release') {
       seen.released = true;
       releasePromote();
+      replyHeld(heldAuth);
+      heldAuth = null;
       res.writeHead(204);
       res.end();
       return;
@@ -749,16 +811,19 @@ async function main() {
       (async () => {
         try {
           const name = await withPage(activeProfile, async (send) => {
-            await send('Accessibility.enable');
-            const tree = await send('Accessibility.getFullAXTree');
-            const button = (tree.nodes || []).find((node) => node.role && node.role.value === 'button' && String(node.name && node.name.value || '').includes('production will change'));
-            await send('Runtime.evaluate', { expression: `document.getElementById(${JSON.stringify(reason)}).focus()` });
+            let button;
+            if (!url.searchParams.has('submit')) {
+              await send('Accessibility.enable');
+              const tree = await send('Accessibility.getFullAXTree');
+              button = (tree.nodes || []).find((node) => node.role && node.role.value === 'button' && String(node.name && node.name.value || '').includes('production will change'));
+              await send('Runtime.evaluate', { expression: `document.getElementById(${JSON.stringify(reason)}).focus()` });
+            }
             await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
             await send('Input.dispatchKeyEvent', { type: 'char', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: String.fromCharCode(13) });
             await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
             return button ? button.name.value : '';
           });
-          await sleep(350);
+          if (!url.searchParams.has('submit')) await sleep(350);
           res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
           res.end(JSON.stringify({ name }));
         } catch (error) {
@@ -774,6 +839,7 @@ async function main() {
       return;
     }
     const route = url.pathname === '/v1/auth/session' ? 'session'
+      : url.pathname === '/v1/auth/logout' && req.method === 'POST' ? 'logout'
       : url.pathname === '/v1/actors' ? 'actors'
       : url.pathname === '/v1/proposals/p-1' && req.method === 'GET' ? 'proposal'
       : url.pathname === '/v1/proposals/p-1/diff' && req.method === 'GET' ? 'diff'
@@ -814,6 +880,11 @@ async function main() {
       seen.served[route] += 1;
       seen.servedAuth[route].push(authorization);
     }
+    if (current.recipe === 'held-auth' && (route === 'logout' || (route === 'session' && authorization))) {
+      heldAuth = { res, reply };
+      req.resume();
+      return;
+    }
     if (route === 'proposal' && current.settle === 'during' && seen.proposal > 1 && !seen.viewReleased) {
       seen.heldProposal = { res, reply };
       return;
@@ -853,6 +924,8 @@ async function main() {
     for (const item of cases) {
       current = item;
       seen.session = 0;
+      seen.logout = 0;
+      heldAuth = null;
       seen.actors = 0;
       seen.proposal = 0;
       seen.promote = 0;
