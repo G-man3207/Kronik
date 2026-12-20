@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Testkits: an API request can carry a query (#2140).** The test host's
+  `api` operation passed `path` to the API as it was, so
+  `host.api("GET", "/v1/audit?limit=10")` asked for a route called
+  `audit?limit=10`, and none of the four testkits sent the operation's
+  `query` field. The host now takes the query after `?` in `path`, as the
+  `http` operation does, and appends a separate `query` to it with `&`.
+  The testkits take a query beside the path too: `api_with_query` in Rust,
+  `APIWithQuery` in Go, `query=` in Python and `{ query }` in TypeScript.
+  Existing calls are unchanged. The host and the four testkits run the same
+  cases, `sdk/testdata/testhost-api.json`.
+
 - **Rust SDK: `Request::json` keeps a content type the request already has
   (#2138).** `json` always added `content-type: application/json`, so a
   request that set its own with `.header` sent two, and servers disagree on

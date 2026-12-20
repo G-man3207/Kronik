@@ -345,12 +345,13 @@ step_sdks() {
     # SDKs' blobs (M25) in actors the test kits build and run.
     KRONIK_BIN="$kronik" scripts/unittest-ran.sh -s sdk/python/host_tests
     (cd sdk/go && KRONIK_BIN="$kronik" PATH="$tools/bin:$PATH" GOTOOLCHAIN=local ../../scripts/go-test-ran.sh \
-        -run 'TestATestPlaysTheClient|TestBlobsInAnActor|TestBlobsInAnActorUnderAQuota|TestBlobHoldsAndMessages' -tags kronikhost .)
+        -run 'TestATestPlaysTheClient|TestBlobsInAnActor|TestBlobsInAnActorUnderAQuota|TestBlobHoldsAndMessages|TestAPIRequestsAnswerAsTheSharedFixtureSays' -tags kronikhost .)
     local name
     for name in a_test_plays_the_client an_actor_reads_answers_writes_and_sends_blobs \
-        an_actor_holds_blobs_across_turns_and_sends_them_in_messages a_write_that_fails_under_the_quota_keeps_none_of_its_bytes; do
+        an_actor_holds_blobs_across_turns_and_sends_them_in_messages a_write_that_fails_under_the_quota_keeps_none_of_its_bytes \
+        api_requests_answer_as_the_shared_fixture_says; do
         KRONIK_BIN="$kronik" scripts/cargo-test-ran.sh "$name" --manifest-path examples/Cargo.toml -p kronik-sdk \
-            --test testkit_connections --test testkit_blobs -- --ignored
+            --test testkit_connections --test testkit_blobs --test testkit_api -- --ignored
     done
     KRONIK_BIN="$kronik" scripts/build-examples-py-go.sh py
     KRONIK_BIN="$kronik" scripts/build-examples-py-go.sh go

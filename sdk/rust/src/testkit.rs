@@ -658,10 +658,24 @@ impl TestHost {
     }
 
     /// Any request to the daemon's API, as `kronik` sends it over its socket
-    /// (`/v1/...`); returns the status and the JSON body.
+    /// (`/v1/...`, with a query after `?` if it has one); returns the status
+    /// and the JSON body.
     pub fn api(&mut self, method: &str, path: &str, body: Option<Value>) -> Result<(u16, Value)> {
-        let answer =
-            self.call(json!({ "op": "api", "method": method, "path": path, "body": body }))?;
+        self.api_with_query(method, path, "", body)
+    }
+
+    /// [`TestHost::api`] with a query, such as `limit=10&after=x`, which the
+    /// host appends to one in `path`.
+    pub fn api_with_query(
+        &mut self,
+        method: &str,
+        path: &str,
+        query: &str,
+        body: Option<Value>,
+    ) -> Result<(u16, Value)> {
+        let answer = self.call(
+            json!({ "op": "api", "method": method, "path": path, "query": query, "body": body }),
+        )?;
         Ok((
             answer["status"].as_u64().unwrap_or(0) as u16,
             answer["body"].clone(),

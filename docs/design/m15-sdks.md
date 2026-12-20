@@ -97,7 +97,10 @@ and Rust testkits) over its JSON-lines protocol: `TestHost.start()` /
 it; `http`, `send`, `advance`, `stub`, `state` and the effect log behave as
 in `@kronik/sdk/testkit`. Python tests run with `python3 -m unittest`, Go
 tests with the host's `go test` in a separate package (the actor package
-only compiles for TinyGo's wasip2 target).
+only compiles for TinyGo's wasip2 target). The host and all four testkits
+run the API requests of `sdk/testdata/testhost-api.json` and check their
+answers, so a field of the `api` operation that one testkit cannot send
+fails that testkit's tests.
 
 ## 5. Acceptance
 
