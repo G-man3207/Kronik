@@ -3369,16 +3369,19 @@ impl Node {
         drop(out.sql.take());
         let mut fxs = std::mem::take(&mut *lock(&fx.state));
         let causal_id = causal::causal_id(&key);
-        let secret_patterns = crate::effects::secret_patterns(&fxs.secrets);
         emit_logs(
             actor,
             &causal_id,
             &execution_id,
             std::mem::take(&mut out.logs),
-            &secret_patterns,
+            || fxs.output_matcher(),
         );
 
-        let (sql_changes, sql_schema) = Self::end_sql(&sql, &mut out, &secret_patterns);
+        let (sql_changes, sql_schema) = Self::end_sql(
+            &sql,
+            &mut out,
+            &crate::effects::secret_patterns(&fxs.secrets),
+        );
         // Only new guest data is prepared here; receipts and cleanup intents
         // already carry their immutable disclosure policy.
         let closed_host_trap = out.outcome.kind == pb::OutcomeKind::Trap as i32
@@ -3393,11 +3396,8 @@ impl Node {
             // Do not repeat a failed matcher construction and strand the turn.
             Ok(())
         } else {
-            kronik_effects::http::CompiledScrubber::new_output(
-                &secret_patterns,
-                crate::scrub::MAX_SECRET_PATTERN_BYTES,
-            )
-            .and_then(|matcher| crate::scrub::output(&mut out, &matcher))
+            fxs.output_matcher()
+                .and_then(|matcher| crate::scrub::output(&mut out, &matcher))
         };
         // Output larger than one log record can hold: the turn fails with
         // TURN_TOO_LARGE below, and none of it (prepared or not) is kept.
@@ -3432,7 +3432,6 @@ impl Node {
             // synthetic terminal trap after the Runtime Store is gone.
             return Err(internal(error));
         }
-        drop(secret_patterns);
         // An empty proven scope carries no scrubbed identity: report absence so
         // a live result equals the same turn's idempotent replay (which cannot
         // reconstruct a distinguishably empty scope from its saved outcome).
@@ -5124,15 +5123,25 @@ pub fn body_subject(msg: Option<&pb::Message>) -> Option<String> {
         .and_then(|b| b.subject.clone())
 }
 
-fn emit_logs<N: AsRef<str>, V: AsRef<[u8]>>(
+/// `matcher` is the turn's output matcher, built only for a turn that logged.
+fn emit_logs(
     actor: &ActorRef,
     causal_id: &str,
     execution_id: &str,
     mut logs: Vec<LogEvent>,
-    secrets: &[(N, V)],
+    matcher: impl FnOnce() -> Result<
+        kronik_effects::http::CompiledScrubber<'static>,
+        kronik_effects::http::ScrubError,
+    >,
 ) {
     use zeroize::Zeroize as _;
-    if crate::scrub::logs(&mut logs, secrets).is_err() {
+    if logs.is_empty() {
+        return;
+    }
+    if matcher()
+        .and_then(|matcher| crate::scrub::logs(&mut logs, &matcher))
+        .is_err()
+    {
         for event in &mut logs {
             event.message.zeroize();
             for (name, value) in &mut event.fields {

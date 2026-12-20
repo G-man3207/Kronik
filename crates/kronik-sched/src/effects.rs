@@ -940,9 +940,38 @@ pub(crate) struct FxState {
     /// A different count/name means the whole preparation scope is UNKNOWN.
     pub secret_refs: Vec<pb::SecretRef>,
     pub secret_scope_unknown: bool,
+    /// The literal and output matchers over `secrets`, keyed by their
+    /// count: the turn only adds secrets.
+    literal: crate::scrub::TurnMatcher<usize>,
+    output: crate::scrub::TurnMatcher<usize>,
 }
 
 impl FxState {
+    /// The literal matcher over the turn's secrets so far, for requests.
+    pub(crate) fn literal_matcher(&mut self) -> Result<CompiledScrubber<'static>, ScrubError> {
+        let secrets = &self.secrets;
+        crate::scrub::turn_matcher(&mut self.literal, secrets.len(), || {
+            CompiledScrubber::new(
+                &secret_patterns(secrets),
+                crate::scrub::MAX_SECRET_PATTERN_BYTES,
+            )
+            .map(CompiledScrubber::into_owned)
+        })
+    }
+
+    /// The output matcher over the turn's secrets so far, for logs, frames
+    /// and the turn's output.
+    pub(crate) fn output_matcher(&mut self) -> Result<CompiledScrubber<'static>, ScrubError> {
+        let secrets = &self.secrets;
+        crate::scrub::turn_matcher(&mut self.output, secrets.len(), || {
+            CompiledScrubber::new_output(
+                &secret_patterns(secrets),
+                crate::scrub::MAX_SECRET_PATTERN_BYTES,
+            )
+            .map(CompiledScrubber::into_owned)
+        })
+    }
+
     fn scope_complete(&self) -> bool {
         !self.secret_scope_unknown && scope_covers_values(&self.secrets, &self.secret_refs)
     }
@@ -1495,16 +1524,19 @@ impl TurnFx {
         // so far (I8), so a fork's placeholder (`[secret:<name>]`) matches
         // the recording exactly; `request` itself goes on the wire.
         let (matcher, legacy) = {
-            let state = lock(&self.state);
-            let patterns = secret_patterns(&state.secrets);
-            let matcher = CompiledScrubber::new(&patterns, crate::scrub::MAX_SECRET_PATTERN_BYTES)
-                .map_err(|error| GateError::Host(error.to_string()))?
-                .into_owned();
+            let mut state = lock(&self.state);
+            let matcher = state
+                .literal_matcher()
+                .map_err(|error| GateError::Host(error.to_string()))?;
             let legacy = match recorded_req.as_ref() {
                 Some(source) if source.fingerprint_version == 0 => Some((
                     source,
-                    crate::scrub::legacy_verification_fingerprint(&mut request, source, &patterns)
-                        .map_err(|error| GateError::Host(error.to_string()))?,
+                    crate::scrub::legacy_verification_fingerprint(
+                        &mut request,
+                        source,
+                        &secret_patterns(&state.secrets),
+                    )
+                    .map_err(|error| GateError::Host(error.to_string()))?,
                 )),
                 Some(source) if prepared_version(source.fingerprint_version) => None,
                 Some(_) => {
@@ -1690,15 +1722,9 @@ impl TurnFx {
                     },
                     self.original_execution.clone(),
                 );
-                let matcher = {
-                    let state = lock(&self.state);
-                    CompiledScrubber::new(
-                        &secret_patterns(&state.secrets),
-                        crate::scrub::MAX_SECRET_PATTERN_BYTES,
-                    )
-                    .map_err(|error| GateError::Host(error.to_string()))?
-                    .into_owned()
-                };
+                let matcher = lock(&self.state)
+                    .literal_matcher()
+                    .map_err(|error| GateError::Host(error.to_string()))?;
                 let subject = subject.clone();
                 Box::pin(async move {
                     let mut response = call.await?;
@@ -2355,17 +2381,16 @@ impl TurnFx {
             fingerprint_version: 2,
         };
         let (matcher, legacy, current_scope) = {
-            let state = lock(&self.state);
-            let patterns = secret_patterns(&state.secrets);
-            let matcher = CompiledScrubber::new(&patterns, crate::scrub::MAX_SECRET_PATTERN_BYTES)
-                .map_err(|_| GateError::Prerequisite(ErrorCode::SecretUnavailable))?
-                .into_owned();
+            let mut state = lock(&self.state);
+            let matcher = state
+                .literal_matcher()
+                .map_err(|_| GateError::Prerequisite(ErrorCode::SecretUnavailable))?;
             let legacy = match source.as_ref() {
                 Some(source) if source.fingerprint_version == 0 => Some(
                     crate::scrub::legacy_call_verification_fingerprint(
                         &mut request,
                         source,
-                        &patterns,
+                        &secret_patterns(&state.secrets),
                     )
                     .map_err(|_| GateError::Prerequisite(ErrorCode::SecretUnavailable))?,
                 ),
@@ -2938,13 +2963,8 @@ impl TurnFx {
     /// matcher as a buffered frame (I8). On failure the frame is wiped, so
     /// a dropped error does not keep the secret.
     fn scrub_send_now_frame(&self, mut frame: pb::Frame) -> Result<pb::Frame, ScrubError> {
-        let result = (|| {
-            let state = lock(&self.state);
-            let patterns = secret_patterns(&state.secrets);
-            let matcher =
-                CompiledScrubber::new_output(&patterns, crate::scrub::MAX_SECRET_PATTERN_BYTES)?;
-            crate::scrub::frame(&mut frame, &matcher)
-        })();
+        let matcher = lock(&self.state).output_matcher();
+        let result = matcher.and_then(|matcher| crate::scrub::frame(&mut frame, &matcher));
         if result.is_err() {
             if let Some(pb::sealable::Value::Plain(bytes)) =
                 frame.data.as_mut().and_then(|data| data.value.as_mut())

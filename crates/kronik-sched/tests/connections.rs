@@ -15,8 +15,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{
-    Proc, audit, log_records, msg, open_request, repoint_open_turn, start_proc, text_frame,
-    wait_parked, wait_turn,
+    Proc, audit, log_records, matcher_builds, msg, open_request, repoint_open_turn, start_proc,
+    start_proc_here, text_frame, wait_parked, wait_turn,
 };
 use kronik_core::error::ErrorCode;
 use kronik_core::ids::ActorRef;
@@ -1656,6 +1656,55 @@ fn a_send_now_of_a_revealed_secret_is_scrubbed_like_a_buffered_send() {
         drop(p);
         let leaks = scan_secret(dir.path(), SECRET.as_bytes());
         assert!(leaks.is_empty(), "{mode:?}: the secret is in {leaks:?}");
+    }
+}
+
+/// A turn builds one output matcher for all its `send-now` frames and its
+/// output, with or without a revealed secret (#2053): each frame built one.
+/// `stream 20` sends twenty tokens and a buffered `done`, `leak` the value
+/// and its buffered copy. The node's tasks run only while the test blocks
+/// on its runtime.
+#[test]
+fn a_turn_builds_one_output_matcher_for_all_its_send_now_frames() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = start_proc_here(
+        dir.path(),
+        NodeConfig {
+            concurrency: 8,
+            ..NodeConfig::default()
+        },
+    );
+    p.deploy(ROOM, false).unwrap();
+    p.rt.block_on(p.node.secret_set(
+        "room-token",
+        b"send-now-once-0e5b7a".to_vec(),
+        &audit(),
+        false,
+        p.node.local_operator_authority().unwrap(),
+    ))
+    .unwrap();
+    grant_send_now(&p);
+    grant_cap(&p, "secret-reveal:room-token");
+    let (a, ta) = p.join("lobby", "ada");
+    let frames_reach = |n: usize| {
+        p.rt.block_on(async {
+            while ta.recording().frames.len() < n {
+                p.node.env().clock.sleep(Duration::from_millis(5)).await;
+            }
+        })
+    };
+    frames_reach(1);
+    for (command, frames) in [("stream 20", 21), ("leak room-token", 2)] {
+        let sent = ta.recording().frames.len();
+        let ((), literals, outputs) = matcher_builds(|| {
+            p.frame(&a, command);
+            frames_reach(sent + frames);
+        });
+        assert_eq!((literals, outputs), (0, 1), "{command}");
+        assert!(
+            last_turn(&p, "lobby").outcome.unwrap().kind == pb::OutcomeKind::Committed as i32,
+            "{command}"
+        );
     }
 }
 

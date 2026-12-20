@@ -381,16 +381,34 @@ fn outcome_budget(
     Ok(())
 }
 
+/// A turn's matcher and what it was built from (#2053).
+pub type TurnMatcher<K> = Option<(K, CompiledScrubber<'static>)>;
+
+/// The matcher in `slot` if it was built from `key`, else the one `build`
+/// makes, kept for the next use: a turn builds it once, not once per
+/// effect, frame or log batch. A matcher that cannot be built is not kept.
+pub fn turn_matcher<K: PartialEq>(
+    slot: &mut TurnMatcher<K>,
+    key: K,
+    build: impl FnOnce() -> Result<CompiledScrubber<'static>, ScrubError>,
+) -> Result<CompiledScrubber<'static>, ScrubError> {
+    if let Some((built, matcher)) = slot.as_ref()
+        && *built == key
+    {
+        return Ok(matcher.share());
+    }
+    let matcher = build()?;
+    let shared = matcher.share();
+    *slot = Some((key, matcher));
+    Ok(shared)
+}
+
 /// Prepare original guest log fields once with the canonical output policy.
 /// On failure the caller must withhold the entire event batch.
-pub fn logs<N: AsRef<str>, V: AsRef<[u8]>>(
+pub fn logs(
     logs: &mut [kronik_runtime::LogEvent],
-    secrets: &[(N, V)],
+    matcher: &CompiledScrubber<'_>,
 ) -> Result<(), ScrubError> {
-    if logs.is_empty() {
-        return Ok(());
-    }
-    let matcher = CompiledScrubber::new_output(secrets, MAX_SECRET_PATTERN_BYTES)?;
     let mut remaining = MAX_JSON_OUTPUT_BYTES;
     for event in logs {
         charge(
@@ -401,10 +419,10 @@ pub fn logs<N: AsRef<str>, V: AsRef<[u8]>>(
                 .checked_mul(2)
                 .ok_or(ScrubError::OutputLimit)?,
         )?;
-        text_budget(&mut event.message, &matcher, &mut remaining)?;
+        text_budget(&mut event.message, matcher, &mut remaining)?;
         for (name, value) in &mut event.fields {
-            text_budget(name, &matcher, &mut remaining)?;
-            text_budget(value, &matcher, &mut remaining)?;
+            text_budget(name, matcher, &mut remaining)?;
+            text_budget(value, matcher, &mut remaining)?;
         }
     }
     Ok(())

@@ -81,6 +81,34 @@ pub fn start_proc_env(dir: &Path, config: NodeConfig, wrap: impl FnOnce(&mut Env
     Proc { rt, node }
 }
 
+/// [`start_proc`] on a runtime of the calling thread, where the node's
+/// turns run while the test blocks on it: kronik-effects' `test-util`
+/// counters count per thread.
+pub fn start_proc_here(dir: &Path, config: NodeConfig) -> Proc {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let node = rt.block_on(async {
+        let env = Env::real(tokio::runtime::Handle::current());
+        start_local(env, dir, config).await.unwrap()
+    });
+    Proc { rt, node }
+}
+
+/// What `f` returned, and the literal and output secret matchers built on
+/// this thread while it ran.
+pub fn matcher_builds<T>(f: impl FnOnce() -> T) -> (T, usize, usize) {
+    use kronik_effects::http::{literal_compiles_on_thread, output_compiles_on_thread};
+    let (literal, output) = (literal_compiles_on_thread(), output_compiles_on_thread());
+    let value = f();
+    (
+        value,
+        literal_compiles_on_thread() - literal,
+        output_compiles_on_thread() - output,
+    )
+}
+
 /// Waits for an ingress to finish.
 pub async fn wait_turn(ingress: Ingress) -> Result<TurnResult, ApiError> {
     match ingress {

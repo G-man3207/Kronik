@@ -558,6 +558,7 @@ pub struct CompiledScrubber<'a> {
 #[cfg(feature = "test-util")]
 thread_local! {
     static OUTPUT_COMPILES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LITERAL_COMPILES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(feature = "test-util")]
@@ -565,11 +566,18 @@ pub fn output_compiles_on_thread() -> usize {
     OUTPUT_COMPILES.get()
 }
 
+#[cfg(feature = "test-util")]
+pub fn literal_compiles_on_thread() -> usize {
+    LITERAL_COMPILES.get()
+}
+
 impl<'a> CompiledScrubber<'a> {
     pub fn new<N: AsRef<str>, V: AsRef<[u8]>>(
         secrets: &'a [(N, V)],
         pattern_bytes: usize,
     ) -> Result<Self, ScrubError> {
+        #[cfg(feature = "test-util")]
+        LITERAL_COMPILES.set(LITERAL_COMPILES.get() + 1);
         Self::build(secrets, pattern_bytes, usize::MAX, false)
     }
 
