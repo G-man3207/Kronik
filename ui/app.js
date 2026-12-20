@@ -11,7 +11,6 @@
   let navRunning = 0;
   let pendingMutations = [];
   let authVersion = 0;
-  let authCleared = false;
   let oidcEnabled = false;
   let expiryTimer;
   const warningMs = 5 * 60 * 1000;
@@ -202,12 +201,12 @@
     parent.append(element("p", message, { class: "notice" }));
   }
 
-  function report(error, status = "Operation failed. See the error above.") {
+  function report(error, status = "Operation failed. See the error above.", focus = true) {
     if (error.name === "AbortError") return;
     const box = $("error");
     box.textContent = error.message || "The operation failed.";
     box.hidden = false;
-    box.focus();
+    if (focus) box.focus();
     $("status").textContent = status;
   }
 
@@ -216,7 +215,6 @@
   }
 
   function clearAuth() {
-    authCleared = true;
     authVersion += 1;
     token = "";
     session = null;
@@ -237,21 +235,21 @@
     return status === 403 && (code === "SCOPE_MISSING" || code === "UNAUTHENTICATED");
   }
 
-  async function request(path, { method = "GET", body, signal = controller?.signal } = {}) {
+  async function request(path, { method = "GET", body, signal = controller?.signal, bearer = token } = {}) {
     // An auth failure clears only the sign-in this request was sent with (#1364).
     const version = authVersion;
     const headers = { Accept: "application/json" };
-    if (token) headers.Authorization = `Bearer ${token}`;
+    if (bearer) headers.Authorization = `Bearer ${bearer}`;
     if (body !== undefined) {
       headers["Content-Type"] = "application/json";
-      if (!token) {
+      if (!bearer) {
         if (!session?.csrf_token) throw new Error("A current cookie session with a CSRF token is required. Sign in again.");
         headers["X-Kronik-CSRF"] = session.csrf_token;
       }
     }
     let response;
     try {
-      response = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), credentials: token ? "omit" : "same-origin", cache: "no-store", redirect: "error", signal });
+      response = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), credentials: bearer ? "omit" : "same-origin", cache: "no-store", redirect: "error", signal });
     } catch (error) {
       if (error.name === "AbortError") throw error;
       // fetch rejects alike for a refused connection and for a socket closed
@@ -327,13 +325,22 @@
     }
   }
 
-  async function checkSession() {
-    const version = ++authVersion;
-    const data = await request("/v1/auth/session", { signal: null });
+  async function checkSession(bearer = "") {
+    const version = authVersion;
+    const data = await request("/v1/auth/session", { signal: null, bearer });
     if (version !== authVersion) return false;
+    if (typeof data?.authenticated !== "boolean" || !Array.isArray(data.scopes)) {
+      throw new Error("The API returned an invalid session response.");
+    }
+    if (bearer) {
+      if (!data.authenticated) throw new Error("The bearer token was not authenticated.");
+      authVersion += 1;
+      token = bearer;
+      $("bearer-token").value = "";
+      $("logout-reason").value = "";
+    }
     session = data;
     oidcEnabled = data.oidc_enabled;
-    if (!data.authenticated) token = "";
     updateAuth();
     return true;
   }
@@ -1028,29 +1035,33 @@
     }
   }
 
-  $("token-form").addEventListener("submit", (event) => {
+  $("token-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const supplied = $("bearer-token").value;
     if (!/^[!-~]+$/.test(supplied)) {
       report(new Error("The token has a space, control character or non-ASCII character. Copy it again from the output of kronik token create."), "Token not sent.");
       return;
     }
-    clearAuth();
-    authCleared = false; // dropping the previous session is not a rejected sign-in
-    token = supplied;
-    $("token-connect").disabled = true;
-    perform(async () => {
-      try {
-        if (await checkSession()) {
-          if (!session.authenticated) throw new Error("The bearer token was not authenticated.");
-          $("token-alternative").open = false;
-          await navigate();
-        }
-      } catch (error) {
-        if (!authCleared) $("bearer-token").value = supplied;
-        throw error;
-      } finally { $("token-connect").disabled = false; }
-    });
+    const connect = $("token-connect");
+    const focused = document.activeElement === connect;
+    connect.disabled = true;
+    let verified = false;
+    try {
+      verified = await checkSession(supplied);
+      if (!verified) return;
+      $("token-alternative").open = false;
+      await navigate();
+    } catch (error) {
+      if (!verified && session?.authenticated) {
+        report(error, "Token check failed. Your current session is unchanged.", false);
+      } else {
+        if (verified && token === supplied && error.name !== "AbortError") $("bearer-token").value = supplied;
+        report(error);
+      }
+    } finally {
+      connect.disabled = false;
+      if (focused && document.activeElement === document.body) connect.focus();
+    }
   });
 
   focusSubmitOnEnter($("logout-reason"), $("logout-button"));
@@ -1065,7 +1076,7 @@
         else {
           clearAuth();
           $("logout-reason").value = "";
-          await checkSession();
+          if (!await checkSession()) return;
           await navigate();
           $("status").textContent = session?.authenticated ? "Bearer token discarded. An existing cookie session is still signed in." : "Signed out of this tab. Ordinary bearer tokens are not revoked.";
         }
@@ -1100,13 +1111,13 @@
   }
 
   async function boot() {
-    authCleared = false;
+    const version = authVersion;
     try {
-      await checkSession();
+      if (!await checkSession()) return;
       await navigate(false);
       announceSignInRefusal();
     } catch (error) {
-      if (!authCleared && !$("refresh-button")) {
+      if (version === authVersion && !$("refresh-button")) {
         content.setAttribute("aria-busy", "false");
         content.append(button("Refresh view", boot, { id: "refresh-button" }));
       }
