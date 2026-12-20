@@ -593,6 +593,23 @@ async fn raw(api: &Api, method: &str, path: &str) -> (u16, &'static str, Vec<u8>
     (r.status, r.content_type, r.body)
 }
 
+#[test]
+fn old_partial_approvals_do_not_acquire_cluster_coverage() {
+    let body = include_str!("../../../docs/design/fixtures/proposal-partial.json");
+    let proposal: kronik_api::types::ProposalInfo = serde_json::from_str(body).unwrap();
+    let status = serde_json::to_value(proposal).unwrap();
+    assert!(
+        status["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("covers only shard 0")
+    );
+    assert_eq!(status["approvals"][0]["verified_through_lsn"], 18);
+    assert_eq!(status["approvals"][0]["diff_hash"], status["diff_hash"]);
+    assert!(status.get("cluster").is_none());
+    assert!(status["approvals"][0].get("cluster").is_none());
+}
+
 /// The M3 endpoints (m3-fork §9): forks, replay, diffs, proposals,
 /// approval, promote, rollback and policy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -633,6 +650,7 @@ async fn m3_endpoints() {
         (200, &json!("try"), &json!(1)),
         "{v}"
     );
+    assert!(v["fork"].get("cluster").is_none());
     let (s, v) = call(
         &api,
         "POST",
@@ -652,6 +670,7 @@ async fn m3_endpoints() {
     assert_eq!(s, 200, "{v}");
     assert_eq!(v["summary"]["root_inputs"], 3);
     assert_eq!(v["summary"]["changed"], true);
+    assert!(v.get("cluster").is_none());
     let (s, ct, body) = raw(&api, "GET", "/v1/forks/try/diff?format=md").await;
     assert_eq!((s, ct), (200, "text/markdown; charset=utf-8"));
     assert!(
@@ -679,6 +698,8 @@ async fn m3_endpoints() {
     assert_eq!(s, 404);
     let (_, v) = call(&api, "GET", "/v1/forks", Value::Null).await;
     assert_eq!(v["forks"][0]["name"], "try");
+    assert!(v["forks"][0].get("cluster").is_none());
+    assert!(v["forks"][0].get("diff_hash").is_none());
     let (s, v) = call(&api, "GET", "/v1/forks/nope/diff", Value::Null).await;
     assert_eq!(
         (s, v["error"]["code"].as_str()),
@@ -827,6 +848,7 @@ async fn m3_endpoints() {
     let id = v["proposal"]["id"].as_str().unwrap().to_owned();
     assert!(id.starts_with("p-"));
     assert_eq!(v["proposal"]["policy"]["outcome"], "require_approval");
+    assert!(v["proposal"].get("cluster").is_none());
     let (s, v) = call(
         &api,
         "POST",
@@ -888,6 +910,7 @@ async fn m3_endpoints() {
     assert_eq!(s, 200, "{v}");
     assert!(v["approval"]["lsn"].as_u64().unwrap() > 0);
     assert_eq!(v["approval"]["diff_hash"], hash, "{v}");
+    assert!(v["approval"].get("cluster").is_none());
     let (s, v) = call(
         &api,
         "POST",
@@ -898,6 +921,8 @@ async fn m3_endpoints() {
     assert_eq!(s, 200, "{v}");
     let epoch = v["deployment"]["epoch"].as_u64().unwrap();
     assert_eq!(v["deployment"]["kinds"][0]["kind"], "counter");
+    assert!(v["deployment"].get("cluster").is_none());
+    assert!(v["deployment"].get("diff_hash").is_none());
     let (_, v) = call(&api, "GET", &format!("/v1/proposals/{id}"), Value::Null).await;
     assert_eq!(v["status"], "promoted");
     assert_eq!(v["approval_requests"][0]["pending"], false);

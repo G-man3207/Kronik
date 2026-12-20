@@ -326,8 +326,8 @@ exclusive coverage fields:
   report cuts shortened for consistency. The scalar LSNs in `base` and
   `summary` refer to shard 0 only. An isolated sample that skips any root
   verifies only the start vector (§6). See the
-  [cluster fixture](fixtures/diff-cluster.json). This is a replay result,
-  not a promotable proposal.
+  [cluster fixture](fixtures/diff-cluster.json). A proposal also carries
+  the `proposal_id`; a plain replay is not a proposal.
 
 ```json
 {
@@ -641,6 +641,10 @@ This section is the contract for `kronik-policy`.
      `verified_through_lsn`'s). New root inputs keep arriving meanwhile;
      main is not paused. Not converged within `promote.catch_up_timeout`
      (5 min), or the fork point is outside retention: `PROPOSAL_STALE`.
+     [On several shards](../adr/0220-cluster-proposals.md) catch-up
+     validates the stored cuts and recomputes from the same start through
+     the new closed end, including sends across the previous end. The gap
+     bound applies to each shard, not the cluster's busiest or oldest clock.
   2. The policy is evaluated again on the whole diff (isolated part plus
      catch-up). If the outcome is `deny`: refused with `POLICY_DENIED`. If
      it is `require_approval` and there is no approval for this diff's
@@ -662,7 +666,10 @@ This section is the contract for `kronik-policy`.
      counts through that head, and appends the Deployment. The append of a
      turn that had started but not reached the log waits and gets an LSN
      above the Deployment, so no root turn lands between the count and the
-     record. A running turn is not made to finish: an open turn keeps its
+     record. On several shards `verified_shards` gives the approved
+     positions in shard order. Each copy records the local position and
+     count at its own switch under the same epoch.
+     A running turn is not made to finish: an open turn keeps its
      re-run across the switch. Under
      the deploy lock, each kind the proposal changes must still run on main
      the code main ran for it when the proposal was made (`created_lsn`,
@@ -734,7 +741,9 @@ Proposal `status`: `evaluated`, `approved`, `promoted`, `rejected`
   reads only its tree's records too ([ADR 0200](../adr/0200-index-a-forks-turns.md)):
   the fork log's `turns.db` holds each turn's position and causal root,
   and `isolated.idx` the byte range of each isolated tree's lines.
-- **Send to a fork** (MCP `send_to_fork`): a message into an actor of a
+  Cluster replay saves the sealed trees named by the diff with their
+  shard-qualified turn ids, including named continuous turns.
+- **Send to a fork** (MCP `send_to_fork`, local forks only): a message into an actor of a
   fork, run under the fork's code on the fork's continuous store with the
   replay gate: no recording matches, so every external effect is synthetic
   (`denied("replay: no recording")`, I7) and calls run in the fork. The

@@ -76,6 +76,84 @@ async fn fork(h: &History, code: &CodeStore, callee: &str, at: Point) -> Cluster
 }
 
 #[tokio::test]
+async fn extending_the_reviewed_cut_matches_a_fresh_replay_of_late_receipts_and_replies() {
+    let code = code();
+    let target = actor(2);
+    let logs = recording(
+        &code,
+        vec![
+            input(&target, 1, "increment", ""),
+            input(&caller(), 10, "call", &format!("{target} increment")),
+        ],
+    )
+    .await;
+    let call = history_of(logs);
+    let send = reversed(&code).await;
+    for (h, heads, changes, shortened) in [
+        (
+            &call,
+            [0, 0, 2],
+            kinds(&code, "counter-step2").to_vec(),
+            true,
+        ),
+        (&send, [0, 1, 2], vec![guest(&code, "counter-relay")], false),
+    ] {
+        let start = Start::At(Point::Time(0));
+        let old = h
+            .source(&|s| Some(heads[s as usize]))
+            .capture(start, Point::Head)
+            .await
+            .unwrap();
+        assert_eq!(old.end.shortened, shortened);
+        if shortened {
+            assert_eq!(old.end.positions, [0, 0, 1]);
+        } else {
+            assert_eq!(old.end.pending.len(), 3);
+        }
+        let extended = h
+            .source(&|s| Some(h.heads[s as usize]))
+            .resume(old.saved, Some(Point::Head))
+            .await
+            .unwrap();
+        assert_eq!(extended.end.positions, h.heads);
+        let fresh = h.capture(start, Point::Head).await;
+        let run = |w: ClusterWindow| {
+            w.into_replay("p-review", &code, &changes, None, |_| None)
+                .unwrap()
+        };
+        let (extended, fresh) = (run(extended), run(fresh));
+        let a = extended.continuous().await.unwrap();
+        let b = fresh.continuous().await.unwrap();
+        for (caught, full) in a.iter().zip(&b) {
+            assert_eq!(
+                caught.store.state_hash().unwrap(),
+                full.store.state_hash().unwrap()
+            );
+        }
+        let rules = RuleSet::defaults();
+        let a = extended
+            .compare(
+                Default::default(),
+                &rules,
+                extended.isolated().await.unwrap(),
+                a,
+            )
+            .unwrap();
+        let b = fresh
+            .compare(
+                Default::default(),
+                &rules,
+                fresh.isolated().await.unwrap(),
+                b,
+            )
+            .unwrap();
+        assert_eq!(a.bytes, b.bytes);
+        assert_eq!(a.policy, b.policy);
+        assert_eq!(a.diff.proposal_id.as_deref(), Some("p-review"));
+    }
+}
+
+#[tokio::test]
 async fn only_the_remote_callee_changes_and_the_caller_observes_its_fork_reply() {
     let code = code();
     let b = actor(2);

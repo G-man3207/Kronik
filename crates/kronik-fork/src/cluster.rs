@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use kronik_core::env::Env;
+use kronik_core::env::{BoxFuture, Env};
 use kronik_core::error::{ApiError, ErrorCode};
 use kronik_core::ids::{ActorRef, Lsn, shard_of};
 use kronik_log::LogReader;
@@ -27,6 +27,24 @@ use plan::Plan;
 
 const FILE: &str = "cluster-window.json";
 const SCHEMA: u32 = 1;
+
+pub struct Topology {
+    pub cluster_id: String,
+    pub pinned: BTreeSet<ActorRef>,
+    pub history: Duration,
+    pub leader: u64,
+    pub term: u64,
+    pub members: Vec<u64>,
+}
+
+pub trait Coordinator: Send + Sync {
+    fn topology(&self) -> Result<Topology, ApiError>;
+    fn committed(&self, shard: u32) -> Option<Lsn>;
+    fn current(&self, leader: u64, term: u64) -> bool;
+    fn rpc(&self, member: u64, body: Vec<u8>)
+    -> BoxFuture<'_, Result<Vec<u8>, crate::ReplayError>>;
+    fn heads(&self) -> BoxFuture<'_, Result<Vec<Lsn>, ApiError>>;
+}
 
 /// One member's main histories. `committed` returns the local Raft commit
 /// index, not the last appended LSN. A missing group is not an idle group.
@@ -76,9 +94,9 @@ pub struct ClusterWindow {
     pub(crate) privacy_stamp: blake3::Hash,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Saved {
+pub struct Saved {
     schema: u32,
     cluster_id: String,
     pinned_hash: String,
@@ -88,11 +106,46 @@ pub(crate) struct Saved {
     history_hash: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Boundary {
     positions: Vec<Lsn>,
     shortened: bool,
+}
+
+impl Saved {
+    pub(crate) fn count(&self) -> u32 {
+        self.start.positions.len() as u32
+    }
+
+    pub(crate) fn zero(&self) -> (Lsn, Lsn) {
+        (self.start.positions[0], self.end.positions[0])
+    }
+
+    pub(crate) fn ends(self) -> Vec<Lsn> {
+        self.end.positions
+    }
+
+    pub(crate) fn coverage(&self, verified: bool) -> crate::diff::ClusterCoverage {
+        let windows = self
+            .start
+            .positions
+            .iter()
+            .zip(&self.end.positions)
+            .enumerate()
+            .map(|(i, (&fork_lsn, &to_lsn))| crate::diff::ShardWindow {
+                shard: i as u32,
+                fork_lsn,
+                to_lsn,
+                verified_through_lsn: if verified { to_lsn } else { fork_lsn },
+            })
+            .collect();
+        crate::diff::ClusterCoverage {
+            start_shortened: self.start.shortened,
+            end_shortened: self.end.shortened,
+            windows,
+        }
+    }
 }
 
 impl ClusterWindow {
@@ -171,7 +224,7 @@ impl ClusterHistory<'_> {
             end,
             history_hash: String::new(),
         };
-        self.load(saved, plan).await
+        self.load(saved, &plan).await
     }
 
     /// Rebuild exactly the saved interval, even if all leaders and heads moved.
@@ -182,6 +235,14 @@ impl ClusterHistory<'_> {
 
     pub(crate) async fn reopen_manifest(&self, bytes: &[u8]) -> Result<ClusterWindow, ApiError> {
         let saved: Saved = serde_json::from_slice(bytes).map_err(invalid_manifest)?;
+        self.resume(saved, None).await
+    }
+
+    pub(crate) async fn resume(
+        &self,
+        saved: Saved,
+        to: Option<Point>,
+    ) -> Result<ClusterWindow, ApiError> {
         if saved.schema != SCHEMA
             || saved.cluster_id != self.cluster_id
             || saved.no_pii != self.privacy.no_pii
@@ -194,10 +255,30 @@ impl ClusterHistory<'_> {
         }
         let plan = Plan::read(self).await?;
         plan.verify(&saved.start, &saved.end)?;
-        self.load(saved, plan).await
+        let window = self.load(saved, &plan).await?;
+        let Some(to) = to else { return Ok(window) };
+        let end = plan.end(to)?;
+        if end == window.saved.end {
+            return Ok(window);
+        }
+        plan.verify(&window.saved.start, &end)?;
+        let mut saved = window.saved;
+        saved.end = end;
+        saved.history_hash.clear();
+        self.load(saved, &plan).await
     }
 
-    async fn load(&self, mut saved: Saved, plan: Plan) -> Result<ClusterWindow, ApiError> {
+    pub(crate) async fn within_gap(
+        &self,
+        saved: &Saved,
+        max_gap: Duration,
+    ) -> Result<bool, ApiError> {
+        let plan = Plan::read(self).await?;
+        plan.verify(&saved.start, &saved.end)?;
+        plan.within_gap(&saved.end, max_gap)
+    }
+
+    async fn load(&self, mut saved: Saved, plan: &Plan) -> Result<ClusterWindow, ApiError> {
         let mut hash = blake3::Hasher::new();
         let expected = std::mem::take(&mut saved.history_hash);
         let privacy_stamp = privacy_stamp(self.privacy)?;
@@ -245,12 +326,12 @@ impl ClusterHistory<'_> {
                 "cluster replay window belongs to a different history",
             ));
         }
-        let start = self.cut(&stores, &saved.start, &plan)?;
+        let start = self.cut(&stores, &saved.start, plan)?;
         for (index, store) in shards.iter_mut().zip(&stores) {
             advance(store, index, index.to_lsn).map_err(internal)?;
             index.reveal(self.privacy);
         }
-        let end = self.cut(&stores, &saved.end, &plan)?;
+        let end = self.cut(&stores, &saved.end, plan)?;
         Ok(ClusterWindow {
             shards,
             start,

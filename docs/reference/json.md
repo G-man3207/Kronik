@@ -390,6 +390,9 @@ below it was is unknown, and `frames_written` is null.
 ```json
 {
   "properties": {
+    "cluster": {
+      "$ref": "#/components/schemas/DiffCluster"
+    },
     "diff_hash": {
       "type": "string"
     },
@@ -2533,11 +2536,20 @@ below it was is unknown, and `frames_written` is null.
 ```json
 {
   "additionalProperties": false,
-  "description": "Where the fork starts and which root inputs ran.",
+  "description": "Where the fork starts and which root inputs ran. With cluster coverage the scalar positions describe shard 0.",
+  "not": {
+    "required": [
+      "cluster",
+      "shards"
+    ]
+  },
   "properties": {
     "branch": {
       "description": "The branch the fork was taken from: `main`.",
       "type": "string"
+    },
+    "cluster": {
+      "$ref": "#/components/schemas/DiffCluster"
     },
     "fork_lsn": {
       "$ref": "#/components/schemas/DiffCount",
@@ -2549,7 +2561,7 @@ below it was is unknown, and `frames_written` is null.
     },
     "shards": {
       "additionalProperties": false,
-      "description": "Present on a cluster of more than one shard: which shards' history was replayed. The diff does not cover the actors of the others, and where actors of different shards send to or call each other, it can show differences the code did not make.",
+      "description": "Partial coverage only. The diff does not cover the actors of the other shards and can show differences the code did not make where actors of different shards send to or call each other.",
       "properties": {
         "count": {
           "$ref": "#/components/schemas/DiffCount",
@@ -2678,6 +2690,60 @@ below it was is unknown, and `frames_written` is null.
     "consequences",
     "root_inputs",
     "samples"
+  ],
+  "type": "object"
+}
+```
+
+### DiffCluster
+
+```json
+{
+  "additionalProperties": false,
+  "description": "Closed cuts for all shards, including idle shards, in shard number order. The scalar LSNs alongside this object describe shard 0 only.",
+  "properties": {
+    "end_shortened": {
+      "description": "The end was moved back for consistency.",
+      "type": "boolean"
+    },
+    "start_shortened": {
+      "description": "The requested start was adjusted for retention or consistency.",
+      "type": "boolean"
+    },
+    "windows": {
+      "items": {
+        "additionalProperties": false,
+        "description": "Local LSNs in (fork_lsn, to_lsn]. Verification stays at fork_lsn before replay or when isolated replay alone skips any root.",
+        "properties": {
+          "fork_lsn": {
+            "$ref": "#/components/schemas/DiffCount"
+          },
+          "shard": {
+            "$ref": "#/components/schemas/DiffCount"
+          },
+          "to_lsn": {
+            "$ref": "#/components/schemas/DiffCount"
+          },
+          "verified_through_lsn": {
+            "$ref": "#/components/schemas/DiffCount"
+          }
+        },
+        "required": [
+          "shard",
+          "fork_lsn",
+          "to_lsn",
+          "verified_through_lsn"
+        ],
+        "type": "object"
+      },
+      "minItems": 1,
+      "type": "array"
+    }
+  },
+  "required": [
+    "start_shortened",
+    "end_shortened",
+    "windows"
   ],
   "type": "object"
 }
@@ -3219,6 +3285,10 @@ below it was is unknown, and `frames_written` is null.
     },
     "root_lsn": {
       "$ref": "#/components/schemas/DiffCount"
+    },
+    "root_shard": {
+      "$ref": "#/components/schemas/DiffCount",
+      "description": "The shard of root_lsn in a whole-cluster replay."
     },
     "turn_fork": {
       "$ref": "#/components/schemas/DiffTurnId"
@@ -3927,6 +3997,10 @@ below it was is unknown, and `frames_written` is null.
     "root_lsn": {
       "$ref": "#/components/schemas/DiffCount"
     },
+    "root_shard": {
+      "$ref": "#/components/schemas/DiffCount",
+      "description": "The shard of root_lsn in a whole-cluster replay."
+    },
     "route": {
       "description": "The method and route pattern.",
       "type": "string"
@@ -4239,6 +4313,10 @@ below it was is unknown, and `frames_written` is null.
           "root_lsn": {
             "$ref": "#/components/schemas/DiffCount"
           },
+          "root_shard": {
+            "$ref": "#/components/schemas/DiffCount",
+            "description": "The shard of root_lsn in a whole-cluster replay."
+          },
           "sql": {
             "items": {
               "$ref": "#/components/schemas/DiffSqlChange"
@@ -4366,13 +4444,17 @@ below it was is unknown, and `frames_written` is null.
       "$ref": "#/components/schemas/DiffCount",
       "description": "`frames.changed` (M24). Absent when 0."
     },
+    "inter_shard_messages_changed": {
+      "$ref": "#/components/schemas/DiffCount",
+      "description": "Whole-cluster replay only: changed, added or removed cross-shard sends in the compared trees, by sender turn and operation ordinal."
+    },
     "live": {
       "$ref": "#/components/schemas/DiffCount",
       "description": "Allowlisted GETs that went out live from the fork."
     },
     "origins": {
       "$ref": "#/components/schemas/DiffCount",
-      "description": "Differing turns whose input is the same as production's."
+      "description": "Differing turns with the same input as production. A whole-cluster replay treats a changed callee reply as input to its caller."
     },
     "pii_masked": {
       "$ref": "#/components/schemas/DiffCount",
@@ -4419,7 +4501,7 @@ below it was is unknown, and `frames_written` is null.
     },
     "verified_through_lsn": {
       "$ref": "#/components/schemas/DiffCount",
-      "description": "The last main LSN whose root inputs ran through the fork's code."
+      "description": "The last main LSN whose root inputs ran through the fork's code. For whole-cluster replay this is shard 0; see base.cluster.windows for every shard."
     }
   },
   "required": [
@@ -4469,8 +4551,8 @@ below it was is unknown, and `frames_written` is null.
 
 ```json
 {
-  "description": "A turn: `main:<lsn>` in production; in the fork `<fork>:<lsn>` (continuous replay) or `<fork>:r<root_lsn>.<n>` (the n-th turn of an isolated tree).",
-  "pattern": "^[^:]+:(r[0-9]+\\.)?[0-9]+$",
+  "description": "A turn: `main:<lsn>` in production; in the fork `<fork>:<lsn>` (continuous) or `<fork>:r<root_lsn>.<n>` (isolated). Whole-cluster diffs use `<branch>:<shard>:<lsn>` or `<fork>:<shard>:r<root_shard>-<root_lsn>.<n>`.",
+  "pattern": "^[^:]+:((r[0-9]+\\.)?|[0-9]+:(r[0-9]+-[0-9]+\\.)?)[0-9]+$",
   "type": "string"
 }
 ```
@@ -5679,6 +5761,16 @@ below it was is unknown, and `frames_written` is null.
 ```json
 {
   "properties": {
+    "cluster": {
+      "$ref": "#/components/schemas/DiffCluster"
+    },
+    "diff_hash": {
+      "description": "The saved whole-cluster diff's hash, once replay finishes.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "fork_lsn": {
       "format": "uint64",
       "minimum": 0,
@@ -5719,6 +5811,9 @@ below it was is unknown, and `frames_written` is null.
 ```json
 {
   "properties": {
+    "cluster": {
+      "$ref": "#/components/schemas/DiffCluster"
+    },
     "fork_lsn": {
       "format": "uint64",
       "minimum": 0,
@@ -7455,7 +7550,7 @@ below it was is unknown, and `frames_written` is null.
       "description": "Set for a rollback via replay (M13)."
     },
     "warnings": {
-      "description": "What the operator should know about the switch, such as a kind whose\nnew code does not handle connections while it holds open ones (M24),\nor the shards of a cluster that were not verified.",
+      "description": "What the operator should know about the switch, such as a kind whose\nnew code does not handle connections while it holds open ones (M24).",
       "items": {
         "type": "string"
       },
@@ -7490,6 +7585,9 @@ below it was is unknown, and `frames_written` is null.
         "$ref": "#/components/schemas/ReviewedApproval"
       },
       "type": "array"
+    },
+    "cluster": {
+      "$ref": "#/components/schemas/DiffCluster"
     },
     "diff_hash": {
       "type": "string"
@@ -7578,7 +7676,7 @@ below it was is unknown, and `frames_written` is null.
       "type": "integer"
     },
     "warnings": {
-      "description": "What a reader must know about how the proposal was verified, e.g.\nthat retention cut its window short, or that only shard 0 of a\ncluster of several shards was replayed.",
+      "description": "Limits on verification, such as retention cutting the window short\nor a saved partial proposal covering only shard 0.",
       "items": {
         "type": "string"
       },
@@ -7762,6 +7860,9 @@ below it was is unknown, and `frames_written` is null.
 ```json
 {
   "properties": {
+    "cluster": {
+      "$ref": "#/components/schemas/DiffCluster"
+    },
     "diff_hash": {
       "type": "string"
     },
@@ -8310,6 +8411,10 @@ below it was is unknown, and `frames_written` is null.
 ```json
 {
   "properties": {
+    "cluster": {
+      "$ref": "#/components/schemas/DiffCluster",
+      "description": "Present only when the windows of this exact approval are still available."
+    },
     "diff_hash": {
       "type": "string"
     },
@@ -9558,6 +9663,16 @@ below it was is unknown, and `frames_written` is null.
 ```json
 {
   "properties": {
+    "cluster": {
+      "$ref": "#/components/schemas/DiffCluster"
+    },
+    "diff_hash": {
+      "description": "Hash of the whole-cluster diff evaluated after catch-up.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "effective_lsn": {
       "description": "0 means \"at its own LSN\".",
       "format": "uint64",
@@ -9581,6 +9696,7 @@ below it was is unknown, and `frames_written` is null.
       "type": "integer"
     },
     "unverified_inputs": {
+      "description": "Root inputs after verification and before the switch. On a cluster this\ncounts shard 0 only; each shard records its own gap in its Deployment.",
       "format": "uint64",
       "minimum": 0,
       "type": "integer"

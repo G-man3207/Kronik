@@ -4,22 +4,24 @@ use std::sync::Arc;
 use anyhow::{Context as _, ensure};
 use bytes::Bytes;
 use kronik_api::auth::Scope;
+use kronik_api::tokens::TokenCopy;
 use kronik_blob::{BlobStore, StoreConfig};
 use kronik_cluster::group::GroupStatus;
 use kronik_cluster::member::Member;
 use kronik_cluster::raft::NodeId;
-use kronik_cluster::transport::MAX_BODY;
+use kronik_cluster::transport::{MAX_BODY, REQUEST_TIMEOUT};
 use kronik_core::authority::{AuthLease, Authority, Principal};
 use kronik_core::env::BoxFuture;
 use kronik_core::error::{ApiError, ErrorCode};
 use kronik_fork::cluster::ClusterHistory;
 use kronik_fork::privacy::ForkPrivacy;
 pub(super) use kronik_fork::replay::cluster::distributed::PATH;
-use kronik_fork::replay::cluster::distributed::Work;
+use kronik_fork::replay::cluster::distributed::{Purpose, Work};
 use kronik_privacy::keystore::Pseudonyms;
 use kronik_privacy::sealer::Sealer;
 
-use super::{Ctx, member_pinned, shard_data, superseded};
+use super::coordinator::{committed, live, reached};
+use super::{Ctx, replay_pinned, shard_data, superseded};
 
 #[derive(Clone)]
 struct Assignment {
@@ -30,12 +32,8 @@ struct Assignment {
 
 impl Assignment {
     fn current(&self, status: &GroupStatus) -> bool {
-        status.fatal.is_none()
-            && status.term == self.term
-            && status.live_leader == Some(self.leader)
-            && !status.transferring
-            && status.membership_index <= status.commit
-            && status.membership.voters.contains(&self.leader)
+        status.term == self.term
+            && live(status, self.leader)
             && (status.membership.voters.contains(&self.member.id)
                 || status.membership.learners.contains(&self.member.id))
     }
@@ -89,17 +87,37 @@ fn authority(ctx: &Ctx, work: &Work) -> Result<AuthLease, ApiError> {
     let Principal::Token(name) = work.principal() else {
         return Ok(execution);
     };
-    let tokens = &ctx.prerequisites.tokens;
-    let lease = match tokens.authority(&name, Scope::Fork, execution.clone()) {
-        Err(e) if e.code == ErrorCode::ScopeMissing => {
-            tokens.authority(&name, Scope::Propose, execution)?
-        }
-        other => other?,
+    token_authority(
+        &ctx.prerequisites.tokens,
+        &name,
+        work.purpose(),
+        work.no_pii(),
+        execution,
+    )
+}
+
+fn token_authority(
+    tokens: &Arc<TokenCopy>,
+    name: &str,
+    purpose: Purpose,
+    no_pii: bool,
+    execution: AuthLease,
+) -> Result<AuthLease, ApiError> {
+    let lease = match purpose {
+        Purpose::Fork => tokens.authority(name, Scope::Fork, execution)?,
+        Purpose::Propose => tokens.authority(name, Scope::Propose, execution)?,
+        Purpose::Promote => tokens.authority(name, Scope::Promote, execution)?,
+        Purpose::Replay => match tokens.authority(name, Scope::Fork, execution.clone()) {
+            Err(e) if e.code == ErrorCode::ScopeMissing => {
+                tokens.authority(name, Scope::Propose, execution)?
+            }
+            other => other?,
+        },
     };
-    if work.no_pii() {
+    if no_pii {
         Ok(lease)
     } else {
-        tokens.authority(&name, Scope::PiiRead, lease)
+        tokens.authority(name, Scope::PiiRead, lease)
     }
 }
 
@@ -150,6 +168,9 @@ async fn execute(
     work: Work,
     authority: &AuthLease,
 ) -> anyhow::Result<Vec<u8>> {
+    reached(&ctx.member, &work.ends()?)
+        .await
+        .map_err(|e| anyhow::anyhow!(e.message))?;
     let p = &ctx.prerequisites;
     let leader = work.leader();
     let sealing = work.sealing();
@@ -180,7 +201,7 @@ async fn execute(
     } else {
         None
     };
-    let pinned = member_pinned(&ctx.data)?;
+    let pinned = replay_pinned(&ctx.data)?;
     let history = ClusterHistory {
         env: &ctx.env,
         data: &ctx.data,
@@ -189,10 +210,7 @@ async fn execute(
         pinned: &pinned,
         history: ctx.template.storage.as_ref().context("no storage")?.history,
         privacy: &privacy,
-        committed: &|shard| {
-            let status = ctx.member.group(shard)?.status();
-            status.fatal.is_none().then_some(status.commit)
-        },
+        committed: &|shard| committed(&ctx.member, shard),
     };
     let scratch = tempfile::Builder::new()
         .prefix("replay-")
@@ -203,6 +221,7 @@ async fn execute(
     let mut files = Vec::new();
     let mut floors = Vec::new();
     let mut stores = Vec::with_capacity(history.shards as usize);
+    let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
     for shard in 0..history.shards {
         let leases = if let Some(node) = ctx.running.node(shard) {
             let store = node.blob_store().context("missing shard blob store")?;
@@ -211,7 +230,7 @@ async fn execute(
             floors.push(floor);
             Some(store.leases().clone())
         } else {
-            files.push(ctx.files[shard as usize].try_lock()?);
+            files.push(tokio::time::timeout_at(deadline, ctx.files[shard as usize].lock()).await?);
             None
         };
         let store = BlobStore::replay(
@@ -241,4 +260,77 @@ async fn execute(
     ensure!(keys.as_ref().map(Arc::as_ptr) == p.slot.get().as_ref().map(Arc::as_ptr));
     ensure!(node.as_ref().is_none_or(|n| n.sealer().is_on() == sealing));
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use kronik_api::tokens::{Change, TokenStore};
+
+    #[tokio::test]
+    async fn only_unspecified_work_can_use_either_replay_scope() {
+        let root = tempfile::tempdir().unwrap();
+        let (member, _) = crate::cluster::tests::first_member(root.path()).await;
+        let execution: AuthLease = Arc::new(Assignment {
+            leader: member.id,
+            term: member.status().term,
+            member,
+        });
+        let path = root.path().join("keys/tokens.db");
+        let store = TokenStore::open_file(&path).unwrap();
+        let change = Change {
+            wall_ms: 1,
+            by: "unix:uid=0",
+            reason: "test",
+        };
+        for scope in [Scope::Fork, Scope::Propose, Scope::Promote] {
+            store
+                .create(
+                    scope.as_str(),
+                    [scope].into(),
+                    [scope as u8; 32],
+                    &change,
+                    false,
+                )
+                .unwrap();
+        }
+        let tokens = Arc::new(TokenCopy::new(path));
+        tokens.reload().unwrap();
+        let lease = |name, purpose, masked| {
+            token_authority(&tokens, name, purpose, masked, execution.clone())
+        };
+        for (name, purpose) in [
+            ("fork", Purpose::Fork),
+            ("propose", Purpose::Propose),
+            ("promote", Purpose::Promote),
+        ] {
+            let authorized = lease(name, purpose, true).unwrap();
+            assert_eq!(authorized.principal(), Some(Principal::Token(name.into())));
+            assert_eq!(
+                lease(name, purpose, false).err().unwrap().code,
+                ErrorCode::ScopeMissing
+            );
+            assert_eq!(
+                lease(name, Purpose::Replay, true).is_ok(),
+                name != "promote"
+            );
+            for other in ["fork", "propose", "promote"] {
+                if other != name {
+                    assert_eq!(
+                        lease(other, purpose, true).err().unwrap().code,
+                        ErrorCode::ScopeMissing
+                    );
+                }
+            }
+        }
+        let promotion = lease("promote", Purpose::Promote, true).unwrap();
+        store.revoke("promote", &change, false).unwrap();
+        tokens.reload().unwrap();
+        assert_eq!(
+            promotion.check().unwrap_err().code,
+            ErrorCode::Unauthenticated
+        );
+    }
 }

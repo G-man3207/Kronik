@@ -3,6 +3,7 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use kronik_fork::diff::ClusterCoverage;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -1049,7 +1050,7 @@ pub struct ReplayOptions {
     pub simulator_overrides: Vec<kronik_fork::simulators::SimulatorOverride>,
 }
 
-/// `at`: an LSN, `"now"`, or an RFC 3339 time (logical time).
+/// `at`: an LSN (shard 0 in a cluster), `"now"`, or an RFC 3339 logical time.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum ForkPoint {
@@ -1075,6 +1076,9 @@ pub struct ForkCreateRequest {
 pub struct ForkInfo {
     pub name: String,
     pub fork_lsn: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "crate::openapi::cluster_coverage")]
+    pub cluster: Option<ClusterCoverage>,
     pub no_pii: bool,
     pub proposal_id: Option<String>,
 }
@@ -1092,6 +1096,12 @@ pub struct ForkEntry {
     pub head_lsn: u64,
     pub proposal_id: Option<String>,
     pub verified_through_lsn: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "crate::openapi::cluster_coverage")]
+    pub cluster: Option<ClusterCoverage>,
+    /// The saved whole-cluster diff's hash, once replay finishes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1167,6 +1177,7 @@ pub struct ForkDeployResponse {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ReplayRequest {
+    /// Inclusive upper bound on main (shard 0 in a cluster). Defaults to HEAD.
     #[serde(default)]
     pub to_lsn: Option<u64>,
     #[serde(flatten)]
@@ -1183,6 +1194,9 @@ pub struct ReplayResponse {
     #[schemars(schema_with = "crate::openapi::diff_summary")]
     pub summary: serde_json::Value,
     pub diff_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "crate::openapi::cluster_coverage")]
+    pub cluster: Option<ClusterCoverage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1192,8 +1206,10 @@ pub struct ProposeRequest {
     /// messages (M9); optional.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub names: Vec<String>,
+    /// Duration back from the newest root input across all shards.
     #[serde(default)]
     pub window_ms: Option<u64>,
+    /// A main LSN (shard 0 in a cluster) instead of a duration.
     #[serde(default)]
     pub at: Option<u64>,
     #[serde(flatten)]
@@ -1219,6 +1235,9 @@ pub struct ProposalInfo {
     pub fork_lsn: u64,
     pub verified_through_lsn: u64,
     pub diff_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "crate::openapi::cluster_coverage")]
+    pub cluster: Option<ClusterCoverage>,
     /// The policy evaluation (§7); null while `running`.
     #[schemars(schema_with = "crate::openapi::policy_evaluation_or_null")]
     pub policy: serde_json::Value,
@@ -1236,9 +1255,8 @@ pub struct ProposalInfo {
     /// Completed approvals from the log, including the authenticated audit caller.
     #[serde(default)]
     pub approvals: Vec<ReviewedApproval>,
-    /// What a reader must know about how the proposal was verified, e.g.
-    /// that retention cut its window short, or that only shard 0 of a
-    /// cluster of several shards was replayed.
+    /// Limits on verification, such as retention cutting the window short
+    /// or a saved partial proposal covering only shard 0.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// While `running`: how far the replay has come (M10).
@@ -1320,6 +1338,9 @@ pub struct ApprovalInfo {
     pub proposal_id: String,
     pub diff_hash: String,
     pub verified_through_lsn: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "crate::openapi::cluster_coverage")]
+    pub cluster: Option<ClusterCoverage>,
     pub lsn: u64,
 }
 
@@ -1328,6 +1349,10 @@ pub struct ReviewedApproval {
     pub lsn: u64,
     pub diff_hash: String,
     pub verified_through_lsn: u64,
+    /// Present only when the windows of this exact approval are still available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "crate::openapi::cluster_coverage")]
+    pub cluster: Option<ClusterCoverage>,
     pub token_id: String,
     pub reason: String,
     pub wall_time_ms: u64,
@@ -1356,7 +1381,15 @@ pub struct SwitchInfo {
     /// 0 means "at its own LSN".
     pub effective_lsn: u64,
     pub verified_through_lsn: u64,
+    /// Root inputs after verification and before the switch. On a cluster this
+    /// counts shard 0 only; each shard records its own gap in its Deployment.
     pub unverified_inputs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "crate::openapi::cluster_coverage")]
+    pub cluster: Option<ClusterCoverage>,
+    /// Hash of the whole-cluster diff evaluated after catch-up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_hash: Option<String>,
     pub kinds: Vec<DeploymentKind>,
 }
 
@@ -1370,8 +1403,7 @@ pub struct PromoteResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rebase: Option<RebaseSwitchInfo>,
     /// What the operator should know about the switch, such as a kind whose
-    /// new code does not handle connections while it holds open ones (M24),
-    /// or the shards of a cluster that were not verified.
+    /// new code does not handle connections while it holds open ones (M24).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
@@ -1621,6 +1653,9 @@ pub struct ApprovalRequest {
     pub proposal_id: String,
     pub diff_hash: String,
     pub verified_through_lsn: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "crate::openapi::cluster_coverage")]
+    pub cluster: Option<ClusterCoverage>,
     pub lsn: u64,
     pub command: String,
 }

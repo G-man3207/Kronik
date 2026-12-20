@@ -176,6 +176,13 @@ pub fn diff_summary(g: &mut SchemaGenerator) -> Schema {
     Schema::new_ref("#/components/schemas/DiffSummary".into())
 }
 
+pub fn cluster_coverage(g: &mut SchemaGenerator) -> Schema {
+    if !g.definitions().contains_key("DiffCluster") {
+        diff(g);
+    }
+    Schema::new_ref("#/components/schemas/DiffCluster".into())
+}
+
 /// `schema`, or null.
 fn or_null(schema: Schema) -> Schema {
     let mut map = serde_json::Map::new();
@@ -821,7 +828,7 @@ pub const OPERATIONS: &[Operation] = &[
     Operation {
         method: "POST",
         path: "/v1/forks/{name}/actors/{kind}/{key}/messages",
-        summary: "Run one message in a fork",
+        summary: "Run one message in a local fork, not a multi-shard replay fork",
         query: &[],
         request: Some(schema::<SendRequest>),
         answer: Answer::Json(schema::<ForkTurnResponse>),
@@ -909,7 +916,7 @@ pub const OPERATIONS: &[Operation] = &[
     Operation {
         method: "POST",
         path: "/v1/proposals/{id}/promote",
-        summary: "Switch to a proposal's code, after catch-up",
+        summary: "Switch to a proposal's code after catch-up and policy evaluation on every shard",
         query: &[],
         request: Some(schema::<ResendRequest>),
         answer: Answer::Json(schema::<PromoteResponse>),

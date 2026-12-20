@@ -345,8 +345,36 @@ impl Plan {
         }
     }
 
+    pub(super) fn end(&self, to: Point) -> Result<Boundary, ApiError> {
+        self.close(self.point(to)?)
+    }
+
+    pub(super) fn within_gap(
+        &self,
+        verified: &Boundary,
+        max_gap: std::time::Duration,
+    ) -> Result<bool, ApiError> {
+        if self.end(Point::Head)?.shortened {
+            return Ok(false);
+        }
+        Ok(self
+            .lines
+            .iter()
+            .zip(&verified.positions)
+            .all(|(line, &pos)| {
+                if pos == line.head {
+                    return true;
+                }
+                let previous = at(&line.roots, pos);
+                let latest = at(&line.roots, line.head);
+                line.erasure <= pos
+                    && at(&line.epochs, pos) == at(&line.epochs, line.head)
+                    && std::time::Duration::from_millis(latest.saturating_sub(previous)) <= max_gap
+            }))
+    }
+
     pub(super) fn select(&self, start: Start, to: Point) -> Result<(Boundary, Boundary), ApiError> {
-        let end = self.close(self.point(to)?)?;
+        let end = self.end(to)?;
         let start = match start {
             Start::At(point) => self.close(self.point(point)?)?,
             Start::Window(ms) => {

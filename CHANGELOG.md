@@ -6,6 +6,13 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Cluster: proposals and promotion review every shard (#2205).** Forks
+  and proposals now show the replay window and verified position for each
+  shard. `kronik promote` checks new traffic across the cluster and applies
+  policy to the whole diff before switching code. Propose again if you
+  have an older proposal that covered only shard 0; its approval cannot
+  stand in for a cluster review.
+
 - **Ctrl-C at a secret prompt restores terminal echo (#2161).** Cancelling
   `kronik secret set` or `kronik secret restore` no longer leaves the next
   command invisible. Ctrl-C, `SIGTERM` and `SIGHUP` discard the unfinished

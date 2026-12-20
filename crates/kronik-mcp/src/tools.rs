@@ -282,15 +282,15 @@ const TOOLS: &[Spec] = &[
         scope: "fork",
         description: "Fork main at a point in its history. Only a GET without secret \
             headers to a host in `[fork] live_allowlist` whose grant is `replay-safe` \
-            leaves the fork. A token without the pii:read scope always gets a fork \
-            without personal data.",
+            leaves a local fork. Multi-shard replay uses recordings only. A token without \
+            the pii:read scope always gets a fork without personal data.",
         mutates: true,
         dry_run: true,
         destructive: false,
         input: || {
             object(
                 json!({
-                    "at": {"type": ["integer", "string"], "description": "The fork point: an LSN, \"now\", or an RFC 3339 time."},
+                    "at": {"type": ["integer", "string"], "description": "The fork point: an LSN (shard 0 in a cluster), \"now\", or an RFC 3339 logical time on all shards."},
                     "name": {"type": "string", "description": "The fork's name; generated when omitted."},
                     "no_pii": {"type": "boolean", "description": "Fork without personal data."}
                 }),
@@ -300,7 +300,7 @@ const TOOLS: &[Spec] = &[
         output: || {
             result(json!({
                 "dry_run": {"type": "boolean"},
-                "fork": {"type": "object", "description": "{name, fork_lsn, no_pii, proposal_id}"}
+                "fork": with_coverage("{name, fork_lsn, no_pii, proposal_id, cluster?}. Before replay, each shard is verified only through its fork point.")
             }))
         },
     },
@@ -311,7 +311,8 @@ const TOOLS: &[Spec] = &[
         description: "Run one message against a fork's code and state, and get its outcome, \
             reply and effects. Effects are answered from recordings or denied (only a GET without \
             secrets to a host the operator allowlisted goes out), and main is untouched. \
-            Messages into a fork have no dry run. A fork made without no_pii needs the pii:read \
+            Messages into a fork have no dry run and are refused on a multi-shard replay fork. \
+            A fork made without no_pii needs the pii:read \
             scope; in a no_pii fork, the values of a turn that used SQL read [sql].",
         mutates: true,
         dry_run: false,
@@ -349,8 +350,9 @@ const TOOLS: &[Spec] = &[
             components of every actor kind the change touches in one list: they are replayed \
             together in one fork, the diff reports each kind under `kinds`, and promote and \
             rollback switch them as one. A component whose code already runs is skipped and \
-            listed in `proposal.unchanged`. `proposal.warnings`, when present, says what the replay \
-            did not cover, such as the other shards of a cluster: tell the human who decides. \
+            listed in `proposal.unchanged`. Review `proposal.cluster.windows` on a cluster: the \
+            scalar LSNs describe shard 0 only. Tell the reviewer about any shortened window \
+            and any `proposal.warnings`. Multi-shard replay uses recordings, never live GETs. \
             Returns the proposal with its diff summary and policy outcome, and in `next` the exact \
             commands that follow: a human runs `kronik approve` when the policy requires approval. \
             Without pii:read, turns that ran on pseudonyms are counted in `summary.pii_masked` \
@@ -369,8 +371,8 @@ const TOOLS: &[Spec] = &[
                             {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}}
                         ]
                     },
-                    "window_ms": {"type": "integer", "minimum": 1, "description": "How much logical time back from HEAD to replay; one hour when omitted."},
-                    "at": {"type": ["integer", "null"], "description": "Replay from this LSN instead of a window."},
+                    "window_ms": {"type": "integer", "minimum": 1, "description": "How much logical time back from the newest root input on any shard to replay; one hour when omitted."},
+                    "at": {"type": ["integer", "null"], "description": "Replay from this LSN (shard 0 in a cluster) instead of a window."},
                     "mode": {"type": "string", "enum": ["isolated", "continuous", "both"], "description": "Replay mode; both when omitted."},
                     "sample": {"type": "number", "exclusiveMinimum": 0, "maximum": 1, "description": "The share of root inputs replayed in isolation; 1.0 when omitted."},
                     "ignore_headers": {"type": "array", "items": {"type": "string"}, "description": "Response headers the diff ignores."},
@@ -382,7 +384,7 @@ const TOOLS: &[Spec] = &[
         output: || {
             result(json!({
                 "dry_run": {"type": "boolean"},
-                "proposal": {"type": "object", "description": "{id, fork, status, verified_through_lsn, diff_hash, policy: {outcome, fired, errors}, summary, kinds, unchanged, warnings}"},
+                "proposal": with_coverage("{id, fork, status, verified_through_lsn, cluster?, diff_hash, policy: {outcome, fired, errors}, summary, kinds, unchanged, warnings}"),
                 "next": {"type": "array", "items": {"type": "string"}, "description": "The exact commands that follow, in order. A dry run saves nothing, so its id names no proposal: then the one step is to call propose_change again without dry_run."}
             }))
         },
@@ -393,7 +395,8 @@ const TOOLS: &[Spec] = &[
         scope: "read",
         description: "The whole behavior diff (kronik.diff/v1) of a proposal or a fork: \
             summary, each actor kind on its own, causes, grounding per target, responses, \
-            effects, state, errors, resources and sample turn ids.",
+            effects, state, errors, resources and sample turn ids. `base.cluster` reports the \
+            window and verification on every shard. `base.shards` means partial coverage.",
         mutates: false,
         dry_run: false,
         destructive: false,
@@ -411,6 +414,7 @@ const TOOLS: &[Spec] = &[
         output: || {
             result(json!({
                 "schema": {"type": "string", "const": "kronik.diff/v1"},
+                "base": with_coverage("Whole-cluster replay has cluster. A saved partial replay has shards: {count, replayed} instead. A single-shard replay has neither marker."),
                 "summary": {"type": "object"},
                 "grounding": {"type": "array", "items": {"type": "object"}}
             }))
@@ -435,7 +439,7 @@ const TOOLS: &[Spec] = &[
         output: || {
             result(json!({
                 "dry_run": {"type": "boolean"},
-                "request": {"type": "object", "description": "{proposal_id, diff_hash, verified_through_lsn, lsn, command}"}
+                "request": with_coverage("{proposal_id, diff_hash, verified_through_lsn, cluster?, lsn, command}. Give the human the hash and windows you reviewed.")
             }))
         },
     },
@@ -444,7 +448,8 @@ const TOOLS: &[Spec] = &[
         title: "Promote a proposal",
         scope: "promote",
         description: "Switch production to a proposal's code. Catch-up runs first: traffic \
-            since the proposal goes through the new code and the policy is evaluated again.",
+            since the proposal goes through the new code and the policy is evaluated again. \
+            On a cluster this covers every shard; `unverified_inputs` counts shard 0 only.",
         mutates: true,
         dry_run: true,
         destructive: true,
@@ -457,9 +462,9 @@ const TOOLS: &[Spec] = &[
         output: || {
             result(json!({
                 "dry_run": {"type": "boolean"},
-                "deployment": {"type": "object", "description": "{epoch, lsn, effective_lsn, verified_through_lsn, unverified_inputs, kinds}"},
+                "deployment": with_coverage("{epoch, lsn, effective_lsn, verified_through_lsn, unverified_inputs, kinds, cluster?, diff_hash?}. On a cluster, diff_hash identifies the catch-up diff and unverified_inputs is shard 0's gap only."),
                 "policy": {"type": "object", "description": "{outcome, fired, errors}"},
-                "warnings": {"type": "array", "items": {"type": "string"}, "description": "What to know about the switch, such as the shards of a cluster that were not verified; absent when there is nothing."}
+                "warnings": {"type": "array", "items": {"type": "string"}, "description": "What to know about the switch, such as open connections the new code cannot handle; absent when there is nothing."}
             }))
         },
     },
@@ -472,7 +477,7 @@ const TOOLS: &[Spec] = &[
             proposal `r-...` whose diff shows the old code's state and the irreversible effects; \
             a human approves it, then `promote` switches main. A switch back requires the \
             `promote` scope. `by_replay` requires the `propose` and `pii:read` scopes instead: it \
-            replays on full data.",
+            replays on full data. `by_replay` is unavailable with more than one shard.",
         mutates: true,
         dry_run: true,
         destructive: true,
@@ -541,6 +546,31 @@ fn object(properties: Value, required: &[&str]) -> Value {
         "required": required,
         "additionalProperties": false
     })
+}
+
+fn with_coverage(description: &str) -> Value {
+    let count = json!({"type": "integer", "minimum": 0});
+    let window = object(
+        json!({
+            "shard": count,
+            "fork_lsn": count,
+            "to_lsn": count,
+            "verified_through_lsn": count,
+        }),
+        &["shard", "fork_lsn", "to_lsn", "verified_through_lsn"],
+    );
+    let mut cluster = object(
+        json!({
+            "start_shortened": {"type": "boolean"},
+            "end_shortened": {"type": "boolean"},
+            "windows": {"type": "array", "minItems": 1, "items": window},
+        }),
+        &["start_shortened", "end_shortened", "windows"],
+    );
+    cluster["description"] = json!(
+        "Every shard including idle ones, in shard order. Each interval is (fork_lsn, to_lsn]. Check verified_through_lsn separately. Scalar LSNs outside cluster describe shard 0 only."
+    );
+    json!({"type": "object", "description": description, "properties": {"cluster": cluster}})
 }
 
 /// An output schema: the API's response, or the stable error JSON.
@@ -898,31 +928,36 @@ impl Args {
 
 /// A proposal with `next`: the exact commands that follow its policy outcome.
 fn with_next_commands(mut value: Value) -> Value {
-    let id = value["proposal"]["id"].as_str().map(str::to_owned);
-    let outcome = value["proposal"]["policy"]["outcome"]
-        .as_str()
-        .map(str::to_owned);
+    let proposal = &value["proposal"];
+    let id = proposal["id"].as_str();
+    let outcome = proposal["policy"]["outcome"].as_str();
     let next = match (id, outcome) {
         _ if value["dry_run"] == true => {
             vec!["call propose_change again with the same arguments, without dry_run".to_owned()]
         }
         (Some(id), Some(outcome)) => {
             let mut next = vec![format!("kronik diff show {id} --md")];
-            match outcome.as_str() {
+            match outcome {
                 "allow" => next.push(format!("kronik promote {id} --reason '...'")),
                 "require_approval" => {
-                    let summary = &value["proposal"]["summary"];
+                    let summary = &proposal["summary"];
                     let masked = ["pii_masked", "pii_unverified"]
                         .iter()
                         .map(|k| summary[*k].as_u64().unwrap_or(0))
                         .sum::<u64>();
-                    next.push(if masked > 0 {
-                        format!(
-                            "kronik approve {id} --reason '...'  # {masked} pii-masked turns were not verified: re-run the proposal with a pii:read token first"
-                        )
-                    } else {
-                        format!("kronik approve {id} --reason '...'")
-                    });
+                    let mut approve = match (
+                        proposal["cluster"].is_object(),
+                        proposal["diff_hash"].as_str(),
+                    ) {
+                        (true, Some(hash)) => {
+                            format!("kronik approve {id} --diff-hash {hash} --reason '...'")
+                        }
+                        _ => format!("kronik approve {id} --reason '...'"),
+                    };
+                    if masked > 0 {
+                        approve.push_str(&format!("  # {masked} pii-masked turns were not verified: re-run the proposal with a pii:read token first"));
+                    }
+                    next.push(approve);
                     next.push(format!("kronik promote {id} --reason '...'"));
                 }
                 _ => {}
@@ -958,6 +993,30 @@ mod tests {
 
     fn args(value: Value) -> Args {
         Args(value.as_object().unwrap().clone())
+    }
+
+    #[test]
+    fn approval_command_names_the_cluster_diff_that_was_reviewed() {
+        let diff: Value = serde_json::from_str(include_str!(
+            "../../../docs/design/fixtures/diff-cluster.json"
+        ))
+        .unwrap();
+        let hash = format!("b3:{}", "ab".repeat(32));
+        let result = with_next_commands(json!({
+            "dry_run": false,
+            "proposal": {
+                "id": "p-0123456789ab", "policy": {"outcome": "require_approval"},
+                "summary": diff["summary"], "cluster": diff["base"]["cluster"], "diff_hash": hash
+            }
+        }));
+        assert_eq!(
+            result["next"][1],
+            format!("kronik approve p-0123456789ab --diff-hash {hash} --reason '...'")
+        );
+        assert_eq!(
+            result["proposal"]["cluster"]["windows"][1]["verified_through_lsn"],
+            1
+        );
     }
 
     #[test]

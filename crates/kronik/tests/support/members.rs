@@ -15,6 +15,7 @@ const KEY_HEX: &str = "c1a57e25c1a57e25c1a57e25c1a57e25c1a57e25c1a57e25c1a57e25c
 pub struct Member {
     pub dir: PathBuf,
     address: String,
+    serve_args: Vec<String>,
     pub daemon: Option<Child>,
 }
 
@@ -39,6 +40,7 @@ impl Member {
         Member {
             dir,
             address: format!("127.0.0.1:{}", common::free_port()),
+            serve_args: Vec::new(),
             daemon: None,
         }
     }
@@ -83,6 +85,7 @@ impl Member {
         let child = common::command()
             .args(["serve", "--config"])
             .arg(self.dir.join("kronik.toml"))
+            .args(&self.serve_args)
             .env("KRONIK_LOG", "info")
             .stdout(Stdio::null())
             .stderr(log)
@@ -164,8 +167,20 @@ pub fn init_with(members: &mut [Member], args: &[&str]) {
 /// member 1 initializes the cluster and the others join. The configuration
 /// of each ends with `sections`.
 pub fn three_members(root: &Path, shards: &str, sections: &str) -> [Member; 3] {
+    three_members_with(root, shards, sections, &[])
+}
+
+pub fn three_members_with(
+    root: &Path,
+    shards: &str,
+    sections: &str,
+    serve_args: &[&str],
+) -> [Member; 3] {
     let mut members = ["one", "two", "three"].map(|name| Member::new(root, name));
-    for member in &members {
+    for member in &mut members {
+        member
+            .serve_args
+            .extend(serve_args.iter().map(|arg| arg.to_string()));
         let path = member.dir.join("kronik.toml");
         let config = std::fs::read_to_string(&path).unwrap();
         std::fs::write(path, config + sections).unwrap();
