@@ -268,8 +268,11 @@ build: a libc function that zig's musl does not have, which compiles and works
 on glibc, is an undefined symbol there and not first in the release. A job runs its steps in the script's order. The hygiene
 step checks both with `scripts/check-ci-steps.py`, so a new default step in
 `scripts/ci.sh` must also go into one of the jobs. It also checks that the
-job running `foreign` or `s3` sets `KRONIK_FOREIGN_TESTS` or `KRONIK_TEST_S3`
-to `require`, so that CI never passes by skipping them.
+workflow step running `foreign`, `s3` or `identity` sets
+`KRONIK_FOREIGN_TESTS`, `KRONIK_TEST_S3` or `KRONIK_TEST_FAKETIME` to
+`require`, in its own command or in an `env:` that reaches it (the step's,
+its job's or the workflow's; another step's `env:` does not), so that CI
+never passes by skipping them.
 
 The synthetic M10 workflow (`.github/workflows/kronik.yml`) is not a general
 build. It still starts only when `examples/github-flow/proof/change.json`

@@ -62,6 +62,40 @@ class CheckCiSteps(unittest.TestCase):
             with self.assertRaises(ValueError, msg=case):
                 CHECK["check"](script, text(s3_env, foreign_cmd))
 
+    def test_the_require_variable_must_reach_the_step_that_runs_the_check(self):
+        script = 'if [ "$#" -eq 0 ]; then\n    set -- test s3\nfi\n'
+        def text(s3_job, top=""):
+            return (f"name: CI\n{top}jobs:\n"
+                    "  test:\n    steps:\n      - run: scripts/ci.sh test\n"
+                    f"  s3:\n{s3_job}")
+        guarded = "      - name: s3\n        run: scripts/ci.sh s3\n"
+        for case, (job, top) in {
+            "the step's env": ("    steps:\n      - name: s3\n        env:\n"
+                               "          KRONIK_TEST_S3: require\n        run: scripts/ci.sh s3\n", ""),
+            "the step's run": ("    steps:\n      - run: |\n          export KRONIK_TEST_S3=require\n"
+                               "          scripts/ci.sh s3\n", ""),
+            "the job's env": ("    env:\n      KRONIK_TEST_S3: require\n    steps:\n" + guarded, ""),
+            "the workflow's env": ("    steps:\n" + guarded, "env:\n  KRONIK_TEST_S3: require\n"),
+        }.items():
+            with self.subTest(case):
+                CHECK["check"](script, text(job, top))
+        for case, (job, top) in {
+            "a sibling step's env": ("    steps:\n      - env:\n          KRONIK_TEST_S3: require\n"
+                                     "        run: echo required\n" + guarded, ""),
+            "a sibling step's run": ("    steps:\n      - run: KRONIK_TEST_S3=require echo required\n"
+                                     + guarded, ""),
+            "a later sibling's env": ("    steps:\n" + guarded + "      - env:\n"
+                                      "          KRONIK_TEST_S3: require\n        run: echo late\n", ""),
+            "the step's env overrides the job's": (
+                "    env:\n      KRONIK_TEST_S3: require\n    steps:\n      - env:\n"
+                "          KRONIK_TEST_S3: skip\n        run: scripts/ci.sh s3\n", ""),
+            "the job's env overrides the workflow's": (
+                "    env:\n      KRONIK_TEST_S3: skip\n    steps:\n" + guarded,
+                "env:\n  KRONIK_TEST_S3: require\n"),
+        }.items():
+            with self.subTest(case), self.assertRaisesRegex(ValueError, "s3 without KRONIK_TEST_S3=require"):
+                CHECK["check"](script, text(job, top))
+
     def test_identity_needs_libfaketime_required(self):
         script = 'if [ "$#" -eq 0 ]; then\n    set -- test identity\nfi\n'
         def text(identity):
