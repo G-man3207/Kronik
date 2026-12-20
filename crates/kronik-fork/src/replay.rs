@@ -3,6 +3,8 @@
 //! store, the deterministic scheduler, and the replay effect gate (exact,
 //! approximate and synthetic matching; no live effects, I7).
 
+pub mod cluster;
+
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -138,6 +140,7 @@ pub struct ReplaySetup {
     /// A preview's blob byte budget (`[fork] preview_blob_bytes`): what its
     /// turns write to its space counts against it. None for other forks.
     pub blob_budget: Option<Arc<kronik_blob::SpaceBudget>>,
+    cluster: Option<crate::index::ShardView>,
     dispatch: ReplayDispatch,
 }
 
@@ -227,6 +230,7 @@ impl ReplaySetup {
             blobs: None,
             blob_floor: None,
             blob_budget: None,
+            cluster: None,
             dispatch,
         }
     }
@@ -422,6 +426,7 @@ struct Runner {
     counter: AtomicU64,
     turns: Mutex<Vec<ForkTurn>>,
     queue: Mutex<BTreeMap<Vec<u64>, Queued>>,
+    outgoing: Mutex<Vec<cluster::Send>>,
     /// Queued fork timers: (actor, id) -> order key.
     timers: Mutex<BTreeMap<(ActorRef, u64), Vec<u64>>>,
     timer_seq: AtomicU64,
@@ -489,6 +494,7 @@ impl Runner {
             counter: AtomicU64::new(0),
             turns: Mutex::new(Vec::new()),
             queue: Mutex::new(BTreeMap::new()),
+            outgoing: Mutex::new(Vec::new()),
             timers: Mutex::new(BTreeMap::new()),
             timer_seq: AtomicU64::new(0),
             caught_up: Mutex::new(0),
@@ -556,8 +562,14 @@ impl Runner {
 
     /// The order key of a child turn: its production LSN when matched,
     /// else right after its parent.
-    fn child_order(&self, parent: &[u64], key: &pb::CausalKey, ordinal: u32) -> Vec<u64> {
-        match self.setup.index.turn(key) {
+    fn child_order(
+        &self,
+        parent: &[u64],
+        key: &pb::CausalKey,
+        actor: &ActorRef,
+        ordinal: u32,
+    ) -> Vec<u64> {
+        match self.matched(key, actor) {
             Some((lsn, _)) => vec![lsn],
             None => {
                 let mut o = parent.to_vec();
@@ -575,6 +587,16 @@ impl Runner {
         self.setup.rebase && self.setup.index.turn(key).is_none()
     }
 
+    fn matched(&self, key: &pb::CausalKey, actor: &ActorRef) -> Option<(Lsn, &pb::TurnRecord)> {
+        self.setup.index.turn(key).filter(|(lsn, t)| {
+            self.setup.cluster.is_none()
+                || (*lsn > self.setup.index.fork_lsn
+                    && t.actor
+                        .as_ref()
+                        .is_some_and(|a| a.kind == actor.kind && a.key == actor.key))
+        })
+    }
+
     /// Before a matched turn that production committed after the root, apply
     /// the records in between that are not this tree. The overlay still
     /// starts at the tree's first record, so a timer (or any later
@@ -585,15 +607,23 @@ impl Runner {
     /// Production's erasures among those records are applied with them, and
     /// tombstone what `p` and the queue hold from before them
     /// ([`Runner::tombstone_queued`]).
-    fn catch_up(&self, p: &mut Pending) -> Result<(), ReplayError> {
-        if !self.isolated || p.key.path.is_empty() {
+    fn catch_up(&self, p: &mut Pending, order: &[u64]) -> Result<(), ReplayError> {
+        if !self.isolated {
             return Ok(());
         }
-        let Some((prod_lsn, _)) = self.setup.index.turn(&p.key) else {
-            return Ok(());
-        };
-        let Some(root_lsn) = self.setup.index.root_turn_lsn(&p.key.root) else {
-            return Ok(());
+        let (root_lsn, prod_lsn) = if self.setup.cluster.is_some() {
+            (self.base, order[0] + u64::from(order.len() > 1))
+        } else {
+            if p.key.path.is_empty() {
+                return Ok(());
+            }
+            let Some((prod_lsn, _)) = self.setup.index.turn(&p.key) else {
+                return Ok(());
+            };
+            let Some(root_lsn) = self.setup.index.root_turn_lsn(&p.key.root) else {
+                return Ok(());
+            };
+            (root_lsn, prod_lsn)
         };
         // A callee that committed before its caller already belongs to the
         // state the tree started from, or runs as its own fork turn.
@@ -681,59 +711,68 @@ impl Runner {
             let Some((order, queued)) = next else {
                 return Ok(());
             };
-            let mut p = match queued {
-                Queued::Turn(p) => *p,
-                Queued::Erasure(subject, key_version) => {
-                    self.erase(&subject, key_version, order.first().copied().unwrap_or(0))?;
-                    continue;
-                }
-                Queued::Delivered(record) => {
-                    self.flush_leaves()?;
-                    self.store.apply(&[Committed {
-                        lsn: self.store.applied.get() + 1,
-                        pos: Position {
-                            segment: 0,
-                            offset: 0,
-                        },
-                        record: *record,
-                    }])?;
-                    continue;
-                }
-            };
-            self.flush_leaves()?;
-            self.catch_up(&mut p)?;
-            let root = p.key.path.is_empty() || self.setup.index.arrived(&p.key);
-            // A timer fire runs only while the stored due time is still the
-            // one that was queued. Cancel, or a later schedule of the same
-            // id, skips it; the replacement stays queued.
-            let skip = match &p.input.kind {
-                Some(pb::input::Kind::Timer(t)) => {
-                    let still = self.store.db().timer_pending_at(
-                        &p.actor.kind,
-                        &p.actor.key,
-                        t.timer_id,
-                        t.due_ms,
-                    )?;
-                    let key = (p.actor.clone(), t.timer_id);
-                    let mut timers = lock(&self.timers);
-                    if timers.get(&key) == Some(&order) {
-                        timers.remove(&key);
-                    }
-                    !still
-                }
-                _ => false,
-            } || self.resend_not_needed(&p)
-                || self.connection_not_held(&p)?;
-            if !skip {
-                self.clone().run(p, order, dispatch.clone()).await?;
-            }
-            if root
-                && !self.isolated
-                && let Some(progress) = &self.setup.progress
-            {
-                progress.continuous_done.fetch_add(1, Ordering::Relaxed);
-            }
+            self.clone().step(order, queued, dispatch.clone()).await?;
         }
+    }
+
+    async fn step(
+        self: Arc<Self>,
+        order: Vec<u64>,
+        queued: Queued,
+        dispatch: ReplayDispatch,
+    ) -> Result<(), ReplayError> {
+        let mut p = match queued {
+            Queued::Turn(p) => *p,
+            Queued::Erasure(subject, key_version) => {
+                return self.erase(&subject, key_version, order.first().copied().unwrap_or(0));
+            }
+            Queued::Delivered(record) => {
+                self.flush_leaves()?;
+                self.store.apply(&[Committed {
+                    lsn: self.store.applied.get() + 1,
+                    pos: Position {
+                        segment: 0,
+                        offset: 0,
+                    },
+                    record: *record,
+                }])?;
+                return Ok(());
+            }
+        };
+        self.flush_leaves()?;
+        self.catch_up(&mut p, &order)?;
+        let root = p.key.path.is_empty() || self.setup.index.arrived(&p.key);
+        // A timer fire runs only while the stored due time is still the
+        // one that was queued. Cancel, or a later schedule of the same
+        // id, skips it; the replacement stays queued.
+        let skip = match &p.input.kind {
+            Some(pb::input::Kind::Timer(t)) => {
+                let still = self.store.db().timer_pending_at(
+                    &p.actor.kind,
+                    &p.actor.key,
+                    t.timer_id,
+                    t.due_ms,
+                )?;
+                let key = (p.actor.clone(), t.timer_id);
+                let mut timers = lock(&self.timers);
+                if timers.get(&key) == Some(&order) {
+                    timers.remove(&key);
+                }
+                !still
+            }
+            _ => false,
+        } || self.resend_not_needed(&p)
+            || self.connection_not_held(&p)?;
+        if !skip {
+            self.clone().run(p, order, dispatch).await?;
+        }
+        if root
+            && !self.isolated
+            && let Some(progress) = &self.setup.progress
+        {
+            progress.continuous_done.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     /// Production's `Erasure` of `subject` at `at`, followed by the
@@ -853,6 +892,9 @@ impl Runner {
                 (sql, personal, unverified),
             );
         }
+        if self.setup.cluster.is_some() {
+            return Ok(());
+        }
         for (i, mut m) in self.store.db().mailbox()?.into_iter().enumerate() {
             if self.setup.index.elsewhere(&m.to) {
                 continue;
@@ -923,12 +965,19 @@ impl Runner {
         scheduled_by: &str,
         (sql, personal, unverified): (bool, bool, bool),
     ) {
-        let order = match self.setup.index.turn(&key) {
+        let order = match self.matched(&key, actor) {
             Some((lsn, _)) => vec![lsn],
             None if self.isolated || self.setup.rebase => return,
             None => match self.setup.index.first_root_at_or_after(op.due_ms) {
                 // Right before the first production position at or after
                 // the due time.
+                Some(r) if self.setup.cluster.is_some() => vec![
+                    r.lsn - 1,
+                    u64::MAX,
+                    op.due_ms,
+                    0,
+                    self.timer_seq.fetch_add(1, Ordering::Relaxed),
+                ],
                 Some(r) => vec![
                     r.lsn - 1,
                     u64::MAX,
@@ -1033,7 +1082,7 @@ impl Runner {
         let sql = p.sql;
         let pseudonyms =
             self.setup.privacy.no_pii && crate::privacy::tagged_input(record.input.as_ref());
-        let prod = self.setup.index.turn(&p.key);
+        let prod = self.matched(&p.key, &p.actor);
         let erased = prod.is_some_and(|(l, _)| self.setup.index.erased_turns.contains(&l))
             || self.shaped(p, prod.map(|(_, t)| t));
         self.settle(&p.key, &record, prod, order, erased);
@@ -1231,7 +1280,7 @@ impl Runner {
         migrate: bool,
         dispatch: ReplayDispatch,
     ) -> Result<ForkTurn, ReplayError> {
-        let prod = self.setup.index.turn(&p.key);
+        let prod = self.matched(&p.key, &p.actor);
         let prod_lsn = prod.map(|(l, _)| l);
         let erased_turn = prod_lsn.is_some_and(|lsn| self.setup.index.erased_turns.contains(&lsn));
         // What may make the turn unverifiable besides its own recording
@@ -1511,6 +1560,7 @@ impl Runner {
             _ => false,
         };
         let leaf = self.isolated
+            && self.setup.cluster.is_none()
             && !resolves_timed_out
             && record.messages.is_empty()
             && record.timers.is_empty()
@@ -1607,21 +1657,27 @@ impl Runner {
             if self.deferred(&key) {
                 continue;
             }
-            let order = self.child_order(order, &key, m.ordinal);
-            let subject = body_subject(m.msg.as_ref());
-            self.push(
-                order,
-                Pending {
-                    actor: to,
-                    input: message_input(pb::MessageSource::Actor, &p.actor.to_pb(), m, time, ""),
-                    key,
-                    time,
-                    subject,
-                    sql: real_rows,
-                    personal,
-                    unverified: erased,
-                },
-            );
+            let pending = Pending {
+                actor: to,
+                input: message_input(pb::MessageSource::Actor, &p.actor.to_pb(), m, time, ""),
+                key,
+                time,
+                subject: body_subject(m.msg.as_ref()),
+                sql: real_rows,
+                personal,
+                unverified: erased,
+            };
+            if let Some(view) = &self.setup.cluster
+                && !view.holds(&pending.actor)
+            {
+                lock(&self.outgoing).push(cluster::Send {
+                    order: (time, view.shard, self.store.applied.get(), m.ordinal),
+                    pending,
+                });
+            } else {
+                let child = self.child_order(order, &pending.key, &pending.actor, m.ordinal);
+                self.push(child, pending);
+            }
         }
         for t in &record.timers {
             if t.kind == pb::TimerOpKind::Schedule as i32 {
@@ -1671,7 +1727,7 @@ impl Runner {
             {
                 continue;
             }
-            let order = self.child_order(order, &key, m.ordinal);
+            let order = self.child_order(order, &key, &to, m.ordinal);
             self.push(
                 order,
                 Pending {
@@ -3498,6 +3554,17 @@ impl ReplayGate {
         msg: pb::Message,
         compensate: Option<pb::Message>,
     ) -> Result<CallOutcome, GateError> {
+        if self
+            .runner
+            .setup
+            .cluster
+            .as_ref()
+            .is_some_and(|view| !view.holds(&to))
+        {
+            let why = "cluster fork cannot replay a cross-shard call".to_owned();
+            lock(&self.state).callee_stopped = Some(ReplayError::Unavailable(why.clone()));
+            return Err(GateError::Host(why));
+        }
         let message_id = causal::message_id(&self.key, ordinal);
         let matcher = self.matcher()?;
         let mut request = pb::CallEffectRequest {
@@ -3627,7 +3694,7 @@ impl ReplayGate {
             let mut chain = self.call_chain.clone();
             chain.push(self.actor.clone());
             let key = causal::child(&self.key, &self.actor, ordinal);
-            let order = self.runner.child_order(&self.order, &key, ordinal);
+            let order = self.runner.child_order(&self.order, &key, &to, ordinal);
             let subject = msg.body.as_ref().and_then(|b| b.subject.clone());
             let input = pb::Input {
                 kind: Some(pb::input::Kind::Message(pb::MessageInput {
@@ -3808,7 +3875,7 @@ impl ReplayGate {
             let timed_out = TimedOutCall {
                 order: self
                     .runner
-                    .child_order(&self.order, &compensation_key, ordinal),
+                    .child_order(&self.order, &compensation_key, &to, ordinal),
                 sql,
                 personal,
                 unverified,

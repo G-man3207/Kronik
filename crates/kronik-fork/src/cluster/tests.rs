@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
 
+mod replay;
+
 use super::*;
 use kronik_core::causal;
 use kronik_proto::Record;

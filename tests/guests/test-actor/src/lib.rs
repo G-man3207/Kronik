@@ -750,7 +750,7 @@ impl Guest for TestActor {
                 }))
             }
             Input::Message(incoming) => {
-                #[cfg(feature = "wasi-probe")] if incoming.msg.name == "wprobe" { return Ok(Output::Reply(text(wasi_probe(&incoming.msg.body)))); } let reply = run(&incoming.msg.name, &incoming.msg.body)?;
+                #[cfg(feature = "relay")] if let Some(reply) = relay(&incoming.msg) { return reply.map(|s| Output::Reply(text(s))); } #[cfg(feature = "wasi-probe")] if incoming.msg.name == "wprobe" { return Ok(Output::Reply(text(wasi_probe(&incoming.msg.body)))); } let reply = run(&incoming.msg.name, &incoming.msg.body)?;
                 Ok(Output::Reply(text(reply)))
             }
             Input::Timer(t) => {
@@ -1262,4 +1262,38 @@ fn wasi_probe(body: &[u8]) -> String {
         insecure.1,
         hex(&context::random_bytes(8)),
     )
+}
+
+#[cfg(feature = "relay")]
+fn relay(input: &Message) -> Option<Result<String, HandlerError>> {
+    let body = String::from_utf8_lossy(&input.body);
+    match input.name.as_str() {
+        "fanout" => {
+            let count = body.parse::<u32>().ok()?.saturating_sub(1);
+            Some(run("fanout", count.to_string().as_bytes()))
+        }
+        "forward" => Some(run("forward", format!("{body}-moved").as_bytes())),
+        "relay" | "relay-fail" => {
+            for line in body.lines() {
+                let (target, message) = line.split_once(' ')?;
+                let (kind, key) = target.split_once('/')?;
+                let (name, value) = message.split_once(' ').unwrap_or((message, ""));
+                messaging::send(
+                    &ActorRef { kind: kind.into(), key: key.into() },
+                    &Message {
+                        name: name.into(),
+                        content_type: "text/plain".into(),
+                        body: value.as_bytes().to_vec(),
+                        blobs: Vec::new(),
+                    },
+                );
+            }
+            Some(if input.name == "relay-fail" {
+                Err(HandlerError::Failed("after sending".into()))
+            } else {
+                Ok(increment().to_string())
+            })
+        }
+        _ => None,
+    }
 }

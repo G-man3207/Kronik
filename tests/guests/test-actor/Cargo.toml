@@ -26,6 +26,7 @@ fs-probe = []
 # bodies get " v2" appended; `get` fails; fetch-ok also GETs <url>/extra;
 # schema version 1 with a migration.
 step2 = []
+relay = []
 body-v2 = []
 fail-get = []
 fetch-extra = []

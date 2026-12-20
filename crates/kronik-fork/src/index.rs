@@ -85,14 +85,17 @@ pub struct ShardView {
 }
 
 impl ShardView {
-    /// Whether `actor` is this shard's.
-    pub fn holds(&self, actor: &ActorRef) -> bool {
-        let shard = if self.pinned.contains(actor) {
+    pub(crate) fn owner(&self, actor: &ActorRef) -> u32 {
+        if self.pinned.contains(actor) {
             0
         } else {
             kronik_core::ids::shard_of(actor, self.count)
-        };
-        shard == self.shard
+        }
+    }
+
+    /// Whether `actor` is this shard's.
+    pub fn holds(&self, actor: &ActorRef) -> bool {
+        self.owner(actor) == self.shard
     }
 
     /// Whether `turn` ran an input that an actor of another shard sent: a

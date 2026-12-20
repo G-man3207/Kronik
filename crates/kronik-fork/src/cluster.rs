@@ -71,6 +71,7 @@ pub struct ClusterWindow {
     pub shards: Vec<ProductionIndex>,
     pub start: Cut,
     pub end: Cut,
+    pub(crate) pinned: Arc<BTreeSet<ActorRef>>,
     saved: Saved,
 }
 
@@ -231,6 +232,7 @@ impl ClusterHistory<'_> {
             shards,
             start,
             end,
+            pinned: Arc::new(self.pinned.clone()),
             saved,
         })
     }
