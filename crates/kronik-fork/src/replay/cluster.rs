@@ -504,7 +504,7 @@ impl ClusterReplay {
         send: Send,
         delivered: &mut BTreeSet<String>,
     ) -> Result<(), ReplayError> {
-        let (time, from, lsn, ordinal) = send.order;
+        let (time, from, ..) = send.order;
         let p = send.pending;
         let i = self.routing.owner(&p.actor) as usize;
         let dest = &shards[i];
@@ -538,15 +538,8 @@ impl ClusterReplay {
                     "cluster send arrived past its position".into(),
                 ));
             }
-            vec![
-                at,
-                u64::MAX,
-                time,
-                1,
-                u64::from(from),
-                lsn,
-                u64::from(ordinal),
-            ]
+            let delivery = delivered.len() as u64;
+            vec![at, u64::MAX, time, 1, delivery]
         };
         if i != from as usize
             && let Some(msg) = &m.msg

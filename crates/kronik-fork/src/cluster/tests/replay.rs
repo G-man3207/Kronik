@@ -396,6 +396,50 @@ async fn equal_time_new_sends_follow_matched_turns_and_fork_timers_in_sender_ord
 }
 
 #[tokio::test]
+async fn an_equal_time_relay_cannot_overtake_a_write_already_delivered() {
+    let code = code();
+    let (dest, via, sender) = (actor(0), actor(1), actor(2));
+    let body = format!("{dest} store A\n{via} relay {dest} store B");
+    let h = history(vec![input(&sender, 10, "relay", &body)], &[], &code).await;
+    let fork = replay(&h, &code, "counter-relay", Point::Lsn(0)).await;
+    let shards = fork.continuous().await.unwrap();
+    let trees = fork.isolated().await.unwrap();
+    for turns in [&shards[0].turns, &trees[0].shards[0]] {
+        let writes: Vec<_> = turns
+            .iter()
+            .map(|t| t.record.writes[0].value.as_ref().unwrap().plain().unwrap())
+            .collect();
+        assert_eq!(writes, [b"A", b"B"]);
+    }
+    assert_eq!(
+        shards[0]
+            .store
+            .db()
+            .kv_get("counter", &dest.key, "stored")
+            .unwrap()
+            .unwrap(),
+        b"B"
+    );
+}
+
+#[tokio::test]
+async fn a_time_zero_send_from_the_cut_waits_for_an_equal_time_lower_shard() {
+    let code = code();
+    let h = History::new([1, 1, 0]);
+    let dest = actor(2);
+    let read = input(&actor(0), 0, "relay", &format!("{dest} get"));
+    let mut increment = root(&actor(1), 0);
+    child(&mut increment, &dest, 0, false);
+    log(h.data.path(), 0, &[Record::TurnRecord(read)]);
+    log(h.data.path(), 1, &[Record::TurnRecord(increment)]);
+    log(h.data.path(), 2, &[]);
+    let fork = replay(&h, &code, "counter-relay", Point::Lsn(0)).await;
+    let shards = fork.continuous().await.unwrap();
+    let replies: Vec<_> = shards[2].turns.iter().map(response).collect();
+    assert_eq!(replies, ["0", "1"]);
+}
+
+#[tokio::test]
 async fn isolated_rolls_back_both_shards_including_sql_migrations() {
     let code = code();
     let a = actor(1);

@@ -76,6 +76,12 @@ without sending. If it cannot establish the required order, it must fail
 verification rather than publish a partial diff. This decision changes
 neither live delivery nor the single-shard scheduler.
 
+For example, shard 2 sends a new `set A` to shard 0 and then asks shard 1
+to send a new `set B` there. Both writes have the same logical time and
+position. A is already in the queue when the relay makes B ready. The
+receiver runs A then B and ends with B. Sorting the queue again by sender
+would let shard 1 overtake shard 2 even though B was not ready with A.
+
 Test both replay modes with the reversed deliveries above, equal times,
 several sends from one turn and a lost acknowledgement. With unchanged
 code the diff must be empty and continuous replay must end with A. Removing
