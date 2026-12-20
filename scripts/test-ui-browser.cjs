@@ -141,7 +141,7 @@ async function main() {
   const issuer = localOrigin(config.issuer);
   check(new URL(origin).hostname === 'localhost' && new URL(issuer).hostname === '127.0.0.1',
     'real-cross-site-OIDC-callback-with-host-only-cookie-isolation');
-  allowedOrigins = new Set([origin, issuer, ...(config.focus === 'stream-auth' ? [] : [localOrigin(config.gateway)])]);
+  allowedOrigins = new Set([origin, issuer, ...(config.focus ? [] : [localOrigin(config.gateway)])]);
   check(/^[A-Za-z0-9+/]{43}=$/.test(config.tls_spki), 'owned-TLS-public-key-pin');
   const ca = fs.readFileSync(config.ca);
   let chromium;
@@ -524,6 +524,148 @@ async function main() {
     await page.locator('#' + name + '-result h3').filter({hasText: dryRun ? 'Dry run result — nothing changed' : label + ' result'}).waitFor({state: 'visible'});
     await storageSafe(name + '-' + dryRun);
     return result;
+  }
+  /** Each member's own `kronik cluster status --json`, asked through the live fixture's owned capabilities. */
+  async function memberReports() {
+    process.stdout.write(JSON.stringify({action: 'member_reports'}) + '\n');
+    const reply = await controlLines.next();
+    check(!reply.done && reply.value.length < 4 * 1024 * 1024, 'bounded-private-member-reports');
+    const value = JSON.parse(reply.value);
+    check(value.ok === true && Array.isArray(value.reports), 'runner-asked-every-member-for-its-own-report');
+    return value.reports;
+  }
+  /**
+   * The cluster gate of ADR 0104's 2026-12-20 amendment (#2008), on the
+   * contract docs/reference/cluster-status.schema.json: what the API member
+   * observes itself, two rounds of every member's own report, and the view.
+   */
+  async function clusterGate() {
+    const cluster = await navigate('#nav-cluster', '/v1/cluster/status', 'cluster-status');
+    check((observed.get('GET /v1/cluster/status') || []).some(row => row.status === 200), 'mandatory-browser-operation-GET /v1/cluster/status');
+    check(cluster && cluster.member === true, 'cluster-membership-required-not-standalone');
+    const uint = value => Number.isSafeInteger(value) && value >= 0;
+    const positive = value => uint(value) && value > 0;
+    check(typeof cluster.cluster_id === 'string' && cluster.cluster_id.length > 0 &&
+      positive(cluster.local_member_id) && positive(cluster.metadata_durable_index) &&
+      positive(cluster.observation_timeout_ms) && positive(cluster.configuration_epoch) &&
+      cluster.active_barrier === null, 'cluster-durable-control-index-and-applied-epoch-with-no-active-barrier');
+    check(Array.isArray(cluster.members) && cluster.members.length >= 3 &&
+      cluster.members.every(member => member && positive(member.member_id)) &&
+      new Set(cluster.members.map(member => member.member_id)).size === cluster.members.length,
+      'cluster-distinct-member-identities');
+    const members = cluster.members.filter(member => member.persisted_phase !== 'REMOVED');
+    const memberIds = new Set(members.map(member => member.member_id));
+    const self = members.find(member => member.member_id === cluster.local_member_id);
+    check(members.length >= 3 && self &&
+      new Set(members.map(member => member.advertise)).size === members.length &&
+      members.every(member => member.persisted_phase === 'ACTIVE' && member.ready === true && member.live === true &&
+        typeof member.name === 'string' && member.name.length > 0 &&
+        typeof member.advertise === 'string' && member.advertise.length > 0 &&
+        member.labels && typeof member.labels === 'object' && !Array.isArray(member.labels) &&
+        Object.values(member.labels).every(value => typeof value === 'string') &&
+        (member === self || uint(member.metadata_lag))),
+      'three-active-live-ready-members-with-distinct-addresses-and-measured-metadata-lag');
+    check(typeof self.engine_version === 'string' && self.engine_version.length > 0 &&
+      self.engine_version === self.committed_engine_version && positive(self.clock_unix_ms) &&
+      positive(self.free_disk_bytes) && uint(self.observation_age_ms) &&
+      self.observation_age_ms < cluster.observation_timeout_ms && Array.isArray(self.groups),
+      'answering-member-observes-its-engine-clock-free-disk-and-age');
+    check(cluster.metadata && cluster.metadata.shard_id === null &&
+      Array.isArray(cluster.shards) && cluster.shards.length > 0 &&
+      cluster.shards.every((shard, index) => shard.shard_id === index), 'concrete-metadata-and-contiguous-shard-groups');
+    const groups = [cluster.metadata, ...cluster.shards];
+    function healthyGroup(status, leader, reporter) {
+      return status && positive(status.term) && ['LEADER', 'FOLLOWER'].includes(status.role) &&
+        status.leader_member_id === leader && memberIds.has(leader) && status.leader_term === status.term &&
+        (status.role === 'LEADER') === (leader === reporter) &&
+        ['commit_index', 'applied_index', 'persisted_index', 'durable_index'].every(field => uint(status[field])) &&
+        status.applied_index <= status.commit_index &&
+        status.backfilling === false && Array.isArray(status.voters) && status.voters.length >= 3 &&
+        new Set(status.voters).size === status.voters.length && status.voters.includes(leader) &&
+        status.voters.every(id => memberIds.has(id)) && Array.isArray(status.learners) && status.learners.length === 0;
+    }
+    for (const group of groups) {
+      const leads = group.leader_member_id === cluster.local_member_id;
+      check(healthyGroup(group.local, group.leader_member_id, cluster.local_member_id) &&
+        group.under_replicated === (leads ? false : null),
+        'current-group-has-member-leader-term-three-voters-and-local-indexes');
+      if (group.shard_id !== null && group.local.voters.includes(self.member_id)) {
+        const hosted = self.groups.filter(item => item.shard_id === group.shard_id);
+        check(hosted.length === 1 && healthyGroup(hosted[0].status, group.leader_member_id, self.member_id),
+          'answering-member-reports-each-group-it-hosts');
+      }
+    }
+    const book = view => JSON.stringify(view.members.filter(member => member.persisted_phase !== 'REMOVED')
+      .map(member => [member.member_id, member.advertise]).sort((a, b) => a[0] - b[0]));
+    const group = (view, shard) => shard === null ? view.metadata : view.shards.find(item => item.shard_id === shard);
+    const rounds = [];
+    for (let round = 0; round < 2; round += 1) {
+      const reports = await memberReports();
+      check(reports.length === members.length && reports.every(view => view && view.member === true &&
+        memberIds.has(view.local_member_id)) && new Set(reports.map(view => view.local_member_id)).size === reports.length,
+        'one-own-report-from-each-member');
+      check(reports.every(view => view.cluster_id === cluster.cluster_id && Array.isArray(view.members) &&
+        Array.isArray(view.shards) && book(view) === book(cluster)),
+        'members-own-reports-name-the-same-cluster-and-members');
+      for (const expected of groups) {
+        const hosts = reports.filter(view => group(view, expected.shard_id));
+        check(expected.local.voters.every(voter => hosts.some(view => view.local_member_id === voter)) &&
+          hosts.every(view => {
+            const seen = group(view, expected.shard_id);
+            return seen.leader_member_id === expected.leader_member_id && seen.local?.term === expected.local.term;
+          }), 'members-own-reports-agree-on-each-groups-leader-and-term');
+        const leader = reports.find(view => view.local_member_id === expected.leader_member_id);
+        check(group(leader, expected.shard_id).under_replicated === false, 'group-leaders-own-report-is-not-under-replicated');
+      }
+      rounds.push(reports);
+    }
+    for (const expected of groups) {
+      const leader = group(rounds[0].find(view => view.local_member_id === expected.leader_member_id), expected.shard_id).local;
+      for (const voter of leader.voters) {
+        const own = group(rounds[1].find(view => view.local_member_id === voter), expected.shard_id).local;
+        check(own && own.commit_index >= leader.commit_index && own.persisted_index >= leader.commit_index,
+          'each-voters-own-report-has-the-group-caught-up-to-its-leaders-commit');
+      }
+    }
+    const rendered = value => value === null ? 'null' : typeof value === 'object' ? JSON.stringify(value, null, 2) : String(value);
+    const expectedView = {fields: [], tables: []};
+    for (const [key, value] of Object.entries(cluster)) {
+      if (Array.isArray(value) && value.length && value.every(row => row !== null && typeof row === 'object' && !Array.isArray(row))) {
+        const keys = [...new Set(value.flatMap(row => Object.keys(row)))];
+        expectedView.tables.push({caption: key.replaceAll('_', ' '), heads: keys.map(name => name.replaceAll('_', ' ')),
+          rows: value.map(row => keys.map(name => rendered(row[name])))});
+      } else expectedView.fields.push([key.replaceAll('_', ' '), rendered(value)]);
+    }
+    check(await page.locator('#cluster-status').isVisible(), 'actual-cluster-status-rendered');
+    const view = await page.locator('#cluster-status').evaluate(area => ({
+      fields: [...area.querySelectorAll('dt')].map(dt => [dt.textContent, dt.nextElementSibling.textContent]),
+      tables: [...area.querySelectorAll('table')].map(table => ({caption: table.querySelector('caption').textContent,
+        heads: [...table.querySelectorAll('thead th')].map(th => th.textContent),
+        rows: [...table.querySelectorAll('tbody tr')].map(row => [...row.children].map(cell => cell.textContent))})),
+      dash: area.textContent.includes('\u2014'),
+    }));
+    check(!view.dash && JSON.stringify({fields: view.fields, tables: view.tables}) === JSON.stringify(expectedView),
+      'cluster-view-shows-the-API-members-answer-with-each-null-as-null');
+    const cells = [...view.fields.map(([, value]) => value), ...view.tables.flatMap(table => table.rows.flat())];
+    return {members: members.length, shards: cluster.shards.length, reports: rounds.length * members.length,
+      null_cells: cells.filter(value => value === 'null').length,
+      view_sha256: crypto.createHash('sha256').update(JSON.stringify(view)).digest('hex')};
+  }
+
+  if (config.focus === 'cluster') {
+    const activated = await admit(trustedProfile, 'cluster-gate-only');
+    check(activated.active && activated.oidc_reason == null, 'ordinary-admin-activates-real-cluster-login');
+    await login('valid');
+    const cluster = await clusterGate();
+    await drain();
+    fs.writeFileSync(path.join(config.artifacts, 'browser-cluster-result.json'), JSON.stringify({
+      synthetic_not_human: true, full_acceptance: false, scope: 'three-member-cluster-gate-only', checks, cluster,
+      operations: Object.fromEntries([...observed].map(([operation, rows]) => [operation, {
+        requests: rows.length, success: rows.filter(row => row.status >= 200 && row.status < 400).length,
+      }])),
+    }, null, 2) + '\n', {flag: 'wx', mode: 0o600});
+    await context.close();
+    return;
   }
 
   if (config.focus === 'stream-auth') {
@@ -1307,78 +1449,9 @@ async function main() {
       requests: rows.length, success: rows.filter(row => row.status >= 200 && row.status < 400).length,
     }])),
   }, null, 2) + '\n', {flag: 'wx', mode: 0o600});
-  const cluster = await navigate('#nav-cluster', '/v1/cluster/status', 'cluster-status');
-  check((observed.get('GET /v1/cluster/status') || []).some(row => row.status === 200), 'mandatory-browser-operation-GET /v1/cluster/status');
-  check(cluster && cluster.member === true, 'cluster-membership-required-not-standalone');
-  // Contract: kronik-cluster/src/status.rs, authenticated current-boot observations.
-  const uint = value => Number.isSafeInteger(value) && value >= 0;
-  const positive = value => uint(value) && value > 0;
-  check(typeof cluster.cluster_id === 'string' && cluster.cluster_id.length > 0 &&
-    positive(cluster.local_member_id) && positive(cluster.metadata_durable_index) &&
-    positive(cluster.observation_timeout_ms) && positive(cluster.configuration_epoch) &&
-    cluster.active_barrier === null, 'cluster-durable-control-index-and-applied-epoch-with-no-active-barrier');
-  check(Array.isArray(cluster.members) && cluster.members.length >= 3 &&
-    cluster.members.every(member => member && positive(member.member_id)) &&
-    new Set(cluster.members.map(member => member.member_id)).size === cluster.members.length,
-    'cluster-distinct-member-identities');
-  const members = cluster.members.filter(member => member.persisted_phase !== 'REMOVED');
-  const memberIds = new Set(members.map(member => member.member_id));
-  check(members.length >= 3 && memberIds.has(cluster.local_member_id) &&
-    new Set(members.map(member => member.advertise)).size === members.length &&
-    new Set(members.map(member => member.registered_boot_id)).size === members.length &&
-    members.every(member => member.persisted_phase === 'ACTIVE' && member.ready === true &&
-      member.live === true && member.fresh === true && member.metadata_recovery_admitted === true &&
-      member.execution_admitted === true && typeof member.name === 'string' && member.name.length > 0 &&
-      typeof member.advertise === 'string' && member.advertise.length > 0 &&
-      member.labels && typeof member.labels === 'object' && !Array.isArray(member.labels) &&
-      Object.values(member.labels).every(value => typeof value === 'string') &&
-      typeof member.engine_version === 'string' && member.engine_version.length > 0 &&
-      member.engine_version === member.committed_engine_version &&
-      /^[a-f0-9]{64}$/.test(member.registered_boot_id) && member.registered_boot_id === member.observed_boot_id &&
-      positive(member.registered_incarnation) && member.registered_incarnation === member.observed_incarnation &&
-      positive(member.registration_metadata_index) && member.registration_metadata_index <= cluster.metadata_durable_index &&
-      uint(member.observation_age_ms) && member.observation_age_ms < cluster.observation_timeout_ms &&
-      positive(member.free_disk_bytes) && positive(member.clock_unix_ms) && member.metadata_lag === 0),
-    'real-current-live-three-member-runtime-engine-clock-disk-lag-and-boot-authority');
-  check(new Set(members.map(member => member.engine_version)).size === 1, 'current-cluster-engines-match');
-  check(cluster.metadata && cluster.metadata.shard_id === null &&
-    Array.isArray(cluster.shards) && cluster.shards.length > 0 &&
-    cluster.shards.every((shard, index) => shard.shard_id === index), 'concrete-metadata-and-contiguous-shard-groups');
-  const groups = [cluster.metadata, ...cluster.shards];
-  function healthyGroup(status, leader, reporter) {
-    return status && positive(status.term) && ['LEADER', 'FOLLOWER'].includes(status.role) &&
-      status.leader_member_id === leader && memberIds.has(leader) &&
-      (status.role === 'LEADER' ? leader === reporter && status.leader_term === status.term :
-        leader !== reporter && status.leader_term === null) &&
-      ['commit_index', 'applied_index', 'persisted_index', 'durable_index'].every(field => uint(status[field])) &&
-      status.applied_index <= status.commit_index && status.persisted_index >= status.commit_index &&
-      status.backfilling === false && Array.isArray(status.voters) && status.voters.length >= 3 &&
-      new Set(status.voters).size === status.voters.length && status.voters.includes(leader) &&
-      status.voters.every(id => memberIds.has(id)) && Array.isArray(status.learners) && status.learners.length === 0;
-  }
-  for (const group of groups) {
-    check(group.under_replicated === false &&
-      healthyGroup(group.local, group.leader_member_id, cluster.local_member_id),
-      'current-group-has-concrete-healthy-leader-and-replication');
-    for (const voter of group.local.voters) {
-      const member = members.find(member => member.member_id === voter);
-      const hosted = Array.isArray(member.groups) ? member.groups.filter(item => item.shard_id === group.shard_id) : [];
-      check(hosted.length === 1 && hosted[0].replication_lag === 0 &&
-        uint(hosted[0].lag_reference_commit_index) &&
-        hosted[0].lag_reference_commit_index === hosted[0].status.applied_index &&
-        healthyGroup(hosted[0].status, group.leader_member_id, voter) &&
-        hosted[0].status.term === group.local.term,
-        'current-voter-hosts-same-term-caught-up-group-with-real-leader');
-    }
-  }
-  // The durable image can precede the Raft loop's applied notification.
-  check(cluster.metadata.local.durable_index >= cluster.metadata_durable_index,
-    'control-authority-is-durable-metadata-index-not-actor-lsn');
-  const clusterText = await page.locator('#cluster-status').textContent();
-  check(await page.locator('#cluster-status').isVisible(), 'actual-cluster-status-rendered');
-  for (const member of members) check(clusterText.includes(member.advertise), 'actual-current-cluster-member-rendered');
+  const cluster = await clusterGate();
   await drain();
-  const evidence = {synthetic_not_human: true, full_acceptance: true, checks, operations: Object.fromEntries([...observed].map(([operation, rows]) => [operation, {requests: rows.length, success: rows.filter(row => row.status >= 200 && row.status < 400).length}]))};
+  const evidence = {synthetic_not_human: true, full_acceptance: true, checks, cluster, operations: Object.fromEntries([...observed].map(([operation, rows]) => [operation, {requests: rows.length, success: rows.filter(row => row.status >= 200 && row.status < 400).length}]))};
   fs.writeFileSync(path.join(config.artifacts, 'browser-result.json'), JSON.stringify(evidence, null, 2) + '\n', {flag: 'wx', mode: 0o600});
   await context.close();
 }

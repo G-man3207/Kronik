@@ -899,7 +899,11 @@ shard has (`configuration_epoch`) and one being copied (`active_barrier`),
 and the members with their addresses. Each entry in `shards[]` names the
 `shard_id` and `leader_member_id`. Its `local` object gives this replica's
 `term`, `commit_index`, `applied_index`, `persisted_index`, `voters` and
-`learners`. The command asks the local member over the cluster port with
+`learners`. Only the reporting member's own row in `members[]` has its
+engine, clock, free disk (`free_disk_bytes`), observation age and hosted
+`groups`: in another member's row they are null and `groups` is empty,
+because this member does not observe them. Run the command on that member
+for its view. The command asks the local member over the cluster port with
 the member's certificate, so it works on followers too. With `--json` the
 same object is one line, and a failure is the error JSON on stdout. Without
 `--json`, a failure is the error text on standard error, with a code and a

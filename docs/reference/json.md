@@ -1260,6 +1260,7 @@ below it was is unknown, and `frames_written` is null.
       "$ref": "#/components/schemas/ClusterNullableIndex"
     },
     "under_replicated": {
+      "description": "Reported by the group's leader: true while a voter is behind its commit index or was not heard from. Null on a member that follows the group.",
       "type": [
         "boolean",
         "null"
@@ -1396,9 +1397,11 @@ below it was is unknown, and `frames_written` is null.
       "type": "string"
     },
     "clock_unix_ms": {
-      "$ref": "#/components/schemas/ClusterNullableIndex"
+      "$ref": "#/components/schemas/ClusterNullableIndex",
+      "description": "The member's wall clock, in the answering member's own row; null in another member's."
     },
     "committed_engine_version": {
+      "description": "The answering member's engine, the same in every row: the cluster commits no engine per member.",
       "type": "string"
     },
     "drained": {
@@ -1406,21 +1409,26 @@ below it was is unknown, and `frames_written` is null.
       "type": "boolean"
     },
     "engine_version": {
+      "description": "The engine of the member's daemon, in the answering member's own row; null in another member's.",
       "type": [
         "string",
         "null"
       ]
     },
     "execution_admitted": {
+      "description": "From the committed member book: true until the member is removed.",
       "type": "boolean"
     },
     "free_disk_bytes": {
-      "$ref": "#/components/schemas/ClusterNullableIndex"
+      "$ref": "#/components/schemas/ClusterNullableIndex",
+      "description": "Free bytes of the file system of the member's data directory, in the answering member's own row; null in another member's."
     },
     "fresh": {
+      "description": "The same as `live`.",
       "type": "boolean"
     },
     "groups": {
+      "description": "The shard groups the member hosts, in the answering member's own row. Another member's list is empty because the answering member does not observe it, not because that member hosts no group; that member's own report has it.",
       "items": {
         "$ref": "#/components/schemas/ClusterHostedGroupStatus"
       },
@@ -1433,6 +1441,7 @@ below it was is unknown, and `frames_written` is null.
       "type": "object"
     },
     "live": {
+      "description": "True in the answering member's own row, and for a peer that it heard from since its last quorum check while it leads shard 0. A member that follows shard 0 reports every other member as not live.",
       "type": "boolean"
     },
     "member_id": {
@@ -1440,22 +1449,27 @@ below it was is unknown, and `frames_written` is null.
       "type": "integer"
     },
     "metadata_lag": {
-      "$ref": "#/components/schemas/ClusterNullableIndex"
+      "$ref": "#/components/schemas/ClusterNullableIndex",
+      "description": "Entries of shard 0's committed log that a peer has not matched, as the answering member measures it while it leads shard 0; null in its own row and for a member that follows shard 0."
     },
     "metadata_recovery_admitted": {
+      "description": "From the committed member book: true until the member is removed.",
       "type": "boolean"
     },
     "name": {
       "type": "string"
     },
     "observation_age_ms": {
-      "$ref": "#/components/schemas/ClusterNullableIndex"
+      "$ref": "#/components/schemas/ClusterNullableIndex",
+      "description": "0 in the answering member's own row; null in another member's."
     },
     "observed_boot_id": {
-      "$ref": "#/components/schemas/ClusterNullableBoot"
+      "$ref": "#/components/schemas/ClusterNullableBoot",
+      "description": "Null: a member has no boot identity (M16)."
     },
     "observed_incarnation": {
-      "$ref": "#/components/schemas/ClusterNullableMemberId"
+      "$ref": "#/components/schemas/ClusterNullableMemberId",
+      "description": "Null: a member has no incarnation (M16)."
     },
     "persisted_phase": {
       "enum": [
@@ -1466,16 +1480,20 @@ below it was is unknown, and `frames_written` is null.
       ]
     },
     "ready": {
+      "description": "`live`, and the member is not removed.",
       "type": "boolean"
     },
     "registered_boot_id": {
-      "$ref": "#/components/schemas/ClusterNullableBoot"
+      "$ref": "#/components/schemas/ClusterNullableBoot",
+      "description": "Null: a member has no boot identity (M16)."
     },
     "registered_incarnation": {
-      "$ref": "#/components/schemas/ClusterNullableMemberId"
+      "$ref": "#/components/schemas/ClusterNullableMemberId",
+      "description": "Null: a member has no incarnation (M16)."
     },
     "registration_metadata_index": {
-      "$ref": "#/components/schemas/ClusterNullableMemberId"
+      "$ref": "#/components/schemas/ClusterNullableMemberId",
+      "description": "Null: unsupported (M16)."
     }
   },
   "required": [
@@ -1636,7 +1654,7 @@ below it was is unknown, and `frames_written` is null.
 
 ```json
 {
-  "description": "Ordinary receiver-local cluster observations, not a ReadIndex certificate or execution authority. Null means unsupported, stale or unobserved; no fields are omitted.",
+  "description": "Ordinary receiver-local cluster observations, not a ReadIndex certificate or execution authority. Null means unsupported, stale or unobserved; no fields are omitted. The answering member reports what it observes itself: its own row of `members` and its own replica of each group. Another member's row holds the committed member book and what the answering member's replica of shard 0 tells of that member; its engine, clock, free disk and observation age are null and its `groups` is empty, because the answering member does not observe them. Each member answers its own report (`kronik cluster status`).",
   "oneOf": [
     {
       "additionalProperties": false,

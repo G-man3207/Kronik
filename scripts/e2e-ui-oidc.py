@@ -60,6 +60,22 @@ discovers or probes another endpoint. Full acceptance requires an actual member
 with at least three members and healthy leader/shard metadata. Standalone mode
 intentionally fails that final gate; it never claims partial data as full proof.
 
+The cluster gate (#2008) requires only what the member serving the API, the
+leader of shard 0, observes itself; boot ids, incarnations and the other
+members' engine, clock and disk may be null and their groups empty. It
+proves membership, leadership and replication from each member's own
+report: the manifest's
+"member_status_commands":[["/private/fixture/status-1"],...] holds one owned
+executable per member, with the same requirements as the supervisor's, that
+prints that member's `kronik cluster status --json` (on its host, e.g. over
+ssh). The reports, asked twice, must name the same cluster and members, agree
+on every group's leader and term, have each leader report its group not
+under-replicated, and have every voter caught up to what its leader had
+committed. The browser must show the API member's answer, each null as null.
+--cluster-only runs only that gate, after an OIDC sign-in, against a live
+fixture whose manifest has exactly owned_synthetic_fixture, origin, socket,
+data_dir and member_status_commands; it is not full M27 acceptance.
+
 Default guest inputs are the existing test-actor builds counter-respond.wasm
 (--features respond) and counter-step2.wasm (--features step2). Both retain the
 public increment route (one then two); removing respond in the candidate
@@ -516,6 +532,27 @@ def private_file(path):
     return path
 
 
+def owned_capability(command, root):
+    require(isinstance(command, list) and len(command) == 1 and
+            isinstance(command[0], str) and "\0" not in command[0] and Path(command[0]).is_absolute(),
+            "A live capability is one absolute private owned executable")
+    executable = private_file(command[0])
+    require(executable.resolve().is_relative_to(root.resolve()) and os.access(executable, os.X_OK),
+            "Live capability must be executable inside the owned fixture root")
+    return command
+
+
+def member_report(command, root, env, deadline):
+    """One member's own `kronik cluster status --json`, printed by its owned
+    capability (#2008). Its output names the members' addresses: never printed."""
+    result = subprocess.run(command, cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                            timeout=max(0.1, min(30, deadline - time.monotonic())), start_new_session=True)
+    require(result.returncode == 0 and len(result.stdout) < 1 << 20, "Owned member status capability failed")
+    report = json.loads(result.stdout)
+    require(isinstance(report, dict) and report.get("member") is True, "Member status capability must print a member's own report")
+    return report
+
+
 def loopback_url(value):
     url = urlsplit(value)
     require(url.scheme == "https" and url.hostname == "localhost" and url.port and not url.username and
@@ -551,6 +588,7 @@ def main():
     parser.add_argument("--live-fixture", help="Private explicit owned integrated fixture manifest")
     parser.add_argument("--sandboxed", action="store_true", help="Already inside an operator-enforced isolated loopback sandbox with read-only code/tooling, scratch-only writes, cgroup memory/pid/disk limits")
     parser.add_argument("--stream-auth-only", action="store_true", help="Independent real cookie SSE/WS/logout consumer only; no guest/fork/body/model/kernel, not full M27 acceptance")
+    parser.add_argument("--cluster-only", action="store_true", help="Only the cluster gate, against a live fixture that leads shard 0 of a cluster of three; not full M27 acceptance")
     parser.add_argument("--issuer-port", type=int, default=19443)
     parser.add_argument("--admin-port", type=int, default=19444)
     parser.add_argument("--timeout", type=int, default=240)
@@ -573,11 +611,15 @@ def main():
     require(not (args.live_fixture or args.provider_only) or args.fixture_root, "Provider/live mode requires --fixture-root")
     require(not args.stream_auth_only or not (args.prepare_only or args.provider_only),
             "Stream authentication focus requires an actual product, not a provider/preparation-only run")
+    require(not args.cluster_only or (args.live_fixture and not args.stream_auth_only),
+            "Cluster gate focus requires a live fixture that is a cluster member, and no other focus")
     if not (args.prepare_only or args.provider_only):
         prerequisites = [("Node", args.node), ("Chrome", args.chrome),
                          ("Playwright", str(Path(args.playwright) / "package.json"))]
         if not args.stream_auth_only:
-            prerequisites += [("axe-core", args.axe), ("counter guest", args.counter), ("candidate guest", args.candidate)]
+            prerequisites.append(("axe-core", args.axe))
+        if not (args.stream_auth_only or args.cluster_only):
+            prerequisites += [("counter guest", args.counter), ("candidate guest", args.candidate)]
         for name, path in prerequisites:
             require(Path(path).is_file(), f"Missing {name}: provision explicitly; no auto-install")
         require(os.access(args.node, os.X_OK) and os.access(args.chrome, os.X_OK), "Node and Chrome must be executable; provision explicitly, no auto-install")
@@ -630,16 +672,21 @@ def main():
         gateway = "https://localhost:19445"
         socket_path = str(root / "api.sock")
         data_dir = root / "data"
+        status_commands = None
         if args.live_fixture:
             live = json.loads(private_file(args.live_fixture).read_text())
             require(live.get("owned_synthetic_fixture") is True, "Live mode requires an explicit owned synthetic fixture declaration")
             required = {"owned_synthetic_fixture", "origin", "socket", "data_dir"}
-            if not args.stream_auth_only:
+            optional = set()
+            if args.cluster_only:
+                required.add("member_status_commands")
+            elif not args.stream_auth_only:
                 required |= {"gateway", "restart_command", "approval_fault_command"}
-            require(set(live) == required,
+                optional.add("member_status_commands")
+            require(required <= set(live) <= required | optional,
                     "Live manifest accepts only the exact owned coordinates and required supervisor capabilities")
             origin = loopback_url(live["origin"])
-            gateway = loopback_url(live["gateway"]) if not args.stream_auth_only else origin
+            gateway = loopback_url(live["gateway"]) if "gateway" in required else origin
             socket_path = live["socket"]
             owned_socket = Path(socket_path)
             require(owned_socket.is_absolute() and owned_socket.resolve().is_relative_to(root.resolve()) and
@@ -649,17 +696,14 @@ def main():
             data_dir = Path(live["data_dir"])
             require(data_dir.is_absolute() and data_dir.resolve().is_relative_to(root.resolve()) and
                     data_dir.is_dir() and not data_dir.is_symlink(), "Live data must be inside the owned fixture root")
-            if not args.stream_auth_only:
-                for name in ["restart_command", "approval_fault_command"]:
-                    command = live.get(name)
-                    require(isinstance(command, list) and len(command) == 1 and
-                            isinstance(command[0], str) and "\0" not in command[0] and Path(command[0]).is_absolute(),
-                            "Live recovery requires one absolute private owned capability executable")
-                    executable = private_file(command[0])
-                    require(executable.resolve().is_relative_to(root.resolve()) and os.access(executable, os.X_OK),
-                            "Live capability must be executable inside the owned fixture root")
-                restart_command = live["restart_command"]
-                fault_command = live["approval_fault_command"]
+            if "restart_command" in required:
+                restart_command = owned_capability(live["restart_command"], root)
+                fault_command = owned_capability(live["approval_fault_command"], root)
+            if "member_status_commands" in live:
+                commands = live["member_status_commands"]
+                require(isinstance(commands, list) and len(commands) >= 3,
+                        "The cluster gate needs one owned status capability per member, at least three")
+                status_commands = [owned_capability(command, root) for command in commands]
         clean_env = {"PATH": "/usr/bin:/bin", "HOME": str(root), "TMPDIR": str(root), "LANG": "C.UTF-8",
                      "SSL_CERT_FILE": str(root / "ca.pem"), "NODE_EXTRA_CA_CERTS": str(root / "ca.pem")}
         daemon_env = {**clean_env, "KRONIK_MASTER_KEY": secrets.token_hex(32)}
@@ -744,6 +788,8 @@ def main():
                         "timeout_ms": max(1000, int((run_deadline - time.monotonic() - 5) * 1000))}
             if args.stream_auth_only:
                 manifest.update(focus="stream-auth", stream_source="metadata" if args.live_fixture else "actor-native")
+            elif args.cluster_only:
+                manifest.update(focus="cluster")
             node = subprocess.Popen([args.node, str(ROOT / "scripts/test-ui-browser.cjs")],
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                     cwd=root, env=clean_env, start_new_session=True)
@@ -864,8 +910,14 @@ def main():
                     break
                 require(len(line) < 512, "Bounded private browser lifecycle request required")
                 request = json.loads(line)
-                require(not args.stream_auth_only,
-                        "Independent stream authentication never invokes recovery, approval/key-fault or kernel lifecycle capabilities")
+                if request == {"action": "member_reports"} and not args.stream_auth_only:
+                    require(status_commands is not None, "The cluster gate needs the live fixture's member_status_commands")
+                    reports = [member_report(command, root, clean_env, run_deadline) for command in status_commands]
+                    node.stdin.write(json.dumps({"ok": True, "reports": reports}).encode() + b"\n")
+                    node.stdin.flush()
+                    continue
+                require(not (args.stream_auth_only or args.cluster_only),
+                        "Independent stream authentication and the cluster gate never invoke recovery, approval/key-fault or kernel lifecycle capabilities")
                 if isinstance(request, dict) and request.get("action") == "gateway_cookie_protection":
                     require(not gateway_cookie_protection_done and next(restart_order, None) is None,
                             "cookie-protection-follows-all-owned-recovery-restarts-exactly-once")
@@ -923,6 +975,18 @@ def main():
                      {"synthetic_not_human": True, "full_acceptance": False, "scope": "independent-cookie-stream-authentication-only",
                       "stats": provider.stats})
                 print("Independent M27/M30 cookie stream authentication passed; not full M27 acceptance.")
+                return
+            if args.cluster_only:
+                provider.stats = provider_control(root, provider, "valid")["stats"]
+                require(provider.stats["pkce_verified"] >= 1 and provider.stats["app_cookie_observed"] == 0,
+                        "The cluster gate requires an actual PKCE login without credential leakage")
+                report = json.loads(private_file(artifacts / "browser-cluster-result.json").read_text())
+                require(report.get("full_acceptance") is False and report.get("scope") == "three-member-cluster-gate-only",
+                        "Cluster gate evidence cannot claim full M27 acceptance")
+                save(artifacts / "oidc-cluster-result.json",
+                     {"synthetic_not_human": True, "full_acceptance": False, "scope": "three-member-cluster-gate-only",
+                      "stats": provider.stats})
+                print("M27 cluster gate passed against the members' own reports; not full M27 acceptance.")
                 return
             require(approval_protection_done, "actual-stored-approval-protection-and-private-key-fault-proof-required")
             require(gateway_cookie_protection_done, "actual-browser-admin-cookie-guest-WAL-isolation-proof-required")
