@@ -1143,7 +1143,8 @@ impl Api {
                 )),
             }
         }
-        .await;
+        .await
+        .map_err(|e| self.node.stopped_read_error(e));
         Self::answer(result)
     }
 

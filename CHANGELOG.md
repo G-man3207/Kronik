@@ -6,6 +6,15 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Cluster: a read of another shard whose node stops under it is
+  `NOT_LEADER`, not `INTERNAL` (#2127).** A read of an actor, a turn or a
+  trace on a shard above 0, such as `GET /v1/actors/<kind>/<key>/history`,
+  that was running when its member lost the shard failed with 500
+  `INTERNAL` "log I/O failed: the shard's node was stopped": the member
+  stops the shard's node and its file operations. It now answers 503
+  `NOT_LEADER`, as other reads during a leadership change do, so the
+  client asks again and the shard's new leader answers.
+
 - **`kronik upgrade roll` changes a cluster's binary one member at a time
   (M19, #2003).** Run it as root on a member, with the new binary at
   `--binary` on every member's host. It drains each member in turn, the

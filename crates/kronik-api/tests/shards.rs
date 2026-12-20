@@ -309,6 +309,70 @@ async fn dot_key_history_reaches_the_right_actor_and_shard() {
     }
 }
 
+/// #2127: shard 1's node stops under reads of its actor's history and of
+/// its turn, as a member stops it when the shard's leadership moves, and
+/// their file operations fail: its log's segments are gone. Each read is
+/// `NOT_LEADER`, which the client asks again, not the `INTERNAL` of that
+/// failure; while the node runs, such a failure stays `INTERNAL`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_whose_node_stops_under_it_is_not_leader() {
+    fn segments(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let path = e.unwrap().path();
+            if path.is_dir() {
+                segments(&path, out);
+            } else if path.extension().is_some_and(|x| x == "seg") {
+                out.push(path);
+            }
+        }
+    }
+    let (dir0, dir1) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let node0 = start_node(dir0.path()).await;
+    let node1 = start_local(
+        Env::real(tokio::runtime::Handle::current()),
+        dir1.path(),
+        NodeConfig {
+            shard: 1,
+            ..NodeConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+    let remote = Api::new(node1.clone());
+    let deploy = json!({"wasm_base64": wasm("counter"), "reason": "deploy"});
+    let (s, v) = call(&remote, "POST", "/v1/deployments", deploy).await;
+    assert_eq!(s, 200, "{v}");
+    let sent = send(&remote, "counter/one-read", "increment").await;
+    let api = Api::new(node0.clone()).with_shards(Arc::new(Shards {
+        nodes: vec![node0, node1.clone()],
+        records: AtomicUsize::new(0),
+    }));
+    let history = "/v1/actors/counter/one-read/history".to_owned();
+    let turn = format!("/v1/turns/{}", sent["turn_id"].as_str().unwrap());
+    for path in [&history, &turn] {
+        let (s, v) = settled(&api, "GET", path, Value::Null).await;
+        assert_eq!(s, 200, "{path}: {v}");
+    }
+    let mut segs = Vec::new();
+    segments(dir1.path(), &mut segs);
+    assert!(!segs.is_empty());
+    for seg in &segs {
+        std::fs::rename(seg, seg.with_extension("moved")).unwrap();
+        std::os::unix::fs::symlink(seg.with_extension("gone"), seg).unwrap();
+    }
+    for path in [&history, &turn] {
+        let (s, v) = call(&api, "GET", path, Value::Null).await;
+        let code = v["error"]["code"].as_str();
+        assert_eq!((s, code), (500, Some("INTERNAL")), "{path}: {v}");
+    }
+    node1.halt("shard 1's leadership went".into());
+    for path in [&history, &turn] {
+        let (s, v) = call(&api, "GET", path, Value::Null).await;
+        let code = v["error"]["code"].as_str();
+        assert_eq!((s, code), (503, Some("NOT_LEADER")), "{path}: {v}");
+    }
+}
+
 /// #1809: the caller and callee are both on shard 1. Follow the links
 /// down from the caller and back up from the callee through shard 0's API.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
