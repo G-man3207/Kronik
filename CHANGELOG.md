@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Cluster: a connection to another member that does not open is tried
+  again from a new socket (#2125).** A member waited its full 3 s connect
+  timeout when one TCP handshake to another member went unanswered, and
+  then answered the forward `NOT_LEADER`, although that member still led
+  the shard. A path can drop every packet of one connection: members in
+  containers on Tailscale hosts lost each connection whose translated
+  source port was the one Tailscale's peer API listens on, about one in
+  28,000. A handshake without an answer after a second is now raced by one
+  from a new socket, on another port, within the same 3 s. This covers the
+  cluster port and a follower's gateway hop to the leader. See
+  [ADR 0172](docs/adr/0172-a-forward-lasts-while-its-leader-is-heard.md).
+
 - **`kronik propose` follows its proposal through a secret inventory
   rebuild (#2126).** The command polls its proposal until the replay is
   done, and ended with `SECRET_UNAVAILABLE` ("following it failed") when a

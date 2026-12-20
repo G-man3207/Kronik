@@ -5848,14 +5848,8 @@ async fn relay(
     pin: Option<(&[u8; 32], IpAddr)>,
     wait: Duration,
 ) -> hyper::Response<Full<Bytes>> {
-    let stream = match tokio::time::timeout(
-        HOP_TLS_TIMEOUT,
-        tokio::net::TcpStream::connect(gateway),
-    )
-    .await
-    {
-        Ok(Ok(s)) => s,
-        _ => return not_leader("the leader's gateway is unreachable; retry shortly"),
+    let Ok(stream) = transport::connect_tcp(gateway, HOP_TLS_TIMEOUT).await else {
+        return not_leader("the leader's gateway is unreachable; retry shortly");
     };
     if let Some((key, client)) = pin
         && let Ok(addr) = stream.local_addr()

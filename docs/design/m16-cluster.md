@@ -382,8 +382,12 @@ client with 401 from the request's headers, before reading its body.
 
 The listener waits for a slot before `accept`, so the port's share of the
 open-file limit includes handshakes (#1742). After TLS, at most half the
-slots can be held by clients without certificates. TLS and HTTP/2 each
-have 3 s to finish the handshake. A connection with no open stream times
+slots can be held by clients without certificates. TCP, TLS and HTTP/2
+each have 3 s to finish the handshake. A TCP handshake without an answer
+after a second is raced by another one from a new socket, on another
+source port, and the first to finish is used (ADR 0172, amendment
+2026-12-20, #2125); a follower's gateway hop to the leader opens its
+connection the same way. A connection with no open stream times
 out in 3 s; that deadline does not cut short a `/run` waiting for a turn
 (ADR 0173). A member reconnects a closed idle link before sending its
 next frame. Each connection allows 16 concurrent requests (#1417). A
@@ -780,17 +784,27 @@ grants of `scripts/cluster-docker.py`.
 | --- | --- | --- |
 | Three nodes form a cluster; actors over the shards | `cluster-m16.py`, `distribution` | Twice: the shards led 6, 5 and 5 by the members; 48 counters on all 16 shards, at least 12 on each member's |
 | A node killed under load: nothing acknowledged lost; turns in progress resumed from the replicated `TurnBegin` | `cluster-m16.py`, `failover`; `cluster-failover.py`, `cluster-retention.py`, `cluster-privacy.py`, `cluster-secrets.py`, `cluster-connections.py` | Twice: forwards at 20/s while a member that led five shards and then the leader of shard 0 were killed and kept down for 20 s, 1,346 and 1,441 forwards, each answered once and each sender's and receiver's counter right. The three fetches held in progress at each kill (12 in all) each arrived again from another member with the same `idempotency-key`, and each ran in one turn. The other scripts passed |
-| Messages between shards exactly once when the leader changes in a delivery | the same forwards; `cluster-partition.py`; `cluster-slow-call.py` | Exactly once in every run. The partition test ran four times with 2,000 forwards: in the first, one attempt of 2,503 waited 3.05 s, over its 3 s bound, for a `NOT_LEADER` that the new leader of shard 0 gave for shard 8, whose leader had not changed; the others' longest waits were 1.03, 1.13 and 1.76 s |
+| Messages between shards exactly once when the leader changes in a delivery | the same forwards; `cluster-partition.py`; `cluster-slow-call.py` | Exactly once in every run. The partition test ran four times with 2,000 forwards: in the first, one attempt of 2,503 waited 3.05 s, over its 3 s bound, for a `NOT_LEADER` that the new leader of shard 0 gave for shard 8, whose leader had not changed (a connection that never opened, below); the others' longest waits were 1.03, 1.13 and 1.76 s |
 | Two kinds switched at one epoch | `cluster-m16.py`, `epoch` | Four promotes of `counter` and `notes` under load on 14 to 16 shards each: the last turn of the old code of either kind began 125, 419, 275 and 396 ms before the first of the new |
 | Logical time with a leader 30 s behind | `cluster-m16.py`, `clock` | One member's clock 30.2 s behind while it led all 16 shards, then 29.8 s ahead and drained: 2,546 forwards and 5,188 turns, no actor's logical time back, no receipt before its sending |
 | `--rate 2/s` across three nodes | `cluster-m16.py`, `rate` | Twice: 30 fetches from counters on every member's shards arrived from all three, at most 2 in any 1 s, 1.61 a second |
 | Partitions, clock jumps and broken disks on real VMs | `cluster-partition.py`; `clock`; `disk`; after `failover`, `clock` and `disk`, the logs | Above, and: writes failed for 35 s on the disk of the member that led shard 0 and five more; it stopped with "fatal storage failure", was repaired with fsck and caught up; 1,100 forwards exactly once. Every member's copies of every shard's log matched at the 4,481, 4,787, 13,866 and 3,645 LSNs that they shared. The simulator's half runs in CI (§9) |
 | A v0.1 node becomes a member, its history unchanged | `verify-cluster-migration.py` (#2005) | Passed with the same build, on one machine as the script does |
 
-`cluster-lists.py` and `cluster-leave.py` passed as well. Not covered: the
+`cluster-lists.py` and `cluster-leave.py` passed as well. The partition
+test's slow wait was a connection that never opened (#2125). Each container's
+connections left its VPS with the VPS's Tailscale address and their own
+source port, and a connection on the port where Tailscale's daemon serves its
+peer API had its SYN-ACK answered with a reset before it reached the member,
+retransmissions included, until the 3 s connect timeout. About one
+connection in 28,000 gets that port. Since ADR 0172's amendment of
+2026-12-20, a handshake without an answer after a second is raced from a new
+socket. On the same VPSs, with each member's ephemeral ports narrowed around
+that port, four partition runs met it six times and had longest waits of
+1.09 to 1.79 s. Not covered: the
 members ran in containers, not as the VPSs' own service; nothing measured
-throughput (M32); the partition test's slow wait has no diagnosis yet; and
-neither does a `kronik propose` that, in development on one machine with the
+throughput (M32); and no diagnosis yet explains a `kronik propose` that, in
+development on one machine with the
 short retention of `cluster-docker.py`, stopped following its proposal with
 `SECRET_UNAVAILABLE` while the proposal ran on (`cluster-m16.py` follows it
 again with `kronik proposal wait`). Accepting M16 is the maintainers'

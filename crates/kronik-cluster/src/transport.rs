@@ -47,6 +47,10 @@ const MAX_FRAME_MESSAGES: usize = 4096;
 /// Messages queued for one peer before new ones are dropped.
 const QUEUE: usize = 8192;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long a TCP handshake to a member goes without an answer before another
+/// one, from a new socket, races it ([`connect_tcp`]): the kernel's first SYN
+/// retransmission timeout.
+const CONNECT_AGAIN: Duration = Duration::from_secs(1);
 /// How long [`call`] waits for an answer, and `/join` for its request body.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often [`call_within`] pings a connection while an answer without a
@@ -452,13 +456,54 @@ async fn read_body(mut body: h2::RecvStream, limit: usize) -> Result<Bytes, Tran
 
 type Sender = h2::client::SendRequest<Bytes>;
 
+/// A TCP connection to `addr` within `limit`. While no handshake has been
+/// answered, another one starts from a new socket every second; the first to
+/// finish decides. A retransmitted SYN keeps its source port, so a path that
+/// drops every packet of one connection fails all of them: a NAT that maps
+/// the connection onto a port that something on the way answers itself, for
+/// one (#2125). A new socket gets another port.
+pub async fn connect_tcp(addr: &str, limit: Duration) -> std::io::Result<TcpStream> {
+    let addr = addr.to_owned();
+    first_to_finish(limit, CONNECT_AGAIN, || TcpStream::connect(addr.clone())).await
+}
+
+/// Starts `attempt` now and again every `again` until one finishes, which
+/// decides, or `limit` has passed (`TimedOut`). The others are dropped.
+async fn first_to_finish<T, F>(
+    limit: Duration,
+    again: Duration,
+    mut attempt: impl FnMut() -> F,
+) -> std::io::Result<T>
+where
+    T: Send + 'static,
+    F: Future<Output = std::io::Result<T>> + Send + 'static,
+{
+    let mut next = tokio::time::Instant::now();
+    let deadline = next + limit;
+    let mut attempts = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            Some(done) = attempts.join_next() => {
+                return done.unwrap_or_else(|e| Err(std::io::Error::other(e)));
+            }
+            () = tokio::time::sleep_until(next.min(deadline)) => {
+                if next >= deadline {
+                    return Err(std::io::ErrorKind::TimedOut.into());
+                }
+                attempts.spawn(attempt());
+                next += again;
+            }
+        }
+    }
+}
+
 async fn connect(
     addr: &str,
     cfg: Arc<rustls::ClientConfig>,
 ) -> Result<(Sender, h2::PingPong), TransportError> {
-    let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+    let tcp = connect_tcp(addr, CONNECT_TIMEOUT)
         .await
-        .map_err(|_| io_err(format!("connecting to {addr} timed out")))?
         .map_err(|e| io_err(format!("connecting to {addr}: {e}")))?;
     let _ = tcp.set_nodelay(true);
     let name = ServerName::try_from(SERVER_NAME).map_err(tls_err)?;
