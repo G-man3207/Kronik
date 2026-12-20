@@ -215,7 +215,7 @@
 5 720d59be4f9dca42d416 crates/kronik-runtime/tests/wasi_http.rs
 5 b1e9bca458942a828ed8 crates/kronik-sched/examples/startup_speed.rs
 21 00686b6454efc4469f4c crates/kronik-sched/src/blob_gc.rs
-30 50dc35444c9973c60a52 crates/kronik-sched/src/blobs.rs
+28 db3d725663154edd691e crates/kronik-sched/src/blobs.rs
 40 6597a42eb3ce05488a70 crates/kronik-sched/src/connections.rs
 9 25e3e965a26c0e7bbd66 crates/kronik-sched/src/connections/remote.rs
 8 464475ec7e604995ce89 crates/kronik-sched/src/connections/tests.rs
