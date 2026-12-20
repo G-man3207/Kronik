@@ -4422,39 +4422,43 @@ impl Node {
                 return Err(unavailable());
             }
             let path = root.join(entry).join("state.db");
-            let (rows, config) = self.env.blocking("secret-snapshot-inventory", move || -> Result<_, ApiError> {
-                let connection = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|_| unavailable())?;
-                let modern: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='secret_versions')", [], |row| row.get(0)).map_err(|_| unavailable())?;
-                // A snapshot from before v0.4 has no ledger. It is the state
-                // after the log's records up to its LSN, so the references
-                // the log scan checks vouch for what it can hold, as they do
-                // for the legacy log, whose rule below also covers its config
-                // (ADR 0164). In a store that was never a legacy one, a
-                // snapshot without a ledger has lost it.
-                if !modern && !legacy { return Err(unavailable()); }
-                let mut rows = Vec::new();
-                if modern {
-                    let mut statement = connection.prepare("SELECT record FROM secret_versions ORDER BY name, version").map_err(|_| unavailable())?;
-                    let mut cursor = statement.query([]).map_err(|_| unavailable())?;
-                    while let Some(row) = cursor.next().map_err(|_| unavailable())? {
-                        if rows.len() >= MAX_INVENTORY_VALUES { return Err(unavailable()); }
-                        let bytes: Vec<u8> = row.get(0).map_err(|_| unavailable())?;
-                        let record = pb::SecretVersion::decode(bytes.as_slice()).map_err(|_| unavailable())?;
-                        Record::SecretVersion(record.clone()).validate().map_err(|_| unavailable())?;
-                        rows.push(record);
-                    }
-                }
-                let mut statement = connection.prepare("SELECT kind, record FROM config_records ORDER BY lsn").map_err(|_| unavailable())?;
-                let mut cursor = statement.query([]).map_err(|_| unavailable())?;
-                let mut config = Vec::new();
-                while let Some(row) = cursor.next().map_err(|_| unavailable())? {
-                    if config.len() >= MAX_INVENTORY_VALUES { return Err(unavailable()); }
-                    let kind: u8 = row.get(0).map_err(|_| unavailable())?;
-                    let bytes: Vec<u8> = row.get(1).map_err(|_| unavailable())?;
-                    config.push(Record::decode(kind, &bytes).map_err(|_| unavailable())?);
-                }
-                Ok((rows, config))
-            }).await.ok_or_else(unavailable)??;
+            let (rows, config) = self
+                .env
+                .blocking(
+                    "secret-snapshot-inventory",
+                    move || -> Result<_, ApiError> {
+                        let db = crate::snapshots::read_state(&path).map_err(|_| unavailable())?;
+                        let modern = db.has_secret_ledger().map_err(|_| unavailable())?;
+                        // A snapshot from before v0.4 has no ledger. It is the state
+                        // after the log's records up to its LSN, so the references
+                        // the log scan checks vouch for what it can hold, as they do
+                        // for the legacy log, whose rule below also covers its config
+                        // (ADR 0164). In a store that was never a legacy one, a
+                        // snapshot without a ledger has lost it.
+                        if !modern && !legacy {
+                            return Err(unavailable());
+                        }
+                        let rows = if modern {
+                            db.secret_versions(None).map_err(|_| unavailable())?
+                        } else {
+                            Vec::new()
+                        };
+                        let config = db.config_records().map_err(|_| unavailable())?;
+                        if rows.len() > MAX_INVENTORY_VALUES || config.len() > MAX_INVENTORY_VALUES
+                        {
+                            return Err(unavailable());
+                        }
+                        Ok((
+                            rows,
+                            config
+                                .into_iter()
+                                .map(|(_, record)| record)
+                                .collect::<Vec<_>>(),
+                        ))
+                    },
+                )
+                .await
+                .ok_or_else(unavailable)??;
             for row in rows {
                 let key = (row.name.clone(), row.version);
                 if let Some(current) = required.get(&key) {

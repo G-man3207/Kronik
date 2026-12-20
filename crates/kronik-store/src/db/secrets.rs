@@ -223,6 +223,16 @@ pub(super) fn apply_secret_link(
 }
 
 impl StateDb {
+    /// Whether the database has the version ledger: a snapshot from before
+    /// v0.4 has none.
+    pub fn has_secret_ledger(&self) -> Result<bool, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'secret_versions')",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Latest phase of every durable version, including pending/failed intents.
     /// FENCE is a global nonvalue and is returned only by `secret_format_floor`.
     pub fn secret_versions(
