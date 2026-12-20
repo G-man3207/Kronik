@@ -4658,6 +4658,7 @@ impl Node {
                     let kept = std::mem::take(&mut certified_at_start)
                         && runtime.cache.complete(node.epoch())
                         && lock(&runtime.cache.state).revision == attempt;
+                    let epoch = node.epoch();
                     let refreshed = if kept {
                         Ok(())
                     } else {
@@ -4684,6 +4685,15 @@ impl Node {
                                 runtime.settings.refresh,
                                 u64::from_le_bytes(env.random_bytes::<8>()),
                             );
+                        }
+                        Err(_) if node.epoch() != epoch => {
+                            tracing::info!(
+                                target: "kronik::secrets",
+                                from = epoch,
+                                to = node.epoch(),
+                                "the configuration epoch changed during a secret rebuild; rebuilding for the new epoch"
+                            );
+                            deadline = env.clock.monotonic();
                         }
                         Err(error) => {
                             // A failed cycle must not leave the catalogue

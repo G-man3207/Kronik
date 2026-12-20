@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A secret inventory rebuild that a configuration change interrupts is
+  followed by another at once (#2126).** A configuration change, such as
+  a deployment, refuses the inventory of a rebuild that was running when
+  it came, and puts the inventory back from the catalogue the last
+  rebuild read, which expires when that rebuild's would have. The node
+  logged such a rebuild as `secret rebuild failed` and began the next
+  one only twice `[secrets] fetch_timeout` later, so the inventory could
+  expire in between, and the reads that remove secret values answered 503
+  `SECRET_UNAVAILABLE` until a reader woke the rebuild. It now rebuilds
+  at once and logs `the configuration epoch changed during a secret
+  rebuild`.
+
 - **M27's cluster gate requires what the API member observes (#2008).** The
   admin UI's browser acceptance (`scripts/e2e-ui-oidc.py`) no longer
   requires boot ids, incarnations or the other members' disk, clock, engine

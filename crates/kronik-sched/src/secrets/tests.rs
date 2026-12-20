@@ -3596,6 +3596,99 @@ async fn a_certificate_that_no_rebuild_replaces_expires_refresh_after_its_captur
     assert!(node.secret_values().is_ok());
 }
 
+/// A configuration change in the middle of a pass refuses that pass's
+/// certificate, built for the epoch before, and puts the certificate back
+/// from the cached catalogue, which keeps the capture of the pass before and
+/// expires `refresh` after it. The cycle took the refused pass for a failed
+/// one and began the next a failure's backoff later (twice `fetch_timeout`),
+/// after the certificate had expired, so live publications answered
+/// SECRET_UNAVAILABLE until a reader woke it (#2126). The pass is held in
+/// the middle, after it has read the epoch, where it looks for retained
+/// snapshots; it begins by 90% of `refresh` after the capture.
+#[tokio::test]
+async fn a_pass_that_a_configuration_change_refuses_is_replaced_before_the_certificate_expires() {
+    use kronik_core::env::test_fs::{FsCall, Then, hooked};
+
+    let clock = SteppedClock::new();
+    let data = tempfile::tempdir().unwrap();
+    let snapshots = crate::snapshots::snapshots_dir(data.path(), "main");
+    let gate: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>> = Arc::default();
+    let parked = Arc::new(AtomicBool::new(false));
+    let mut environment = env();
+    environment.clock = clock.clone();
+    environment.fs = hooked(environment.fs.clone(), {
+        let (gate, parked) = (gate.clone(), parked.clone());
+        move |call| {
+            if !matches!(call, FsCall::Exists(path) if *path == snapshots) {
+                return Then::Forward;
+            }
+            let Some(release) = lock(&gate).take() else {
+                return Then::Forward;
+            };
+            parked.store(true, Ordering::SeqCst);
+            Then::Wait(Box::pin(async move {
+                release.await.map_err(std::io::Error::other)
+            }))
+        }
+    });
+    let refresh = Duration::from_secs(10);
+    let mut config = crate::NodeConfig {
+        group_commit_window: Some(Duration::ZERO),
+        ..Default::default()
+    };
+    config.secret_settings.refresh = refresh;
+    let node = crate::start_local(environment, data.path(), config)
+        .await
+        .unwrap();
+    let runtime = node.secret_runtime.clone().unwrap();
+    idle(&node, &clock).await;
+    let captured = lock(&runtime.cache.state)
+        .coverage
+        .as_ref()
+        .unwrap()
+        .captured_at;
+    let (release, wait) = tokio::sync::oneshot::channel();
+    *lock(&gate) = Some(wait);
+    clock.advance(captured + refresh * 9 / 10 - clock.monotonic());
+    let limit = std::time::Instant::now() + Duration::from_secs(60);
+    while !parked.load(Ordering::SeqCst) {
+        assert!(std::time::Instant::now() < limit, "no pass began");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        node.grant(
+            "test",
+            "http:example.com",
+            None,
+            None,
+            kronik_effects::InForks::Recorded,
+            audit(),
+            false,
+            revocable::lease(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(runtime.cache.complete(node.epoch()));
+    release.send(()).unwrap();
+    idle(&node, &clock).await;
+    let step = Duration::from_millis(500);
+    while clock.monotonic() < captured + refresh * 2 {
+        clock.advance(step);
+        idle(&node, &clock).await;
+        if let Err(error) = node.native_secret_snapshot_with_publication() {
+            panic!(
+                "no live secret publication at {:?}, {:?} after the capture: {}",
+                clock.monotonic(),
+                clock.monotonic() - captured,
+                error.code
+            );
+        }
+    }
+}
+
 async fn two_builtin_secrets() -> (tempfile::TempDir, Arc<Node>) {
     let (data, node) = patient_node().await;
     for (name, value) in [
