@@ -5,7 +5,7 @@ mod token;
 
 use std::process::ExitCode;
 
-use protocol::{Error, Response};
+use kronik_keyhelper_protocol::{Error, Response, write};
 
 fn run() -> Result<(), Error> {
     platform::protect()?;
@@ -15,17 +15,17 @@ fn run() -> Result<(), Error> {
             return Err(Error::Protocol);
         }
         let input = platform::read_request()?;
-        let request = protocol::parse(&input)?;
+        let request = kronik_keyhelper_protocol::parse(&input)?;
         let pin = platform::read_pin()?;
         let bytes = token::execute(&request, pin)?;
         let op = request.op;
         let response = Response::success(op, &bytes.nonce, &bytes.data);
         // Response borrows only zeroizing result strings, never the original secret request.
         drop(input);
-        response.write(&output)
+        write(&response, &output)
     })();
     if let Err(code) = result {
-        Response::failure(code).write(&output)?;
+        write(&Response::failure(code), &output)?;
     }
     Ok(())
 }

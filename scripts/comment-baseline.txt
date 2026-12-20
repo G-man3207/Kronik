@@ -173,7 +173,7 @@
 1 d3e4a6e3903e26fcbcba crates/kronik-privacy/src/key_memory.rs
 21 e9991ebb4d7b1783d264 crates/kronik-privacy/src/key_source.rs
 2 fa38e9d073e1fc4c0354 crates/kronik-privacy/src/key_source/ownership.rs
-6 e164da7908d9d7093ee9 crates/kronik-privacy/src/key_source/pkcs11.rs
+4 e954566c869b2694440e crates/kronik-privacy/src/key_source/pkcs11.rs
 2 d5a8fc79d169da4c6a84 crates/kronik-privacy/src/key_source/pkcs11/tests.rs
 8 d69514758dbc6ea67fe5 crates/kronik-privacy/src/key_source/providers.rs
 7 b50930a4a12e68c39548 crates/kronik-privacy/src/key_source/providers/authorized_tests.rs

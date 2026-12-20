@@ -367,7 +367,7 @@ never loads one:
   then finalizes and exits. The module, its dependencies and the token/key
   configuration are unbundled operator prerequisites.
 - **One bounded existing protocol:** `kronik.pkcs11/v1`, defined by
-  `crates/kronik-keyhelper/src/protocol.rs`, with a 4-KiB request/response
+  `crates/kronik-keyhelper-protocol`, with a 4-KiB request/response
   boundary and kill-and-reap on failure. Actual token manufacturer/model/serial,
   enrolled key ID/version and a non-secret possession probe replace the old
   label/slot assumptions; use the real `kronik keys enroll --config ...` path.

@@ -144,53 +144,6 @@ fn request_writer_rejects_overflow_without_reallocating_plaintext() {
 }
 
 #[test]
-fn response_accepts_only_the_requested_operation_shape() {
-    let probe = format!(
-        r#"{{"schema":"{SCHEMA}","ok":true,"probe":{{"nonce":"{}","ciphertext":"{}"}}}}"#,
-        "ab".repeat(12),
-        "cd".repeat(48)
-    );
-    let wrap = format!(
-        r#"{{"schema":"{SCHEMA}","ok":true,"nonce":"{}","ciphertext":"{}"}}"#,
-        "ab".repeat(12),
-        "cd".repeat(48)
-    );
-    let unwrap = format!(
-        r#"{{"schema":"{SCHEMA}","ok":true,"plaintext":"{}"}}"#,
-        "12".repeat(32)
-    );
-    for (bytes, own) in [(&probe, "enroll"), (&wrap, "wrap"), (&unwrap, "unwrap")] {
-        for op in ["enroll", "wrap", "unwrap"] {
-            assert_eq!(response(bytes.as_bytes(), op).is_ok(), op == own);
-        }
-    }
-}
-
-#[test]
-fn malformed_duplicate_unknown_trailing_null_and_secret_escapes_fail_closed() {
-    let good = format!(
-        r#"{{"schema":"{SCHEMA}","ok":true,"plaintext":"{}"}}"#,
-        "12".repeat(32)
-    );
-    let cases = [
-        good.replace("true", "true,\"ok\":true"),
-        good.replace("true", "true,\"module\":\"/evil/module.so\""),
-        good.replace("true", "true,\"code\":null"),
-        good.replace("1212", "\\u0031\\u003212"),
-        format!("{good} {{}}"),
-        good.replace(SCHEMA, "kronik.pkcs11/v2"),
-        good.replace("1212", "ABCD"),
-        good.replace("1212", "12"),
-        "{}".into(),
-        "x".repeat(LIMIT + 1),
-    ];
-    for bytes in cases {
-        assert!(response(bytes.as_bytes(), "unwrap").is_err());
-    }
-    assert!(response(&[0xff], "unwrap").is_err());
-}
-
-#[test]
 fn stable_helper_failures_never_contain_response_data() {
     for (code, expected) in [
         ("protocol", PROTOCOL),
@@ -347,6 +300,54 @@ async fn existing_probe_enrollment_cannot_silently_replace_a_rejected_key() {
         "PKCS11_AUTHENTICATION"
     );
     assert_eq!(cfg.probe.as_ref().unwrap().ciphertext, expected);
+}
+
+/// What the helper reads from its stdin is the shared crate's fixture for
+/// each operation, byte for byte, and the helper's parser accepts it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_helper_reads_exactly_the_shared_fixture_of_each_operation() {
+    let dir = tempfile::tempdir().unwrap();
+    let sent = dir.path().join("request");
+    let script = format!(
+        "#!/bin/sh\ncat > '{}'\nprintf '%s' '{{\"schema\":\"{SCHEMA}\",\"ok\":false,\"code\":\"key\"}}'\n",
+        sent.display()
+    );
+    let mut cfg = script_helper(dir.path(), &script);
+    cfg.module = "/usr/lib/softhsm/libsofthsm2.so".into();
+    cfg.module_sha256 = "00".repeat(32);
+    cfg.manufacturer = "SoftHSM project".into();
+    cfg.model = "SoftHSM v2".into();
+    cfg.serial = "244b62a631d0dce3".into();
+    cfg.key_id = "58809dacd6a0a338e60c233610601d75".into();
+    cfg.key_version = "fixture-v1".into();
+    let env = Env::real(tokio::runtime::Handle::current());
+    let received = |op: &str, expected: &[u8]| {
+        let bytes = std::fs::read(&sent).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&bytes),
+            String::from_utf8_lossy(expected.trim_ascii_end())
+        );
+        assert_eq!(protocol::parse(&bytes).unwrap().op, op);
+    };
+    let failure = encrypt(&env, &cfg, &[0x5a; 32], PURPOSE.as_bytes()).await;
+    assert_eq!(failure.unwrap_err(), "PKCS11_KEY");
+    received(
+        "wrap",
+        include_bytes!("../../../../kronik-keyhelper-protocol/fixtures/wrap-v1.json"),
+    );
+    let failure = decrypt(&env, &cfg, &envelope(&cfg)).await;
+    assert_eq!(failure.unwrap_err(), "PKCS11_KEY");
+    received(
+        "unwrap",
+        include_bytes!("../../../../kronik-keyhelper-protocol/fixtures/unwrap-v1.json"),
+    );
+    cfg.probe = None;
+    assert_eq!(enroll(&env, &cfg).await.unwrap_err(), "PKCS11_KEY");
+    received(
+        "enroll",
+        include_bytes!("../../../../kronik-keyhelper-protocol/fixtures/enroll-v1.json"),
+    );
 }
 
 #[cfg(target_os = "linux")]
