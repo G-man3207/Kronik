@@ -54,7 +54,7 @@
 2 b56eeec4b1397abdaa1d crates/kronik-core/src/causal.rs
 8 2e739c45272ce6fb1c8f crates/kronik-core/src/env.rs
 16 42f174f36a5d672cc775 crates/kronik-core/src/env/real.rs
-6 a085d14df129cf35009d crates/kronik-core/src/env/real/authorized.rs
+1 11cc914fcf13a54bd9c5 crates/kronik-core/src/env/real/authorized.rs
 2 3ee51912fa1c432f011b crates/kronik-core/src/env/real/authorized_tests.rs
 35 18cd9a1e083819ca4b96 crates/kronik-core/src/env/real/exchange.rs
 1 502581c08722e36b09ec crates/kronik-core/src/env/test_fs.rs

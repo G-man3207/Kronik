@@ -85,29 +85,27 @@ pub(super) fn send_stream(
     original: AuthLease,
 ) -> BoxFuture<'static, Result<HttpStreamResponse, NetError>> {
     Box::pin(async move {
-        let mut headers = req.headers;
         let body = match req.body {
             HttpBody::Bytes(bytes) => http_body_util::Full::new(bytes)
                 .map_err(|never| match never {})
                 .boxed_unsync(),
-            HttpBody::Stream { len, source } => {
-                // Hyper frames the body by a caller's `Content-Length`
-                // before its exact length. A spooled body may be scrubbed
-                // after the guest counted it (#1478), so that header is
-                // dropped and Hyper sends `len`: no bytes spill into the
-                // next request, and the peer waits for none that never come.
-                headers.retain(|(name, _)| !name.eq_ignore_ascii_case("content-length"));
-                SourceBody {
-                    len,
-                    sent: 0,
-                    source: Some(source),
-                    pull: None,
-                }
-                .boxed_unsync()
+            HttpBody::Stream { len, source } => SourceBody {
+                len,
+                sent: 0,
+                source: Some(source),
+                pull: None,
             }
+            .boxed_unsync(),
         };
-        let response =
-            exchange(connector, &req.method, &req.url, &headers, body, &original).await?;
+        let response = exchange(
+            connector,
+            &req.method,
+            &req.url,
+            &req.headers,
+            body,
+            &original,
+        )
+        .await?;
         let (status, headers) = head(&response);
         Ok(HttpStreamResponse {
             status,
@@ -139,6 +137,12 @@ fn head(response: &hyper::Response<hyper::body::Incoming>) -> (u16, Vec<(String,
 
 /// Connects, waits for capacity and enqueues the request under the final
 /// admission of `original`; returns the response head with its body.
+///
+/// Hyper frames the request from `body`. A caller's `Content-Length` (a
+/// guest's, or one counted before a spooled body was scrubbed, #1478),
+/// `Transfer-Encoding` or hop-by-hop header is not sent (#2059): no bytes
+/// spill into a second request on the peer's connection, and the peer waits
+/// for none that never come.
 async fn exchange<B>(
     connector: Result<Connector, String>,
     method: &str,
@@ -169,7 +173,10 @@ where
     } else {
         builder.uri(uri.path_and_query().map_or("/", |path| path.as_str()))
     };
-    for (name, value) in headers {
+    for (name, value) in headers
+        .iter()
+        .filter(|(name, _)| !crate::http::hop_by_hop(name))
+    {
         builder = builder.header(name.as_str(), value.as_str());
     }
     if !headers

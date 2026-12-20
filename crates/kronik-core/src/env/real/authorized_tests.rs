@@ -364,85 +364,156 @@ async fn a_streamed_exchange_sends_and_reads_in_chunks() {
     assert_eq!(seen[1].1, b"again");
 }
 
-/// #1478: a streamed body is sent with its own length. A caller's
-/// `Content-Length` (a `wasi:http` guest's, counted before its spooled body
-/// was scrubbed) is dropped, whether it is shorter or longer than the body:
-/// the server reads the whole body as one request, nothing is left on the
-/// connection for it to read as another, and it does not wait for bytes
-/// that are never sent.
+/// Sends the body `first second third` with `headers` to a new server:
+/// inline, as one chunk of a streaming request, or streamed in chunks.
+/// Returns the status, the request head the server read and every byte the
+/// client wrote after it.
+async fn send_framed(
+    how: &str,
+    headers: Vec<(String, String)>,
+) -> (Result<u16, String>, String, Vec<u8>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let mut data = Vec::new();
+        let mut buffer = [0; 4096];
+        let head_end = loop {
+            if let Some(at) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                break at + 4;
+            }
+            let count = stream.read(&mut buffer).unwrap();
+            assert!(count > 0);
+            data.extend_from_slice(&buffer[..count]);
+        };
+        let head = String::from_utf8_lossy(&data[..head_end]).into_owned();
+        // Answer once the body that was sent is in, keep the connection
+        // open, then take everything else the client writes on it.
+        while data.len() < head_end + 18 {
+            match stream.read(&mut buffer) {
+                Ok(count) if count > 0 => data.extend_from_slice(&buffer[..count]),
+                _ => break,
+            }
+        }
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        loop {
+            match stream.read(&mut buffer) {
+                Ok(count) if count > 0 => data.extend_from_slice(&buffer[..count]),
+                _ => break,
+            }
+        }
+        (head, data[head_end..].to_vec())
+    });
+    let env = Env::real(tokio::runtime::Handle::current());
+    let url = format!("http://{address}/effect");
+    let body = Bytes::from_static(b"first second third");
+    let status = if how == "inline" {
+        let request = HttpRequest {
+            method: "POST".into(),
+            url,
+            headers,
+            body,
+            max_response_bytes: 64,
+        };
+        env.net
+            .http_authorized(request, Gate::new(false, None))
+            .await
+            .map(|response| response.status)
+    } else {
+        let body = if how == "bytes" {
+            HttpBody::Bytes(body)
+        } else {
+            let chunks: &[&'static [u8]] = &[b"first ", b"second ", b"third"];
+            HttpBody::Stream {
+                len: 18,
+                source: Box::new(Chunks(
+                    chunks.iter().map(|c| Bytes::from_static(c)).collect(),
+                )),
+            }
+        };
+        let request = HttpStreamRequest {
+            method: "POST".into(),
+            url,
+            headers,
+            body,
+            max_response_bytes: 64,
+        };
+        env.net
+            .http_stream_authorized(request, Gate::new(false, None))
+            .await
+            .map(|response| response.status)
+    };
+    drop(env);
+    let (head, rest) = tokio::task::spawn_blocking(move || server.join().unwrap())
+        .await
+        .unwrap();
+    (status.map_err(|e| format!("{e:?}")), head, rest)
+}
+
+/// #1478, #2059: a request is framed by its own body, inline or streamed. A
+/// caller's `Content-Length`, shorter or longer than the body (a `wasi:http`
+/// guest's, counted before its spooled body was scrubbed), its
+/// `Transfer-Encoding` and its hop-by-hop headers are not sent: the server
+/// reads the whole body as one request, nothing is left on the connection
+/// for it to read as another, and it does not wait for bytes that are never
+/// sent. Other headers are sent.
 #[tokio::test(flavor = "current_thread")]
-async fn a_streamed_body_is_sent_with_its_own_length_not_the_callers() {
-    for claimed in ["3", "100"] {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_millis(500)))
-                .unwrap();
-            let mut data = Vec::new();
-            let mut buffer = [0; 4096];
-            let head_end = loop {
-                if let Some(at) = data.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break at + 4;
-                }
-                let count = stream.read(&mut buffer).unwrap();
-                assert!(count > 0);
-                data.extend_from_slice(&buffer[..count]);
+async fn a_request_is_framed_by_its_body_not_the_callers_headers() {
+    let header = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+    let cases = [
+        vec![header("Content-Length", "3")],
+        vec![header("Content-Length", "100")],
+        vec![header("Transfer-Encoding", "chunked")],
+        vec![
+            header("transfer-encoding", "chunked"),
+            header("content-length", "3"),
+        ],
+        vec![
+            header("Connection", "keep-alive, x-end"),
+            header("Keep-Alive", "timeout=5"),
+            header("Proxy-Connection", "keep-alive"),
+            header("TE", "trailers"),
+            header("Trailer", "x-checksum"),
+            header("Upgrade", "h2c"),
+        ],
+    ];
+    for how in ["inline", "bytes", "stream"] {
+        for case in &cases {
+            let mut headers = case.clone();
+            headers.push(header("X-End", "kept"));
+            let (status, head, rest) = send_framed(how, headers).await;
+            let fields: Vec<(String, &str)> = head
+                .lines()
+                .skip(1)
+                .filter_map(|line| line.split_once(':'))
+                .map(|(name, value)| (name.to_ascii_lowercase(), value.trim()))
+                .collect();
+            let values = |name: &str| -> Vec<&str> {
+                fields
+                    .iter()
+                    .filter(|(field, _)| field == name)
+                    .map(|(_, value)| *value)
+                    .collect()
             };
-            let head = String::from_utf8_lossy(&data[..head_end]).into_owned();
-            // Answer once the body that was sent is in, keep the connection
-            // open, then take everything else the client writes on it.
-            while data.len() < head_end + 18 {
-                match stream.read(&mut buffer) {
-                    Ok(count) if count > 0 => data.extend_from_slice(&buffer[..count]),
-                    _ => break,
-                }
+            let what = format!("{how} {case:?}: {head}");
+            assert_eq!(values("content-length"), ["18"], "{what}");
+            for hop in [
+                "transfer-encoding",
+                "connection",
+                "keep-alive",
+                "proxy-connection",
+                "te",
+                "trailer",
+                "upgrade",
+            ] {
+                assert!(values(hop).is_empty(), "{hop} in {what}");
             }
-            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
-            loop {
-                match stream.read(&mut buffer) {
-                    Ok(count) if count > 0 => data.extend_from_slice(&buffer[..count]),
-                    _ => break,
-                }
-            }
-            (head, data[head_end..].to_vec())
-        });
-        let env = Env::real(tokio::runtime::Handle::current());
-        let chunks: &[&'static [u8]] = &[b"first ", b"second ", b"third"];
-        let result = env
-            .net
-            .http_stream_authorized(
-                crate::env::HttpStreamRequest {
-                    method: "POST".into(),
-                    url: format!("http://{address}/stream"),
-                    headers: vec![("Content-Length".into(), claimed.into())],
-                    body: crate::env::HttpBody::Stream {
-                        len: 18,
-                        source: Box::new(Chunks(
-                            chunks.iter().map(|c| Bytes::from_static(c)).collect(),
-                        )),
-                    },
-                    max_response_bytes: 64,
-                },
-                Gate::new(false, None),
-            )
-            .await;
-        let status = result
-            .as_ref()
-            .map(|r| r.status)
-            .map_err(|e| format!("{e:?}"));
-        drop(result);
-        drop(env);
-        let (head, rest) = server.join().unwrap();
-        let lengths: Vec<&str> = head
-            .lines()
-            .filter_map(|l| l.split_once(':'))
-            .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-            .map(|(_, value)| value.trim())
-            .collect();
-        assert_eq!(lengths, ["18"], "claimed {claimed}: {head}");
-        assert_eq!(rest, b"first second third", "claimed {claimed}");
-        assert_eq!(status, Ok(200), "claimed {claimed}");
+            assert_eq!(values("x-end"), ["kept"], "{what}");
+            assert_eq!(rest, b"first second third", "{what}");
+            assert_eq!(status, Ok(200), "{what}");
+        }
     }
 }

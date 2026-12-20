@@ -372,6 +372,9 @@ interface http-client {
 - **Idempotency key.** Every request carries `Idempotency-Key:
   hex(blake3(causal key + ordinal))`, the same when the turn runs again; a
   guest's own `Idempotency-Key` header is replaced.
+- **Framing.** The host frames the request from its body. A guest's
+  `Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`, `TE`,
+  `Trailer`, `Upgrade` and `Proxy-*` headers are not sent.
 - **Rate.** A grant with a rate (`N/s`, `N/m` or `N/h`) makes the call wait
   for a free slot.
 - **Errors.** `network(message)` when the connection fails or breaks,
