@@ -203,3 +203,4 @@
 - [ADR 0207: Redact plain diff values without pii:read](adr/0207-redact-plain-diff-values-without-pii-read.md)
 - [ADR 0208: Export cursor changes share a manifest replacement](adr/0208-export-cursor-changes-share-a-replacement.md)
 - [ADR 0209: A demo deletes only a work directory that a demo made](adr/0209-demos-delete-only-their-own-work-directory.md)
+- [ADR 0210: serve --init makes the configured directories writable in the unit](adr/0210-init-makes-configured-directories-writable.md)
