@@ -474,6 +474,44 @@ mod tests {
 
     use super::*;
 
+    /// #2048: the answer of `/snapshots/<shard>` and the body of `/snapshot`
+    /// as v0.6.5 encoded them.
+    #[test]
+    fn reads_the_v0_6_5_snapshot_messages() {
+        use super::super::tests::released;
+        released(
+            "snapshot-listing",
+            Listing {
+                base_index: 1 << 32,
+                base_term: 7,
+                voters: vec![1, 2],
+                learners: vec![3],
+                snapshots: vec![
+                    Point {
+                        lsn: 100,
+                        logical_time_ms: 5000,
+                    },
+                    Point {
+                        lsn: 200,
+                        logical_time_ms: 9000,
+                    },
+                ],
+                step_ms: 60_000,
+                book: Bytes::from_static(b"book"),
+                coverage: Bytes::from_static(b"{}"),
+            },
+        );
+        released(
+            "snapshot-file-request",
+            FileRequest {
+                shard: 1,
+                lsn: 200,
+                path: "state.db".into(),
+                offset: 65_536,
+            },
+        );
+    }
+
     /// A leader's snapshot at `lsn` of one file, named `name`, in `dir`.
     fn snapshot(dir: &Path, lsn: Lsn, name: &str, bytes: &[u8]) -> PathBuf {
         let manifest = Manifest {
