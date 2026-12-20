@@ -6,6 +6,13 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The admin UI's page title names the proposal, turn or dead letter
+  (#2047).** `#proposals/p-0123456789ab` is titled `Kronik · Proposals ·
+  p-0123456789ab` and `#turn/main:12` `Kronik · Turn & causal tree ·
+  main:12`, so tabs, history entries and screen-reader window announcements
+  for different items no longer read the same. A view without an id keeps
+  its title, such as `Kronik · Proposals`.
+
 - **The admin UI's Approve and Resend buttons say when a click commits
   (#2046).** With Dry run unchecked, Approve is named `Approve p-…: record
   my approval` and Resend `Resend <id>: production effects may run`, as

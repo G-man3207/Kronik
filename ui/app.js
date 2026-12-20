@@ -996,13 +996,14 @@
     if (focus) $("view-title").focus();
     content.setAttribute("aria-busy", "true");
     try {
+      const id = encoded ? decodeURIComponent(encoded) : null;
+      if (id) document.title += ` · ${id}`;
       if (!has("read")) {
         notice(content, session?.authenticated ? "Missing read scope (or admin). Ask an operator for access." : "Sign in to load real data from the public API.");
         $("status").textContent = "Authentication and read scope are required.";
         return;
       }
       content.append(button("Refresh view", () => navigate(), { id: "refresh-button" }));
-      const id = encoded ? decodeURIComponent(encoded) : null;
       if (view === "history") await historyView(signal);
       else if (view === "turn") await turnView(id, signal);
       else if (view === "proposals") await proposalView(id, signal);

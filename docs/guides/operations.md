@@ -566,9 +566,13 @@ instead, and the reload after a resend leaves the status line saying that
 the resend completed. When keyboard focus was inside the section, focus
 moves to the section, as older turns already do. Choosing a row still moves
 focus to that row's detail, and opening a view still moves focus to the view
-heading. Each section of a view, apart from the state changes of a
-proposal's diff, is a region named by its heading, such as "Actors" or "Dead
-letter" and the letter's id, so assistive technology says where focus went,
+heading. The page title names the view and, when the view shows one
+proposal, turn or dead letter, its id, such as "Kronik · Proposals ·
+p-0123456789ab" or "Kronik · Turn & causal tree · main:12", so browser tabs,
+history entries and screen-reader window announcements tell them apart. Each
+section of a view, apart from the state changes of a proposal's diff, is a
+region named by its heading, such as "Actors" or "Dead letter" and the
+letter's id, so assistive technology says where focus went,
 not only the text it holds, and lists the section among the page's
 landmarks. An earlier filter, page or reload that fails is ignored too: its
 error is not shown and the status line does not change. So is a failed load
