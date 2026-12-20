@@ -1,8 +1,10 @@
 # 0216. Delivery and execution in a cluster fork
 
-- **Status:** Proposed. [#2199](https://github.com/G-man3207/Kronik/issues/2199)
-  asks the maintainers whether the sender orders delivery into the fork's
-  queue and the receiver orders execution of matched turns.
+- **Status:** Accepted (2026-12-20). The maintainers ruled in
+  [#2199](https://github.com/G-man3207/Kronik/issues/2199) that the sender
+  orders delivery into the fork's queue and the receiver orders execution
+  of matched turns, and amended decision 3 with the position of a new send
+  at its destination. Not implemented yet: #2201 carries the tests.
 - **Date:** 2026-12-20
 
 ## Context
@@ -41,10 +43,15 @@ would make the result depend on where the replay ran (I1).
    fork sends to the same actor, use its recorded receive position among
    that actor's turns, with the fork's payload. In the example, queue A
    before B but execute B before A. If B's sender omitted B, report the
-   missing turn and proceed. A new or redirected send has no position at its
-   destination: schedule it after its parent, breaking ties by the delivery
-   key, without reversing matched turns. Never compare bare LSNs across
-   shards or run a child before its cause (I15).
+   missing turn and proceed. A new or redirected send to another shard has
+   no recorded position at its destination. Its turn keeps its causal
+   parent's logical time, as
+   [a new turn does on one shard](../design/m3-fork.md#35-the-deterministic-scheduler-and-matching),
+   and runs after the destination's recorded turns with an equal or lower
+   logical time and before the first one with a later time. New turns that
+   share such a position run in the delivery order of decision 2, a child
+   after its cause. Matched turns keep their order. Never compare bare LSNs
+   across shards or run a child before its cause (I15).
 4. **Keep calls synchronous.** A call can commit at the callee before the
    caller commits. Run the callee in the fork, not through the live cluster
    or from the upgrade check's [recorded reply](0203-each-shard-admits-an-engine-on-its-own-check.md).
@@ -57,6 +64,10 @@ would make the result depend on where the replay ran (I1).
 - **Replay each shard's recorded arrivals independently.** A removed send
   would still run and a changed reply would never reach its caller.
 - **Order only by receiver LSN.** A fork-only send has no such LSN.
+- **Run a new send as soon as its parent has committed.** Which recorded
+  turns of the destination have run by then depends on the workers (I1),
+  and a later matched turn can reuse a lower recorded time than the new
+  turn's (I15).
 
 ## Consequences
 
@@ -68,5 +79,11 @@ neither live delivery nor the single-shard scheduler.
 Test both replay modes with the reversed deliveries above, equal times,
 several sends from one turn and a lost acknowledgement. With unchanged
 code the diff must be empty and continuous replay must end with A. Removing
-A must leave B; changing A's payload must change the final value. Replay
-the same fork with one and three members and compare the diff bytes.
+A must leave B; changing A's payload must change the final value. A send
+that only the proposed code makes must run at its position by logical time
+whichever worker finishes first. Replay the same fork with one and three
+members and compare the diff bytes.
+
+The ruling does not order a new turn against a fork-only timer that falls
+at the same position with the same logical time. #2201 fixes that order,
+tests it and records it here.
