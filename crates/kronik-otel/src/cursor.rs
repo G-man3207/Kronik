@@ -1,10 +1,10 @@
 //! The export cursors, `<data>/export.json` (m28-otel §4.6, ADR 0084).
 //! A manifest selects acknowledged positions and resume state. Every replacement
 //! uses a fresh inode, file fsync, rename and directory fsync before publication.
+//! Changes queued while one replacement runs share the next (ADR 0208).
 
 use std::collections::BTreeMap;
 use std::io;
-use std::ops::Bound::{Excluded, Unbounded};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -13,6 +13,7 @@ use kronik_core::env::{Env, OpenMode};
 use kronik_core::ids::Lsn;
 use kronik_core::sync::lock;
 use serde::{Deserialize, Serialize};
+use tokio::sync::oneshot::{self, error::TryRecvError};
 
 /// Delivery identity; zero is the legacy generation, before any rewind.
 pub type Generation = [u8; 16];
@@ -116,6 +117,60 @@ impl Entry {
         }
         Ok(())
     }
+
+    /// This entry with a rewind intent to `to` merged into its pending one,
+    /// without changing the applied generation or resume state.
+    fn rewound(&self, generation: Generation, to: Lsn) -> Result<(Entry, Rewind), &'static str> {
+        if generation == [0; 16] || generation == self.generation() {
+            return Err("rewind requires a new nonzero generation");
+        }
+        if to > self.lsn {
+            return Err("rewind cut exceeds durable cursor");
+        }
+        let old = self.pending_rewind();
+        let rewind = Rewind {
+            generation,
+            to: old.map_or(to, |old| old.to.min(to)),
+            through: old.map_or(self.lsn, |old| old.through.max(self.lsn)),
+        };
+        let mut control = Control::new(self.generation());
+        control.rewind = Some(rewind);
+        let entry = Entry {
+            control: Some(control),
+            ..self.clone()
+        };
+        Ok((entry, rewind))
+    }
+
+    /// `next` as the follower checkpoint after this entry, with its pending
+    /// rewind intent merged in ([`Cursors::advance`]).
+    fn advanced(&self, mut next: Entry) -> Result<Entry, &'static str> {
+        next.validate()?;
+        let generation = next.generation();
+        let mut pending = self.pending_rewind();
+        if generation != self.generation() {
+            if !pending
+                .is_some_and(|rewind| rewind.generation == generation && rewind.to == next.lsn)
+            {
+                return Err("stale export generation or checkpoint outside rewind cut");
+            }
+        } else if next.lsn < self.lsn {
+            return Err("stale export checkpoint");
+        }
+        if let Some(rewind) = &mut pending {
+            if generation != rewind.generation {
+                rewind.through = rewind.through.max(next.lsn);
+            } else if next.lsn >= rewind.through {
+                pending = None;
+            }
+        }
+        if next.control.is_some() || self.control.is_some() {
+            let mut control = Control::new(generation);
+            control.rewind = pending;
+            next.control = Some(control);
+        }
+        Ok(next)
+    }
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -136,12 +191,62 @@ impl<'a> From<&'a Entry> for EntryRef<'a> {
     }
 }
 
+type Reply<T> = oneshot::Sender<io::Result<T>>;
+
+/// A change waiting for the manifest replacement that makes it durable.
+enum Change {
+    Save(String, Entry, Reply<()>),
+    Advance(String, Entry, Reply<Entry>),
+    Rewind(String, Generation, Lsn, Reply<Rewind>),
+    Stabilize(Reply<()>),
+}
+
+impl Change {
+    /// Its caller stopped waiting before a round took it: it is not applied.
+    fn withdrawn(&self) -> bool {
+        match self {
+            Change::Save(_, _, reply) | Change::Stabilize(reply) => reply.is_closed(),
+            Change::Advance(_, _, reply) => reply.is_closed(),
+            Change::Rewind(_, _, _, reply) => reply.is_closed(),
+        }
+    }
+}
+
+/// The answer to a staged change, sent once its round's replacement ends.
+enum Ack {
+    Done(Reply<()>),
+    Entry(Reply<Entry>, Entry),
+    Rewind(Reply<Rewind>, Rewind),
+}
+
+impl Ack {
+    fn send(self, result: &io::Result<()>) {
+        let result = result
+            .as_ref()
+            .copied()
+            .map_err(|error| io::Error::new(error.kind(), error.to_string()));
+        match self {
+            Ack::Done(reply) => {
+                let _ = reply.send(result);
+            }
+            Ack::Entry(reply, entry) => {
+                let _ = reply.send(result.map(|()| entry));
+            }
+            Ack::Rewind(reply, rewind) => {
+                let _ = reply.send(result.map(|()| rewind));
+            }
+        }
+    }
+}
+
 /// The cursor file, shared by every stream of one data directory.
 pub struct Cursors {
     env: Env,
     path: PathBuf,
     entries: Mutex<BTreeMap<String, Entry>>,
-    /// Serializes manifest replacement and read/merge/write control operations.
+    /// Changes not yet taken by a round, in arrival order.
+    queue: Mutex<Vec<Change>>,
+    /// Held by the writer whose round replaces the manifest.
     write: tokio::sync::Mutex<()>,
     active: bool,
 }
@@ -183,6 +288,7 @@ impl Cursors {
             env,
             path,
             entries: Mutex::new(entries),
+            queue: Mutex::new(Vec::new()),
             write: tokio::sync::Mutex::new(()),
             active: true,
         })
@@ -195,6 +301,7 @@ impl Cursors {
             env,
             path: data_dir.join(Self::FILE),
             entries: Mutex::new(BTreeMap::new()),
+            queue: Mutex::new(Vec::new()),
             write: tokio::sync::Mutex::new(()),
             active: false,
         }
@@ -212,21 +319,14 @@ impl Cursors {
     /// Exact durable replacement for startup, configuration and restore.
     /// Followers use `advance` so concurrent rewind intents cannot be lost.
     pub async fn save(&self, stream: &str, entry: Entry) -> io::Result<()> {
-        let _writer = self.write.lock().await;
-        self.writable()?;
-        entry.validate().map_err(invalid_input)?;
-        let bytes = self.serialize(Some((stream, EntryRef::from(&entry))))?;
-        self.replace(bytes).await?;
-        self.publish(stream, entry);
-        Ok(())
+        self.submit(|reply| Change::Save(stream.to_owned(), entry, reply))
+            .await
     }
 
     /// Durably reselects cached entries on a fresh inode before metadata files
     /// are reopened or reused after an indeterminate manifest replacement.
     pub async fn stabilize(&self) -> io::Result<()> {
-        let _writer = self.write.lock().await;
-        self.writable()?;
-        self.replace(self.serialize(None)?).await
+        self.submit(Change::Stabilize).await
     }
 
     /// Persists intent without changing the applied generation or resume state.
@@ -236,101 +336,107 @@ impl Cursors {
         generation: Generation,
         to: Lsn,
     ) -> io::Result<Rewind> {
-        let _writer = self.write.lock().await;
-        self.writable()?;
-        let (rewind, control, bytes) = {
-            let entries = self.lock();
-            let empty = Entry::default();
-            let current = entries.get(stream).unwrap_or(&empty);
-            if generation == [0; 16] || generation == current.generation() {
-                return Err(invalid_input("rewind requires a new nonzero generation"));
-            }
-            if to > current.lsn {
-                return Err(invalid_input("rewind cut exceeds durable cursor"));
-            }
-            let old = current.pending_rewind();
-            let rewind = Rewind {
-                generation,
-                to: old.map_or(to, |old| old.to.min(to)),
-                through: old.map_or(current.lsn, |old| old.through.max(current.lsn)),
-            };
-            let mut control = Control::new(current.generation());
-            control.rewind = Some(rewind);
-            let entry = EntryRef {
-                control: Some(control),
-                ..EntryRef::from(current)
-            };
-            (
-                rewind,
-                control,
-                Self::serialize_entries(&entries, Some((stream, entry)))?,
-            )
-        };
-        self.replace(bytes).await?;
-        let mut entries = self.lock();
-        if let Some(entry) = entries.get_mut(stream) {
-            entry.control = Some(control);
-        } else {
-            entries.insert(
-                stream.to_owned(),
-                Entry {
-                    control: Some(control),
-                    ..Entry::default()
-                },
-            );
-        }
-        Ok(rewind)
+        self.submit(|reply| Change::Rewind(stream.to_owned(), generation, to, reply))
+            .await
     }
 
     /// Saves a follower checkpoint, merging the latest durable rewind intent.
     /// A new generation may first be saved only at its pending cut. Old acks
     /// can extend the replay head, but cannot satisfy or erase the intent.
-    pub async fn advance(&self, stream: &str, mut entry: Entry) -> io::Result<Entry> {
-        let _writer = self.write.lock().await;
-        self.writable()?;
-        entry.validate().map_err(invalid_input)?;
-        {
-            let entries = self.lock();
-            let empty = Entry::default();
-            let current = entries.get(stream).unwrap_or(&empty);
-            let generation = entry.generation();
-            let mut pending = current.pending_rewind();
-            if generation != current.generation() {
-                if !pending
-                    .is_some_and(|rewind| rewind.generation == generation && rewind.to == entry.lsn)
-                {
-                    return Err(invalid_input(
-                        "stale export generation or checkpoint outside rewind cut",
-                    ));
-                }
-            } else if entry.lsn < current.lsn {
-                return Err(invalid_input("stale export checkpoint"));
-            }
-            if let Some(rewind) = &mut pending {
-                if generation != rewind.generation {
-                    rewind.through = rewind.through.max(entry.lsn);
-                } else if entry.lsn >= rewind.through {
-                    pending = None;
-                }
-            }
-            if entry.control.is_some() || current.control.is_some() {
-                let mut control = Control::new(generation);
-                control.rewind = pending;
-                entry.control = Some(control);
-            }
-        }
-        let bytes = self.serialize(Some((stream, EntryRef::from(&entry))))?;
-        self.replace(bytes).await?;
-        self.publish(stream, entry.clone());
-        Ok(entry)
+    pub async fn advance(&self, stream: &str, entry: Entry) -> io::Result<Entry> {
+        self.submit(|reply| Change::Advance(stream.to_owned(), entry, reply))
+            .await
     }
 
-    fn publish(&self, stream: &str, entry: Entry) {
-        let mut entries = self.lock();
-        if let Some(current) = entries.get_mut(stream) {
-            *current = entry;
-        } else {
-            entries.insert(stream.to_owned(), entry);
+    /// Queues a change and returns once a durable replacement holds it: the
+    /// round of a writer that took it first, or else a round of its own with
+    /// every change queued since the last one.
+    async fn submit<T>(&self, change: impl FnOnce(Reply<T>) -> Change) -> io::Result<T> {
+        self.writable()?;
+        let (reply, mut answer) = oneshot::channel();
+        lock(&self.queue).push(change(reply));
+        let _writer = self.write.lock().await;
+        let mut answered = answer.try_recv();
+        if matches!(answered, Err(TryRecvError::Empty)) {
+            let round = std::mem::take(&mut *lock(&self.queue));
+            self.flush(round).await;
+            answered = answer.try_recv();
+        }
+        answered.unwrap_or_else(|_| {
+            Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "the export cursor replacement was interrupted",
+            ))
+        })
+    }
+
+    /// Applies `round` in order over the published entries and replaces the
+    /// manifest once for all of it. A change that fails validation is
+    /// answered alone; a failed replacement fails the round and publishes
+    /// nothing.
+    async fn flush(&self, round: Vec<Change>) {
+        let mut staged = BTreeMap::new();
+        let mut acks = Vec::with_capacity(round.len());
+        let mut stabilize = false;
+        let bytes = {
+            let entries = self.lock();
+            let empty = Entry::default();
+            for change in round {
+                if change.withdrawn() {
+                    continue;
+                }
+                match change {
+                    Change::Stabilize(reply) => {
+                        stabilize = true;
+                        acks.push(Ack::Done(reply));
+                    }
+                    Change::Save(stream, entry, reply) => match entry.validate() {
+                        Ok(()) => {
+                            staged.insert(stream, entry);
+                            acks.push(Ack::Done(reply));
+                        }
+                        Err(error) => {
+                            let _ = reply.send(Err(invalid_input(error)));
+                        }
+                    },
+                    Change::Advance(stream, entry, reply) => {
+                        let current = staged.get(&stream).or_else(|| entries.get(&stream));
+                        match current.unwrap_or(&empty).advanced(entry) {
+                            Ok(entry) => {
+                                staged.insert(stream, entry.clone());
+                                acks.push(Ack::Entry(reply, entry));
+                            }
+                            Err(error) => {
+                                let _ = reply.send(Err(invalid_input(error)));
+                            }
+                        }
+                    }
+                    Change::Rewind(stream, generation, to, reply) => {
+                        let current = staged.get(&stream).or_else(|| entries.get(&stream));
+                        match current.unwrap_or(&empty).rewound(generation, to) {
+                            Ok((entry, rewind)) => {
+                                staged.insert(stream, entry);
+                                acks.push(Ack::Rewind(reply, rewind));
+                            }
+                            Err(error) => {
+                                let _ = reply.send(Err(invalid_input(error)));
+                            }
+                        }
+                    }
+                }
+            }
+            (stabilize || !staged.is_empty()).then(|| Self::serialize(&entries, &staged))
+        };
+        let result = match bytes {
+            None => Ok(()),
+            Some(Ok(bytes)) => self.replace(bytes).await,
+            Some(Err(error)) => Err(error),
+        };
+        if result.is_ok() {
+            self.lock().extend(staged);
+        }
+        for ack in acks {
+            ack.send(&result);
         }
     }
 
@@ -345,29 +451,24 @@ impl Cursors {
         }
     }
 
-    fn serialize(&self, replacement: Option<(&str, EntryRef<'_>)>) -> io::Result<Vec<u8>> {
-        Self::serialize_entries(&self.lock(), replacement)
-    }
-
-    fn serialize_entries(
+    /// The published entries with the `staged` ones in their place.
+    fn serialize(
         entries: &BTreeMap<String, Entry>,
-        replacement: Option<(&str, EntryRef<'_>)>,
+        staged: &BTreeMap<String, Entry>,
     ) -> io::Result<Vec<u8>> {
+        let mut manifest: BTreeMap<&str, EntryRef<'_>> = entries
+            .iter()
+            .map(|(name, entry)| (name.as_str(), EntryRef::from(entry)))
+            .collect();
+        manifest.extend(
+            staged
+                .iter()
+                .map(|(name, entry)| (name.as_str(), EntryRef::from(entry))),
+        );
         let mut bytes = crate::trace_state::LimitedVec::new(kronik_log::MAX_RECORD as usize);
-        let mut serializer = serde_json::Serializer::new(&mut bytes);
-        if let Some((stream, entry)) = replacement {
-            let before = entries.range::<str, _>((Unbounded, Excluded(stream)));
-            let after = entries.range::<str, _>((Excluded(stream), Unbounded));
-            let staged = before
-                .map(|(name, entry)| (name.as_str(), EntryRef::from(entry)))
-                .chain(std::iter::once((stream, entry)))
-                .chain(after.map(|(name, entry)| (name.as_str(), EntryRef::from(entry))));
-            serde::Serializer::collect_map(&mut serializer, staged).map_err(io::Error::from)?;
-        } else {
-            entries
-                .serialize(&mut serializer)
-                .map_err(io::Error::from)?;
-        }
+        manifest
+            .serialize(&mut serde_json::Serializer::new(&mut bytes))
+            .map_err(io::Error::from)?;
         Ok(bytes.into_vec())
     }
 

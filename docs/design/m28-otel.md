@@ -813,6 +813,8 @@ the export cursor equals the applied LSN.
   earliest cut and old acknowledged-through position. Acknowledgement
   merges newer requests. A new generation first checkpoints exactly its
   cut and clears pending replay only when that generation reaches its head.
+  Changes queued while a replacement runs share the next one, and each
+  returns once that one is durable (ADR 0208).
 - **Rewind ownership:** an owned `Env` task survives caller cancellation.
   Audit intent precedes the effect; failures record an event and stable
   code. Requests wake retry loops; webhook keys bind generation and S3
