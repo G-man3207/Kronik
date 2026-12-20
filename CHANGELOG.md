@@ -6,6 +6,14 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A percent escape is `%` and two hex digits (#2061).** Decoding read the
+  two characters after `%` as a number, which may carry a sign, so `%+A` in
+  an API or gateway path segment, a query value or an OTLP or webhook header
+  value decoded to a newline instead of being refused. Such an escape, and
+  `%-0`, `% A` or any other pair that is not two of `0-9`, `a-f` and `A-F`,
+  is now refused as a malformed escape already was: `400 BAD_REQUEST` from
+  the API and the gateway, and a configuration error for a header value.
+
 - **A local OCI layout pinned by digest may have `:` in its path (#2062).**
   `kronik foreign add --image oci-layout:<dir>@sha256:<digest>` split a
   `<dir>` such as `/srv/images:cache/echo` at its first `:`, as if
