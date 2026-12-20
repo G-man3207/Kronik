@@ -339,11 +339,13 @@ foreign actor you add is the real proof.
 
 Checks what this host can run (M6): the configuration file, the kernel,
 gVisor's `runsc`, KVM, cgroups, whether it runs as root, and for foreign
-actors `runc`, network namespaces, the run directory and a sandbox; then
-the data directory's owner and its free disk, clock synchronization, the TLS
-certificate, shipping and the master key's source; and, from a daemon that
-answers on the API socket, its export streams, its secret backends and
-whether an open turn keeps the log past `[retention] history` (`retention`).
+actors `runc`, network namespaces, the run directory, `CAP_SETUID` and a
+sandbox. It also checks the data directory's owner and free disk, clock
+synchronization, the TLS certificate, shipping, the master key's source
+and whether the open-file limit leaves room for `[connections] max_open`.
+From a daemon that answers on the API socket it checks export streams,
+secret backends, whether an open turn keeps the log past `[retention] history`
+and whether shipping has fallen behind.
 Each check passes, warns or fails. A failure
 includes a catalog code and a hint; a pass or a warning may omit a hint.
 The checks of what only foreign actors need warn rather than fail, unless
@@ -362,26 +364,37 @@ are not proven instead of counting a root smoke as proof for the service.
 The exit code is 1 when a check fails, so a provisioning script can stop on
 it; `--json` gives the report as data.
 
+On this host there is no configuration file and no daemon. The four checks
+that need the daemon (`export`, `secrets`, `retention` and `ship_lag`) say
+`not checked` and count as passes.
+
 ```text
 $ kronik doctor
   pass  config  no configuration file: the defaults apply
                 hint: kronik serve --init writes /etc/kronik/kronik.toml
-  pass  kernel  Linux 6.12.111+deb13-cloud-amd64
+  pass  kernel  Linux 6.12.122+deb13-cloud-amd64
   pass  runsc   /usr/local/bin/runsc release-20261019.0
   warn  kvm     /dev/kvm: No such file or directory (os error 2); gVisor's platform systrap only, and no isolation microvm (KVM_UNAVAILABLE)
                 hint: fine for most hosts: foreign actors use gVisor with systrap without KVM; only isolation microvm needs it
   pass  cgroup  cgroup v2 with cpu, memory and pids
   pass  root    running as root, as the daemon does in v0.1
-  pass  runc    /usr/bin/runc: isolation trusted is available
+  pass  runc    /usr/sbin/runc: isolation trusted is available
   pass  netns   network namespaces with only lo can be created
   pass  run_dir /run/kronik is usable for sandbox state
+  pass  caps    this process has CAP_SETUID, which runsc needs
   pass  sandbox runsc --platform=systrap runs a sandbox
   pass  data_dir /var/lib/kronik belongs to root
-  pass  disk    7.9 GiB free for /var/lib/kronik
+  pass  disk    135.9 GiB free for /var/lib/kronik
   pass  clock   synchronized by NTP
   pass  tls     TLS is off: the gateway serves plain HTTP
   pass  ship    shipping is off
-14 passed, 1 warnings, 0 failed
+  pass  export  no daemon on /run/kronik/api.sock: not checked
+  pass  key_source file: not initialized yet
+  pass  secrets no daemon on /run/kronik/api.sock: not checked
+  pass  retention no daemon on /run/kronik/api.sock: not checked
+  pass  ship_lag no daemon on /run/kronik/api.sock: not checked
+  pass  connections room for [connections] max_open = 4096 under 524288 open files
+21 passed, 1 warnings, 0 failed
 ```
 
 ## kronik restore
