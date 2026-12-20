@@ -88,6 +88,7 @@ async fn a_proposal_says_that_it_covers_shard_0_only() {
     let d = diff(&props, &prop.id).await;
     let coverage = json!({"count": 2, "replayed": [0]});
     assert_eq!(d["base"]["shards"], coverage, "{}", d["base"]);
+    assert!(d["base"].get("cluster").is_none());
     check_schema("a diff on a cluster of two shards", &d);
     let md = props.diff(&prop.id, true, false).await.unwrap();
     let summary = props.diff_summary(&prop.id).await.unwrap();
@@ -143,6 +144,7 @@ async fn a_cluster_of_one_shard_has_nothing_to_say() {
     assert_eq!(props.warnings(&prop), Vec::<String>::new());
     let base = &diff(&props, &prop.id).await["base"];
     assert!(base.get("shards").is_none(), "{base}");
+    assert!(base.get("cluster").is_none(), "{base}");
 }
 
 /// What is said of a proposal is what its replay covered, not what the node
@@ -163,6 +165,12 @@ async fn a_proposal_keeps_the_coverage_of_its_replay() {
     let mut part = props.get(&part.id).await.unwrap();
     two.link.shards.store(1, Ordering::SeqCst);
     assert_eq!(props.warnings(&part).len(), 1);
+    let saved = diff(&props, &part.id).await;
+    assert_eq!(
+        saved["base"]["shards"],
+        json!({"count": 2, "replayed": [0]})
+    );
+    assert!(saved["base"].get("cluster").is_none());
 
     // Saved before the coverage was: the node's is all there is to go by.
     part.shards = None;

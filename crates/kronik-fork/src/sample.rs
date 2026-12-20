@@ -12,6 +12,16 @@ pub fn sample(roots: &[RootInput], seed: &str, fraction: f64) -> Vec<RootInput> 
     if fraction >= 1.0 {
         return roots.to_vec();
     }
+    let mut out = select(roots.iter(), seed, fraction);
+    out.sort_by_key(|r| r.lsn);
+    out.into_iter().cloned().collect()
+}
+
+pub(crate) fn select<'a>(
+    roots: impl Iterator<Item = &'a RootInput>,
+    seed: &str,
+    fraction: f64,
+) -> Vec<&'a RootInput> {
     let mut strata: BTreeMap<&str, Vec<(blake3::Hash, &RootInput)>> = BTreeMap::new();
     for r in roots {
         let mut h = blake3::Hasher::new();
@@ -22,7 +32,7 @@ pub fn sample(roots: &[RootInput], seed: &str, fraction: f64) -> Vec<RootInput> 
             .or_default()
             .push((h.finalize(), r));
     }
-    let mut out: Vec<RootInput> = Vec::new();
+    let mut out = Vec::new();
     for (_, mut members) in strata {
         members.sort_by(|a, b| {
             a.0.as_bytes()
@@ -30,9 +40,8 @@ pub fn sample(roots: &[RootInput], seed: &str, fraction: f64) -> Vec<RootInput> 
                 .then(a.1.lsn.cmp(&b.1.lsn))
         });
         let take = ((fraction * members.len() as f64).ceil() as usize).clamp(1, members.len());
-        out.extend(members.into_iter().take(take).map(|(_, r)| r.clone()));
+        out.extend(members.into_iter().take(take).map(|(_, r)| r));
     }
-    out.sort_by_key(|r| r.lsn);
     out
 }
 

@@ -1,6 +1,9 @@
 //! Comparison of fork turns with production turns and the `kronik.diff/v1`
 //! document (docs/design/m3-fork.md §4-§5).
 
+mod cluster;
+pub use cluster::{ClusterCoverage, ClusterDiff, ShardWindow};
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -128,10 +131,12 @@ pub struct Base {
     /// starts before what the log and snapshots still hold.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_cut: Option<WindowCut>,
-    /// Set on a cluster of more than one shard: which shards the replay
-    /// covered. A policy rule can read it: `has(diff.base.shards)`.
+    /// Partial coverage only. A policy rule can read it: `has(diff.base.shards)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shards: Option<ShardCoverage>,
+    /// All shard windows, including idle shards (ADR 0219).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster: Option<ClusterCoverage>,
 }
 
 /// The shards of a cluster that a replay covered.
@@ -223,6 +228,9 @@ pub struct Summary {
     pub divergent_turns: u64,
     pub origins: u64,
     pub consequences: u64,
+    /// Changed sends across shard boundaries in the compared trees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inter_shard_messages_changed: Option<u64>,
     pub exact: u64,
     pub approximate: u64,
     pub synthetic: u64,
@@ -322,6 +330,8 @@ pub struct BodyOp {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResponseItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_shard: Option<u32>,
     pub root_lsn: Lsn,
     pub route: String,
     pub turn_prod: String,
@@ -391,6 +401,8 @@ pub struct FrameChange {
 /// otherwise, in the fork (M24 §7.5).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FrameItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_shard: Option<u32>,
     pub root_lsn: Lsn,
     /// The input's label (`kronik_fork::index::input_label`): never a
     /// connection id, path or data.
@@ -477,6 +489,8 @@ pub struct SqlDiff {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IsolatedState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_shard: Option<u32>,
     pub root_lsn: Lsn,
     pub actor: String,
     pub keys: Vec<KeyDiff>,
@@ -744,7 +758,7 @@ fn irreversible(index: &ProductionIndex, fork: &[ForkTurn]) -> Irreversible {
                 &mut out.items,
                 MAX_ITEMS,
                 IrreversibleItem {
-                    turn_prod: prod_id(c.lsn),
+                    turn_prod: Position::local(c.lsn).id(),
                     kind,
                     method,
                     host,
@@ -990,14 +1004,11 @@ fn masked_production(index: &ProductionIndex) -> BTreeMap<Lsn, pb::TurnRecord> {
 
 /// `prod` with the turns [`masked_production`] holds replaced by theirs.
 fn with_masked<'a>(
-    prod: Vec<(Lsn, &'a pb::TurnRecord)>,
+    prod: impl IntoIterator<Item = (Lsn, &'a pb::TurnRecord)>,
     masked: &'a BTreeMap<Lsn, pb::TurnRecord>,
-) -> Vec<(Lsn, &'a pb::TurnRecord)> {
-    if masked.is_empty() {
-        return prod;
-    }
+) -> Vec<ProdTurn<'a>> {
     prod.into_iter()
-        .map(|(lsn, t)| (lsn, masked.get(&lsn).unwrap_or(t)))
+        .map(|(lsn, t)| (Position::local(lsn), masked.get(&lsn).unwrap_or(t)))
         .collect()
 }
 
@@ -1079,8 +1090,25 @@ fn sql_json(v: &SqlValue) -> Value {
     }
 }
 
-fn prod_id(lsn: Lsn) -> String {
-    format!("main:{lsn}")
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Position {
+    shard: Option<u32>,
+    lsn: Lsn,
+}
+
+type ProdTurn<'a> = (Position, &'a pb::TurnRecord);
+
+impl Position {
+    fn local(lsn: Lsn) -> Self {
+        Self { shard: None, lsn }
+    }
+
+    fn id(self) -> String {
+        match self.shard {
+            Some(shard) => format!("main:{shard}:{}", self.lsn),
+            None => format!("main:{}", self.lsn),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2029,13 +2057,13 @@ fn push_capped<T>(v: &mut Vec<T>, cap: usize, x: T) {
 struct CauseAcc {
     origins: u64,
     consequences: u64,
-    roots: BTreeSet<Lsn>,
+    roots: BTreeSet<Position>,
     samples: Vec<String>,
 }
 
 enum Change<'a> {
     Changed {
-        prod: (Lsn, &'a pb::TurnRecord),
+        prod: ProdTurn<'a>,
         fork: &'a ForkTurn,
         same_input: bool,
     },
@@ -2043,11 +2071,13 @@ enum Change<'a> {
         fork: &'a ForkTurn,
     },
     Missing {
-        prod: (Lsn, &'a pb::TurnRecord),
+        prod: ProdTurn<'a>,
     },
 }
 
 struct Acc {
+    routing: Option<crate::index::ShardView>,
+    inter_shard_messages_changed: u64,
     norm: Norm,
     /// Divergent turns by causal key, with their actor kind.
     divergent: BTreeMap<Vec<u8>, String>,
@@ -2085,7 +2115,7 @@ struct Acc {
     turns_fork: u64,
     isolated_state: Vec<IsolatedState>,
     /// Actor -> root inputs whose isolated tree changed its state.
-    isolated_actor_roots: BTreeMap<String, BTreeSet<Lsn>>,
+    isolated_actor_roots: BTreeMap<String, BTreeSet<Position>>,
     /// The per-kind counts (`kind` and `code` are set by `build`).
     by_kind: BTreeMap<String, KindReport>,
     /// Targets of foreign actors with a copy (`foreign:<name>`), when both
@@ -2093,7 +2123,7 @@ struct Acc {
     /// call them come from the continuous view, where the copy answered.
     copied: BTreeSet<String>,
     /// Root inputs whose response the continuous view gives.
-    deferred: BTreeSet<Lsn>,
+    deferred: BTreeSet<Position>,
     /// The `frames` section so far (M24 §7.5); its inputs and skipped
     /// counts are set by `build`.
     frames: Frames,
@@ -2118,7 +2148,7 @@ fn unverified_input(t: &ForkTurn) -> bool {
 /// of a behavior change: the matched fork turn is [`unverified_input`], or
 /// the turn is missing below one that is (its absence is that turn's
 /// difference, not a verified change; S-16, ADR 0109 points 3-4).
-fn unverified_state_keys(prod: &[(Lsn, &pb::TurnRecord)], fork: &[ForkTurn]) -> BTreeSet<Vec<u8>> {
+fn unverified_state_keys(prod: &[ProdTurn<'_>], fork: &[ForkTurn]) -> BTreeSet<Vec<u8>> {
     let unverified: BTreeSet<Vec<u8>> = fork
         .iter()
         .filter(|f| unverified_input(f))
@@ -2154,8 +2184,19 @@ fn path_prefix(key: &pb::CausalKey, n: usize) -> Vec<u8> {
 type CommittedAt<'a> = &'a dyn Fn(&pb::CausalKey) -> bool;
 
 impl Acc {
+    fn skipped(&mut self, positions: impl Iterator<Item = Position>) {
+        for p in positions {
+            self.frames.skipped += 1;
+            if self.samples.frames_skipped.len() < MAX_SAMPLES {
+                self.samples.frames_skipped.push(p.id());
+            }
+        }
+    }
+
     fn new(opts: &DiffOptions, sealer: Arc<Sealer>) -> Acc {
         Acc {
+            routing: None,
+            inter_shard_messages_changed: 0,
             norm: Norm::new(opts, sealer),
             divergent: BTreeMap::new(),
             pii_masked: BTreeSet::new(),
@@ -2235,7 +2276,7 @@ impl Acc {
         kind: &'static str,
         key: Vec<u8>,
         t: &pb::TurnRecord,
-        turn_prod: Option<Lsn>,
+        turn_prod: Option<Position>,
         turn_fork: Option<&str>,
     ) {
         if !self.error_keys.insert((kind, key)) {
@@ -2271,7 +2312,7 @@ impl Acc {
             kind: kind.into(),
             error_code: o.error_code,
             message: o.message,
-            turn_prod: turn_prod.map(prod_id),
+            turn_prod: turn_prod.map(Position::id),
             turn_fork: turn_fork.map(str::to_owned),
             input: input_label(t.input.as_ref()),
         });
@@ -2316,7 +2357,7 @@ impl Acc {
     /// production and the fork turn with a causal key committed.
     fn turn_errors(
         &mut self,
-        prod: Option<(Lsn, &pb::TurnRecord)>,
+        prod: Option<ProdTurn<'_>>,
         fork: &ForkTurn,
         committed: (CommittedAt<'_>, CommittedAt<'_>),
     ) {
@@ -2369,7 +2410,7 @@ impl Acc {
         change: &'static str,
         p: Option<&pb::EffectRecord>,
         f: Option<&pb::EffectRecord>,
-        turn_prod: Option<Lsn>,
+        turn_prod: Option<Position>,
         turn_fork: Option<&str>,
     ) {
         if !self.quiet {
@@ -2395,7 +2436,7 @@ impl Acc {
             route,
             grounding: f.map_or("live", |f| grounding_name(f.grounding)).into(),
             simulator: f.and_then(simulator_label).map(str::to_owned),
-            turn_prod: turn_prod.map(prod_id),
+            turn_prod: turn_prod.map(Position::id),
             turn_fork: turn_fork.map(str::to_owned),
             fields: effect_fields(&self.norm.sealer, p, f),
         });
@@ -2409,7 +2450,7 @@ impl Acc {
     /// difference is not a change (S-16, ADR 0109 points 3-4).
     fn turn_effects(
         &mut self,
-        prod: Option<(Lsn, &pb::TurnRecord)>,
+        prod: Option<ProdTurn<'_>>,
         fork: Option<&ForkTurn>,
         copied: bool,
         quiet: bool,
@@ -2498,7 +2539,7 @@ impl Acc {
         self.quiet = false;
     }
 
-    fn response(&mut self, root_lsn: Lsn, prod: (Lsn, &pb::TurnRecord), fork: Option<&ForkTurn>) {
+    fn response(&mut self, root_lsn: Position, prod: ProdTurn<'_>, fork: Option<&ForkTurn>) {
         let Some(pb::input::Kind::Http(_)) = prod.1.input.as_ref().and_then(|i| i.kind.as_ref())
         else {
             return;
@@ -2574,9 +2615,10 @@ impl Acc {
             &mut self.responses.items,
             MAX_ITEMS,
             ResponseItem {
-                root_lsn,
+                root_shard: root_lsn.shard,
+                root_lsn: root_lsn.lsn,
                 route,
-                turn_prod: prod_id(prod.0),
+                turn_prod: prod.0.id(),
                 turn_fork: fork.map(|f| f.id.clone()),
                 status,
                 headers,
@@ -2591,12 +2633,12 @@ impl Acc {
     /// (continuous replay next to isolated replay).
     fn compare<'a>(
         &mut self,
-        prod: &[(Lsn, &'a pb::TurnRecord)],
+        prod: &[ProdTurn<'a>],
         fork: &'a [ForkTurn],
-        root_lsn: Option<Lsn>,
+        root_lsn: Option<Position>,
         full: bool,
     ) {
-        let pmap: BTreeMap<Vec<u8>, (Lsn, &pb::TurnRecord)> = prod
+        let pmap: BTreeMap<Vec<u8>, ProdTurn<'_>> = prod
             .iter()
             .filter_map(|(l, t)| Some((causal::encode(t.causal_key.as_ref()?), (*l, *t))))
             .collect();
@@ -2668,8 +2710,12 @@ impl Acc {
                     if full || !self.copied.is_empty() {
                         self.turn_effects(Some(p), Some(f), !full, unverified_input(f));
                     }
-                    if view(p.1, &self.norm) != view(&f.record, &self.norm) {
-                        let same_input = input_bytes(p.1) == input_bytes(&f.record);
+                    let redirected = self.routing.is_some() && p.1.actor != f.record.actor;
+                    if redirected
+                        || view(p.1, &self.norm) != view(&f.record, &self.norm)
+                        || (self.routing.is_some() && p.1.compensations != f.record.compensations)
+                    {
+                        let same_input = !redirected && input_bytes(p.1) == input_bytes(&f.record);
                         changes.insert(
                             key,
                             Change::Changed {
@@ -2774,7 +2820,7 @@ impl Acc {
             return;
         }
         self.tree_frames(prod, fork, root_lsn);
-        let root_turns: BTreeMap<&str, (Lsn, &pb::TurnRecord)> = pmap
+        let root_turns: BTreeMap<&str, ProdTurn<'_>> = pmap
             .values()
             .filter_map(|(l, r)| {
                 let k = r.causal_key.as_ref()?;
@@ -2794,6 +2840,11 @@ impl Acc {
             })
             .map(|(k, _)| k.clone())
             .collect();
+        let returns = if self.routing.is_some() {
+            cluster::return_paths(&changes, &origins)
+        } else {
+            BTreeMap::new()
+        };
         for (key, c) in &changes {
             if !counted.contains(key) {
                 continue;
@@ -2809,8 +2860,14 @@ impl Acc {
                 continue;
             };
             let root_turn = root_turns.get(ck.root.as_str()).copied();
-            let root = root_lsn.or(root_turn.map(|r| r.0)).or(lsn).unwrap_or(0);
-            if origins.contains(key) {
+            let root = root_lsn
+                .or(root_turn.map(|r| r.0))
+                .or(lsn)
+                .unwrap_or_default();
+            if let Some(routing) = &self.routing {
+                self.inter_shard_messages_changed += cluster::changed_sends(c, routing);
+            }
+            if origins.contains(key) && !returns.contains_key(key) {
                 self.origins += 1;
                 let actor = kind_of(t);
                 self.kind(actor.clone()).origins += 1;
@@ -2819,7 +2876,9 @@ impl Acc {
                     .entry((actor, input_label(t.input.as_ref())))
                     .or_default();
                 g.origins += 1;
-                g.roots.insert(root);
+                if root_turn.is_some() || self.routing.is_none() {
+                    g.roots.insert(root);
+                }
                 if let Some(id) = &id {
                     push_capped(&mut g.samples, MAX_CAUSE_SAMPLES, id.clone());
                     push_capped(&mut self.samples.origins, MAX_SAMPLES, id.clone());
@@ -2837,7 +2896,11 @@ impl Acc {
                 .rev()
                 .map(|n| path_prefix(ck, n))
                 .find(|k| origins.contains(k));
-            let group = match ancestor.and_then(|k| changes.get(&k)) {
+            let mut cause = returns.get(key).or(ancestor.as_ref());
+            while let Some(next) = cause.and_then(|k| returns.get(k)) {
+                cause = Some(next);
+            }
+            let group = match cause.and_then(|k| changes.get(k)) {
                 Some(Change::Changed { fork, .. }) => (
                     fork.record
                         .actor
@@ -2859,7 +2922,9 @@ impl Acc {
             };
             let g = self.causes.entry(group).or_default();
             g.consequences += 1;
-            g.roots.insert(root);
+            if root_turn.is_some() || self.routing.is_none() {
+                g.roots.insert(root);
+            }
         }
         if let Some(root_lsn) = root_lsn {
             self.tree_state(root_lsn, prod, fork);
@@ -2871,11 +2936,11 @@ impl Acc {
     /// the continuous window.
     fn tree_frames(
         &mut self,
-        prod: &[(Lsn, &pb::TurnRecord)],
+        prod: &[ProdTurn<'_>],
         fork: &[ForkTurn],
-        root_lsn: Option<Lsn>,
+        root_lsn: Option<Position>,
     ) {
-        type Tree<'t> = (Vec<(Lsn, &'t pb::TurnRecord)>, Vec<&'t ForkTurn>);
+        type Tree<'t> = (Vec<ProdTurn<'t>>, Vec<&'t ForkTurn>);
         let mut trees: BTreeMap<&str, Tree<'_>> = BTreeMap::new();
         for (l, t) in prod {
             if let Some(k) = &t.causal_key {
@@ -2887,7 +2952,7 @@ impl Acc {
                 trees.entry(k.root.as_str()).or_default().1.push(f);
             }
         }
-        let mut ordered: Vec<(Lsn, (Lsn, &pb::TurnRecord), Tree<'_>)> = trees
+        let mut ordered: Vec<(Position, ProdTurn<'_>, Tree<'_>)> = trees
             .into_values()
             .filter_map(|(p, f)| {
                 let root = p
@@ -2911,9 +2976,9 @@ impl Acc {
     /// tree whose turns all ran on the recorded data (as `response`).
     fn frames(
         &mut self,
-        root_lsn: Lsn,
-        root: (Lsn, &pb::TurnRecord),
-        prod: &[(Lsn, &pb::TurnRecord)],
+        root_lsn: Position,
+        root: ProdTurn<'_>,
+        prod: &[ProdTurn<'_>],
         fork: &[&ForkTurn],
     ) {
         let mut sides: BTreeMap<Vec<u8>, (Vec<ConnOp>, Vec<ConnOp>)> = BTreeMap::new();
@@ -3014,9 +3079,10 @@ impl Acc {
             &mut self.frames.items,
             MAX_ITEMS,
             FrameItem {
-                root_lsn,
+                root_shard: root_lsn.shard,
+                root_lsn: root_lsn.lsn,
                 input: input_label(root.1.input.as_ref()),
-                turn_prod: prod_id(root.0),
+                turn_prod: root.0.id(),
                 turn_fork: fork_root.id.clone(),
                 open,
                 frames: changes,
@@ -3025,7 +3091,7 @@ impl Acc {
     }
 
     /// Isolated state: the final writes of a tree per actor.
-    fn tree_state(&mut self, root_lsn: Lsn, prod: &[(Lsn, &pb::TurnRecord)], fork: &[ForkTurn]) {
+    fn tree_state(&mut self, root_lsn: Position, prod: &[ProdTurn<'_>], fork: &[ForkTurn]) {
         type Writes = BTreeMap<String, BTreeMap<String, (i32, Option<pb::Sealable>)>>;
         type Rows = BTreeMap<String, Vec<RowChange>>;
         fn collect<'t>(
@@ -3135,7 +3201,8 @@ impl Acc {
                 &mut self.isolated_state,
                 MAX_ITEMS,
                 IsolatedState {
-                    root_lsn,
+                    root_shard: root_lsn.shard,
+                    root_lsn: root_lsn.lsn,
                     actor: a.clone(),
                     keys: kd,
                     sql,
@@ -3509,12 +3576,18 @@ pub fn build(input: DiffInput<'_>) -> Result<Diff, ReplayError> {
             replayed += 1;
             let prod = with_masked(index.tree(root), &masked);
             let fork = masked_fork(&t.turns, index);
-            acc.compare(&prod, &sql_tagged(&fork), Some(t.root_lsn), true);
+            acc.compare(
+                &prod,
+                &sql_tagged(&fork),
+                Some(Position::local(t.root_lsn)),
+                true,
+            );
         }
     }
     let mut state_continuous = Vec::new();
     if let Some(c) = &input.continuous {
-        let prod: Vec<(Lsn, &pb::TurnRecord)> = with_masked(
+        acc.skipped(c.skipped.iter().copied().map(Position::local));
+        let prod = with_masked(
             index
                 .records
                 .iter()
@@ -3522,8 +3595,7 @@ pub fn build(input: DiffInput<'_>) -> Result<Diff, ReplayError> {
                 .filter_map(|r| match &r.record {
                     Record::TurnRecord(t) => Some((r.lsn, t)),
                     _ => None,
-                })
-                .collect(),
+                }),
             &masked,
         );
         let full = input.isolated.is_none();
@@ -3545,24 +3617,77 @@ pub fn build(input: DiffInput<'_>) -> Result<Diff, ReplayError> {
         // wrote is not evidence of a behavior change: every key and row such
         // turns touched on either side is skipped in the comparison below
         // (S-16, ADR 0109 points 3-4).
-        let mut touches = StateTouches::default();
-        for f in own.iter().filter(|f| unverified_input(f)) {
-            touches.record(&f.record);
-        }
-        let skip = unverified_state_keys(&prod, &own);
-        for t in prod.iter().map(|(_, t)| *t).filter(|t| {
-            t.causal_key
-                .as_ref()
-                .is_some_and(|k| skip.contains(&causal::encode(k)))
-        }) {
-            touches.record(t);
-        }
+        let touches = excluded_touches(&prod, &own);
         state_continuous = continuous_state(c.fork, c.prod, &index.sealer, &touches)?;
     }
+    let report = Report {
+        fork: input.fork,
+        proposal_id: input.proposal_id,
+        indexes: &[index],
+        code: Code {
+            before: input.before,
+            after: input.after,
+        },
+        options: DiffOptions {
+            simulators: if input.rebase {
+                Vec::new()
+            } else {
+                crate::simulators::Simulators::new(index, &input.options.simulator_overrides)
+                    .options()
+            },
+            ..input.options.clone()
+        },
+        isolated: input.isolated.is_some(),
+        continuous: input.continuous.is_some(),
+        irreversible: match (input.rebase, &input.continuous) {
+            (true, Some(c)) => Some(irreversible(index, c.turns)),
+            _ => None,
+        },
+        cluster: None,
+    };
+    Ok(finish(report, acc, replayed, state_continuous))
+}
+
+fn excluded_touches(prod: &[ProdTurn<'_>], fork: &[ForkTurn]) -> StateTouches {
+    let mut touches = StateTouches::default();
+    for f in fork.iter().filter(|f| unverified_input(f)) {
+        touches.record(&f.record);
+    }
+    let skip = unverified_state_keys(prod, fork);
+    for t in prod.iter().map(|(_, t)| *t).filter(|t| {
+        t.causal_key
+            .as_ref()
+            .is_some_and(|k| skip.contains(&causal::encode(k)))
+    }) {
+        touches.record(t);
+    }
+    touches
+}
+
+struct Report<'a> {
+    fork: &'a str,
+    proposal_id: Option<&'a str>,
+    indexes: &'a [&'a ProductionIndex],
+    code: Code,
+    options: DiffOptions,
+    isolated: bool,
+    continuous: bool,
+    irreversible: Option<Irreversible>,
+    cluster: Option<ClusterCoverage>,
+}
+
+fn finish(
+    input: Report<'_>,
+    mut acc: Acc,
+    replayed: u64,
+    state_continuous: Vec<ActorState>,
+) -> Diff {
+    let index = input.indexes[0];
+    let roots = || input.indexes.iter().flat_map(|i| &i.roots);
     let cumulative: Vec<ActorState> = state_continuous
         .iter()
         .filter(|a| {
-            input.isolated.is_none()
+            !input.isolated
                 || acc
                     .isolated_actor_roots
                     .get(&a.actor)
@@ -3659,14 +3784,14 @@ pub fn build(input: DiffInput<'_>) -> Result<Diff, ReplayError> {
         fuel,
         memory,
     };
-    let root_inputs = index.roots.len() as u64;
+    let root_inputs = input.indexes.iter().map(|i| i.roots.len() as u64).sum();
     // Per kind (M9): every kind of the fork's code and every kind a turn ran
     // as, each with its share of the counts.
     let mut by_kind = std::mem::take(&mut acc.by_kind);
-    for k in input.after.iter().chain(&input.before) {
+    for k in input.code.after.iter().chain(&input.code.before) {
         by_kind.entry(k.kind.clone()).or_default();
     }
-    for r in &index.roots {
+    for r in roots() {
         by_kind.entry(r.actor.kind.clone()).or_default().root_inputs += 1;
     }
     for kind in acc.divergent.values() {
@@ -3687,8 +3812,8 @@ pub fn build(input: DiffInput<'_>) -> Result<Diff, ReplayError> {
         .filter(|(kind, _)| !kind.is_empty())
         .map(|(kind, mut r)| {
             r.code = code_status(
-                input.before.iter().find(|b| b.kind == kind),
-                input.after.iter().find(|a| a.kind == kind),
+                input.code.before.iter().find(|b| b.kind == kind),
+                input.code.after.iter().find(|a| a.kind == kind),
             )
             .into();
             r.kind = kind;
@@ -3696,24 +3821,15 @@ pub fn build(input: DiffInput<'_>) -> Result<Diff, ReplayError> {
         })
         .collect();
     let errors = acc.errors;
-    let mut samples = acc.samples;
+    let samples = acc.samples;
     let mut frames = acc.frames;
-    for r in &index.roots {
+    for r in roots() {
         match kronik_proto::connection::input(Some(&r.input)).and_then(|c| c.event.as_ref()) {
             Some(pb::connection_input::Event::Open(_)) => frames.inputs.open += 1,
             Some(pb::connection_input::Event::Frame(_)) => frames.inputs.frame += 1,
             Some(pb::connection_input::Event::Close(_)) => frames.inputs.close += 1,
             None => {}
         }
-    }
-    if let Some(c) = &input.continuous {
-        frames.skipped = c.skipped.len() as u64;
-        samples.frames_skipped = c
-            .skipped
-            .iter()
-            .take(MAX_SAMPLES)
-            .map(|l| prod_id(*l))
-            .collect();
     }
     let inputs = frames.inputs;
     let frames = (acc.frames_seen
@@ -3767,6 +3883,10 @@ pub fn build(input: DiffInput<'_>) -> Result<Diff, ReplayError> {
         frames_changed,
         origins: acc.origins,
         consequences: acc.consequences,
+        inter_shard_messages_changed: input
+            .cluster
+            .as_ref()
+            .map(|_| acc.inter_shard_messages_changed),
         exact,
         approximate,
         synthetic,
@@ -3781,14 +3901,14 @@ pub fn build(input: DiffInput<'_>) -> Result<Diff, ReplayError> {
         // A sample is not a prefix of the window: isolated replay alone of
         // one that skipped a root verifies none of it (§6, ADR 0184).
         // Continuous replay runs every root.
-        verified_through_lsn: if input.continuous.is_none() && replayed < root_inputs {
+        verified_through_lsn: if !input.continuous && replayed < root_inputs {
             index.fork_lsn
         } else {
             index.to_lsn
         },
         changed,
     };
-    Ok(Diff {
+    Diff {
         schema: "kronik.diff/v1".into(),
         fork: input.fork.to_owned(),
         proposal_id: input.proposal_id.map(str::to_owned),
@@ -3799,21 +3919,10 @@ pub fn build(input: DiffInput<'_>) -> Result<Diff, ReplayError> {
             to_lsn: index.to_lsn,
             window_cut: None,
             shards: None,
+            cluster: input.cluster,
         },
-        code: Code {
-            before: input.before,
-            after: input.after,
-        },
-        options: DiffOptions {
-            // A rebase uses none (m13-rebase §8).
-            simulators: if input.rebase {
-                Vec::new()
-            } else {
-                crate::simulators::Simulators::new(index, &input.options.simulator_overrides)
-                    .options()
-            },
-            ..input.options.clone()
-        },
+        code: input.code,
+        options: input.options,
         summary,
         kinds,
         causes,
@@ -3832,11 +3941,8 @@ pub fn build(input: DiffInput<'_>) -> Result<Diff, ReplayError> {
         errors,
         resources,
         samples,
-        irreversible: match (input.rebase, &input.continuous) {
-            (true, Some(c)) => Some(irreversible(index, c.turns)),
-            _ => None,
-        },
-    })
+        irreversible: input.irreversible,
+    }
 }
 
 #[cfg(test)]
@@ -4095,7 +4201,12 @@ mod tests {
             ],
         ));
         let mut acc = Acc::new(&DiffOptions::default(), Arc::new(Sealer::plain()));
-        acc.turn_effects(Some((1, &prod)), Some(&swapped), false, false);
+        acc.turn_effects(
+            Some((Position::local(1), &prod)),
+            Some(&swapped),
+            false,
+            false,
+        );
         assert_eq!(
             (acc.effects.added, acc.effects.removed, acc.effects.changed),
             (0, 0, 2)
@@ -4147,7 +4258,12 @@ mod tests {
             ],
         ));
         let mut acc = Acc::new(&DiffOptions::default(), Arc::new(Sealer::plain()));
-        acc.turn_effects(Some((1, &prod)), Some(&shifted), false, false);
+        acc.turn_effects(
+            Some((Position::local(1), &prod)),
+            Some(&shifted),
+            false,
+            false,
+        );
         assert_eq!(
             (acc.effects.added, acc.effects.removed, acc.effects.changed),
             (1, 1, 1)
@@ -4539,7 +4655,8 @@ action = "deny"
             vec![send_now(9, "tok", pb::Grounding::Exact)],
             ops(10, r#"{"text":"hi","at":2}"#),
         );
-        acc.compare(&[(1, &prod)], &[fork("1", same)], Some(1), true);
+        let first = Position::local(1);
+        acc.compare(&[(first, &prod)], &[fork("1", same)], Some(first), true);
         assert!(acc.divergent.is_empty());
         assert_eq!((acc.frames.unchanged, acc.frames.changed), (1, 0));
 
@@ -4554,7 +4671,8 @@ action = "deny"
             vec![send_now(5, "tok 0", pb::Grounding::Synthetic)],
             ops(6, r#"{"body":"hi"}"#),
         );
-        acc.compare(&[(2, &prod)], &[fork("2", other)], Some(2), true);
+        let second = Position::local(2);
+        acc.compare(&[(second, &prod)], &[fork("2", other)], Some(second), true);
         assert_eq!(acc.divergent.len(), 1);
         let f = &acc.frames;
         assert_eq!((f.unchanged, f.changed), (1, 1));

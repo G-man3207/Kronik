@@ -1,0 +1,299 @@
+{
+  "base": {
+    "branch": "main",
+    "cluster": {
+      "end_shortened": false,
+      "start_shortened": false,
+      "windows": [
+        {
+          "fork_lsn": 0,
+          "shard": 0,
+          "to_lsn": 2,
+          "verified_through_lsn": 2
+        },
+        {
+          "fork_lsn": 0,
+          "shard": 1,
+          "to_lsn": 1,
+          "verified_through_lsn": 1
+        },
+        {
+          "fork_lsn": 0,
+          "shard": 2,
+          "to_lsn": 1,
+          "verified_through_lsn": 1
+        }
+      ]
+    },
+    "fork_lsn": 0,
+    "from_lsn": 1,
+    "to_lsn": 2
+  },
+  "causes": [
+    {
+      "consequences": 2,
+      "input": "message fanout",
+      "kind": "counter",
+      "origins": 2,
+      "root_inputs": 2,
+      "samples": [
+        "trial:1:r1-1.0",
+        "trial:2:r2-1.0"
+      ]
+    }
+  ],
+  "code": {
+    "after": [
+      {
+        "code_hash": "b3:66fee2b792c8",
+        "kind": "counter",
+        "schema_version": 0
+      }
+    ],
+    "before": []
+  },
+  "cumulative": {
+    "actors_changed": 1,
+    "items": [
+      {
+        "actor": "counter/f0",
+        "keys": [
+          {
+            "fork": "2",
+            "key": "last",
+            "op": "set",
+            "prod": "1"
+          }
+        ],
+        "sql": []
+      }
+    ]
+  },
+  "effects": {
+    "added": 0,
+    "changed": 0,
+    "items": [],
+    "removed": 0
+  },
+  "errors": {
+    "fixed": 0,
+    "introduced": 0,
+    "items": [],
+    "new_orphans": 0,
+    "outcome_unknown": 0
+  },
+  "expected_policy": {
+    "errors": [],
+    "fired": [],
+    "outcome": "allow"
+  },
+  "fork": "trial",
+  "grounding": [],
+  "kinds": [
+    {
+      "actors_changed": 3,
+      "code": "new",
+      "consequences": 2,
+      "divergent_turns": 4,
+      "effects": {
+        "added": 0,
+        "changed": 0,
+        "removed": 0
+      },
+      "errors": {
+        "fixed": 0,
+        "introduced": 0,
+        "new_orphans": 0,
+        "outcome_unknown": 0
+      },
+      "kind": "counter",
+      "origins": 2,
+      "responses": {
+        "changed": 0,
+        "unchanged": 0
+      },
+      "root_inputs": 2,
+      "turns_fork": 4,
+      "turns_prod": 4
+    }
+  ],
+  "options": {
+    "fuel_threshold": 0.02,
+    "ignore_headers": [],
+    "ignore_json_paths": [],
+    "live_allowlist": [],
+    "mode": "both",
+    "no_pii": false,
+    "sample": 1.0,
+    "stubs": []
+  },
+  "proposal_id": null,
+  "resources": {
+    "fuel": {
+      "fork": {
+        "p50": 3911,
+        "p95": 5896,
+        "p99": 5896
+      },
+      "prod": {
+        "p50": 3911,
+        "p95": 5896,
+        "p99": 5896
+      }
+    },
+    "fuel_p99_change": 0.0,
+    "memory": {
+      "fork": {
+        "p50": 1114112,
+        "p95": 1114112,
+        "p99": 1114112
+      },
+      "prod": {
+        "p50": 1114112,
+        "p95": 1114112,
+        "p99": 1114112
+      }
+    },
+    "memory_p99_change": 0.0
+  },
+  "responses": {
+    "changed": 0,
+    "items": [],
+    "unchanged": 0
+  },
+  "samples": {
+    "consequences": [
+      "trial:0:r1-1.0",
+      "trial:0:r2-1.0"
+    ],
+    "effects_changed": [],
+    "errors_introduced": [],
+    "origins": [
+      "trial:1:r1-1.0",
+      "trial:2:r2-1.0"
+    ],
+    "responses_changed": [],
+    "synthetic": []
+  },
+  "schema": "kronik.diff/v1",
+  "state": {
+    "continuous": [
+      {
+        "actor": "counter/1-4",
+        "keys": [
+          {
+            "fork": "2",
+            "key": "n",
+            "op": "set",
+            "prod": "1"
+          }
+        ],
+        "sql": []
+      },
+      {
+        "actor": "counter/2-0",
+        "keys": [
+          {
+            "fork": "2",
+            "key": "n",
+            "op": "set",
+            "prod": "1"
+          }
+        ],
+        "sql": []
+      },
+      {
+        "actor": "counter/f0",
+        "keys": [
+          {
+            "fork": "2",
+            "key": "last",
+            "op": "set",
+            "prod": "1"
+          }
+        ],
+        "sql": []
+      }
+    ],
+    "isolated": [
+      {
+        "actor": "counter/1-4",
+        "keys": [
+          {
+            "fork": "2",
+            "key": "n",
+            "op": "set",
+            "prod": "1"
+          }
+        ],
+        "root_lsn": 1,
+        "root_shard": 1,
+        "sql": []
+      },
+      {
+        "actor": "counter/f0",
+        "keys": [
+          {
+            "fork": "2",
+            "key": "last",
+            "op": "set",
+            "prod": "1"
+          }
+        ],
+        "root_lsn": 1,
+        "root_shard": 1,
+        "sql": []
+      },
+      {
+        "actor": "counter/2-0",
+        "keys": [
+          {
+            "fork": "2",
+            "key": "n",
+            "op": "set",
+            "prod": "1"
+          }
+        ],
+        "root_lsn": 1,
+        "root_shard": 2,
+        "sql": []
+      },
+      {
+        "actor": "counter/f0",
+        "keys": [
+          {
+            "fork": "2",
+            "key": "last",
+            "op": "set",
+            "prod": "1"
+          }
+        ],
+        "root_lsn": 1,
+        "root_shard": 2,
+        "sql": []
+      }
+    ]
+  },
+  "summary": {
+    "approximate": 0,
+    "changed": true,
+    "confidence": 1.0,
+    "consequences": 2,
+    "divergent_turns": 4,
+    "exact": 0,
+    "forked": 0,
+    "inter_shard_messages_changed": 2,
+    "live": 0,
+    "origins": 2,
+    "pii_masked": 0,
+    "pii_unverified": 0,
+    "replayed": 2,
+    "root_inputs": 2,
+    "sample": 1.0,
+    "synthetic": 0,
+    "turns_fork": 4,
+    "turns_prod": 4,
+    "unverifiable": 0,
+    "verified_through_lsn": 2
+  }
+}

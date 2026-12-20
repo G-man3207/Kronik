@@ -88,7 +88,7 @@
 33 1eb015f57380cd897d5f crates/kronik-foreign/src/supervisor.rs
 164 f2bbe76d3587658a21bc crates/kronik-foreign/src/sys.rs
 1 4fdb1cb035338f6ec96c crates/kronik-fork/examples/replay_speed.rs
-97 25c8d7a81170c9c96bf5 crates/kronik-fork/src/diff.rs
+96 6a993af30378744eab47 crates/kronik-fork/src/diff.rs
 17 d65efdb910ac46788b9d crates/kronik-fork/src/index.rs
 16 9f6f10f3e0fde319122f crates/kronik-fork/src/lib.rs
 17 be946d8dfe87005c3bf3 crates/kronik-fork/src/markdown.rs
