@@ -259,6 +259,14 @@ $ curl -s http://127.0.0.1:9464/healthz
 | `kronik_export_errors_total` | counter | Failed export attempts (retried), by stream. |
 | `kronik_export_dropped_total` | counter | Records in batches the sink refused for good and the export skipped, by stream. |
 | `kronik_export_gaps_total` | counter | Log ranges retention deleted before an export stream read them, by stream. |
+| `kronik_connections_open` | gauge | Long-lived connections open on this node, by actor kind and protocol (websocket, sse). |
+| `kronik_connections_opened_total` | counter | Connection opens, by actor kind, protocol and result (accepted, refused, failed, limit). |
+| `kronik_connections_closed_total` | counter | Connections closed, by actor kind, protocol and cause (client, actor, or the host's reason). |
+| `kronik_connection_frames_total` | counter | Frames, by actor kind, protocol and direction (in, out). |
+| `kronik_connection_frame_bytes_total` | counter | Frame payload bytes, by actor kind, protocol and direction (in, out). |
+| `kronik_connection_frames_dropped_total` | counter | Outgoing frames never written: their connection was closed, closing or not live, by actor kind and protocol. |
+| `kronik_connection_send_now_total` | counter | connection.send-now effects by actor kind and result: ok, closed, timeout, denied or outcome_unknown. |
+| `kronik_connection_queued_bytes` | gauge | Bytes all outgoing connection queues hold. |
 | `kronik_foreign_cpu_seconds` | gauge | CPU time a started foreign actor's sandbox has used since it started, by isolation and name. |
 | `kronik_foreign_memory_bytes` | gauge | Memory of a started foreign actor's sandbox, by isolation and name. |
 | `kronik_foreign_pids` | gauge | Processes and threads of a started foreign actor's sandbox, by isolation and name. |
