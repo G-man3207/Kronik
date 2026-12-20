@@ -696,17 +696,22 @@ fn unit(
 ) -> anyhow::Result<String> {
     use kronik_privacy::key_source::Source;
     let file = config.keys.source == Source::File;
-    let credential = if file {
+    let credential = if file && template == UNIT {
         format!(
             "LoadCredential=master-key:{}",
-            config.keys.key_path(&config.server.data_dir).display()
+            in_unit(
+                &config.keys.key_path(&config.server.data_dir),
+                Read::Credential
+            )?
         )
     } else {
         String::new()
     };
+    let exe = in_unit(&host.exe, Read::Executable)?;
+    let config_word = in_unit(config_path, Read::Argument)?;
     let mut text = template
-        .replace("@KRONIK@", &host.exe.to_string_lossy())
-        .replace("@CONFIG@", &config_path.to_string_lossy())
+        .replace("@KRONIK@", &exe)
+        .replace("@CONFIG@", &config_word)
         .replace("@KEY_CREDENTIAL@", &credential)
         .replace(
             "@KEY_ARGUMENT@",
@@ -718,7 +723,10 @@ fn unit(
         )
         .replace(
             "ReadWritePaths=/var/lib/kronik",
-            &format!("ReadWritePaths={}", config.server.data_dir.display()),
+            &format!(
+                "ReadWritePaths={}",
+                in_unit(&config.server.data_dir, Read::Entry)?
+            ),
         );
     if template != USERNS_UNIT {
         text = text.replace(
@@ -749,10 +757,7 @@ fn unit(
         }
         // /etc is already private; credential sources beneath PrivateTmp disappear in the unit.
         text = text
-            .replace(
-                &config_path.to_string_lossy().to_string(),
-                "/etc/kronik/kronik.toml",
-            )
+            .replace(&config_word, "/etc/kronik/kronik.toml")
             .replace(
                 "RuntimeDirectory=kronik\n",
                 &format!(
@@ -762,10 +767,7 @@ fn unit(
             )
             .replace("LogsDirectory=kronik\n", "")
             .replace("LogsDirectoryMode=0750\n", "");
-        text = text.replace(
-            &host.exe.to_string_lossy().to_string(),
-            "/usr/local/bin/kronik",
-        );
+        text = text.replace(&exe, "/usr/local/bin/kronik");
         if template == ROOT_UNIT {
             // Root reversal controls need namespace-local NET_ADMIN, never host NET_ADMIN.
             text = text.replace("ExecStart=/usr/local/bin/kronik ",
@@ -817,6 +819,62 @@ fn unit(
     })
 }
 
+/// Where a unit names a path, which decides how systemd reads it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Read {
+    /// A command's executable, which systemd does not expand.
+    Executable,
+    /// A command's argument, where `$` starts a variable.
+    Argument,
+    /// A `ReadWritePaths=` or `RuntimeDirectory=` entry, where `:` starts
+    /// the name of a symlink.
+    Entry,
+    /// `LoadCredential=`'s path, the rest of the line as it is.
+    Credential,
+}
+
+/// `path` written where `read` says, so that systemd reads back the same
+/// path (#2078): `%` starts a specifier, and a space splits a word unless it
+/// is quoted. A quote, a backslash or a control character is refused
+/// anywhere: systemd 257 does not start a unit with one in its executable,
+/// or with a backslash in a runtime directory or a credential's path. Nor
+/// with a space in the latter, which is refused too.
+fn in_unit(path: &Path, read: Read) -> anyhow::Result<String> {
+    let text = path.to_string_lossy();
+    if let Some(found) = text.chars().find(|&c| {
+        c.is_control() || matches!(c, '"' | '\'' | '\\') || (c == ' ' && read == Read::Credential)
+    }) {
+        let what = match found {
+            '"' | '\'' => "a quote",
+            '\\' => "a backslash",
+            ' ' => "a space",
+            _ => "a control character",
+        };
+        return Err(ApiError::new(
+            ErrorCode::BadRequest,
+            format!(
+                "the systemd unit cannot name the path {path:?}: systemd does not take {what} there"
+            ),
+        )
+        .with_hint("Choose a path without quotes, backslashes or control characters, and a master key file whose path has no spaces, and run `serve --init` again.")
+        .into());
+    }
+    let mut word = String::with_capacity(text.len() + 2);
+    for c in text.chars() {
+        match c {
+            '%' => word.push_str("%%"),
+            '$' if read == Read::Argument => word.push_str("$$"),
+            ':' if read == Read::Entry => word.push_str("\\:"),
+            c => word.push(c),
+        }
+    }
+    Ok(if text.contains(' ') {
+        format!("\"{word}\"")
+    } else {
+        word
+    })
+}
+
 /// The lines that let the service write the directories its configuration
 /// names outside the unit's own (#2077, ADR 0210), as the service sees the
 /// paths, from /. `ProtectSystem=strict` leaves it `/run/kronik`,
@@ -844,7 +902,7 @@ fn writable_directories(config: &Config, root: bool) -> anyhow::Result<String> {
     ];
     let mut lines = String::new();
     if !writable.iter().any(|dir| data.starts_with(dir)) {
-        lines += &format!("ReadWritePaths={}\n", data.display());
+        lines += &format!("ReadWritePaths={}\n", in_unit(&data, Read::Entry)?);
         writable.push(data);
     }
     let socket = seen(&config.server.api_socket);
@@ -878,9 +936,11 @@ fn writable_directories(config: &Config, root: bool) -> anyhow::Result<String> {
                     )
                     .into());
                 }
-                lines += &format!("RuntimeDirectory={}\n", name.display());
+                lines += &format!("RuntimeDirectory={}\n", in_unit(name, Read::Entry)?);
             }
-            _ if dir.is_dir() => lines += &format!("ReadWritePaths={}\n", dir.display()),
+            _ if dir.is_dir() => {
+                lines += &format!("ReadWritePaths={}\n", in_unit(&dir, Read::Entry)?)
+            }
             _ => {
                 return Err(refuse(
                     "which does not exist: kronik.service may write only the directories its unit names (ProtectSystem=strict), and it does not start with a ReadWritePaths= that names a missing directory",
@@ -2253,6 +2313,130 @@ mod tests {
         .downcast::<ApiError>()
         .unwrap();
         assert!(error.message.contains("not kronik's"), "{}", error.message);
+    }
+
+    /// #2078: a path with a space, `%`, `$` or `:` reaches systemd as it is.
+    /// `%` starts a specifier everywhere and `$` a variable in a command's
+    /// arguments, a space splits a word unless it is quoted, and `:` names a
+    /// runtime directory's symlink. Where systemd-analyze is installed it
+    /// reads both units without a complaint and finds their executable; the
+    /// units are rendered for systemd 0, without the
+    /// `ProtectControlGroups=private` that systemd 255 does not know, and
+    /// written outside the odd directory, since systemd-analyze takes a `:`
+    /// in its argument for an alias. A path that systemd does not start the
+    /// unit with is refused: a space in the nonroot unit's key file path,
+    /// which the root unit does not name, and a quote, a backslash or a
+    /// control character in either.
+    #[test]
+    fn the_units_name_paths_with_spaces_and_percent_signs_intact() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let odd = dir.path().join("a b%n$x:y");
+        std::fs::create_dir(&odd).unwrap();
+        let units = dir.path().join("units");
+        std::fs::create_dir(&units).unwrap();
+        let mut host = host(&units, None);
+        host.exe = odd.join("kronik");
+        std::os::unix::fs::symlink("/bin/true", &host.exe).unwrap();
+        let config_path = odd.join("kronik %i.toml");
+        let mut config = Config::default();
+        config.server.data_dir = odd.join("data");
+        config.server.api_socket = "/run/kronik alt%t/api.sock".into();
+        config.foreign.run_dir = odd.clone();
+        config.keys.master_key_file = Some(dir.path().join("key%h:k/master.key"));
+        let render = |template: &str, config_path: &Path, config: &Config| {
+            unit(template, &host, config_path, config, 0)
+        };
+        let lines = |text: &str, key: &str| -> Vec<String> {
+            text.lines()
+                .filter_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+                .map(str::to_owned)
+                .collect()
+        };
+        let text = odd.to_str().unwrap();
+        let exe = format!("\"{}/kronik\"", text.replace('%', "%%"));
+        let argument = format!(
+            "\"{}/kronik %%i.toml\"",
+            text.replace('%', "%%").replace('$', "$$")
+        );
+        let entry = text.replace('%', "%%").replace(':', "\\:");
+        let root = render(ROOT_UNIT, &config_path, &config).unwrap();
+        let nonroot = render(UNIT, &config_path, &config).unwrap();
+        for (unit, start, writable) in [
+            (
+                &root,
+                format!("{exe} serve --config {argument}"),
+                [format!("\"{entry}/data\""), format!("\"{entry}\"")],
+            ),
+            (
+                &nonroot,
+                format!(
+                    "{exe} serve --rootless --config {argument} --master-key-file %d/master-key"
+                ),
+                [format!("\"{entry}\""), format!("\"{entry}/data\"")],
+            ),
+        ] {
+            assert_eq!(lines(unit, "ExecStart"), [start], "{unit}");
+            assert_eq!(
+                lines(unit, "ExecStopPost"),
+                [format!("-{exe} foreign cleanup --config {argument}")],
+                "{unit}"
+            );
+            assert_eq!(lines(unit, "ReadWritePaths"), writable, "{unit}");
+            assert_eq!(
+                lines(unit, "RuntimeDirectory"),
+                ["kronik", "\"kronik alt%%t\""],
+                "{unit}"
+            );
+        }
+        assert!(lines(&root, "LoadCredential").is_empty(), "{root}");
+        assert_eq!(
+            lines(&nonroot, "LoadCredential"),
+            [format!(
+                "master-key:{}/key%%h:k/master.key",
+                dir.path().display()
+            )],
+            "{nonroot}"
+        );
+        if Command::new("systemd-analyze")
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success())
+        {
+            let path = units.join("kronik.service");
+            for unit in [&root, &nonroot] {
+                std::fs::write(&path, unit).unwrap();
+                let out = Command::new("systemd-analyze")
+                    .args(["verify", "--man=no"])
+                    .arg(&path)
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success() && out.stdout.is_empty() && out.stderr.is_empty(),
+                    "{out:?}: {unit}"
+                );
+            }
+        }
+        config.keys.master_key_file = Some(odd.join("master.key"));
+        render(ROOT_UNIT, &config_path, &config).unwrap();
+        let refused = |template: &str, config_path: &Path, config: &Config| {
+            let error = render(template, config_path, config)
+                .unwrap_err()
+                .downcast::<ApiError>()
+                .unwrap();
+            assert_eq!(error.code, ErrorCode::BadRequest);
+            error.message
+        };
+        let message = refused(UNIT, &config_path, &config);
+        assert!(
+            message.contains(&format!("{:?}", odd.join("master.key"))),
+            "{message}"
+        );
+        for name in ["it's.toml", "a\"b.toml", "a\\b.toml", "a\nb.toml"] {
+            let path = dir.path().join(name);
+            let message = refused(ROOT_UNIT, &path, &config);
+            assert!(message.contains(&format!("{path:?}")), "{message}");
+        }
     }
 
     #[test]

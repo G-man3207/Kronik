@@ -314,6 +314,12 @@ and `[foreign] run_dir` with `RuntimeDirectory=` below `/run` and
 changes anything, at such a directory outside `/run` that does not exist, and
 at one below `/run` that exists and does not belong to the group `kronik`
 ([ADR 0210](../adr/0210-init-makes-configured-directories-writable.md)).
+The units quote a path with a space and write `%` as `%%`, and `$` as `$$`
+in a command's arguments, so systemd reads the binary's, the
+configuration's and these directories' paths as they are. systemd does not
+start a unit with a quote, a backslash or a control character in such a
+path, or with a space in the nonroot unit's master key file path; `--init`
+stops with `BAD_REQUEST` at those, before it changes anything.
 Each step checks the host
 first, so running it again changes nothing, and `--dry-run` prints the plan, as
 `{dry_run, mode, steps}` with `--json`. A configuration that either unit's

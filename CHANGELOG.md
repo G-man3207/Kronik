@@ -6,6 +6,20 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **`serve --init` writes paths with spaces and `%` into the unit intact
+  (#2078).** The units named the binary, the configuration, the data
+  directory and the directories of #2077 as they were, so systemd split a
+  path with a space into two arguments or two `ReadWritePaths=` entries,
+  and read a `%` as a specifier: `--config "/etc/kronik/my conf.toml"` gave
+  a service that did not start, and a data directory with a space stayed
+  read-only. The units now quote such a path and write `%` as `%%`, and
+  `$` as `$$` in a command's arguments. A path with a quote, a backslash
+  or a control character, and a nonroot master key file path with a space,
+  which systemd does not start the unit with, stop `--init` with
+  `BAD_REQUEST` before it changes anything. Units of the default paths are
+  unchanged; run `serve --init` again to update the unit of an
+  installation with such a path.
+
 - **A follower of an installed cluster stores a deployment's code
   (#2087).** Under the root unit's `UMask=0007` the daemon creates
   `<data>/code` group-writable, and a follower refused to store there the
