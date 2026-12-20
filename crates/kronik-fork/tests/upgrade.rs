@@ -1407,3 +1407,37 @@ fn a_check_without_room_for_its_calls_could_not_run() {
         "{error}"
     );
 }
+
+/// #2063: the branch's `state.db` has the erasure and rebase floors that keep
+/// the check off a snapshot that cannot start it. A check that cannot read
+/// that file stops with the read error; it does not take the floors as
+/// absent and replay from the snapshot.
+#[test]
+fn a_check_that_cannot_read_the_state_db_stops_instead_of_using_a_snapshot() {
+    let dir = tempdir();
+    workload(dir.path());
+    let branch = dir.path().join("branches/main");
+    let rt = rt();
+    let check = || {
+        rt.block_on(async {
+            let env = Env::real(tokio::runtime::Handle::current());
+            kronik_fork::upgrade::check(&env, dir.path(), Duration::ZERO, 2, None).await
+        })
+    };
+    assert!(check().unwrap().report.passed);
+    for file in ["state.db", "state.db-wal", "state.db-shm"] {
+        let _ = std::fs::remove_file(branch.join(file));
+    }
+    let missing = check().err().expect("a check without state.db");
+    std::fs::write(branch.join("state.db"), b"not a SQLite database").unwrap();
+    let corrupt = check().err().expect("a check with a corrupt state.db");
+    for error in [missing, corrupt] {
+        assert!(
+            matches!(
+                error,
+                kronik_fork::upgrade::CheckError::Base(kronik_fork::BaseError::Store(_))
+            ),
+            "{error}"
+        );
+    }
+}

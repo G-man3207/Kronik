@@ -41,7 +41,8 @@ pub enum BaseError {
     /// The branch's log directory could not be listed.
     #[error("{0}")]
     Io(#[from] std::io::Error),
-    /// The chosen snapshot's `state.db` could not be read.
+    /// The branch's `state.db`, which has the erasure floor, or the chosen
+    /// snapshot's could not be read.
     #[error("{0}")]
     Store(#[from] kronik_store::StoreError),
     #[error(
@@ -51,12 +52,26 @@ pub enum BaseError {
     OutsideRetention { log_first: Lsn, at_most: Lsn },
 }
 
+/// Only a fork point outside retention is the request's fault: a read error
+/// must not make a proposal stale.
+impl From<BaseError> for ApiError {
+    fn from(e: BaseError) -> ApiError {
+        let code = match &e {
+            BaseError::OutsideRetention { .. } => ErrorCode::BadRequest,
+            BaseError::Store(kronik_store::StoreError::Corrupt(_)) => ErrorCode::StorageCorrupt,
+            _ => ErrorCode::Internal,
+        };
+        ApiError::new(code, e.to_string())
+    }
+}
+
 /// The snapshot a replay of a branch reads from (m6-storage §3): the
 /// newest (or, with `oldest`, the oldest) snapshot at or below `at_most`
 /// that the log continues. `None` when the log still starts at LSN 1 and
 /// no snapshot qualifies, or for `oldest` whenever the log starts at LSN 1
 /// (it reaches further back than any snapshot); an error when the log was
-/// compacted past everything usable ("outside retention"). `rebase`: the
+/// compacted past everything usable ("outside retention") or when the
+/// branch's or the snapshot's `state.db` cannot be read. `rebase`: the
 /// branch's newest StateRebase switch (its LSN, its base LSN), from the node
 /// (`Node::last_rebase`) or, offline, `snapshots::last_rebase_at`.
 pub fn pick_base(
@@ -76,7 +91,7 @@ pub fn pick_base(
     // is not outside retention. A fork the log no longer reaches must not
     // use a snapshot from before the erasure: that copy still has the
     // subject's rows.
-    let floor = kronik_sched::snapshots::erasure_floor(data, branch);
+    let floor = kronik_sched::snapshots::erasure_floor(data, branch)?;
     // A replay through a rebase switch at R rebuilds the state at its base
     // (ADR 0017): a snapshot between the base and R cannot start it
     // (review M13-2); the one at or before the base, which retention keeps
@@ -161,12 +176,13 @@ pub async fn ensure_fork_retained(node: &Node, data: &Path, fork_lsn: Lsn) -> Re
         )));
     }
     let rebase = node.last_rebase()?;
-    if let Err(m) = pick_base(data, node.branch(), fork_lsn, false, rebase) {
-        return Err(outside(format!(
+    match pick_base(data, node.branch(), fork_lsn, false, rebase) {
+        Err(m @ BaseError::OutsideRetention { .. }) => Err(outside(format!(
             "{m} (fork point {fork_lsn}, cutoff logical time {cutoff}, history {history})"
-        )));
+        ))),
+        Err(e) => Err(e.into()),
+        Ok(_) => Ok(()),
     }
-    Ok(())
 }
 
 /// Writes `bytes` to `path` through a synced temporary file and a rename,

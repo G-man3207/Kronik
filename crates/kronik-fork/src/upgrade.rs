@@ -210,7 +210,7 @@ async fn run_check(
     // The fork point from segment marks and a short tail read. Offline: the
     // daemon may still be writing, so the segments table can lag the log
     // tail, which the search still reads.
-    let rebase = kronik_sched::snapshots::last_rebase_at(data, branch);
+    let rebase = kronik_sched::snapshots::last_rebase_at(data, branch).map_err(BaseError::from)?;
     let oldest = pick_base(data, branch, head, true, rebase)?;
     let floor = oldest.as_ref().map_or(0, |b| b.lsn);
     let state_db = data.join("branches").join(branch).join("state.db");
