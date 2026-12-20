@@ -109,18 +109,22 @@ async function main() {
     }
     throw new Error(`timeout waiting for ${expected}: ${await evaluate(`document.getElementById('status')?.textContent + ' | ' + document.getElementById('error')?.textContent + ' | ' + document.getElementById('session-status')?.textContent`)}`);
   }
+  const titled = async (title) => assert.equal(await evaluate('document.title'), title);
   const openTurn = async (id) => {
     await evaluate(`document.querySelector('#view-content a[href="#turn/${encodeURIComponent(id)}"]').click()`);
     await loaded('Turn & causal tree loaded.', `Turn ${id}`);
+    await titled(`Kronik · Turn & causal tree · ${id}`);
   };
   const openProposal = async (id) => {
     await evaluate(`location.hash = '#proposals/${id}'`);
     await loaded('Proposals loaded.', `Proposal ${id}`);
+    await titled(`Kronik · Proposals · ${id}`);
   };
   try {
     // read and approve, no pii:read: the fork turns are text, the
     // production turns links.
     await loaded('Proposals loaded.', 'Proposal p-1');
+    await titled('Kronik · Proposals · p-1');
     const closed = await evaluate(READ_TURNS);
     for (const id of SECTIONS) {
       assert.deepEqual(closed[id], { links: id === 'diff-causes' ? [] : ['main:10'], text: ['p-1:r10.0'] }, id);
@@ -150,6 +154,10 @@ async function main() {
     await openTurn('p-1:r10.0');
     assert.ok(await evaluate(SIGNED_IN), 'a readable fork turn link signed the operator out');
     assert.deepEqual(turnRequests, ['main:10', 'p-2:r10.0', 'p-2:r10.0', 'p-1:r10.0']);
+
+    await evaluate(`location.hash = '#turn'`);
+    await loaded('Turn & causal tree loaded.', null);
+    await titled('Kronik · Turn & causal tree');
   } finally {
     page.close();
     try { process.kill(-child.pid, 'SIGKILL'); } catch {}
