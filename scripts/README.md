@@ -17,7 +17,7 @@ check below runs from the repository root; the tool requirements are in
 | `check-ci-steps.py` | The workflow runs every default `ci.sh` step exactly once |
 | `check-comments.py` | `hygiene` rejects new implementation comments. Use `--list [PATH]` for review, `--stats [PATH]` for line counts and `--ratchet` to lower `comment-baseline.txt` after deletions ([ADR 0195](../docs/adr/0195-implementation-comment-ratchet.md)) |
 | `source_tokens.py` | Source comment inventory and the Rust token scanner shared with `check-doc-surface.py` |
-| `check-doc-surface.py` | The CLI, API, WIT and error catalog have examples, and the security model matches the released isolation levels and cluster |
+| `check-doc-surface.py` | The CLI, API, WIT and error catalog have examples, the CLI reference's `/metrics` table matches the metrics catalog, and the security model matches the released isolation levels and cluster |
 | `check-book-links.py` | Internal links and anchors in the built book resolve |
 | `unsafe-allowlist.txt` | The files that may contain `unsafe` code, each with a reason (`ci.sh hygiene`) |
 | `dst.sh` | Deterministic simulation at the Definition of done's scale: refuses an empty seed range and fails unless the shards report every seed of the range and a run of each seed in each scenario |

@@ -119,7 +119,9 @@ than silently reducing coverage.
 
 It requires a syntactically valid CLI command example; an API schema plus a
 documented CLI consumer or explicit HTTP example; a WIT usage example rather
-than its declaration; and each error's typical cause/remediation example.
+than its declaration; and each error's typical cause/remediation example. The
+CLI reference's `/metrics` table must list exactly the metrics of the
+`kronik-metrics` catalog, each with the catalog's type and help text.
 Empty/malformed inventories and missing coverage fail. The existing generated
 document/schema checks remain required: this checker does not replace them or
 exercise every endpoint's runtime behavior. Final API/WIT integration must

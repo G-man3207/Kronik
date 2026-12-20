@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Require examples for the actual CLI, routed API, WIT and error catalog, and
-that the security model matches the released isolation levels and cluster."""
+"""Require examples for the actual CLI, routed API, WIT and error catalog, that
+the CLI reference's /metrics table matches the metrics catalog, and that the
+security model matches the released isolation levels and cluster."""
 import argparse
 import json
 import re
@@ -526,6 +527,18 @@ def unknown_metrics(text, catalog, crates):
     return sorted(set(re.findall(r"`(kronik_[a-z0-9_]+)", text)) - metrics - crates)
 
 
+def metric_table_drift(reference, catalog):
+    """The metrics whose `/metrics` table row in `reference` is missing, not in
+    the catalog, or has another type or meaning than the catalog's kind and help."""
+    defined = re.findall(r'\bname:\s*"(kronik_[a-z0-9_]+)",\s*help:\s*"([^"\\]*)",\s*kind:\s*Type::([A-Z][a-z]+)',
+                         catalog)
+    if not defined or len(defined) != len(re.findall(r'\bname:\s*"kronik_', catalog)):
+        raise InvalidSurface("empty or unparsed metrics catalog")
+    rows = re.findall(r"^\|\s*`(kronik_[a-z0-9_]+)`\s*\|\s*([a-z]+)\s*\|\s*(.*?)\s*\|\s*$", reference, re.MULTILINE)
+    expected = {(name, kind.lower(), help) for name, help, kind in defined}
+    return sorted({name for name, _, _ in set(rows) ^ expected})
+
+
 FLAG = re.compile(r"(?<![\w-])--[a-z][a-z0-9-]*")
 
 
@@ -602,11 +615,14 @@ def check(root, binary):
     missing.extend("kronik.toml table: " + field for field in undocumented_config(config_source, guide))
     missing.extend("Unknown [gateway] key: " + key
                    for key in unknown_gateway_keys(config_source, guide, documentation(root)))
-    cli_doc = sections((root / "docs/reference/cli.md").read_text())
+    cli_text = (root / "docs/reference/cli.md").read_text()
+    cli_doc = sections(cli_text)
     cli = cli_leaves(binary, root)
+    catalog = (root / "crates/kronik-metrics/src/lib.rs").read_text()
+    missing.extend("CLI reference /metrics row: " + name for name in metric_table_drift(cli_text, catalog))
     m25 = (root / "docs/design/m25-streaming-bodies.md").read_text()
     missing.extend("Unknown M25 metric: " + name for name in unknown_metrics(
-        m25, (root / "crates/kronik-metrics/src/lib.rs").read_text(), workspace_crates(root)))
+        m25, catalog, workspace_crates(root)))
     missing.extend("Unknown M25 flag: " + flag for flag in unknown_flags(
         m25, [help_output(binary, command) for command in [[], *cli]]))
     examples = set()

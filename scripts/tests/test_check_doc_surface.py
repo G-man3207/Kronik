@@ -166,6 +166,45 @@ class DocumentationSurfaceTest(unittest.TestCase):
         with self.assertRaises(SURFACE["InvalidSurface"]):
             SURFACE["unknown_metrics"]("`kronik_blob_bytes`", "pub const METRICS: &[Def] = &[];", set())
 
+    def test_the_metric_table_must_match_the_catalog(self):
+        catalog = '''
+        pub const METRICS: &[Def] = &[
+            Def { name: "kronik_blob_bytes", help: "Bytes of blobs.", kind: Type::Gauge },
+            Def {
+                name: "kronik_turns_total",
+                help: "Turns recorded.",
+                kind: Type::Counter,
+            },
+            Def { name: "kronik_blob_objects", help: "Blob files.", kind: Type::Gauge },
+            Def { name: "kronik_effects_total", help: "Effects.", kind: Type::Counter },
+        ];
+        '''
+        reference = '''
+| Metric | Type | What it counts |
+| --- | --- | --- |
+| `kronik_blob_bytes` | gauge | Bytes of blobs. |
+| `kronik_turns_total` | gauge | Turns recorded. |
+| `kronik_blob_objects` | gauge | Blob files on disk. |
+| `kronik_blob_gone` | counter | Not exported. |
+'''
+        self.assertEqual(
+            ["kronik_blob_gone", "kronik_blob_objects", "kronik_effects_total", "kronik_turns_total"],
+            SURFACE["metric_table_drift"](reference, catalog),
+        )
+
+    def test_metric_table_check_fails_closed_on_an_unread_catalog(self):
+        for catalog in ("pub const METRICS: &[Def] = &[];",
+                        'Def { name: "kronik_a_total", help: "A \\"quoted\\" count.", kind: Type::Counter },'):
+            with self.subTest(catalog=catalog), self.assertRaises(SURFACE["InvalidSurface"]):
+                SURFACE["metric_table_drift"]("| `kronik_a_total` | counter | A count. |", catalog)
+
+    def test_the_cli_reference_lists_every_catalog_metric(self):
+        root = Path(__file__).resolve().parents[2]
+        self.assertEqual([], SURFACE["metric_table_drift"](
+            (root / "docs/reference/cli.md").read_text(),
+            (root / "crates/kronik-metrics/src/lib.rs").read_text(),
+        ))
+
     def test_the_m25_note_names_only_catalog_metrics(self):
         root = Path(__file__).resolve().parents[2]
         self.assertEqual([], SURFACE["unknown_metrics"](
