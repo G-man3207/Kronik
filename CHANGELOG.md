@@ -6,6 +6,15 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A local OCI layout pinned by digest may have `:` in its path (#2062).**
+  `kronik foreign add --image oci-layout:<dir>@sha256:<digest>` split a
+  `<dir>` such as `/srv/images:cache/echo` at its first `:`, as if
+  `cache/echo` were a ref name, and the daemon refused the add as a ref
+  name and a digest together; the CLI made the wrong directory absolute.
+  With a digest, everything before `@sha256:` is now the directory, as the
+  design says, in the CLI and the daemon alike. Without a digest the first
+  `:` still starts the ref name.
+
 - **An RFC 3339 time must be a real date, second and offset (#2060).**
   `fork create --at` (`POST /v1/forks`) and the `deletion_time` of an
   OpenBao KV v2 version took a day up to 31 in every month and moved it
