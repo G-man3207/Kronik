@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **SQL: a view, index or trigger cannot take a `_kronik` name (#2133).**
+  The prefix was reserved for tables only. A migrate turn could create a
+  view, index or trigger named `_kronik_scrubbed` or `_kronik_omitted`,
+  which the host then took for its own table: the next turn that scrubbed a
+  secret failed to apply after its record was durable, so the node stopped
+  at every start, and an erasure could fail. Such a statement is now
+  `denied`, in any ASCII case, as is an index or trigger on a `_kronik`
+  table. An object an earlier version let a guest create stays the guest's,
+  and the host keeps its own tables under other names. See
+  [ADR 0005](docs/adr/0005-sql-state.md).
+
 - **Cluster: a connection to another member that does not open is tried
   again from a new socket (#2125).** A member waited its full 3 s connect
   timeout when one TCP handshake to another member went unanswered, and

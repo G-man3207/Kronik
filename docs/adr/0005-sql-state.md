@@ -777,3 +777,21 @@ An actor behind the erasure needs ordinary replay first. An actor ahead
 of `state.db` may have newer writes, so the node checks again after replay
 has caught up. This uses the existing index and log, with no second
 persistent queue.
+
+## Amendment (2026-12-20): views, indexes and triggers under a `_kronik` name
+
+The amendments of 2026-12-07 and 2026-12-10 reserved the prefix for tables
+only. A guest could create a view, index or trigger named `_kronik_scrubbed`
+or `_kronik_omitted`, and the host took it for its own table. The insert
+into the scrub memory then failed after the turn record was durable, so
+apply failed at every start, and a delete from `_kronik_omitted` failed an
+erasure. A trigger named `"_KRONIK_meta"` failed the next open.
+
+The prefix is reserved, in any ASCII case, for every object a guest can
+create: a table, view, index or trigger. An index or trigger on a `_kronik`
+table is refused too. The check after a DDL statement reads every object
+type. An object a guest created before stays the guest's, as a case-variant
+table does: the host's table is the first candidate stored as a table under
+exactly that name, or else the first that no name in the schema matches in
+any case, and the check of `_kronik_meta` at open reads tables only. Issue
+#2133.

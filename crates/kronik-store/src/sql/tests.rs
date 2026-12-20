@@ -389,6 +389,80 @@ fn a_case_variant_kronik_table_is_reserved_and_still_scrubbed() {
     );
 }
 
+/// #2133: a view, index or trigger under a `_kronik` name, in any case, or on
+/// a `_kronik` table, is denied like a table and leaves no object. A scrubbed
+/// write and an erasure after each attempt still apply.
+#[test]
+fn reserved_names_are_denied_for_views_indexes_and_triggers() {
+    let secret = "sk-live-0123456789";
+    let mut a = actor("reserved-objects");
+    commit_ok(
+        &mut a,
+        &opts(1, 1, true),
+        &["CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, \
+           _subject TEXT DEFAULT (kronik_subject()))"],
+        1,
+    );
+    let schema = |a: &SqlActor| -> Vec<(String, String)> {
+        a.set_host();
+        a.conn
+            .prepare("SELECT type, name FROM sqlite_schema ORDER BY type, name")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    let mut lsn = 1;
+    for q in [
+        "CREATE VIEW _kronik_scrubbed AS \
+         SELECT '' AS name, zeroblob(32) AS value_hash WHERE 0",
+        "CREATE VIEW \"_KRONIK_omitted\" AS SELECT 'user:1' AS subject",
+        "CREATE INDEX _kronik_omitted ON notes(body)",
+        "CREATE INDEX _Kronik_Notes ON notes(body)",
+        "CREATE INDEX meta_v ON _kronik_meta(v)",
+        "CREATE TRIGGER _kronik_scrubbed AFTER INSERT ON notes BEGIN SELECT 1; END",
+        "CREATE TRIGGER \"_KRONIK_meta\" AFTER INSERT ON notes BEGIN SELECT 1; END",
+        "CREATE TRIGGER meta_lsn AFTER UPDATE ON _kronik_meta BEGIN SELECT 1; END",
+    ] {
+        let before = schema(&a);
+        let (_, res) = commit(&mut a, &opts(2, 2, true), &[q], lsn);
+        assert!(
+            matches!(&res[0], Err(SqlError::Denied(m)) if m.contains("_kronik")),
+            "{q} -> {res:?}"
+        );
+        assert_eq!(schema(&a), before, "{q} left an object");
+
+        let mut o = opts(3, 3, false);
+        o.default_subject = Some("user:1".into());
+        a.begin_turn(&o).unwrap();
+        a.execute(
+            "INSERT INTO notes(body) VALUES (?1)",
+            &[Value::Text(secret.into())],
+        )
+        .unwrap();
+        a.scrub(&[("api", secret.as_bytes())]).unwrap();
+        let t = a.end_turn(true).unwrap();
+        assert!(
+            t.changesets
+                .iter()
+                .all(|(_, cs)| !holds(cs, secret.as_bytes())),
+            "after {q} the changeset kept the secret"
+        );
+        lsn += 1;
+        a.apply(&t, lsn, &BTreeSet::new()).unwrap();
+        lsn += 1;
+        assert_eq!(a.erase_subject("user:1", lsn).unwrap(), 1, "after {q}");
+    }
+    assert_eq!(
+        a.scrub_memory().0,
+        [(
+            "api".to_string(),
+            *blake3::hash(secret.as_bytes()).as_bytes()
+        )]
+    );
+}
+
 /// #1456: v0.6.5 let a guest create `"_KRONIK_scrubbed"`, which SQLite takes
 /// for `_kronik_scrubbed`. The host keeps its scrub memory in a table of its
 /// own, and the guest table keeps its name, columns and place in the hash.
