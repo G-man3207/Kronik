@@ -4,7 +4,7 @@
   [#2199](https://github.com/G-man3207/Kronik/issues/2199) that the sender
   orders delivery into the fork's queue and the receiver orders execution
   of matched turns, and amended decision 3 with the position of a new send
-  at its destination. Not implemented yet: #2201 carries the tests.
+  at its destination. Implemented for sends on one member (#2201).
 - **Date:** 2026-12-20
 
 ## Context
@@ -84,6 +84,16 @@ that only the proposed code makes must run at its position by logical time
 whichever worker finishes first. Replay the same fork with one and three
 members and compare the diff bytes.
 
-The ruling does not order a new turn against a fork-only timer that falls
-at the same position with the same logical time. #2201 fixes that order,
-tests it and records it here.
+At the same position and logical time, a fork-only timer fires **before**
+a new send. This keeps the timer at M3's boundary before the next root,
+independent of how many shards introduce sends. A timer or message cannot
+run before the turn that created it. As on one shard, isolated replay
+fires only matched timers.
+
+On one member, a recorded receive holds its place until its sender has
+finished or been omitted. Only the fork's committed message fills it. A
+tree inherited at the cut starts with its still-pending work, not the
+original root. In isolated mode all shards roll back together after each
+tree; in continuous mode the next root sees the fork's writes. The gate
+does not dispatch live effects. Until decision 4 is implemented, a
+cross-shard call stops this replay rather than borrowing a reply.
