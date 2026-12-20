@@ -6,6 +6,15 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Cluster: `kronik upgrade roll` gives every host `--config` as an
+  absolute path (#2135).** A relative `--config` was read here from the
+  directory the roll ran in, but sent as it was to the other members'
+  hosts, where `ssh` starts in the login's home directory. Their
+  `kronik upgrade check` failed to find the file after the member was
+  drained, or checked with another file of the same name. Every host now
+  gets the path resolved against the directory the roll runs in; an
+  absolute path is sent as it was.
+
 - **SQL: a migration's DDL may not hold a secret's value (#2134).** Secret
   scrubbing covered the cells a turn wrote but not its DDL, which is
   recorded and replayed as written. A migration that revealed a secret

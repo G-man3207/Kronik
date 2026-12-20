@@ -183,6 +183,7 @@ fn execute(args: RollArgs, json: bool) -> anyhow::Result<(RollOutput, Option<Api
     }
     let installed = std::env::current_exe()?.canonicalize()?;
     let config = load_config(&args.config.config)?;
+    let remote_config = remote_config(&args.config.config)?;
     let dir = cluster_dir(&config);
     let me = require_member(&dir)?;
     let rt = runtime()?;
@@ -218,7 +219,7 @@ fn execute(args: RollArgs, json: bool) -> anyhow::Result<(RollOutput, Option<Api
         ops: &mut live,
         out,
         window: args.window,
-        config: path_text(&args.config.config)?,
+        config: remote_config,
         json,
         replaced: Vec::new(),
     };
@@ -236,6 +237,13 @@ fn path_text(path: &Path) -> anyhow::Result<String> {
             "Use a path of UTF-8 characters.",
         )
     })
+}
+
+/// `--config` for the members' hosts: absolute, since a command over `ssh`
+/// starts in the login's home directory and not in this one (#2135). Not
+/// canonical: the path is the same on every host, its symlinks need not be.
+fn remote_config(path: &Path) -> anyhow::Result<String> {
+    path_text(&std::path::absolute(path)?)
 }
 
 /// The host that `ssh` reaches a member on: the host of its advertised
@@ -1388,6 +1396,24 @@ mod tests {
         assert_eq!(ssh_host("192.0.2.2:7480"), "192.0.2.2");
         assert_eq!(ssh_host("[2001:db8::2]:7480"), "2001:db8::2");
         assert_eq!(ssh_host("m2.example:7480"), "m2.example");
+    }
+
+    /// #2135: every host checks with the configuration by its absolute path,
+    /// a relative `--config` taken from the directory the roll runs in.
+    #[test]
+    fn the_hosts_check_with_the_config_by_its_absolute_path() {
+        let config = remote_config(Path::new("./kronik.toml")).unwrap();
+        let file = std::env::current_dir().unwrap().join("kronik.toml");
+        assert_eq!(config, file.to_str().unwrap());
+        assert_eq!(
+            check_script("/opt/new", "6h", &config),
+            format!(
+                "/opt/new --json upgrade check --window 6h --config {}",
+                shell_quote(&config)
+            )
+        );
+        let absolute = "/etc/kronik/kronik.toml";
+        assert_eq!(remote_config(Path::new(absolute)).unwrap(), absolute);
     }
 
     /// The cluster of a test: what each step answers, and what was asked.

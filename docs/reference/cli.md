@@ -673,7 +673,9 @@ from this host to each other one must log in as root without a password and
 know the host's key. Give it another user, port or key in ssh's own
 configuration. Every member must run as `kronik.service`, which `kronik serve
 --init` installs, from the binary that runs the roll, at the same path on
-every host, and with its configuration at `--config`'s path.
+every host, and with its configuration at `--config`'s path. A relative
+`--config` is taken from the directory the roll runs in, and every host is
+given its absolute path.
 
 Before it changes anything, the roll asks every member and every host. It
 refuses with `UNAVAILABLE` when a member does not answer, or a shard has no
@@ -692,9 +694,9 @@ each member, the roll:
 
 1. drains it, as [`kronik node drain`](#kronik-node-drain) does, with the
    roll's reason;
-2. runs `<PATH> --json upgrade check --window <WINDOW>` on its host
-   ([`kronik upgrade check`](#kronik-upgrade-check)), which must exit 0 and
-   pass for every shard. The reports stay on that host;
+2. runs `<PATH> --json upgrade check --window <WINDOW> --config <CONFIG>` on
+   its host ([`kronik upgrade check`](#kronik-upgrade-check)), which must
+   exit 0 and pass for every shard. The reports stay on that host;
 3. switches it: copies its binary to `<binary>.before-roll`, stops
    `kronik.service`, installs `--binary` in its place, and starts the
    service;
