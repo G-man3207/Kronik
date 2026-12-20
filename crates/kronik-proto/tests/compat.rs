@@ -1,6 +1,7 @@
 //! Compatibility fixtures (SPEC, "Format changes"): bytes written by a
-//! format version must keep decoding to the same values. Regenerate a
-//! fixture only for a new record or field, with `KRONIK_WRITE_FIXTURES=1`.
+//! format version must keep decoding to the same values, and re-encode to
+//! the same bytes. Regenerate a fixture only for a new record or field,
+//! with `KRONIK_WRITE_FIXTURES=1`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -23,9 +24,38 @@ fn unhex(text: &str) -> Vec<u8> {
 
 /// The fixture `name`, decoded as `record`'s kind; it must decode to `record`.
 fn decoded(name: &str, record: &Record) -> Record {
-    let decoded = Record::decode(record.kind(), &fixture(name, record)).unwrap();
+    wire_checked(name, &fixture(name, record), record)
+}
+
+/// `bytes` must decode to `record` and re-encode to `bytes`. Decoding drops
+/// a tag the schema no longer has, and a value built from the current fields
+/// lacks it too, so only the bytes show a removed or renumbered field (I16).
+fn wire_checked(name: &str, bytes: &[u8], record: &Record) -> Record {
+    let decoded = Record::decode(record.kind(), bytes).unwrap();
     assert_eq!(&decoded, record, "{name}");
+    assert_eq!(
+        decoded.encode(),
+        bytes,
+        "{name}: the fixture holds a field the schema does not re-encode"
+    );
     decoded
+}
+
+/// A fixture field that the schema and the expected value both lost still
+/// decodes to the expected value; the re-encoded bytes catch it.
+#[test]
+#[should_panic(expected = "the fixture holds a field the schema does not re-encode")]
+fn a_fixture_field_the_schema_lost_fails() {
+    use prost::encoding::{WireType, encode_key, encode_varint};
+    let record = Record::ClusterTerm(pb::ClusterTerm {
+        term: 3,
+        leader: 2,
+        wall_time_ms: 1_700_000_000_000,
+    });
+    let mut bytes = record.encode();
+    encode_key(99, WireType::Varint, &mut bytes);
+    encode_varint(7, &mut bytes);
+    wire_checked("removed-field", &bytes, &record);
 }
 
 /// `SimulatorConfig`, kind 15 (M12, ADR 0014).

@@ -131,8 +131,9 @@ mod tests {
     use prost::Message as _;
 
     /// A record written before the sealable fields existed (path, query and
-    /// params plain): the committed bytes decode, and the readers return
-    /// the plain fields. Fixture: `tests/fixtures/http-input-v1.hex`.
+    /// params plain): the committed bytes decode, the readers return the
+    /// plain fields, and the encoder still writes exactly them (I16).
+    /// Fixture: `tests/fixtures/http-input-v1.hex`.
     #[test]
     fn records_from_before_sealable_fields_read_their_plain_fields() {
         let bytes =
@@ -148,6 +149,7 @@ mod tests {
             ]
         );
         assert!(h.sealed_path.is_none() && h.sealed_query.is_none());
+        assert_eq!(h.encode_to_vec(), bytes);
     }
 
     #[test]

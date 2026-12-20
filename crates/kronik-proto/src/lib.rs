@@ -1295,8 +1295,8 @@ mod tests {
         decode(<pb::HttpInput as prost::Message>::decode(old.as_slice()).unwrap()).unwrap();
     }
     /// A TurnRecord written before `duration_us` existed decodes with 0, and
-    /// so does its release time (#1653).
-    /// Fixture: `tests/fixtures/turn-record-v1.hex`.
+    /// so does its release time (#1653); the encoder still writes exactly
+    /// its bytes (I16). Fixture: `tests/fixtures/turn-record-v1.hex`.
     #[test]
     fn turn_records_from_before_duration_decode_with_zero() {
         let bytes = unhex(include_str!("../tests/fixtures/turn-record-v1.hex").trim()).unwrap();
@@ -1306,6 +1306,7 @@ mod tests {
         assert_eq!(t, turn_record());
         assert_eq!(t.duration_us, 0);
         assert_eq!(t.released_logical_time_ms, 0);
+        assert_eq!(Record::TurnRecord(t).encode(), bytes);
     }
 
     fn guard_triggered() -> pb::GuardTriggered {
@@ -1340,13 +1341,15 @@ mod tests {
         }
     }
 
-    /// The first GuardTriggered format stays readable.
+    /// The first GuardTriggered format stays readable, and the encoder still
+    /// writes exactly its bytes (I16).
     /// Fixture: `tests/fixtures/guard-triggered-v1.hex`.
     #[test]
     fn guard_triggered_v1_decodes() {
         let bytes = unhex(include_str!("../tests/fixtures/guard-triggered-v1.hex").trim()).unwrap();
         let record = Record::decode(kind::GUARD_TRIGGERED, &bytes).unwrap();
         assert_eq!(record, Record::GuardTriggered(guard_triggered()));
+        assert_eq!(record.encode(), bytes);
 
         let mut g = guard_triggered();
         g.outcome = 0;
