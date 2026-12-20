@@ -66,9 +66,10 @@ scripts/ci.sh clippy test    # selected steps
 ```
 
 It needs rustup, which installs the toolchain pinned in `rust-toolchain.toml`,
-and `cargo-deny`. `npm ci` at the repository root installs a Husky pre-commit
-hook that runs `scripts/ci.sh fmt hygiene deny` (ADR 0163); a linked worktree
-has no hook, so run those steps there before committing. Hosted CI stays
+`cargo-deny`, and Python 3.11 or later as `python3`. `npm ci` at the
+repository root installs a Husky pre-commit hook that runs
+`scripts/ci.sh fmt hygiene deny` (ADR 0163); a linked worktree has no hook,
+so run those steps there before committing. Hosted CI stays
 manual: list the steps you ran and their results in the pull request, and a
 maintainer runs `ci.yml` on the commit to be tagged before each release
 (ADR 0110). Some steps need more:
