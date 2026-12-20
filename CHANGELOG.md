@@ -20,6 +20,18 @@ until the v1.0 compatibility promise takes effect.
   keyboard or screen-reader user no longer hears the dry run's name on a
   button that records an approval or resends an input.
 
+- **A cluster's members book stops growing with its configuration history
+  (#2039).** Shard 0's leader kept every deployment, grant, limit, policy,
+  secret link, privacy mode and published secret version in
+  `<data>/cluster/members` for the life of the cluster. Each change rewrote
+  the whole file, and every follower downloaded it with shard 0's snapshot
+  listing every 15 s. Once a configuration barrier shows that every shard's
+  log holds an epoch, the book now drops the records of that epoch and
+  before. It keeps only the latest deployment of each kind, which a
+  follower's gateway needs to refuse SSE routes. A cluster that publishes a
+  secret every hour keeps a book of constant size. An existing book shrinks
+  at the next barrier.
+
 - **Place shard voters across failure zones (M17, #1998).** `kronik cluster
   init` and `join` accept `--zone`. With at least three distinct labeled
   zones, each shard converges to three voters in three different zones.

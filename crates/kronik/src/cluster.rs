@@ -5188,7 +5188,14 @@ impl Ctx {
 
     /// Copies the configuration shard 0 committed since `node`'s epoch.
     async fn copy(&self, s: u32, node: &kronik_sched::Node) {
-        for record in self.member.configs_after(node.epoch()) {
+        let records = match self.member.configs_after(node.epoch()) {
+            Ok(records) => records,
+            Err(e) => {
+                tracing::warn!(shard = s, error = %e, "copying configuration failed");
+                return;
+            }
+        };
+        for record in records {
             if let Err(e) = node.copy_config(record).await {
                 tracing::warn!(shard = s, error = %e.message, "copying configuration failed");
                 return;
