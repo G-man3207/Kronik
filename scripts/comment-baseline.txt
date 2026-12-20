@@ -551,7 +551,7 @@
 21 3affd13c8efc32e5e9a2 scripts/s3.sh
 4 5d8a0f2d857339d53e21 scripts/set-version.py
 21 8077f0bcc560a0e3fb89 scripts/test-ui-approve-diff.cjs
-22 e173bc549e299b023130 scripts/test-ui-browser.cjs
+20 f75de6ea71d400710e25 scripts/test-ui-browser.cjs
 3 fa8e2d2ecf522847973e scripts/test-ui-cluster-null.cjs
 2 1d798a4e725c6c3e9f51 scripts/test-ui-common.cjs
 8 48cb1c7abedf8ef46208 scripts/test-ui-fork-turn-link.cjs

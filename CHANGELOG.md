@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **M27's cluster gate requires what the API member observes (#2008).** The
+  admin UI's browser acceptance (`scripts/e2e-ui-oidc.py`) no longer
+  requires boot ids, incarnations or the other members' disk, clock, engine
+  and groups, which M16 does not produce. It proves membership, leadership
+  and replication from every member's own `kronik cluster status --json`,
+  through the live fixture's `member_status_commands`, and checks that the
+  cluster view shows the API member's answer with each null as `null`.
+  `--cluster-only` runs that gate alone against a live fixture that is a
+  cluster member. See
+  [ADR 0104](docs/adr/0104-admin-ui-as-a-public-api-client.md).
+
 - **Cluster status reports the member's own free disk (#2008).**
   `GET /v1/cluster/status` and `kronik cluster status` gave
   `free_disk_bytes: null` in every row. The reporting member's own row now

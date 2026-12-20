@@ -334,7 +334,12 @@ asks for `/snapshots/<s>`, per shard
 - `kronik cluster status` prints what `GET /v1/cluster/status` answers.
   `local.voters` is committed once `local.commit_index` reaches
   `local.configuration_index`; a learner can stay a learner on shard 0
-  and still be `ACTIVE`. An expired leader is not reported.
+  and still be `ACTIVE`. An expired leader is not reported. A member reports
+  only what it observes itself: its own row has its engine, clock, free disk
+  and hosted groups, and another member's row has them null, with `groups`
+  empty (#2008). M27's cluster gate compares the members' own reports
+  ([ADR 0104](../adr/0104-admin-ui-as-a-public-api-client.md), amendment
+  2026-12-20).
 - Run as root over the nonroot service's data directory, `init` and `join`
   give up root for its owner before they write in it; `join` writes the
   master key, which is outside it, first. `init --dry-run` gives up root too,

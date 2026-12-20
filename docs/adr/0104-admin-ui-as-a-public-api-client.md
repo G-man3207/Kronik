@@ -2,7 +2,8 @@
 
 - **Status:** Accepted
 - **Date:** 2026-10-30
-- **Updated:** 2026-12-04 (what the cluster-status route answers)
+- **Updated:** 2026-12-04 (what the cluster-status route answers), 2026-12-20
+  (what the three-member cluster gate requires)
 
 ## Context
 
@@ -126,3 +127,42 @@ with that node's real observation.
 
 The UI's cluster view (`clusterView` in `ui/app.js`) shows what the route
 answers and adds no status of its own, so the rest of the paragraph holds.
+
+## Amendment (2026-12-20): what the three-member cluster gate requires
+
+The maintainers decided in #2008 that the browser acceptance's cluster gate
+(`clusterGate` in `scripts/test-ui-browser.cjs`) requires only what the
+member that answers `GET /v1/cluster/status`, the leader of shard 0,
+observes itself. The gate and the schema date from before M16, and the gate
+required boot ids, incarnations and every member's disk, clock and hosted
+groups, for which M16 has no producer.
+
+- **From the API member's answer** the gate requires the cluster id, the
+  local member id, the metadata durable index, an applied configuration epoch
+  and no active barrier; at least three distinct members that are `ACTIVE`,
+  live and ready, at distinct addresses, with the metadata lag of each peer;
+  for the metadata group and every shard a leader that is a member, its term,
+  three or more voters, no learners, no backfilling and the local replica's
+  indexes, with `under_replicated` false for a group the member leads and
+  null for one it follows; and its own row's engine, clock, free disk,
+  observation age and hosted groups.
+- **May be null:** boot ids, incarnations and the registration index of every
+  member, and the other members' engine, clock, free disk and observation
+  age. Another member's `groups` is empty: the published contract has no
+  null for it, so the schema says that an empty list there is unobserved.
+- **Membership, leadership and replication** come from the members' own
+  reports. The runner asks every member for its `kronik cluster status
+  --json` twice, through one owned capability per member in the live
+  fixture's `member_status_commands`. The reports must name the same cluster
+  and members and agree on every group's leader and term, each group's
+  leader must report it not under-replicated, and every voter's later report
+  must have the group caught up to what its leader had committed in the
+  earlier one.
+- **The browser** must show the API member's answer as the route gave it,
+  each null as `null`.
+
+`e2e-ui-oidc.py --cluster-only` runs only this gate, after an OIDC sign-in,
+against a live fixture that is a member of a cluster. Its result says
+`full_acceptance: false`: with the single-node run up to the gate, it is the
+evidence for M27 on a cluster. No boot id is synthesized and no other
+member's groups are filled in from the placement.
