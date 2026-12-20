@@ -28,6 +28,13 @@ fn synthetic(n: u64, by: &std::collections::BTreeMap<String, u64>) -> String {
     format!("{} ({})", num(n), parts.join(", "))
 }
 
+fn root_position(shard: Option<u32>, lsn: u64) -> String {
+    match shard {
+        Some(shard) => format!("{shard}:{lsn}"),
+        None => lsn.to_string(),
+    }
+}
+
 /// `10412` -> `10 412`.
 fn num(n: u64) -> String {
     let s = n.to_string();
@@ -328,11 +335,15 @@ pub fn summary(d: &Diff, policy: Option<&Value>, http_grants: &[&str]) -> String
             let _ = writeln!(o, "\n… {} more targets", num(rows.len() as u64 - 10));
         }
     }
-    let _ = writeln!(
-        o,
-        "\nURL paths, bodies, state values and actor keys are left out; the whole diff: {}.",
-        code(&format!("kronik diff show {} --md", d.fork))
-    );
+    o.push_str("\nURL paths, bodies, state values and actor keys are left out");
+    if d.base.cluster.is_none() {
+        let _ = write!(
+            o,
+            "; the whole diff: {}",
+            code(&format!("kronik diff show {} --md", d.fork))
+        );
+    }
+    o.push_str(".\n");
     o
 }
 
@@ -343,14 +354,37 @@ fn overview(o: &mut String, d: &Diff, policy: Option<&Value>, title: &str, publi
     let q: fn(&str) -> String = if public { code } else { str::to_owned };
     let s = &d.summary;
     let _ = writeln!(o, "# {title}: {}\n", q(&d.fork));
-    let _ = writeln!(
-        o,
-        "- Base: {} at LSN {}, window {}..={}",
-        q(&d.base.branch),
-        d.base.fork_lsn,
-        d.base.from_lsn,
-        d.base.to_lsn
-    );
+    if let Some(cluster) = &d.base.cluster {
+        let _ = writeln!(
+            o,
+            "- Base: {} on all {} shards",
+            q(&d.base.branch),
+            cluster.windows.len()
+        );
+        for w in &cluster.windows {
+            let _ = writeln!(
+                o,
+                "  - Shard {}: LSN ({}, {}], verified through {}",
+                w.shard, w.fork_lsn, w.to_lsn, w.verified_through_lsn
+            );
+        }
+        if cluster.start_shortened || cluster.end_shortened {
+            let _ = writeln!(
+                o,
+                "- Cluster cut shortened for consistency (start: {}, end: {})",
+                cluster.start_shortened, cluster.end_shortened
+            );
+        }
+    } else {
+        let _ = writeln!(
+            o,
+            "- Base: {} at LSN {}, window {}..={}",
+            q(&d.base.branch),
+            d.base.fork_lsn,
+            d.base.from_lsn,
+            d.base.to_lsn
+        );
+    }
     if let Some(c) = &d.base.window_cut {
         let _ = writeln!(
             o,
@@ -470,7 +504,12 @@ fn overview(o: &mut String, d: &Diff, policy: Option<&Value>, title: &str, publi
         },
         pct(s.confidence)
     );
-    let _ = writeln!(o, "| Verified through | LSN {} |", s.verified_through_lsn);
+    if let Some(n) = s.inter_shard_messages_changed {
+        let _ = writeln!(o, "| Inter-shard messages changed | {} |", num(n));
+    }
+    if d.base.cluster.is_none() {
+        let _ = writeln!(o, "| Verified through | LSN {} |", s.verified_through_lsn);
+    }
     let _ = writeln!(o, "| Changed | {} |", if s.changed { "yes" } else { "no" });
 
     if !d.kinds.is_empty() {
@@ -584,7 +623,7 @@ fn render_details(o: &mut String, d: &Diff) {
                 o,
                 "\n- `{}` (root LSN {}, {} → {})",
                 i.route,
-                i.root_lsn,
+                root_position(i.root_shard, i.root_lsn),
                 i.turn_prod,
                 i.turn_fork.as_deref().unwrap_or("∅")
             );
@@ -658,7 +697,12 @@ fn render_details(o: &mut String, d: &Diff) {
     if !d.state.isolated.is_empty() || !d.state.continuous.is_empty() {
         let _ = writeln!(o, "\n## State\n");
         for st in &d.state.isolated {
-            let _ = writeln!(o, "- `{}` after root LSN {}", st.actor, st.root_lsn);
+            let _ = writeln!(
+                o,
+                "- `{}` after root LSN {}",
+                st.actor,
+                root_position(st.root_shard, st.root_lsn)
+            );
             key_lines(o, &st.keys, &st.sql);
         }
         if !d.state.continuous.is_empty() {
@@ -768,7 +812,12 @@ fn render_details(o: &mut String, d: &Diff) {
         let _ = writeln!(o, "\n## Samples\n");
         for (name, ids) in cats {
             if let Some(first) = ids.first() {
-                let _ = writeln!(o, "- {name}: {} (`kronik trace {first}`)", ids.len());
+                let hint = if d.base.cluster.is_some() {
+                    ""
+                } else {
+                    "kronik trace "
+                };
+                let _ = writeln!(o, "- {name}: {} (`{hint}{first}`)", ids.len());
             }
         }
     }
@@ -807,7 +856,10 @@ fn render_frames(o: &mut String, f: &crate::diff::Frames) {
         let _ = writeln!(
             o,
             "\n- `{}` (root LSN {}, {} → {})",
-            item.input, item.root_lsn, item.turn_prod, item.turn_fork
+            item.input,
+            root_position(item.root_shard, item.root_lsn),
+            item.turn_prod,
+            item.turn_fork
         );
         if let Some(open) = &item.open {
             let _ = writeln!(o, "  - open: {} → {}", open.prod, open.fork);

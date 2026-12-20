@@ -291,6 +291,16 @@ A turn the replay could not verify is neither: one that read pseudonyms
 production turn missing below one. Its differences are not counted as
 changes.
 
+**Whole-cluster comparison (M18, [ADR 0219](../adr/0219-one-diff-for-a-cluster-window.md)).**
+`ClusterReplay::diff` on one member compares the complete causal tree,
+including receivers and callees on other shards. A changed reply to the
+same call is a changed input to the caller. Its consequences follow the
+return path back to the differing callee. A redirected turn is a
+consequence even if it writes the same value at its new destination.
+Inherited work adds no external root. Sampling is stratified across all
+shards together. Root counts, state, resource percentiles, capped examples
+and the CEL decision are computed once, not merged from reports.
+
 ## 5. `kronik.diff/v1`
 
 Canonical JSON: object keys in the order listed here, arrays in the stated
@@ -304,9 +314,20 @@ and tests validate real diffs against it. It includes the fields added as
 built: `live` (§11), `stubs`, `live_allowlist` and `no_pii` in `options`,
 `pii_masked` (M8), `kinds`, each actor kind on its own, after `summary`
 (M9, [m9-system-proposals.md](m9-system-proposals.md) §3, ADR 0012),
-`preview_inputs` and `samples.preview` (M11, §11), and `base.shards`
-(`count`, `replayed`) on a cluster of more than one shard: which shards'
-history the replay covered, shard 0's until replays are distributed (M18).
+`preview_inputs` and `samples.preview` (M11, §11), and two mutually
+exclusive coverage fields:
+
+- `base.shards` (`count`, `replayed`) still means **partial** coverage.
+  `has(diff.base.shards)` continues to detect shard-0-only proposals,
+  including saved ones. A single-node diff has neither marker.
+- `base.cluster` marks a whole-cluster comparison. Its `windows` array
+  gives `shard`, `fork_lsn`, `to_lsn` and `verified_through_lsn` in shard
+  order, including idle shards. `start_shortened` and `end_shortened`
+  report cuts shortened for consistency. The scalar LSNs in `base` and
+  `summary` refer to shard 0 only. An isolated sample that skips any root
+  verifies only the start vector (§6). See the
+  [cluster fixture](fixtures/diff-cluster.json). This is a replay result,
+  not a promotable proposal.
 
 ```json
 {
@@ -343,6 +364,7 @@ history the replay covered, shard 0's until replays are distributed (M18).
 | `turns_fork` | int | fork turns of the replayed trees |
 | `divergent_turns` | int | turns that differ (§4) and are not `pii_masked` or `unverifiable`, both modes deduplicated by causal key |
 | `origins`, `consequences` | int | §4 |
+| `inter_shard_messages_changed` | int | whole-cluster only: sends added, removed, redirected or changed across shards, by sender turn and ordinal in the compared trees; retries do not count |
 | `exact`, `approximate`, `synthetic`, `live`, `forked` | int | totals across all grounding rows (§5.3). `live` counts allowlisted GETs (§11) and `forked` counts answers from copies of foreign actors (ADR 0020) |
 | `confidence` | number | `exact / (exact + approximate + synthetic + live + forked)`, or `1.0` without effects |
 | `verified_through_lsn` | int | the last main LSN whose root inputs ran through the fork's code: the window's end when continuous replay ran or isolated replay ran every root input, the fork point when isolated replay alone ran a sample (§6) |
@@ -449,6 +471,12 @@ and `"pii_masked": [...]` when there are any (M8), and `"preview": [{"turn",
 §11).
 Fork turn ids: continuous turns `<fork>:<lsn>`; isolated turns
 `<fork>:r<root_lsn>.<n>` (n-th turn of that tree).
+A whole-cluster diff qualifies even shard 0: `main:<shard>:<lsn>`,
+`<fork>:<shard>:<lsn>` or `<fork>:<shard>:r<root_shard>-<root_lsn>.<n>`.
+`n` counts turns on that shard in the tree. The pair `root_shard`,
+`root_lsn` also identifies the root in response, frame and isolated state
+items. If the root of inherited work is no longer retained, the pair
+anchors the tree at the pending sender or recorded timer turn.
 
 ### 5.11 Markdown
 

@@ -215,6 +215,20 @@ async fn a_saved_call_uses_the_fork_reply_and_leaves_both_live_shards_untouched(
             let source = caller[0].record.effects[0].callee_source.as_ref().unwrap();
             assert_eq!((source.shard, source.lsn), (Some(1), callee[0].lsn));
         }
+        let result = fork
+            .diff(Default::default(), &kronik_policy::RuleSet::defaults())
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&result.bytes).unwrap();
+        common::check_schema("whole-cluster call", &value);
+        assert!(value["base"].get("shards").is_none());
+        let windows = value["base"]["cluster"]["windows"].as_array().unwrap();
+        assert_eq!(windows.len(), end.len());
+        for (i, w) in windows.iter().enumerate() {
+            assert_eq!(w["shard"], i);
+            assert_eq!(w["verified_through_lsn"], end[i]);
+        }
+        assert_eq!(result.diff.summary.changed, name != "counter");
     }
     assert_eq!(heads(&two), end);
     assert_eq!(

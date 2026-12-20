@@ -15,14 +15,17 @@ use crate::index::ShardView;
 
 /// The verified window and code shared by both modes. No live dispatch capability.
 pub struct ClusterReplay {
-    setups: Vec<Arc<ReplaySetup>>,
-    start: Cut,
-    routing: ShardView,
+    pub(crate) setups: Vec<Arc<ReplaySetup>>,
+    pub(crate) code: crate::diff::Code,
+    pub(crate) start: Cut,
+    pub(crate) end_shortened: bool,
+    pub(crate) routing: ShardView,
     positions: Vec<Vec<(u64, Lsn)>>,
 }
 
 /// A continuous result, one per shard in shard number order.
 pub struct ShardResult {
+    pub shard: u32,
     pub index: Arc<ProductionIndex>,
     pub store: Arc<Store>,
     pub turns: Vec<ForkTurn>,
@@ -32,6 +35,8 @@ pub struct ShardResult {
 /// One discarded overlay across all shards, including an inherited tree.
 pub struct ClusterTree {
     pub root: String,
+    /// Production shard and LSN of the root, or an inherited tree's anchor.
+    pub anchor: (u32, Lsn),
     pub shards: Vec<Vec<ForkTurn>>,
 }
 
@@ -55,6 +60,7 @@ impl ClusterWindow {
             count: self.shards.len() as u32,
             pinned: self.pinned,
         };
+        let mut inventory: Option<crate::diff::Code> = None;
         let mut setups = Vec::new();
         let mut positions = Vec::new();
         for (i, index) in self.shards.into_iter().enumerate() {
@@ -62,6 +68,18 @@ impl ClusterWindow {
             let at = index.fork_lsn;
             let kinds =
                 crate::fork_kinds(&index, at, |h| code.get(h).map_err(|e| e.to_string()), new)?;
+            if let Some(first) = &inventory {
+                if first.before != kinds.before || first.after != kinds.after {
+                    return Err(ReplayError::Unavailable(
+                        "inconsistent cluster code at cut".into(),
+                    ));
+                }
+            } else {
+                inventory = Some(crate::diff::Code {
+                    before: kinds.before,
+                    after: kinds.after,
+                });
+            }
             let config = crate::config_at(&index, at);
             let mut times = Vec::new();
             for c in index.records.iter().filter(|c| c.lsn > at) {
@@ -95,7 +113,9 @@ impl ClusterWindow {
         }
         Ok(ClusterReplay {
             setups,
+            code: inventory.ok_or_else(|| ReplayError::Host("empty cluster window".into()))?,
             start: self.start,
+            end_shortened: self.end.shortened,
             routing,
             positions,
         })
@@ -192,12 +212,12 @@ impl ClusterReplay {
             .collect()
     }
 
-    fn shards(&self, stores: &[Arc<Store>], tree: Option<&str>) -> Vec<Shard> {
+    fn shards(&self, stores: &[Arc<Store>], tree: Option<(&str, u32, Lsn)>) -> Vec<Shard> {
         let mut shards = Vec::new();
         for (i, setup) in self.setups.iter().enumerate() {
             let index = &setup.index;
             let prefix = match tree {
-                Some(root) => format!("{}:{i}:r{root}.", setup.fork),
+                Some((_, shard, lsn)) => format!("{}:{i}:r{shard}-{lsn}.", setup.fork),
                 None => format!("{}:{i}:", setup.fork),
             };
             let runner = Runner::new(
@@ -264,7 +284,7 @@ impl ClusterReplay {
                     parent,
                 });
             };
-            if let Some(root) = tree {
+            if let Some((root, ..)) = tree {
                 for &lsn in index.tree_lsns(root).unwrap_or_default() {
                     if let Some(c) = index.record(lsn) {
                         reserve(c);
@@ -317,7 +337,9 @@ impl ClusterReplay {
         self.run(&mut shards, self.inherited(&stores)?).await?;
         Ok(shards
             .into_iter()
-            .map(|s| ShardResult {
+            .enumerate()
+            .map(|(i, s)| ShardResult {
+                shard: i as u32,
                 index: s.runner.setup.index.clone(),
                 store: s.runner.store.clone(),
                 turns: std::mem::take(&mut *lock(&s.runner.turns)),
@@ -328,6 +350,17 @@ impl ClusterReplay {
 
     /// Replay each root, including its remote descendants, on disposable overlays.
     pub async fn isolated(&self) -> Result<Vec<ClusterTree>, ReplayError> {
+        self.sampled(1.0).await
+    }
+
+    pub(crate) async fn sampled(&self, fraction: f64) -> Result<Vec<ClusterTree>, ReplayError> {
+        let selected = (fraction < 1.0).then(|| {
+            let roots = self.setups.iter().flat_map(|s| &s.index.roots);
+            crate::sample::select(roots, &self.setups[0].fork, fraction)
+                .into_iter()
+                .map(|r| r.causal_key.root.as_str())
+                .collect::<BTreeSet<_>>()
+        });
         #[derive(Default)]
         struct Tree {
             inputs: Vec<(usize, Vec<u64>, Box<Pending>)>,
@@ -338,6 +371,12 @@ impl ClusterReplay {
         for (i, setup) in self.setups.iter().enumerate() {
             let index = &setup.index;
             for r in &index.roots {
+                if selected
+                    .as_ref()
+                    .is_some_and(|s| !s.contains(r.causal_key.root.as_str()))
+                {
+                    continue;
+                }
                 trees
                     .entry((r.logical_time_ms, r.causal_key.root.clone()))
                     .or_default()
@@ -384,7 +423,19 @@ impl ClusterReplay {
                 }
                 advance(store, &setup.index, through)?;
             }
-            let mut shards = self.shards(&stores, Some(&root));
+            let anchor = self
+                .setups
+                .iter()
+                .enumerate()
+                .find_map(|(i, s)| s.index.root_turn_lsn(&root).map(|lsn| (i as u32, lsn)))
+                .or_else(|| tree.sends.first().map(|s| (s.order.1, s.order.2)))
+                .or_else(|| {
+                    tree.inputs
+                        .first()
+                        .map(|(i, order, _)| (*i as u32, order[0]))
+                })
+                .ok_or_else(|| ReplayError::Host("empty cluster tree".into()))?;
+            let mut shards = self.shards(&stores, Some((&root, anchor.0, anchor.1)));
             for (i, order, p) in tree.inputs {
                 let runner = &shards[i].runner;
                 if let Some(pb::input::Kind::Timer(t)) = &p.input.kind {
@@ -403,6 +454,7 @@ impl ClusterReplay {
             res?;
             results.push(ClusterTree {
                 root,
+                anchor,
                 shards: shards
                     .into_iter()
                     .map(|s| std::mem::take(&mut *lock(&s.runner.turns)))

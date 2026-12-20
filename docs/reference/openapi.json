@@ -2139,11 +2139,63 @@
       },
       "DiffBase": {
         "additionalProperties": false,
-        "description": "Where the fork starts and which root inputs ran.",
+        "description": "Where the fork starts and which root inputs ran. With cluster coverage the scalar positions describe shard 0.",
+        "not": {
+          "required": [
+            "cluster",
+            "shards"
+          ]
+        },
         "properties": {
           "branch": {
             "description": "The branch the fork was taken from: `main`.",
             "type": "string"
+          },
+          "cluster": {
+            "additionalProperties": false,
+            "description": "Whole-cluster replay. Both cuts are closed under dependencies. Windows include idle shards in shard number order.",
+            "properties": {
+              "end_shortened": {
+                "type": "boolean"
+              },
+              "start_shortened": {
+                "type": "boolean"
+              },
+              "windows": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "fork_lsn": {
+                      "$ref": "#/components/schemas/DiffCount"
+                    },
+                    "shard": {
+                      "$ref": "#/components/schemas/DiffCount"
+                    },
+                    "to_lsn": {
+                      "$ref": "#/components/schemas/DiffCount"
+                    },
+                    "verified_through_lsn": {
+                      "$ref": "#/components/schemas/DiffCount"
+                    }
+                  },
+                  "required": [
+                    "shard",
+                    "fork_lsn",
+                    "to_lsn",
+                    "verified_through_lsn"
+                  ],
+                  "type": "object"
+                },
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "start_shortened",
+              "end_shortened",
+              "windows"
+            ],
+            "type": "object"
           },
           "fork_lsn": {
             "$ref": "#/components/schemas/DiffCount",
@@ -2155,7 +2207,7 @@
           },
           "shards": {
             "additionalProperties": false,
-            "description": "Present on a cluster of more than one shard: which shards' history was replayed. The diff does not cover the actors of the others, and where actors of different shards send to or call each other, it can show differences the code did not make.",
+            "description": "Partial coverage only. The diff does not cover the actors of the other shards and can show differences the code did not make where actors of different shards send to or call each other.",
             "properties": {
               "count": {
                 "$ref": "#/components/schemas/DiffCount",
@@ -2770,6 +2822,10 @@
           },
           "root_lsn": {
             "$ref": "#/components/schemas/DiffCount"
+          },
+          "root_shard": {
+            "$ref": "#/components/schemas/DiffCount",
+            "description": "The shard of root_lsn in a whole-cluster replay."
           },
           "turn_fork": {
             "$ref": "#/components/schemas/DiffTurnId"
@@ -3418,6 +3474,10 @@
           "root_lsn": {
             "$ref": "#/components/schemas/DiffCount"
           },
+          "root_shard": {
+            "$ref": "#/components/schemas/DiffCount",
+            "description": "The shard of root_lsn in a whole-cluster replay."
+          },
           "route": {
             "description": "The method and route pattern.",
             "type": "string"
@@ -3695,6 +3755,10 @@
                 "root_lsn": {
                   "$ref": "#/components/schemas/DiffCount"
                 },
+                "root_shard": {
+                  "$ref": "#/components/schemas/DiffCount",
+                  "description": "The shard of root_lsn in a whole-cluster replay."
+                },
                 "sql": {
                   "items": {
                     "$ref": "#/components/schemas/DiffSqlChange"
@@ -3812,13 +3876,17 @@
             "$ref": "#/components/schemas/DiffCount",
             "description": "`frames.changed` (M24). Absent when 0."
           },
+          "inter_shard_messages_changed": {
+            "$ref": "#/components/schemas/DiffCount",
+            "description": "Whole-cluster replay only: changed, added or removed cross-shard sends in the compared trees, by sender turn and operation ordinal."
+          },
           "live": {
             "$ref": "#/components/schemas/DiffCount",
             "description": "Allowlisted GETs that went out live from the fork."
           },
           "origins": {
             "$ref": "#/components/schemas/DiffCount",
-            "description": "Differing turns whose input is the same as production's."
+            "description": "Differing turns with the same input as production. A whole-cluster replay treats a changed callee reply as input to its caller."
           },
           "pii_masked": {
             "$ref": "#/components/schemas/DiffCount",
@@ -3865,7 +3933,7 @@
           },
           "verified_through_lsn": {
             "$ref": "#/components/schemas/DiffCount",
-            "description": "The last main LSN whose root inputs ran through the fork's code."
+            "description": "The last main LSN whose root inputs ran through the fork's code. For whole-cluster replay this is shard 0; see base.cluster.windows for every shard."
           }
         },
         "required": [
@@ -3905,8 +3973,8 @@
         "type": "object"
       },
       "DiffTurnId": {
-        "description": "A turn: `main:<lsn>` in production; in the fork `<fork>:<lsn>` (continuous replay) or `<fork>:r<root_lsn>.<n>` (the n-th turn of an isolated tree).",
-        "pattern": "^[^:]+:(r[0-9]+\\.)?[0-9]+$",
+        "description": "A turn: `main:<lsn>` in production; in the fork `<fork>:<lsn>` (continuous) or `<fork>:r<root_lsn>.<n>` (isolated). Whole-cluster diffs use `<branch>:<shard>:<lsn>` or `<fork>:<shard>:r<root_shard>-<root_lsn>.<n>`.",
+        "pattern": "^[^:]+:((r[0-9]+\\.)?|[0-9]+:(r[0-9]+-[0-9]+\\.)?)[0-9]+$",
         "type": "string"
       },
       "DiffValue": {

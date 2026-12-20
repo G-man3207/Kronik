@@ -736,8 +736,10 @@ ADR 0171 records the decisions; this is how they run.
   places with the same code. [ADR 0216](../adr/0216-delivery-and-execution-in-a-cluster-fork.md)
   decides how a cluster fork orders delivery and execution. The fork
   engine replays sends, calls and compensations across shards on one
-  member. Distributed replay and proposal coverage remain separate work
-  (#1076).
+  member. Its [whole-cluster comparison](m3-fork.md#4-comparison) groups
+  changes across shards and evaluates policy once, with a verified position
+  for each shard in `base.cluster.windows`. Distributed replay and proposal
+  coverage remain separate work (#1076).
 - With more than one shard, `[ship]` uploads shard 0 only and `kronik
   restore` brings back shard 0's actors only (#1185): one shipper runs, on
   the member that leads shard 0, over `branches/main`, and nothing uploads

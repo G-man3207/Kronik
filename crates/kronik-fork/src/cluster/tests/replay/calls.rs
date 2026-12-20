@@ -103,6 +103,25 @@ async fn only_the_remote_callee_changes_and_the_caller_observes_its_fork_reply()
             assert_eq!(response(&a[0]), expected);
             check_source(&a[0], &b[0], 2);
         }
+        let result = replay
+            .compare(DiffOptions::default(), &RuleSet::defaults(), trees, shards)
+            .unwrap();
+        let d = result.diff;
+        assert_eq!(d.summary.root_inputs, 1);
+        assert_eq!(d.summary.turns_prod, 2);
+        if kind == "counter" {
+            assert!(!d.summary.changed);
+        } else {
+            assert_eq!((d.summary.origins, d.summary.consequences), (1, 1), "{d:?}");
+            assert_eq!(d.causes.len(), 1);
+            assert_eq!(d.causes[0].kind, "counter");
+            assert_eq!(d.causes[0].consequences, 1);
+            assert_eq!(d.kinds[0].kind, "caller");
+            assert_eq!(d.kinds[0].consequences, 1);
+            assert_eq!(d.kinds[1].origins, 1);
+            assert!(d.samples.origins[0].starts_with("trial:2:r0-1."));
+            assert!(d.samples.consequences[0].starts_with("trial:0:r0-1."));
+        }
     }
     let mut changed = kinds(&code, "counter");
     changed[0].1 = guest(&code, "notes").1;
@@ -139,6 +158,40 @@ async fn a_call_waits_for_earlier_receiver_state_and_can_call_back_to_a_differen
     assert_eq!(response(&shards[0].turns[2]), "reply reply 1");
     check_source(&shards[0].turns[2], &shards[2].turns[2], 2);
     check_source(&shards[2].turns[2], &shards[0].turns[1], 0);
+}
+
+#[tokio::test]
+async fn a_new_orphan_on_the_return_path_is_counted_once_across_modes() {
+    let code = code();
+    let b = actor(2);
+    let mut logs = recording(
+        &code,
+        vec![input(&caller(), 10, "call-fail", &format!("{b} increment"))],
+    )
+    .await;
+    let effect = &mut logs[0][0].effects[0];
+    effect.status = pb::EffectStatus::Failed as i32;
+    effect.response = None;
+    effect.callee_source = None;
+    logs[2].clear();
+    let h = history_of(logs);
+    let replay = fork(&h, &code, "counter", Point::Lsn(0)).await;
+    let result = replay
+        .diff(DiffOptions::default(), &RuleSet::defaults())
+        .await
+        .unwrap();
+    assert_eq!(result.diff.errors.new_orphans, 1);
+    assert_eq!(
+        result.diff.errors.items[0].turn_prod.as_deref(),
+        Some("main:0:1")
+    );
+    assert!(
+        result
+            .policy
+            .fired
+            .iter()
+            .any(|r| r.name == "no-new-orphans")
+    );
 }
 
 #[tokio::test]

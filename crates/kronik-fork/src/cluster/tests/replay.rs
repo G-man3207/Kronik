@@ -1,4 +1,5 @@
 mod calls;
+mod comparison;
 
 use super::*;
 use crate::diff::{ContinuousView, DiffInput, build};
@@ -8,6 +9,7 @@ use crate::replay::{
 };
 use crate::{Continuous, DiffOptions, ForkKind, ForkTurn, Mode, ReplayError, ReplaySetup};
 use kronik_log::{Committed, Position};
+use kronik_policy::{Action, RuleSet};
 use kronik_runtime::{CodeStore, PoolSize, build_engine};
 
 fn code() -> CodeStore {
@@ -583,6 +585,35 @@ async fn pending_messages_are_masked_and_an_intervening_erasure_tombstones_the_i
                 assert!(v.starts_with(b"pii:"));
             }
         }
+        let result = fork
+            .compare(
+                DiffOptions {
+                    no_pii: true,
+                    ..Default::default()
+                },
+                &RuleSet::defaults(),
+                trees,
+                shards,
+            )
+            .unwrap();
+        let d = &result.diff;
+        assert!(d.options.no_pii);
+        assert_eq!(d.summary.root_inputs, 3);
+        assert_eq!(d.summary.replayed, 3);
+        assert!(d.summary.pii_masked > 0);
+        if erased {
+            assert!(d.summary.unverifiable > 0);
+        }
+        for text in [
+            String::from_utf8(result.bytes).unwrap(),
+            crate::markdown::render(d, None),
+            crate::markdown::summary(d, None, &[]),
+        ] {
+            assert!(
+                !text.contains("private") && !text.contains("user:1"),
+                "{text}"
+            );
+        }
     }
 }
 
@@ -666,7 +697,7 @@ async fn the_fork_never_uses_live_effects_or_a_recorded_remote_call_answer() {
                 &a,
                 1,
                 "relay",
-                &format!("{b} fetch GET https://example.invalid/"),
+                &format!("{b} fetch GET https://example.invalid/?key=protected-query"),
             )),
         ],
     );
@@ -676,6 +707,29 @@ async fn the_fork_never_uses_live_effects_or_a_recorded_remote_call_answer() {
     assert_eq!(effects.len(), 1);
     assert_eq!(effects[0].grounding(), pb::Grounding::Synthetic);
     assert_eq!(effects[0].status(), pb::EffectStatus::Denied);
+    let mut d = fork
+        .diff(DiffOptions::default(), &RuleSet::defaults())
+        .await
+        .unwrap()
+        .diff;
+    assert_eq!((d.summary.synthetic, d.effects.added), (1, 1));
+    assert_eq!(d.grounding[0].synthetic, 1);
+    assert!(
+        d.effects.items[0]
+            .turn_fork
+            .as_ref()
+            .unwrap()
+            .starts_with("trial:2:r1-2.")
+    );
+    assert!(crate::markdown::render(&d, None).contains("protected-query"));
+    assert!(!crate::markdown::summary(&d, None, &[]).contains("protected-query"));
+    d.redact_credentials();
+    assert!(
+        !String::from_utf8(d.to_bytes())
+            .unwrap()
+            .contains("protected-query")
+    );
+    assert!(!crate::markdown::render(&d, None).contains("protected-query"));
     let h = History::new([0, 1, 0]);
     log(h.data.path(), 0, &[]);
     log(
