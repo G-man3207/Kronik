@@ -440,6 +440,17 @@ key through its approved source; never create a new master file over the stores.
 kronik serve --config /owned/fixture/missing-key.toml
 ```
 
+## METHOD_NOT_ALLOWED
+
+A monitor sends `POST` to the admin listener's health probe. The response is
+`405 METHOD_NOT_ALLOWED` with `Allow: GET`. Configure the monitor to use `GET`.
+
+```http
+POST /healthz HTTP/1.1
+Host: kronik
+Content-Length: 0
+```
+
 ## NOTHING_TO_PROPOSE
 
 Every submitted fixture component already runs at the relevant deployment

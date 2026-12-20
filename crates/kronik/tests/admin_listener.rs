@@ -23,7 +23,8 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use blob_fixtures::pattern;
-use common::{Answer, command, free_port, read_answer};
+use common::{Answer, command, free_port, read_answer, read_head};
+use kronik_core::error::ApiError;
 use serde_json::{Value, json};
 
 const MEDIA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/guests/media.wasm");
@@ -176,25 +177,7 @@ impl Daemon {
         .unwrap();
         stream.flush().unwrap();
         if streaming {
-            let mut reader = BufReader::new(stream);
-            let mut head = String::new();
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
-                    break;
-                }
-                head.push_str(&line);
-            }
-            let status = head
-                .split_whitespace()
-                .nth(1)
-                .and_then(|status| status.parse().ok())
-                .unwrap_or_else(|| panic!("no status in {head:?}"));
-            return Answer {
-                status,
-                headers: Vec::new(),
-                body: Vec::new(),
-            };
+            return read_head(&mut BufReader::new(stream));
         }
         read_answer(stream)
     }
@@ -220,6 +203,12 @@ impl Daemon {
         let mut stream = self.tls(addr);
         stream.write_all(request.as_bytes()).unwrap();
         stream.flush().unwrap();
+        if request.starts_with("HEAD ") {
+            let mut reader = BufReader::new(stream);
+            let answer = read_head(&mut reader);
+            assert!(reader.fill_buf().unwrap().is_empty(), "body after HEAD");
+            return answer;
+        }
         read_answer(stream)
     }
 
@@ -285,6 +274,51 @@ impl Drop for Daemon {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
+        }
+    }
+}
+
+#[test]
+fn admin_assets_and_probes_advertise_the_methods_they_accept() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = Daemon::start(dir.path());
+    for (path, allow) in [
+        ("/ui/app.js", "GET, HEAD"),
+        ("/metrics", "GET"),
+        ("/healthz", "GET"),
+    ] {
+        let request = |method: &str| {
+            d.tls_raw(
+                &d.admin,
+                &format!(
+                    "{method} {path} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
+                ),
+            )
+        };
+        for method in ["POST", "PUT", "OPTIONS"] {
+            let answer = request(method);
+            assert_eq!(answer.status, 405, "{method} {path}");
+            assert_eq!(answer.header("allow"), Some(allow), "{method} {path}");
+            assert_eq!(answer.header("content-type"), Some("application/json"));
+            let error: ApiError = serde_json::from_slice(&answer.body).unwrap();
+            assert_eq!(error.code.as_str(), "METHOD_NOT_ALLOWED");
+            assert_eq!(error.code.http_status(), answer.status);
+        }
+
+        let get = request("GET");
+        assert_eq!(get.status, 200, "{path}");
+        let head = request("HEAD");
+        if let Some(asset) = kronik_ui::asset(path) {
+            assert_eq!(get.body, asset.bytes);
+            assert_eq!(head.status, 200);
+            for answer in [&get, &head] {
+                assert_eq!(answer.header("content-type"), Some(asset.content_type));
+                assert_eq!(answer.header("cache-control"), Some("no-store"));
+                assert_eq!(answer.header("x-content-type-options"), Some("nosniff"));
+            }
+        } else {
+            assert_eq!(head.status, 405, "{path}");
+            assert_eq!(head.header("allow"), Some(allow), "{path}");
         }
     }
 }

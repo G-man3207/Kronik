@@ -4898,6 +4898,7 @@ below it was is unknown, and `frames_written` is null.
             "KVM_UNAVAILABLE",
             "MASTER_KEY_MISMATCH",
             "MASTER_KEY_MISSING",
+            "METHOD_NOT_ALLOWED",
             "NOTHING_TO_PROPOSE",
             "NOT_IMPLEMENTED",
             "NOT_LEADER",

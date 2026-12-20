@@ -14,7 +14,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use kronik_api::oidc::BrowserAuth;
-use kronik_api::server::{BodyBudget, response};
+use kronik_api::server::{BodyBudget, error_response, response};
 use kronik_api::{Api, ApiRequest};
 use kronik_core::error::{ApiError, ErrorCode};
 use kronik_effects::foreign::Usage;
@@ -92,11 +92,7 @@ async fn connection<S>(
             let response = if admin_tls {
                 match browser_request(request, peer, &node, &api, &browser, &budget).await {
                     Ok(response) => response,
-                    Err(error) => response(
-                        error.code.http_status(),
-                        "application/json",
-                        error.to_json().to_string(),
-                    ),
+                    Err(error) => error_response(&error),
                 }
             } else {
                 answer(request.method(), request.uri().path(), &node)
@@ -162,10 +158,7 @@ async fn browser_request(
     }
     if let Some(asset) = kronik_ui::asset(path) {
         if parts.method != hyper::Method::GET && parts.method != hyper::Method::HEAD {
-            return Err(ApiError::new(
-                ErrorCode::BadRequest,
-                "static UI assets accept GET and HEAD only",
-            ));
+            return Ok(method_not_allowed(&parts.method, path, "GET, HEAD"));
         }
         return Ok(response(
             200,
@@ -371,16 +364,31 @@ pub fn set_scrape_gauges(node: &Node) {
     kronik_metrics::set_all("kronik_foreign_pids", &series(|u| u.pids as f64));
 }
 
+fn method_not_allowed(
+    method: &hyper::Method,
+    path: &str,
+    allow: &'static str,
+) -> hyper::Response<kronik_api::server::Body> {
+    let mut reply = error_response(&ApiError::new(
+        ErrorCode::MethodNotAllowed,
+        format!("{method} {path}: allowed methods: {allow}"),
+    ));
+    reply.headers_mut().insert(
+        hyper::header::ALLOW,
+        hyper::header::HeaderValue::from_static(allow),
+    );
+    reply
+}
+
 fn answer(
     method: &hyper::Method,
     path: &str,
     node: &Node,
 ) -> hyper::Response<kronik_api::server::Body> {
-    if method != hyper::Method::GET {
-        let e = ApiError::new(ErrorCode::BadRequest, format!("{method} {path}: only GET"));
-        return response(405, "application/json", e.to_json().to_string());
-    }
     match path {
+        "/metrics" | "/healthz" if method != hyper::Method::GET => {
+            method_not_allowed(method, path, "GET")
+        }
         "/metrics" => {
             set_scrape_gauges(node);
             // Label values leave the node scrubbed as span attributes and
@@ -388,13 +396,7 @@ fn answer(
             // (ADR 0082).
             let scrubber = match node.secret_scrubber() {
                 Ok(scrubber) => scrubber,
-                Err(e) => {
-                    return response(
-                        e.code.http_status(),
-                        "application/json",
-                        e.to_json().to_string(),
-                    );
-                }
+                Err(e) => return error_response(&e),
             };
             response(
                 200,
@@ -415,21 +417,12 @@ fn answer(
                 }
                 response(200, "application/json", body.to_string())
             }
-            Some(failure) => response(
-                503,
-                "application/json",
-                ApiError::new(ErrorCode::Unavailable, failure)
-                    .to_json()
-                    .to_string(),
-            ),
+            Some(failure) => error_response(&ApiError::new(ErrorCode::Unavailable, failure)),
         },
-        _ => {
-            let e = ApiError::new(
-                ErrorCode::RouteNotFound,
-                format!("no {path} here: /metrics and /healthz"),
-            );
-            response(404, "application/json", e.to_json().to_string())
-        }
+        _ => error_response(&ApiError::new(
+            ErrorCode::RouteNotFound,
+            format!("no {path} here: /metrics and /healthz"),
+        )),
     }
 }
 

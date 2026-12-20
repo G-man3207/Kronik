@@ -258,10 +258,8 @@ impl Answer {
     }
 }
 
-/// One HTTP/1.1 answer from `reader`: a chunked body, a `content-length`
-/// one, or everything to the end. Panics on a malformed answer.
-pub fn read_answer(reader: impl std::io::Read) -> Answer {
-    let mut reader = BufReader::new(reader);
+/// Read only the status and headers, as for HEAD or a live event stream.
+pub fn read_head(reader: &mut impl std::io::BufRead) -> Answer {
     let mut head = String::new();
     loop {
         let mut line = String::new();
@@ -281,14 +279,23 @@ pub fn read_answer(reader: impl std::io::Read) -> Answer {
         .filter_map(|line| line.split_once(':'))
         .map(|(name, value)| (name.to_ascii_lowercase(), value.trim().to_owned()))
         .collect();
-    let header = |name: &str| {
-        headers
-            .iter()
-            .find(|(header, _)| header == name)
-            .map(|(_, value)| value.as_str())
-    };
+    Answer {
+        status,
+        headers,
+        body: Vec::new(),
+    }
+}
+
+/// One HTTP/1.1 answer from `reader`: a chunked body, a `content-length`
+/// one, or everything to the end. Panics on a malformed answer.
+pub fn read_answer(reader: impl std::io::Read) -> Answer {
+    let mut reader = BufReader::new(reader);
+    let answer = read_head(&mut reader);
     let mut body = Vec::new();
-    if header("transfer-encoding").is_some_and(|value| value.eq_ignore_ascii_case("chunked")) {
+    if answer
+        .header("transfer-encoding")
+        .is_some_and(|value| value.eq_ignore_ascii_case("chunked"))
+    {
         loop {
             let mut size = String::new();
             reader.read_line(&mut size).unwrap();
@@ -300,17 +307,13 @@ pub fn read_answer(reader: impl std::io::Read) -> Answer {
             }
             body.extend_from_slice(&chunk[..size]);
         }
-    } else if let Some(len) = header("content-length") {
+    } else if let Some(len) = answer.header("content-length") {
         body = vec![0; len.parse().unwrap()];
         reader.read_exact(&mut body).unwrap();
     } else {
         reader.read_to_end(&mut body).unwrap();
     }
-    Answer {
-        status,
-        headers,
-        body,
-    }
+    Answer { body, ..answer }
 }
 
 /// Every record of the `main` branch's log under `<dir>/data`, read while

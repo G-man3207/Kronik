@@ -398,9 +398,12 @@ admin listener only. Every other `/v1` operation is served there as well,
 through the same router and scope checks as on the Unix socket and TCP, so the
 embedded UI is an ordinary API client
 ([ADR 0104](../adr/0104-admin-ui-as-a-public-api-client.md)). The listener also
-answers `/metrics` and `/healthz`. The browser flows are driven
-by a browser, not scripted: the examples document the request heads the daemon
-must receive, not an invitation to automate a login. Cookie mutations require
+answers `/metrics` and `/healthz`. These two paths accept only `GET`; the
+embedded assets accept `GET` and `HEAD`. Other methods on these paths return
+405 `METHOD_NOT_ALLOWED` with `Allow: GET` or `Allow: GET, HEAD`, respectively.
+
+A browser drives the sign-in flow. The examples show the request heads the
+daemon must receive, not an invitation to automate a login. Cookie mutations require
 the session's exact CSRF token and the configured Origin, and a cookie
 `/v1/events/ws` handshake requires the configured Origin; a bearer supplied
 explicitly wins, and cookie credentials never gain the Unix socket's local

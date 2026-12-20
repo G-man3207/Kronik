@@ -105,7 +105,8 @@ pub fn response(
     resp
 }
 
-pub(crate) fn error_response(e: &ApiError) -> hyper::Response<Body> {
+/// The error JSON with its catalog status.
+pub fn error_response(e: &ApiError) -> hyper::Response<Body> {
     response(
         e.code.http_status(),
         "application/json",

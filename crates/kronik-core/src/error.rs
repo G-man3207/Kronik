@@ -231,6 +231,9 @@ codes! {
     MasterKeyMissing = "MASTER_KEY_MISSING", 409, "M2",
         "The master key is missing, and the data directory holds encrypted stores",
         "For file/env, restore the original key file or KRONIK_MASTER_KEY. For KMS, restore matching master.wrapped and [keys] source/provider key; never substitute env/raw material or generate a replacement seed.";
+    MethodNotAllowed = "METHOD_NOT_ALLOWED", 405, "M6",
+        "The admin route does not accept this HTTP method",
+        "Use one of the methods listed in the response's `Allow` header.";
     NothingToPropose = "NOTHING_TO_PROPOSE", 409, "M10",
         "Main already runs every component of the proposal",
         "Nothing changed: main already runs this code. Change a component and build it again.";

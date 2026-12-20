@@ -2194,7 +2194,9 @@ rather than fail, unless `kronik.toml` asks for what is missing
 
 On `admin_listen` (`127.0.0.1:9464` by default; keep it local or restrict
 operator access). With TLS, scrape HTTPS using the certificate hostname;
-with OIDC, Host must match the configured admin origin:
+with OIDC, Host must match the configured admin origin. Both probes accept
+only `GET`. Other methods, including `HEAD`, return 405 `METHOD_NOT_ALLOWED`
+with `Allow: GET`. A `HEAD` response has no body.
 
 - `GET /healthz` answers `200 {"status": "ok", "applied_lsn": N}` while the
   node runs (with `"low_disk": true` below `[log] disk_reserve`, and
