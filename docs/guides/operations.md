@@ -529,10 +529,15 @@ after catch-up changes the diff. A rollback via replay needs approval even
 when policy says `allow`; in that case, review the diff and use
 `kronik approve <proposal> --diff-hash <hash> --reason "..."`.
 
-A real approve, promote, or resend is not cancelled by Refresh or a view
-change. The status line says Working… while that POST is in flight. If the
-form is gone when it settles, the loaded page says the action completed,
-failed, or may have been sent, and a failure moves focus to the error.
+While an approve, promote or resend is in flight, dry run or real, the
+status line says Working… and the form's result is marked busy, so
+assistive technology waits for it. A dry-run promote replays the proposal
+on a copy of its own, so it can take a while. The busy mark ends when the
+answer is shown, when the request fails, or when Refresh or a view change
+cancels a dry run. A real approve, promote, or resend is not cancelled by
+Refresh or a view change. If the form is gone when it settles, the loaded
+page says the action completed, failed, or may have been sent, and a
+failure moves focus to the error.
 
 A connection that closes before the answer, as when a proxy times out while
 a promotion catches up or the daemon restarts, is one whose request may have

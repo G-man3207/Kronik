@@ -129,6 +129,8 @@ const cases = [
   { name: 'forms-hidden-failed', recipe: 'hide-forms', hash: '#proposals/p-1', session: () => okSession(), proposal: () => proposal('failed') },
   { name: 'promote-enter-reason', recipe: 'enter-promote', hash: '#proposals/p-1', session: () => okSession(), proposal: () => okProposal(), promote: () => ({ status: 200, body: { dry_run: true } }) },
   { name: 'promote-real-control', recipe: 'real-promote', hash: '#proposals/p-1', session: () => okSession(), proposal: () => okProposal(), promote: () => ({ status: 200, body: { dry_run: false, deployment: { epoch: 2, lsn: 3 } } }) },
+  { name: 'promote-dry-held', recipe: 'held-mutation', hash: '#proposals/p-1', hold: true, outcome: 'dry', dry: true, session: () => okSession(), proposal: () => okProposal(), promote: () => ({ status: 200, body: { dry_run: true } }) },
+  { name: 'promote-real-held', recipe: 'held-mutation', hash: '#proposals/p-1', hold: true, outcome: 'completed', session: () => okSession(), proposal: () => okProposal(), promote: () => ({ status: 200, body: { dry_run: false, deployment: { epoch: 2, lsn: 3 } } }) },
   { name: 'promote-refresh-completed', recipe: 'refresh-mutation', hash: '#proposals/p-1', hold: true, settle: 'during', outcome: 'completed', leave: 'refresh', session: () => okSession(), proposal: () => okProposal(), promote: () => ({ status: 200, body: { dry_run: false, deployment: { epoch: 2, lsn: 3 } } }) },
   { name: 'promote-hash-failed', recipe: 'refresh-mutation', hash: '#proposals/p-1', hold: true, settle: 'after', outcome: 'failed', leave: 'hash', session: () => okSession(), proposal: () => okProposal(), actors: () => okActors(), promote: () => fail(500, 'UNAVAILABLE', 'Synthetic promote failure.') },
   { name: 'promote-refresh-lost', recipe: 'refresh-mutation', hash: '#proposals/p-1', hold: true, settle: 'during', outcome: 'lost', leave: 'refresh', session: () => okSession(), proposal: () => okProposal(), promote: () => ({ status: 200, body: { dry_run: false } }) },
@@ -213,6 +215,13 @@ function assertLost(label, view) {
   for (const phrase of ['was not sent', 'try again', 'could not be reached', 'Check the connection']) {
     assert(!page.includes(phrase) && !error.includes(phrase), 'said "' + phrase + '": ' + page + ' / ' + error);
   }
+}
+// A mutation in flight, dry run or real, says so on the status line and
+// marks its result busy until it ends (issue 2074).
+function assertPending(result) {
+  const page = document.getElementById('status').textContent;
+  assert(page === 'Working…', 'pending status: ' + page);
+  assert(result.getAttribute('aria-busy') === 'true', 'pending result not busy');
 }
 // axe-core's WCAG 2.2 AA rules on the page as it is now.
 async function accessible() {
@@ -385,9 +394,10 @@ async function run() {
       dry.dispatchEvent(new Event('change'));
     }
     document.getElementById('promote-reason').value = real ? 'Synthetic refresh promote' : 'Synthetic dry refresh';
+    const result = document.getElementById('promote-result');
     document.getElementById('promote-form').requestSubmit();
-    if (real) await waitFor(() => document.getElementById('status').textContent === 'Working…', 'working');
     await held('promote');
+    assertPending(result);
     if (detail.leave === 'hash') location.hash = '#history';
     else document.getElementById('refresh-button').click();
     const loadedText = detail.leave === 'hash' ? 'History loaded.' : 'Proposals loaded.';
@@ -428,6 +438,8 @@ async function run() {
         if (detail.outcome === 'lost') assertLost('Promote proposal', 'this proposal');
       }
     }
+    // The replaced form's result is no longer busy, also after a dry run that Refresh cancelled.
+    await waitFor(() => result.getAttribute('aria-busy') === 'false', 'replaced result still busy');
   } else if (recipe === 'lost-answer') {
     // The connection closes while the request is pending, or its 200 answer
     // cannot be read, and the form stays on the page (issues 1909, 1939).
@@ -440,8 +452,8 @@ async function run() {
     }
     id('reason').value = 'Synthetic lost answer';
     id('form').requestSubmit();
-    if (!detail.dry) await waitFor(() => document.getElementById('status').textContent === 'Working…', 'working');
     await held('promote');
+    assertPending(id('result'));
     await release();
     if (detail.dry) {
       // A dry run could not have changed anything: it keeps its retry.
@@ -449,9 +461,11 @@ async function run() {
       await waitFor(() => document.activeElement === errorBox() && errorBox().textContent === message, 'dry run error');
       assert(document.getElementById('status').textContent === 'Operation failed. See the error above.', 'dry run status: ' + document.getElementById('status').textContent);
       assert(!id('button').disabled, 'the dry run cannot be repeated');
+      assert(id('result').getAttribute('aria-busy') === 'false', 'failed dry run left its result busy');
     } else {
       await waitFor(() => document.activeElement === errorBox() && errorBox().textContent.includes('may have been sent'), 'lost answer');
       assertLost(detail.label, detail.view);
+      assert(id('result').getAttribute('aria-busy') === 'false', 'lost answer left its result busy');
       // A second request could repeat the change: the form waits for a refresh, and its disabled button says why.
       assert(id('button').disabled, 'the form offers the change again');
       assert(id('scope').textContent.includes('may have been sent'), 'the disabled button does not say why: ' + id('scope').textContent);
@@ -465,6 +479,38 @@ async function run() {
       await sleep(400);
       assert(id('button').disabled && errorBox().textContent.includes('may have been sent'), 'a second submit changed the page: ' + errorBox().textContent);
     }
+  } else if (recipe === 'held-mutation') {
+    // The promote is held until the page shows it pending, then answered:
+    // the result is shown, no longer busy, and focus comes back (issue 2074).
+    await waitFor(() => status().includes('OIDC: ' + PRINCIPAL), 'session');
+    await waitFor(() => {
+      const button = document.getElementById('promote-button');
+      return button && !button.disabled;
+    }, 'promote');
+    const button = document.getElementById('promote-button');
+    const result = document.getElementById('promote-result');
+    if (!detail.dry) {
+      document.getElementById('promote-dry-run').checked = false;
+      document.getElementById('promote-dry-run').dispatchEvent(new Event('change'));
+    }
+    document.getElementById('promote-reason').value = 'Synthetic held promote';
+    button.focus();
+    button.click();
+    await held('promote');
+    assertPending(result);
+    assert(button.disabled, 'pending button enabled');
+    assert(!result.textContent, 'result before the answer: ' + result.textContent);
+    await release();
+    await waitFor(() => result.getAttribute('aria-busy') === 'false', 'result still busy');
+    const heading = detail.dry ? 'Dry run result — nothing changed' : 'Promote proposal result';
+    assert(result.firstChild && result.firstChild.textContent === heading, 'result heading: ' + result.textContent);
+    const page = document.getElementById('status').textContent;
+    assert(page === (detail.dry ? 'Promote proposal dry run completed. Nothing changed.' : 'Promote proposal completed.'), 'final status: ' + page);
+    // A dry run can be sent again: focus returns to its button. A real one is done: focus goes to its result.
+    const focused = detail.dry ? button : result.firstChild;
+    assert(document.activeElement === focused, 'focus on ' + (document.activeElement && (document.activeElement.id || document.activeElement.tagName)));
+    assert(button.disabled === !detail.dry, 'button state after the answer');
+    await accessible();
   } else if (recipe === 'real-failed') {
     await waitFor(() => status().includes('OIDC: ' + PRINCIPAL), 'session');
     await waitFor(() => {
@@ -531,6 +577,11 @@ function expects(item, seen) {
     if (item.outcome === 'lost') return seen.proposal >= 2 && seen.promoteAborted;
     if (item.leave === 'hash') return seen.actors >= 1 && seen.proposal === 1 && seen.promoteReplied && !seen.promoteAborted;
     return seen.proposal >= 2 && seen.promoteReplied && !seen.promoteAborted;
+  }
+  if (item.recipe === 'held-mutation') {
+    const body = seen.promoteBodies && seen.promoteBodies[0];
+    return none && seen.promote === 1 && seen.proposal === 1 && seen.pages === 1 && seen.promoteReplied && !seen.promoteAborted
+      && body && body.dry_run === Boolean(item.dry) && body.reason === 'Synthetic held promote';
   }
   if (item.recipe === 'real-failed') {
     const body = seen.promoteBodies && seen.promoteBodies[0];

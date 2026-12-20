@@ -6,6 +6,16 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The admin UI shows a dry run in flight (#2074).** An approve, promote
+  or resend said Working… on the status line only when Dry run was
+  unchecked, and no form marked its result busy. The forms start as dry
+  runs, and a dry-run promote replays the proposal, so the default Promote
+  left the page unchanged until the answer, with nothing announced to
+  assistive technology. Every approve, promote and resend, dry run or real,
+  now says Working… while its request is in flight and marks its result
+  `aria-busy` until the answer is shown, the request fails, or Refresh
+  cancels a dry run. Focus and the final result are as before.
+
 - **A demo no longer deletes a work directory that it did not make
   (#2072).** `demo/billing.sh`, the `demo/payments-platform-*.sh` demos,
   `demo/verify-change.sh`, `demo/vps-otel.sh` and `demo/vps-restore.sh`
