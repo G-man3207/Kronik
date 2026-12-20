@@ -496,6 +496,63 @@ async fn an_unbounded_call_gives_up_on_a_silent_connection() {
     );
 }
 
+/// Starts of `attempt` counted in `started`, each the `outcome` for its
+/// number: `None` never finishes.
+fn counted<T: Send + 'static>(
+    started: &Arc<std::sync::atomic::AtomicUsize>,
+    outcome: impl Fn(usize) -> Option<std::io::Result<T>>,
+) -> impl FnMut() -> BoxFuture<'static, std::io::Result<T>> {
+    let started = started.clone();
+    move || {
+        let k = started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let done = outcome(k);
+        Box::pin(async move {
+            match done {
+                Some(done) => done,
+                None => std::future::pending().await,
+            }
+        })
+    }
+}
+
+/// #2125: every SYN of a connection that a NAT maps onto a port that something
+/// on the way answers itself is lost; a new socket, on another port, is not.
+#[tokio::test]
+async fn an_unanswered_tcp_handshake_is_raced_from_a_new_socket() {
+    let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let again = Duration::from_millis(50);
+    let at = tokio::time::Instant::now();
+    let first = counted(&started, |k| (k > 0).then_some(Ok(k)));
+    let won = first_to_finish(Duration::from_secs(30), again, first).await;
+    assert_eq!(won.unwrap(), 1);
+    assert!(at.elapsed() >= again);
+}
+
+#[tokio::test]
+async fn raced_tcp_handshakes_keep_the_connect_limit() {
+    let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let again = Duration::from_millis(50);
+    let at = tokio::time::Instant::now();
+    let none = counted::<()>(&started, |_| None);
+    let e = first_to_finish(3 * again, again, none).await.unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+    assert!(at.elapsed() >= 3 * again);
+    assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn a_refused_tcp_handshake_is_not_raced() {
+    let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let refused = counted::<()>(&started, |_| {
+        Some(Err(std::io::ErrorKind::ConnectionRefused.into()))
+    });
+    let e = first_to_finish(Duration::from_secs(30), Duration::from_secs(10), refused)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::ConnectionRefused);
+    assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
 #[test]
 fn raft_frame_len_matches_prost() {
     let samples = [
