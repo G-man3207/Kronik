@@ -534,6 +534,8 @@ fn a_secret_set_on_a_node_that_ships_reaches_the_bucket_in_a_snapshot() {
 /// store lacks the value, and every read that scrubs answers 503
 /// `SECRET_UNAVAILABLE`. `kronik secret restore` with the exact value
 /// repairs it without a restart; a value that does not match is refused.
+/// A dry run checks the version without reading a value (#2073); a restore
+/// with an empty value is refused.
 #[test]
 fn a_restored_node_lacking_a_secret_version_is_repaired_with_its_value() {
     let key = KeyAt::File;
@@ -603,18 +605,25 @@ fn a_restored_node_lacking_a_secret_version_is_repaired_with_its_value() {
     assert_eq!(status, 503, "{body}");
     assert_eq!(body["error"]["code"], "SECRET_UNAVAILABLE", "{body}");
 
-    let secret_restore = |value: &str| {
+    let secret_restore_with = |value: &str, args: &[&str]| {
         let mut child = command(key)
             .args(["--json", "secret", "restore", "api-key", "--version"])
             .arg(version.to_string())
             .args(["--reason", "lost with the source machine"])
+            .args(args)
             .arg("--socket")
             .arg(&b.socket)
-            .stdin(Stdio::piped())
+            .stdin(if value.is_empty() {
+                Stdio::null()
+            } else {
+                Stdio::piped()
+            })
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        std::io::Write::write_all(&mut child.stdin.take().unwrap(), value.as_bytes()).unwrap();
+        if let Some(mut stdin) = child.stdin.take() {
+            std::io::Write::write_all(&mut stdin, value.as_bytes()).unwrap();
+        }
         let out = child.wait_with_output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
         (
@@ -622,6 +631,32 @@ fn a_restored_node_lacking_a_secret_version_is_repaired_with_its_value() {
             serde_json::from_str::<Value>(&text).unwrap_or(Value::Null),
         )
     };
+    let secret_restore = |value: &str| secret_restore_with(value, &[]);
+    let (ok, planned) = secret_restore_with("", &["--dry-run"]);
+    assert!(ok, "{planned}");
+    assert_eq!(planned["dry_run"], true, "{planned}");
+    assert_eq!(planned["secret"]["version"].as_u64(), Some(version));
+    assert_eq!(planned["inventory_complete"], false, "{planned}");
+    let (ok, empty) = secret_restore("");
+    assert!(!ok, "{empty}");
+    assert_eq!(
+        empty["error"]["message"], "the secret value is empty",
+        "{empty}"
+    );
+    let restore_path = "/v1/secrets/api-key/restore";
+    let api_restore = |dry_run: bool| {
+        let body = json!({"version": version, "text": "", "reason": "check", "dry_run": dry_run});
+        common::try_api(&b.socket, "POST", restore_path, &body, None).unwrap()
+    };
+    let (status, planned) = api_restore(true);
+    assert_eq!(status, 200, "{planned}");
+    assert_eq!(planned["dry_run"], true, "{planned}");
+    let (status, empty) = api_restore(false);
+    assert_eq!(status, 400, "{empty}");
+    assert_eq!(
+        empty["error"]["message"], "The secret value is empty",
+        "{empty}"
+    );
     let (ok, refused) = secret_restore("not-the-value");
     assert!(!ok, "{refused}");
     assert_eq!(refused["error"]["code"], "BAD_REQUEST", "{refused}");

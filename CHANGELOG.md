@@ -6,6 +6,16 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **`kronik secret restore --dry-run` reads no value (#2073).** A dry run
+  checks that the version qualifies, not the value, yet the CLI prompted
+  for the secret on a terminal and refused an empty stdin, and the API
+  refused an empty value. The CLI now reads nothing from stdin for a dry
+  run, so `kronik secret restore <name> --version <N> --reason "..."
+  --dry-run </dev/null` checks the version, and `POST
+  /v1/secrets/{name}/restore` accepts an empty or missing value when
+  `dry_run` is true. A restore that is not a dry run still needs the exact
+  value.
+
 - **The admin UI shows a dry run in flight (#2074).** An approve, promote
   or resend said Working… on the status line only when Dry run was
   unchecked, and no form marked its result busy. The forms start as dry

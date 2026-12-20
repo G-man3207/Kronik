@@ -1872,16 +1872,20 @@ fn secret_restore(
     mutation: Mutation,
 ) -> Result<ExitCode, Error> {
     let reason = reason(&mutation)?;
-    let value = read_secret(name)?;
+    let value = if mutation.dry_run {
+        Payload::default()
+    } else {
+        Payload {
+            text: None,
+            base64: Some(STANDARD.encode(read_secret(name)?)),
+        }
+    };
     let body = ctx.send_json(
         "POST",
         &format!("{}/restore", secret_path(name)),
         &SecretRestoreRequest {
             version,
-            value: Payload {
-                text: None,
-                base64: Some(STANDARD.encode(&value)),
-            },
+            value,
             reason: reason.to_owned(),
             dry_run: mutation.dry_run,
         },
