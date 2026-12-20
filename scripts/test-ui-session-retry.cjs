@@ -56,6 +56,7 @@ function invalid(status) {
 }
 const drop = { drop: true };
 const okSession = () => ({ status: 200, body: session(true) });
+const oidcSession = () => ({ status: 200, body: { ...session(true), oidc_enabled: true } });
 const anonSession = () => ({ status: 200, body: session(false) });
 const okActors = () => ({ status: 200, body: { actors: [], next: null } });
 const unavailable = () => fail(500, 'UNAVAILABLE', 'Synthetic load failure.');
@@ -114,6 +115,14 @@ const cases = [
   { name: 'bearer-session-500', recipe: 'keep-connect', session: (n) => n === 1 ? anonSession() : n === 2 ? unavailable() : okSession(), actors: () => okActors() },
   { name: 'bearer-session-invalid-json', recipe: 'keep-connect', session: (n) => n === 1 ? anonSession() : n === 2 ? invalid(200) : okSession(), actors: () => okActors() },
   { name: 'bearer-session-network', recipe: 'keep-connect', network: 'session-after-1', session: (n) => n === 1 ? anonSession() : okSession(), actors: () => okActors() },
+  { name: 'oidc-bearer-500', recipe: 'keep-oidc', session: (n) => n === 2 ? unavailable() : oidcSession(), actors: okActors },
+  { name: 'oidc-bearer-invalid-json', recipe: 'keep-oidc', session: (n) => n === 2 ? invalid(200) : oidcSession(), actors: okActors },
+  { name: 'oidc-bearer-invalid-session', recipe: 'keep-oidc', session: (n) => n === 2 ? { status: 200, body: { authenticated: true } } : oidcSession(), actors: okActors },
+  { name: 'oidc-bearer-network', recipe: 'keep-oidc', network: 'session-after-1', session: oidcSession, actors: okActors },
+  { name: 'oidc-bearer-401', recipe: 'clear-oidc', session: (n) => n === 1 ? oidcSession() : denied(), actors: okActors },
+  { name: 'oidc-bearer-unreadable-401', recipe: 'clear-oidc', session: (n) => n === 1 ? oidcSession() : invalid(401), actors: okActors },
+  { name: 'oidc-bearer-unreadable-403', recipe: 'clear-oidc', session: (n) => n === 1 ? oidcSession() : invalid(403), actors: okActors },
+  { name: 'oidc-bearer-scope-missing', recipe: 'clear-oidc', session: (n) => n === 1 ? oidcSession() : forbidden(), actors: okActors },
   { name: 'bearer-actors-500', recipe: 'keep-bearer-load', session: (n) => n === 1 ? anonSession() : okSession(), actors: (n) => n === 1 ? unavailable() : okActors() },
   { name: 'bearer-success', recipe: 'connect-ok', session: (n) => n === 1 ? anonSession() : okSession(), actors: () => okActors() },
   { name: 'bearer-bad-character', recipe: 'correct-token', session: () => okSession(), actors: () => okActors() },
@@ -267,6 +276,31 @@ async function run() {
     await waitFor(() => status().includes('Bearer token'), 'retry');
     await loaded();
     assert(!signedOut(), 'retry signed out');
+  } else if (recipe === 'keep-oidc') {
+    await loaded();
+    const original = status();
+    const kind = document.getElementById('actor-kind');
+    const logout = document.getElementById('logout-reason');
+    const alternative = document.getElementById('token-alternative');
+    assert(original.startsWith('OIDC: ' + PRINCIPAL), 'missing initial OIDC session');
+    kind.value = 'billing';
+    logout.value = 'End review';
+    alternative.open = true;
+    const focused = CASE === 'oidc-bearer-500' ? document.getElementById('token-connect') : field();
+    focused.focus();
+    submit(TOKEN);
+    await shownError();
+    assert(status() === original && !logout.form.hidden && logout.value === 'End review', 'lost OIDC session or logout form');
+    assert(kind.isConnected && kind.value === 'billing' && refresh(), 'view replaced');
+    assert(document.activeElement === focused && alternative.open && field().value === TOKEN, 'lost focus or typed token');
+    await release();
+    refresh().click();
+    await loaded();
+    assert(status() === original && field().value === TOKEN, 'refresh lost the session or typed token');
+    submit();
+    await waitFor(() => status().startsWith('Bearer token'), 'verified retry');
+    await loaded();
+    assert(!alternative.open && !field().value && !logout.value && errorBox().hidden, 'retry left the old form or error');
   } else if (recipe === 'keep-bearer-load') {
     await waitFor(() => signedOut(), 'initial');
     submit(TOKEN);
@@ -295,11 +329,13 @@ async function run() {
     await waitFor(() => status().includes('Bearer token'), 'corrected bearer');
     await loaded();
     assert(errorBox().hidden && field().value === '', 'successful retry kept the error or token');
-  } else if (recipe === 'clear-connect') {
-    await waitFor(() => signedOut(), 'initial');
+  } else if (recipe === 'clear-connect' || recipe === 'clear-oidc') {
+    if (recipe === 'clear-oidc') await loaded();
+    else await waitFor(() => signedOut(), 'initial');
     submit(TOKEN);
     await shownError();
     assert(signedOut() && field().value === '' && !refresh(), 'auth failure kept the bearer');
+    assert(document.getElementById('logout-form').hidden, 'auth failure kept the logout form');
     assert(document.getElementById('view-content').childElementCount === 0, 'auth failure left data');
   } else if (recipe === 'keep-policy' || recipe === 'keep-policy-bearer') {
     if (recipe === 'keep-policy-bearer') {
@@ -543,6 +579,9 @@ function expects(item, seen) {
   const none = seen.authorization.every((value) => !value);
   if (item.network === 'actors') return none && seen.served.actors >= 1 && seen.pages === 1;
   if (item.network === 'session') return none && seen.served.session >= 1 && seen.served.actors >= 1;
+  if (item.recipe === 'keep-oidc') return seen.pages === 1 && seen.session >= 3 && bearer(seen.authorization[2])
+    && bearer(seen.servedAuth.session.at(-1)) && seen.actors === 3 && !seen.actorAuth[0] && !seen.actorAuth[1] && bearer(seen.actorAuth[2]);
+  if (item.recipe === 'clear-oidc') return seen.actors === 1 && !seen.actorAuth[0] && seen.session === 2 && bearer(seen.authorization[2]);
   if (item.network === 'session-after-1') return bearer(seen.servedAuth.session.at(-1)) && bearer(seen.servedAuth.actors[0]);
   if (item.recipe === 'keep-load') return none && seen.actors === 2 && seen.session >= 1;
   if (item.recipe === 'keep-session') return none && seen.session === 2 && seen.actors === 1;

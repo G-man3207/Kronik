@@ -486,10 +486,13 @@ If the field contains a space, a control character or a non-ASCII character,
 the UI asks you to copy the token again. It sends no request and leaves your
 current session in place.
 
-A first load or token connect that fails for any reason other than an
-authentication failure keeps the session and the typed bearer, so the page can
-be retried without a reload. HTTP 401, an unreadable 401 or 403, and
-`SCOPE_MISSING` clear the session, the bearer and the displayed data.
+**Use token** checks the new bearer before switching sessions. If the check
+cannot reach the daemon, gets a server error or cannot read the answer, your
+current view, session and typed token stay in place. Retry **Use token**
+without reloading. Once the check succeeds, the view reloads under the new
+bearer's scopes. If that first load fails, **Refresh view** uses the new bearer.
+HTTP 401, an unreadable 401 or 403, and `SCOPE_MISSING` clear the session,
+the bearer and the displayed data.
 `APPROVAL_REQUIRED`, `POLICY_DENIED` and any other non-authentication 403 leave
 them in place, show the code, hint and docs line, and move focus to that error.
 Such a failure clears only the sign-in its request was sent with: a 401 to a
