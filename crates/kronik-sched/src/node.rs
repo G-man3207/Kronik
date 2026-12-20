@@ -1736,6 +1736,21 @@ impl Node {
         }
     }
 
+    /// What a read of this node answers instead of `e`: once the node
+    /// stopped and the shard's next leader serves it, the stop may have
+    /// failed the read's file operations (the member's scoped environment),
+    /// so an `INTERNAL` is `NOT_LEADER` and the client asks again (#2127).
+    pub fn stopped_read_error(&self, e: ApiError) -> ApiError {
+        if e.code == ErrorCode::Internal && self.gave_up_shard() {
+            ApiError::new(
+                ErrorCode::NotLeader,
+                "this member stopped leading the shard during the read; retry shortly",
+            )
+        } else {
+            e
+        }
+    }
+
     /// The error of a start step, or the storage failure that stopped the
     /// node meanwhile: the step then failed because of it (the node's
     /// native lifecycle ends with a fatal failure), and its own error would

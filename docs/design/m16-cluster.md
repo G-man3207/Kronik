@@ -478,9 +478,12 @@ ADR 0171 records the decisions; this is how they run.
    leader (§5). WebSocket and SSE connections are shard 0's gateway's
    (item 10). The leader of shard 0 serves the API. It sends reads of
    another shard's actor (state, history, timers), turn or trace to that
-   shard's leader (`/api/<s>`). A trace shows the causal tree in the
-   requested turn's shard, with that shard's turn ids. It does not join
-   trees across shards. Other requests act through shard 0's node, and
+   shard's leader (`/api/<s>`). Such a read whose node stops under it, as
+   the member loses the shard (item 3), answers `NOT_LEADER` rather than
+   the `INTERNAL` of a file operation the stop failed (#2127). A trace
+   shows the causal tree in the requested turn's shard, with that shard's
+   turn ids. It does not join trees across shards. Other requests act
+   through shard 0's node, and
    `kronik send` reaches any actor (item 6). The lists
    ask every shard ([ADR 0176](../adr/0176-lists-ask-every-shard.md)):
    `GET /v1/actors` merges each shard's page after the same `kind/key`;
