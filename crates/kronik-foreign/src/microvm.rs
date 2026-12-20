@@ -1760,9 +1760,10 @@ mod tests {
     #[ignore = "a helper process of the launcher sweep test"]
     fn launcher_sweep_child() {
         use std::os::fd::AsRawFd as _;
-        if std::env::var_os(SWEEP_CHILD).is_none() {
-            return;
-        }
+        assert!(
+            std::env::var_os(SWEEP_CHILD).is_some(),
+            "run by the_launcher_closes_every_descriptor_above_two_before_it_reads_anything"
+        );
         let held: Vec<File> = (0..3).map(|_| File::open("/dev/null").unwrap()).collect();
         let fds: Vec<i32> = held.iter().map(File::as_raw_fd).collect();
         std::mem::forget(held);

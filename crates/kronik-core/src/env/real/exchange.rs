@@ -679,23 +679,22 @@ mod tests {
 
     #[test]
     fn fd3_same_number_and_duplicate_cases_keep_only_the_pin() {
-        for same in [true, false] {
+        for mode in ["same", "different"] {
             let output = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
                     "env::real::exchange::tests::fd3_driver",
+                    "--ignored",
                     "--nocapture",
                 ])
-                .env(
-                    "KRONIK_EXCHANGE_FD_DRIVER",
-                    if same { "same" } else { "different" },
-                )
+                .env("KRONIK_EXCHANGE_FD_DRIVER", mode)
                 .env("HOME", "parent-setting-must-not-inherit")
                 .output()
                 .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(
-                output.status.success(),
-                "{}",
+                output.status.success() && stdout.contains(&format!("fd3 driver ok: {mode}")),
+                "{stdout}{}",
                 String::from_utf8_lossy(&output.stderr)
             );
             for stream in [&output.stdout, &output.stderr] {
@@ -708,10 +707,10 @@ mod tests {
     // This runs in its own process: assigning fd3 must not damage test-harness
     // descriptors belonging to concurrently running boundary tests.
     #[test]
+    #[ignore = "a helper process of the fd3 test"]
     fn fd3_driver() {
-        let Ok(mode) = std::env::var("KRONIK_EXCHANGE_FD_DRIVER") else {
-            return;
-        };
+        let mode = std::env::var("KRONIK_EXCHANGE_FD_DRIVER")
+            .expect("run by fd3_same_number_and_duplicate_cases_keep_only_the_pin");
         let dir = tempfile::tempdir().unwrap();
         let req = request(dir.path(), "");
         let pin = open_pin(&req.pin_file).unwrap();
@@ -757,6 +756,7 @@ mod tests {
         assert_eq!(&*result, b"public-result");
         assert!(!dir.path().join("forbidden-stdout").exists());
         assert!(!dir.path().join("forbidden-stderr").exists());
+        println!("fd3 driver ok: {mode}");
     }
 
     #[test]
@@ -765,14 +765,16 @@ mod tests {
             .args([
                 "--exact",
                 "env::real::exchange::tests::group_driver",
+                "--ignored",
                 "--nocapture",
             ])
             .env("KRONIK_EXCHANGE_GROUP_DRIVER", "1")
             .output()
             .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
-            output.status.success(),
-            "{}",
+            output.status.success() && stdout.contains("group driver ok"),
+            "{stdout}{}",
             String::from_utf8_lossy(&output.stderr)
         );
     }
@@ -780,10 +782,12 @@ mod tests {
     // Isolate the test-only subreaper from every other test and use only the
     // known descendant PID: production never changes daemon subreaper policy.
     #[test]
+    #[ignore = "a helper process of the descendant test"]
     fn group_driver() {
-        if std::env::var_os("KRONIK_EXCHANGE_GROUP_DRIVER").is_none() {
-            return;
-        }
+        assert!(
+            std::env::var_os("KRONIK_EXCHANGE_GROUP_DRIVER").is_some(),
+            "run by descendants_are_killed_on_cancel_overflow_timeout_crash_and_success"
+        );
         assert_eq!(
             unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) },
             0
@@ -860,5 +864,6 @@ mod tests {
                 "{case}"
             );
         }
+        println!("group driver ok");
     }
 }
