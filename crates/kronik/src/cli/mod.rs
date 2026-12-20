@@ -16,6 +16,7 @@ pub(crate) mod http;
 mod keys;
 mod preview;
 mod privacy;
+mod prompt_signals;
 mod render;
 #[cfg(test)]
 mod schemas;
@@ -1932,10 +1933,15 @@ fn read_secret(name: &str) -> Result<Vec<u8>, Error> {
     let stdin = io::stdin();
     let mut value = Vec::new();
     if stdin.is_terminal() {
+        let tty = stdin.as_fd();
+        let saved = tcgetattr(tty).map_err(|e| failed(e.into()))?;
+        let signals = prompt_signals::install(saved.local_modes.contains(LocalModes::ECHO))
+            .map_err(failed)?;
+        let echo = EchoOff::new(tty, saved)?;
         prompt(&format!("Value of secret {name} (not shown): "));
-        let echo = EchoOff::new(stdin.as_fd())?;
         let read = stdin.lock().read_until(b'\n', &mut value);
         drop(echo);
+        drop(signals);
         prompt("\n");
         read.map_err(failed)?;
     } else {
@@ -1971,7 +1977,7 @@ struct EchoOff<'a> {
 }
 
 impl<'a> EchoOff<'a> {
-    fn new(tty: BorrowedFd<'a>) -> Result<Self, Error> {
+    fn new(tty: BorrowedFd<'a>, saved: Termios) -> Result<Self, Error> {
         let failed = |e: rustix::io::Errno| {
             Error::from(
                 ApiError::new(
@@ -1981,7 +1987,6 @@ impl<'a> EchoOff<'a> {
                 .with_hint("Give the value on stdin instead, e.g. printf %s \"$VALUE\" | kronik secret set <name> --reason \"...\"."),
             )
         };
-        let saved = tcgetattr(tty).map_err(failed)?;
         let mut quiet = saved.clone();
         quiet.local_modes -= LocalModes::ECHO;
         tcsetattr(tty, OptionalActions::Now, &quiet).map_err(failed)?;
@@ -2423,7 +2428,7 @@ mod tests {
         before.local_modes -= LocalModes::ICANON;
         tcsetattr(&tty, OptionalActions::Now, &before).unwrap();
 
-        let echo = EchoOff::new(tty.as_fd()).unwrap();
+        let echo = EchoOff::new(tty.as_fd(), before.clone()).unwrap();
         before.local_modes -= LocalModes::ECHO;
         assert_eq!(modes(&tcgetattr(&tty).unwrap()), modes(&before));
         drop(echo);

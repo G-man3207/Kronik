@@ -1835,6 +1835,11 @@ other; the log and the API know a secret by its name and a keyed hash of
 each version. On a node that ships, the daemon then takes a snapshot in the
 background, because the value reaches the bucket only inside one (#979).
 
+At the terminal prompt, Ctrl-C cancels without sending the value to the
+daemon. The CLI discards the unfinished line and restores the terminal's
+previous echo setting. The same applies to `secret restore` and to a
+`SIGTERM` or `SIGHUP` at either prompt.
+
 ```text
 $ printf %s "$VALUE" | kronik secret set stripe-key --reason "payments"
 Stored secret stripe-key, version 1
