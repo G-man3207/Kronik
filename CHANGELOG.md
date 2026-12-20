@@ -6,6 +6,16 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The GitHub Action's `promote` reports a failed promotion as failed
+  (#2075).** When the branch had moved on and no newer run of the workflow
+  could promote its new head, `promote` failed the step but wrote the
+  proposal's `status` and policy `outcome`, such as `evaluated` and `allow`,
+  as its outputs, and titled the job summary ALLOW or APPROVAL REQUIRED. A
+  failed `kronik promote` also wrote the policy outcome. Both now write
+  `status` `failed` and `outcome` `error`, as `action.yml` documents, and
+  title the summary FAILED; the summary still says why the action did not
+  promote.
+
 - **`kronik secret restore --dry-run` reads no value (#2073).** A dry run
   checks that the version qualifies, not the value, yet the CLI prompted
   for the secret on a terminal and refused an empty stdin, and the API

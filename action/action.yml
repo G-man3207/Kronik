@@ -60,7 +60,7 @@ outputs:
     description: "The proposal's id (p-...)."
     value: ${{ steps.kronik.outputs.proposal-id }}
   outcome:
-    description: "The policy outcome: allow, require_approval or deny; none when there was nothing to propose; error when the proposal failed."
+    description: "The policy outcome: allow, require_approval or deny; none when there was nothing to propose; error when the proposal or its promotion failed."
     value: ${{ steps.kronik.outputs.outcome }}
   status:
     description: "The proposal's status: evaluated, approved, rejected or promoted; unchanged when there was nothing to propose; skipped when promote left it to a newer run because the branch moved on; failed when it failed."
