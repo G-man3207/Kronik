@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Cluster: a member's advertised address cannot pass an option to `ssh`
+  (#2136).** `kronik upgrade roll` ran `ssh` with the host of each member's
+  advertised address after its options, and a join recorded any address.
+  A host that began with a hyphen, such as `-oProxyCommand=...`, was read
+  as an option and could run a local command as root. `kronik cluster init`
+  and `join`, and the leader that takes a join, now accept only host:port
+  with a DNS name, an IPv4 address or an IPv6 address in brackets, and
+  never a leading hyphen. The roll refuses a member whose recorded address
+  is not one with `BAD_REQUEST` before it runs any command, and passes
+  `--` before the host.
+
 - **Cluster: `kronik upgrade roll` gives every host `--config` as an
   absolute path (#2135).** A relative `--config` was read here from the
   directory the roll ran in, but sent as it was to the other members'

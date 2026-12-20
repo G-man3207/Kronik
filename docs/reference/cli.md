@@ -667,8 +667,8 @@ Run it as root on a member whose daemon runs. Copy the new binary to the
 same path on every member's host first: the roll copies no binary.
 
 The roll runs the host's part of each step with `sh` on this member's host
-and with `ssh -o BatchMode=yes <host>` on the others. `<host>` is the host of
-the address that the member advertises (`kronik cluster status`), so ssh
+and with `ssh -o BatchMode=yes -- <host>` on the others. `<host>` is the host
+of the address that the member advertises (`kronik cluster status`), so ssh
 from this host to each other one must log in as root without a password and
 know the host's key. Give it another user, port or key in ssh's own
 configuration. Every member must run as `kronik.service`, which `kronik serve
@@ -680,9 +680,11 @@ given its absolute path.
 Before it changes anything, the roll asks every member and every host. It
 refuses with `UNAVAILABLE` when a member does not answer, or a shard has no
 leader or a voter behind its leader, and it asks again for five seconds
-first. It refuses with `BAD_REQUEST` when a member is drained, when a
-service runs another binary than this one or a daemon another engine than
-its binary's, when the binaries at `--binary` are not all of one engine, or
+first. It refuses with `BAD_REQUEST` when a member is drained or advertises
+an address that a join refuses (see
+[`kronik cluster init`](#kronik-cluster-init)), when a service runs another
+binary than this one or a daemon another engine than its binary's, when the
+binaries at `--binary` are not all of one engine, or
 when the members that do not run that engine run more than one other. A
 member that runs the new engine already is skipped, so a roll that stopped
 can be run again. When every member runs it, the roll has nothing to do and

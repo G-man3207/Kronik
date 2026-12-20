@@ -201,8 +201,8 @@ fn execute(args: RollArgs, json: bool) -> anyhow::Result<(RollOutput, Option<Api
     live.hosts = book
         .iter()
         .filter(|m| !m.removed() && m.member_id != me.node)
-        .map(|m| (m.member_id, ssh_host(&m.advertise)))
-        .collect();
+        .map(|m| Ok((m.member_id, ssh_host(m.member_id, &m.advertise)?)))
+        .collect::<anyhow::Result<_>>()?;
     let binary = path_text(&args.binary)?;
     let installed = path_text(&installed)?;
     let mut facts = BTreeMap::new();
@@ -247,14 +247,39 @@ fn remote_config(path: &Path) -> anyhow::Result<String> {
 }
 
 /// The host that `ssh` reaches a member on: the host of its advertised
-/// address.
-fn ssh_host(advertise: &str) -> String {
-    let host = advertise
-        .rsplit_once(':')
-        .map_or(advertise, |(host, _)| host);
-    host.trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_owned()
+/// address. The book may hold a record that no join checked (#2136).
+fn ssh_host(member: NodeId, advertise: &str) -> anyhow::Result<String> {
+    super::advertised_host(advertise)
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            bad(
+                format!(
+                    "member {member} advertises {advertise:?}, which is not host:port of a DNS \
+                     name or an IP address"
+                ),
+                &format!(
+                    "A join refuses that address. Fence the member, retire it with `kronik \
+                     cluster leave --lost {member} --reason <REASON>` and join its node again. \
+                     Nothing was changed."
+                ),
+            )
+        })
+}
+
+/// `ssh` to `host`, to run the shell line `script` there. `--` ends the
+/// options: the host is never one (#2136).
+fn ssh(host: &str, script: &str) -> Command {
+    let mut c = Command::new("ssh");
+    c.args([
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=10",
+        "--",
+        host,
+        script,
+    ]);
+    c
 }
 
 /// What a command on a member's host printed, and whether it succeeded.
@@ -362,18 +387,7 @@ impl Ops for Live {
 
     fn host(&mut self, member: NodeId, script: &str) -> Result<Ran, ApiError> {
         let mut command = match self.hosts.get(&member) {
-            Some(host) => {
-                let mut c = Command::new("ssh");
-                c.args([
-                    "-o",
-                    "BatchMode=yes",
-                    "-o",
-                    "ConnectTimeout=10",
-                    host,
-                    script,
-                ]);
-                c
-            }
+            Some(host) => ssh(host, script),
             None => {
                 let mut c = Command::new("sh");
                 c.args(["-c", script]);
@@ -1393,9 +1407,41 @@ mod tests {
             "{}",
             e.message
         );
-        assert_eq!(ssh_host("192.0.2.2:7480"), "192.0.2.2");
-        assert_eq!(ssh_host("[2001:db8::2]:7480"), "2001:db8::2");
-        assert_eq!(ssh_host("m2.example:7480"), "m2.example");
+    }
+
+    /// #2136: `ssh` reaches a member at the host of its address, after a
+    /// `--` that ends the options, and a member whose address is not
+    /// host:port is refused before any command runs.
+    #[test]
+    fn ssh_takes_the_host_after_its_options() {
+        for (advertise, host) in [
+            ("192.0.2.2:7480", "192.0.2.2"),
+            ("[2001:db8::2]:7480", "2001:db8::2"),
+            ("m2.example:7480", "m2.example"),
+        ] {
+            assert_eq!(ssh_host(2, advertise).unwrap(), host);
+            let command = ssh(host, "true");
+            assert_eq!(command.get_program(), "ssh");
+            assert_eq!(
+                command.get_args().collect::<Vec<_>>(),
+                [
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "ConnectTimeout=10",
+                    "--",
+                    host,
+                    "true"
+                ]
+            );
+        }
+        let e = cluster_error(ssh_host(2, "-oProxyCommand=touch x:7480").unwrap_err());
+        assert_eq!(e.code, ErrorCode::BadRequest);
+        assert!(
+            e.message.starts_with("member 2 advertises"),
+            "{}",
+            e.message
+        );
     }
 
     /// #2135: every host checks with the configuration by its absolute path,
