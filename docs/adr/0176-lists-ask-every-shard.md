@@ -5,7 +5,8 @@
   2026-12-02)
 - **Date:** 2026-12-02, amended 2026-12-09 (webhooks, #1392), 2026-12-15
   (the native source's page, #1908), 2026-12-18 (webhooks after a transfer
-  of shard 0, #1996)
+  of shard 0, #1996), 2026-12-20 (a page holds the segments of its records,
+  #2064)
 
 ## Context
 
@@ -213,3 +214,44 @@ signatures:
 `a_new_leader_of_shard_0_sends_the_page_that_was_pending_and_every_retained_event`
 and
 `a_new_leader_of_shard_0_reports_what_retention_deleted_as_a_gap_of_each_source`.
+
+## Amendment (2026-12-20): a page holds the segments of its records (#2064)
+
+The 2026-12-15 amendment's readset still held every segment from the
+cursor to the applied head, and an export follower without a resume point
+held every retained segment. A page reads at most its record bound, 256 for
+the feed, 64 for a stream round and the batch for an export, but a capture
+from an old cursor opened and held every retained segment after it, and the
+next page opened the rest again. Catching up across `M` segments cost
+`O(M)` opens per page, and each reader held up to `M` files while its page
+was read and its events were queued.
+
+Decision: a reader holds no segment. The capture lists the log once and
+reads the applied head with one `read_at`, as before, and keeps the
+listing. A page then captures the readset of its own range from that
+listing: LSNs are dense, so its at most `n` records after `after` lie in
+the segments that hold `after + 1` to `after + n`. The page holds those
+files while it reads them and drops them when it returns. A page before a
+resume reads the same way, from the same listing, instead of a listing of
+its own. `Node::capture_export_reader_from` and
+`Node::capture_disclosure_reader` are gone: with nothing held at capture,
+they were `Node::capture_system_export_reader`.
+
+**Alternatives:** open one segment at a time as the walk reaches it, as
+`LogReader::read_buffered_while` does. It would hold one file instead of
+the page's few, but it would retire the held readset, its resume offsets
+and its tests for the same opens. A cache of open segments shared by the
+readers would make the opens of a segment independent of the pages, but it
+holds files between pages, which is what this removes, and needs an
+eviction rule.
+
+Consequences: a page opens at most the segments its record bound spans,
+those of its records when no byte bound stops it first, so a catch-up opens
+each segment in the pages that read it, at most the segments plus the
+pages in all. A segment that retention deletes between a capture and its
+page is no longer held for that page: the page fails as unavailable, and
+the follower's next batch reports the gap. Verified by
+`a_catch_up_opens_each_segment_only_in_the_pages_that_read_it`
+(`crates/kronik-sched/src/node/records/export_reads.rs`): over more than
+200 segments, every capture opens only the head's segment and every page
+only those of its records.

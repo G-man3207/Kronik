@@ -278,12 +278,14 @@ async fn a_page_before_the_resume_reads_and_opens_only_its_segment() {
     }
 }
 
-/// #1908: a reader captured from an LSN, where the caller has no file offset
-/// to resume at, reads the head once and holds the segments from that LSN on,
-/// none before, and its point keeps the log's retained start. A page before
-/// the LSN reads through a capture of its own.
+/// #2064: a capture opens only the head's segment, and a page opens only the
+/// segments of its own records. Catching up from an old cursor across
+/// hundreds of segments, a reader per page as a follower takes, opens each
+/// segment in the pages that read it, where every page opened every segment
+/// from its cursor to the head.
 #[tokio::test]
-async fn a_reader_captured_from_an_lsn_holds_no_earlier_segment() {
+async fn a_catch_up_opens_each_segment_only_in_the_pages_that_read_it() {
+    const PAGE: usize = 64;
     let data = tempfile::tempdir().unwrap();
     let real = Env::real(tokio::runtime::Handle::current());
     let armed = Arc::new(AtomicBool::new(false));
@@ -307,49 +309,63 @@ async fn a_reader_captured_from_an_lsn_holds_no_earlier_segment() {
         env,
         data.path(),
         NodeConfig {
-            segment_max_bytes: Some(4096),
+            segment_max_bytes: Some(1),
+            group_commit_window: Some(Duration::from_millis(2)),
             ..NodeConfig::default()
         },
     )
     .await
     .unwrap();
-    append_n(&node, 200).await;
-    let starts = node.reader().starts().await.unwrap();
-    assert!(starts.len() >= 3, "{starts:?}");
-    let full = node.capture_system_export_reader().await.unwrap();
-    let mut all = Vec::new();
-    loop {
-        let after = all.last().map_or(0, |(_, c): &(_, Committed)| c.lsn);
-        let page = full.local_export_page(after, 64, 4 << 20).await.unwrap();
-        if page.records.is_empty() {
-            break;
-        }
-        all.extend(page.records);
+    for _ in 0..300 {
+        append_n(&node, 3).await;
     }
-    let target = all
-        .iter()
-        .find(|(_, c)| c.pos.segment == starts[1])
-        .unwrap();
-
-    armed.store(true, Ordering::SeqCst);
-    let listed = node.capture_export_reader_from(target.1.lsn).await.unwrap();
-    let page = listed
-        .local_export_page(target.1.lsn - 1, 1, 4 << 20)
+    let starts = node.reader().starts().await.unwrap();
+    assert!(starts.len() >= 200, "{} segments", starts.len());
+    let mut all = Vec::new();
+    node.reader()
+        .read_while(1, node.applied_lsn(), |c| {
+            all.push(c);
+            Ok(true)
+        })
         .await
         .unwrap();
-    armed.store(false, Ordering::SeqCst);
-    assert_eq!(listed.point(), full.point());
-    assert_eq!(page.retention_gap, None);
-    assert_eq!(page.records.len(), 1);
-    assert_eq!(page.records[0].1.record, target.1.record);
-    let mut held = vec![*starts.last().unwrap()];
-    held.extend_from_slice(&starts[1..]);
-    assert_eq!(*opens.lock().unwrap(), held);
+    let head = all.last().unwrap().pos.segment;
 
-    // Before the LSN the reader was captured from.
-    let page = listed.local_export_page(0, 1, 4 << 20).await.unwrap();
-    assert_eq!(page.retention_gap, None);
-    assert_eq!(page.records.len(), 1);
-    assert_eq!(page.records[0].1.lsn, all[0].1.lsn);
-    assert_eq!(page.records[0].1.record, all[0].1.record);
+    let (mut cursor, mut resume, mut pages, mut opened) = (0, None, 0, 0);
+    let mut read = Vec::new();
+    loop {
+        armed.store(true, Ordering::SeqCst);
+        let reader = node.capture_export_reader(resume).await.unwrap();
+        let captured = std::mem::take(&mut *opens.lock().unwrap());
+        let page = reader
+            .local_export_page(cursor, PAGE, 4 << 20)
+            .await
+            .unwrap();
+        armed.store(false, Ordering::SeqCst);
+        let paged = std::mem::take(&mut *opens.lock().unwrap());
+        assert_eq!(captured, vec![head], "the capture after lsn {cursor}");
+        assert_eq!(page.retention_gap, None);
+        let mut segments: Vec<u64> = page.records.iter().map(|(_, c)| c.pos.segment).collect();
+        segments.dedup();
+        assert_eq!(paged, segments, "the page after lsn {cursor}");
+        let Some((_, last)) = page.records.last() else {
+            break;
+        };
+        pages += 1;
+        opened += paged.len();
+        resume = Some(ExportResume::after(last));
+        cursor = last.lsn;
+        read.extend(
+            page.records
+                .into_iter()
+                .map(|(_, c)| (c.lsn, c.pos, c.record)),
+        );
+    }
+    let all: Vec<_> = all.into_iter().map(|c| (c.lsn, c.pos, c.record)).collect();
+    assert_eq!(read, all);
+    assert!(
+        opened <= starts.len() + pages,
+        "{pages} pages over {} segments opened {opened}",
+        starts.len()
+    );
 }

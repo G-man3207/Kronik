@@ -77,7 +77,7 @@ impl events::Records for ShardRecords {
 /// ([`ApiShards::records`]) and makes the events itself, with its keys and
 /// secrets (M16).
 pub async fn shard_records(node: &Arc<Node>, next: Option<u64>) -> Result<ShardRecords> {
-    let reader = node.capture_export_reader_from(next.unwrap_or(1)).await?;
+    let reader = node.capture_system_export_reader().await?;
     let mut point = reader.point().clone();
     let SourcePos::Actor {
         shard: None,
@@ -353,27 +353,12 @@ impl Events {
         Ok(cursor)
     }
 
-    /// This node's reader. A page of another shard is read from that shard's
-    /// node, and this reader is only its disclosure check, so it holds none
-    /// of this node's segments (#1535). A page of the native source reads
-    /// from `next`, so its reader holds none before it (#1908).
-    async fn capture(
-        &self,
-        shard: Option<u32>,
-        next: Option<u64>,
-        original: AuthLease,
-    ) -> Result<Arc<ShardReader>> {
+    /// This node's reader. It holds no segment: a page of the native source
+    /// opens only those of its records (#2064), and a page of another shard,
+    /// read from that shard's node, opens none of this node's (#1535).
+    async fn capture(&self, original: AuthLease) -> Result<Arc<ShardReader>> {
         original.check()?;
-        let capture = async {
-            match shard {
-                Some(_) => self.node.capture_disclosure_reader().await,
-                None => {
-                    self.node
-                        .capture_export_reader_from(next.unwrap_or(1))
-                        .await
-                }
-            }
-        };
+        let capture = self.node.capture_system_export_reader();
         let reader = Arc::new(tokio::select! {
             biased;
             () = original.cancelled() => return Err(ApiError::new(ErrorCode::Unauthenticated,
@@ -390,7 +375,6 @@ impl Events {
     pub(crate) async fn prepare(
         self: &Arc<Self>,
         source: &str,
-        cursor: &ResumeCursor,
         original: AuthLease,
     ) -> Result<(PreparedEventPage, AuthLease)> {
         original.check()?;
@@ -401,11 +385,7 @@ impl Events {
         let (snapshot, publication) = self.node.native_secret_snapshot_with_publication()?;
         // A shard's page is made here as well: this node's reader, keys and
         // secrets hold its disclosure.
-        let next = cursor
-            .streams
-            .get(NATIVE)
-            .map(|position| events::coordinate(position.source));
-        let reader = self.capture(shard, next, original.clone()).await?;
+        let reader = self.capture(original.clone()).await?;
         if events::domain(reader.point().source).as_ref() != NATIVE {
             return Err(bad("captured event reader belongs to another source"));
         }
@@ -435,7 +415,7 @@ impl Events {
         limit: usize,
         original: AuthLease,
     ) -> Result<(Page, AuthLease)> {
-        let (prepared, disclosure) = self.prepare(source, cursor, original).await?;
+        let (prepared, disclosure) = self.prepare(source, original).await?;
         let page = prepared.read(cursor, limit).await?;
         Ok((page, disclosure))
     }
@@ -478,15 +458,7 @@ impl Events {
             return Err(bad("webhook replay must begin at a record boundary"));
         }
         let point = match shard {
-            None => self
-                .capture(
-                    None,
-                    Some(events::coordinate(position.source)),
-                    original.clone(),
-                )
-                .await?
-                .point()
-                .clone(),
+            None => self.capture(original.clone()).await?.point().clone(),
             Some(s) => {
                 let shards = self.shards.as_ref().ok_or_else(unavailable_source)?;
                 let next = events::coordinate(position.source);
@@ -594,7 +566,7 @@ impl Api {
             if walk && i > 0 && feed.idle(source, &cursor) {
                 continue;
             }
-            let (prepared, disclosure) = feed.prepare(source, &cursor, original.clone()).await?;
+            let (prepared, disclosure) = feed.prepare(source, original.clone()).await?;
             let mut page = prepared.read(&cursor, limit as usize).await?;
             if walk && page.events.is_empty() && page.gap.is_none() && !page.more {
                 cursor = page.cursor.clone();
