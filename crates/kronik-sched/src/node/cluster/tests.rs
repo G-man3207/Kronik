@@ -664,7 +664,7 @@ async fn a_burst_for_another_shard_goes_in_batches_the_port_takes() {
 struct CompileJobs {
     real: Arc<dyn kronik_core::env::Spawner>,
     compiled: std::path::PathBuf,
-    seen: Arc<AtomicBool>,
+    seen: Arc<Notify>,
 }
 
 impl kronik_core::env::Spawner for CompileJobs {
@@ -673,6 +673,9 @@ impl kronik_core::env::Spawner for CompileJobs {
     }
 
     fn spawn_blocking(&self, name: &'static str, job: Box<dyn FnOnce() + Send + 'static>) {
+        if name != "compile" {
+            return self.real.spawn_blocking(name, job);
+        }
         let (compiled, seen) = (self.compiled.clone(), self.seen.clone());
         self.real.spawn_blocking(
             name,
@@ -680,7 +683,7 @@ impl kronik_core::env::Spawner for CompileJobs {
                 let before = compiled.exists();
                 job();
                 if !before && compiled.exists() {
-                    seen.store(true, Ordering::SeqCst);
+                    seen.notify_one();
                 }
             }),
         );
@@ -719,7 +722,7 @@ async fn a_copied_deployment_compiles_off_the_async_workers() {
     std::fs::create_dir(&code).unwrap();
     std::fs::write(code.join(format!("{hash}.wasm")), &wasm).unwrap();
     let engine = kronik_runtime::ENGINE_VERSION;
-    let seen = Arc::new(AtomicBool::new(false));
+    let seen = Arc::new(Notify::new());
     let env = Env {
         spawner: Arc::new(CompileJobs {
             real: env.spawner.clone(),
@@ -743,5 +746,5 @@ async fn a_copied_deployment_compiles_off_the_async_workers() {
         .await
         .unwrap();
     one.copy_config(deployment).await.unwrap().unwrap();
-    assert!(seen.load(Ordering::SeqCst));
+    answer(seen.notified()).await;
 }
