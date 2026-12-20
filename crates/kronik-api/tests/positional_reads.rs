@@ -1,5 +1,6 @@
 //! History and trace read their records by position and open each segment
-//! once, not once a record (#1947).
+//! once, not once a record (#1947), and a trace reads a bounded part of its
+//! causal tree (#2052).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
 
@@ -25,16 +26,23 @@ const TURNS: u64 = 6000;
 /// A causal tree, `(lsn, path)`: its root, then two children of the root in
 /// a later segment, the second with a child of its own.
 const TREE: [(u64, &[u32]); 4] = [(100, &[]), (200, &[0]), (230, &[1]), (235, &[1, 0])];
+/// A wide causal tree: its root, then each turn up to [`WIDE_LAST`] a child
+/// of the root, more turns than a trace reads.
+const WIDE: u64 = 1000;
+const WIDE_LAST: u64 = 5000;
 
-/// The turn at `lsn`: in [`TREE`], or the root of a tree of its own.
+/// The turn at `lsn`: in [`TREE`] or the wide tree, or the root of a tree of
+/// its own.
 fn turn(lsn: u64) -> Record {
     let actor = pb::ActorRef {
         kind: "counter".into(),
         key: "a".into(),
     };
     let (root, path) = match TREE.iter().find(|(at, _)| *at == lsn) {
-        Some((_, path)) => ("7".repeat(32), *path),
-        None => (format!("{lsn:032x}"), &[][..]),
+        Some((_, path)) => ("7".repeat(32), path.to_vec()),
+        None if lsn == WIDE => ("8".repeat(32), Vec::new()),
+        None if (WIDE..=WIDE_LAST).contains(&lsn) => ("8".repeat(32), vec![lsn as u32]),
+        None => (format!("{lsn:032x}"), Vec::new()),
     };
     Record::TurnRecord(pb::TurnRecord {
         execution_id: format!("e{lsn}"),
@@ -198,5 +206,47 @@ async fn a_trace_opens_each_segment_of_its_tree_once() {
     assert_eq!(ancestors, [&json!("main:100")]);
     assert_eq!(trace["descendants"][0]["turn_id"], "main:235", "{trace}");
     assert_eq!(trace["descendants"].as_array().unwrap().len(), 1);
-    assert_each_segment_once(&calls, &[230, 100, 200, 230, 235], 5);
+    assert_eq!(trace["truncated"], false, "{trace}");
+    assert!(trace.get("truncated_by").is_none(), "{trace}");
+    assert_each_segment_once(&calls, &[230, 100, 200, 235], 4);
+}
+
+/// A trace in a tree of more than 2,000 other turns reads the 1,000 nearest
+/// on each side and the root input's first turns, whatever the tree's size,
+/// and names the bound (#2052): a child in the middle of the wide tree
+/// finds its parent, the root, outside the turns beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trace_of_a_large_tree_reads_the_turns_nearest_it() {
+    let site = site().await;
+    let (trace, calls) = site.get("/v1/turns/main:3000/trace").await;
+    assert_eq!(trace["root"]["lsn"], WIDE, "{trace}");
+    assert_eq!(trace["ancestors"].as_array().unwrap().len(), 1, "{trace}");
+    assert_eq!(trace["ancestors"][0]["turn_id"], "main:1000", "{trace}");
+    assert_eq!(trace["descendants"], json!([]), "{trace}");
+    assert_eq!(trace["truncated"], true, "{trace}");
+    assert_eq!(trace["truncated_by"], json!(["turns"]), "{trace}");
+    let mut lsns = vec![3000, WIDE, WIDE + 1];
+    lsns.extend((2000..3000).chain(3001..=4000));
+    assert_each_segment_once(&calls, &lsns, lsns.len());
+
+    let (trace, calls) = site.get(&format!("/v1/turns/main:{WIDE}/trace")).await;
+    assert_eq!(trace["root"]["lsn"], WIDE, "{trace}");
+    assert_eq!(trace["ancestors"], json!([]), "{trace}");
+    let children: Vec<&Value> = trace["descendants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| &t["turn_id"])
+        .collect();
+    let first: Vec<Value> = (WIDE + 1..=WIDE + 1000)
+        .map(|lsn| json!(format!("main:{lsn}")))
+        .collect();
+    assert_eq!(children, first.iter().collect::<Vec<_>>());
+    assert_eq!(
+        trace["truncated_by"],
+        json!(["descendants", "turns"]),
+        "{trace}"
+    );
+    let lsns: Vec<u64> = (WIDE..=WIDE + 2000).collect();
+    assert_each_segment_once(&calls, &lsns, lsns.len());
 }

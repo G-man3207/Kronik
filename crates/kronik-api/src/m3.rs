@@ -16,6 +16,17 @@ use crate::auth::{Caller, Scope};
 use crate::types::*;
 use crate::{Api, ApiResponse, AuthorizedRequest, Query, Result, bad, internal, json, ok, reason};
 
+/// The descendants a trace shows at most.
+const TRACE_DESCENDANTS: usize = 1000;
+/// The turns of its causal tree a trace of a main turn reads at most besides
+/// the turn itself: the nearest it in log order, half on each side when
+/// both sides have more (#2052).
+const TRACE_TURNS: usize = 2000;
+/// The oldest turns of the root input's actor in the tree that such a trace
+/// also reads when the tree has more than [`TRACE_TURNS`]: the root input,
+/// after the migrate turn that may run first.
+const TRACE_ROOT_TURNS: usize = 2;
+
 fn project_approval_identity(
     sealer: &kronik_privacy::sealer::Sealer,
     identity: Option<&pb::Sealable>,
@@ -638,14 +649,16 @@ impl Api {
                 .iter()
                 .find(|(i, _, _)| i == id)
                 .map_or(0, |t| t.1);
-            return self.trace_response(id.to_owned(), lsn, tree.target, tree.turns, pii);
+            return self.trace_response(id.to_owned(), lsn, tree.target, tree.turns, pii, false);
         }
         self.main_trace(id, pii).await
     }
 
-    /// The part of the causal tree held in this shard's log and index. One
-    /// reader reads the turn, then the tree's turns in the segment it holds
-    /// and the others in log order, so it opens each segment once (#1947).
+    /// The part of the causal tree held in this shard's log and index, at
+    /// most [`TRACE_TURNS`] turns of it nearest the turn and the root input,
+    /// so a tree of any size costs the same (#2052). One reader reads the
+    /// turn, then the other turns in the segment it holds and the rest in
+    /// log order, so it opens each segment once (#1947).
     pub(super) async fn main_trace(&self, id: &str, pii: bool) -> Result<ApiResponse> {
         let lsn = self.turn_id(id)?;
         let mut log = self.node.reader().position_reader();
@@ -663,9 +676,36 @@ impl Api {
             .causal_key
             .as_ref()
             .ok_or_else(|| internal("turn without causal key"))?;
-        let mut refs = self.node.store().db().tree(&key.root).map_err(internal)?;
-        refs.sort_by_key(|r| r.pos.segment != c.pos.segment);
-        let mut turns = Vec::with_capacity(refs.len());
+        let (mut refs, cut) = {
+            let db = self.node.store().db();
+            let mut below = db
+                .tree_beside(&key.root, c.lsn, false, TRACE_TURNS + 1)
+                .map_err(internal)?;
+            let mut above = db
+                .tree_beside(&key.root, c.lsn, true, TRACE_TURNS + 1)
+                .map_err(internal)?;
+            let keep = below
+                .len()
+                .min(TRACE_TURNS - above.len().min(TRACE_TURNS / 2));
+            let cut = below.len() > keep || above.len() > TRACE_TURNS - keep;
+            below.truncate(keep);
+            above.truncate(TRACE_TURNS - keep);
+            below.append(&mut above);
+            let first = key.path.first().and_then(|s| s.actor.as_ref());
+            if cut && let Some(a) = first.or(target.actor.as_ref()) {
+                below.extend(
+                    db.tree_first_of(&key.root, &a.kind, &a.key, TRACE_ROOT_TURNS)
+                        .map_err(internal)?,
+                );
+            }
+            (below, cut)
+        };
+        refs.retain(|r| r.lsn != c.lsn);
+        refs.sort_by_key(|r| (r.pos.segment != c.pos.segment, r.lsn));
+        refs.dedup_by_key(|r| r.lsn);
+        let selected = self.node.turn_id(c.lsn);
+        let mut turns = Vec::with_capacity(refs.len() + 1);
+        turns.push((selected.to_string(), c.lsn, target.clone()));
         for r in refs {
             let read = log
                 .read(r.lsn, r.pos)
@@ -676,10 +716,10 @@ impl Api {
             }
         }
         turns.sort_by_key(|(_, lsn, _)| *lsn);
-        let selected = self.node.turn_id(c.lsn);
-        self.trace_response(selected.to_string(), selected.lsn, target, turns, pii)
+        self.trace_response(selected.to_string(), selected.lsn, target, turns, pii, cut)
     }
 
+    /// `cut`: `turns` are not all of the tree's ([`TraceBound::Turns`]).
     fn trace_response(
         &self,
         id: String,
@@ -687,6 +727,7 @@ impl Api {
         mut target: pb::TurnRecord,
         mut turns: Vec<(String, u64, pb::TurnRecord)>,
         pii: bool,
+        cut: bool,
     ) -> Result<ApiResponse> {
         use std::collections::BTreeMap;
         // Summaries show a sealed request's route pattern, not its path, to
@@ -744,8 +785,7 @@ impl Api {
                 input: crate::input_summary(t.input.as_ref(), pii),
                 blobs: crate::blob_references(t),
             });
-        const MAX: usize = 1000;
-        let mut budget = MAX;
+        let mut budget = TRACE_DESCENDANTS;
         let mut truncated = false;
         fn build(
             k: &[u8],
@@ -784,13 +824,21 @@ impl Api {
             out
         }
         let descendants = build(&enc(&key), &turns, &children, &mut budget, &mut truncated);
+        let truncated_by: Vec<TraceBound> = [
+            (truncated, TraceBound::Descendants),
+            (cut, TraceBound::Turns),
+        ]
+        .into_iter()
+        .filter_map(|(hit, bound)| hit.then_some(bound))
+        .collect();
         self.ok_scrubbed(TraceResponse {
             turn: crate::turn_summary(id, lsn, &target, pii),
             actor: actor(&target),
             root,
             ancestors,
             descendants,
-            truncated,
+            truncated: !truncated_by.is_empty(),
+            truncated_by,
         })
     }
 

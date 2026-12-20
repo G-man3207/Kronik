@@ -117,7 +117,9 @@ const TOOLS: &[Spec] = &[
         scope: "read",
         description: "A turn's causal tree: the root input that started it, the turns from \
             the root down to it (`ancestors`), and every turn it caused (`descendants`, a tree, \
-            at most 1000 turns). Each turn carries its `blobs`: the hash and size of every blob \
+            at most 1000 turns). Of a tree of more than 2000 other turns it reads those nearest \
+            the turn and the root input; `truncated_by` names each bound that cut the answer. \
+            Each turn carries its `blobs`: the hash and size of every blob \
             reference its input, effects, messages, holds and reply carry. Turn ids come from \
             query_history, trace results and a diff's `samples`; fork turns have ids such as \
             `try:7` or `p-7h3k2a9c1d0e:r12.0`.",

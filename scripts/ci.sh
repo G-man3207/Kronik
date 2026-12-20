@@ -646,6 +646,7 @@ step_ui() {
     node scripts/test-ui-fork-turn-link.cjs
     node scripts/test-ui-cluster-null.cjs
     node scripts/test-ui-stale-response.cjs
+    node scripts/test-ui-trace-bounds.cjs
 }
 
 # The GitHub Action and pure-Python boundary tests. Install the pinned,

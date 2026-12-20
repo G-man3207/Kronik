@@ -9658,6 +9658,26 @@ below it was is unknown, and `frames_written` is null.
 }
 ```
 
+### TraceBound
+
+```json
+{
+  "description": "A bound that left turns out of a trace (`TraceResponse::truncated_by`).",
+  "oneOf": [
+    {
+      "const": "descendants",
+      "description": "The turn caused more than 1000 turns: `descendants` holds the first\n1000, each turn's children in log order.",
+      "type": "string"
+    },
+    {
+      "const": "turns",
+      "description": "The causal tree has more turns than a trace reads: the 2000 nearest\nthe turn in the log and the root input. `ancestors` and `descendants`\nleave out the turns beyond them.",
+      "type": "string"
+    }
+  ]
+}
+```
+
 ### TraceNode
 
 ```json
@@ -9735,7 +9755,15 @@ below it was is unknown, and `frames_written` is null.
       "description": "The tree's root input (absent when it is outside the log)."
     },
     "truncated": {
+      "description": "Whether a bound left turns of the tree out; `truncated_by` names it.",
       "type": "boolean"
+    },
+    "truncated_by": {
+      "description": "The bounds that left turns out; absent when none did.",
+      "items": {
+        "$ref": "#/components/schemas/TraceBound"
+      },
+      "type": "array"
     },
     "turn": {
       "$ref": "#/components/schemas/TurnSummary"

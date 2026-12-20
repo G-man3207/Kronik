@@ -198,3 +198,4 @@
 - [ADR 0202: Place voters across failure zones](adr/0202-place-voters-across-zones.md)
 - [ADR 0203: Each shard admits an engine on its own check](adr/0203-each-shard-admits-an-engine-on-its-own-check.md)
 - [ADR 0204: Follow a shard whose node could not start](adr/0204-follow-after-a-failed-shard-start.md)
+- [ADR 0205: Bound a trace by the turns nearest it](adr/0205-bound-a-trace-by-the-turns-nearest-it.md)

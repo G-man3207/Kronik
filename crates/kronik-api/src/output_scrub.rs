@@ -488,6 +488,7 @@ impl ScrubbedOutput for TraceResponse {
             ancestors,
             descendants,
             truncated: _,
+            truncated_by: _,
         } = self;
         summary(turn, secrets);
         if let Some(TraceRoot {

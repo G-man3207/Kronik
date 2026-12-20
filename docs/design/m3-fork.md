@@ -687,7 +687,10 @@ Proposal `status`: `evaluated`, `approved`, `promoted`, `rejected`
 - **Trace** (`kronik trace`, MCP `trace_turn`): the causal tree of a turn,
   up to its root input and down to everything it caused (at most 1000
   descendants). `state.db` keeps `trees (root, lsn)` from every applied
-  `TurnRecord`, so a trace reads only the tree's records. In a cluster
+  `TurnRecord`, so a trace reads only the tree's records, and of a tree
+  of more than 2000 other turns only the 2000 nearest the turn in the log
+  and the root input; `truncated_by` names the bound that cut a trace
+  ([ADR 0205](../adr/0205-bound-a-trace-by-the-turns-nearest-it.md)). In a cluster
   the trace covers the turns indexed on the requested turn's shard
   ([M16](m16-cluster.md)). Fork turns
   trace too: `<fork>:<lsn>` from the fork's log, `<fork>:r<root>.<n>` from
