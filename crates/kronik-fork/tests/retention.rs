@@ -562,3 +562,38 @@ fn a_fork_at_the_old_edge_of_the_window_works_after_the_base_moved() {
         .unwrap_or_else(|e| panic!("fork at {oldest}: {e}"));
     assert_eq!(fork.fork_lsn, oldest);
 }
+
+/// #2063: the erasure floor in the branch's `state.db` keeps a fork off a
+/// snapshot from before an erasure. A floor that cannot be read stops the
+/// fork with the read error. It is not "no erasure", and not the request's
+/// fault: a promote does not mark the proposal stale. The node keeps its open
+/// database while the file is moved away, so only a reader by path fails.
+#[test]
+fn an_unreadable_erasure_floor_stops_a_fork_without_making_it_stale() {
+    let dir = tempdir();
+    let data = dir.path();
+    let p = start(data, None, None);
+    p.deploy("counter");
+    p.send("counter/a", "increment", "");
+    let snapshot = p.rt.block_on(p.node.snapshot("manual", p.owner())).unwrap();
+    p.send("counter/a", "increment", "");
+    let head = p.node.applied_lsn();
+    let base = kronik_fork::pick_base(data, "main", head, false, None).unwrap();
+    assert_eq!(base.map(|b| b.lsn), Some(snapshot.lsn));
+    let props = open_props(&p, data);
+    let wasm = std::fs::read(guest("counter-step2")).unwrap();
+    let (prop, _) =
+        p.rt.block_on(props.propose(propose_request(vec![wasm]), p.owner()))
+            .unwrap();
+    let state = data.join("branches/main/state.db");
+    let away = data.join("state.db.away");
+    std::fs::rename(&state, &away).unwrap();
+    let err = kronik_fork::pick_base(data, "main", head, false, None).unwrap_err();
+    assert!(matches!(err, kronik_fork::BaseError::Store(_)), "{err}");
+    let err =
+        p.rt.block_on(props.promote(&prop.id, audit(), false, p.owner()))
+            .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Internal, "{err}");
+    assert_ne!(p.rt.block_on(props.get(&prop.id)).unwrap().status, "stale");
+    std::fs::rename(&away, &state).unwrap();
+}

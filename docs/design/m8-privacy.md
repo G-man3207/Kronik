@@ -766,7 +766,11 @@ Where the code differs from the sections above:
   starts at LSN 1) replays that log and is not outside retention. A fork
   the log no longer reaches, with no snapshot at or after the erasure,
   fails with the existing "outside retention" error (`BAD_REQUEST` at
-  the API). The shipper's next round deletes the matching remote
+  the API). It reads the erasure floor from the branch's `state.db`
+  when the branch has a snapshot; a file it cannot read stops the fork,
+  `kronik upgrade check` and a promote with that error (`INTERNAL` at
+  the API, which leaves the proposal promotable), never as "no erasure"
+  (#2063). The shipper's next round deletes the matching remote
   snapshots, manifest first, because they are no longer local.
 - **Keystore backup shipping (§10).** `ship_loop` uploads
   `keystore/<name>.bin` (the `export_backup` bytes, not zstd; the name is

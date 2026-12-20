@@ -795,8 +795,7 @@ impl Proposals {
         no_pii: bool,
     ) -> Result<ProductionIndex, ApiError> {
         let rebase = self.node.last_rebase()?;
-        let base = crate::pick_base(&self.data, self.node.branch(), fork_lsn, false, rebase)
-            .map_err(|m| ApiError::new(ErrorCode::BadRequest, m.to_string()))?;
+        let base = crate::pick_base(&self.data, self.node.branch(), fork_lsn, false, rebase)?;
         let mut index = ProductionIndex::load_from(self.node.reader(), base, fork_lsn, to)
             .await
             .map_err(internal)?;
@@ -822,8 +821,7 @@ impl Proposals {
         window_ms: u64,
     ) -> Result<(Lsn, Option<diff::WindowCut>), ApiError> {
         let rebase = self.node.last_rebase()?;
-        let base = crate::pick_base(&self.data, self.node.branch(), head, true, rebase)
-            .map_err(|m| ApiError::new(ErrorCode::BadRequest, m.to_string()))?;
+        let base = crate::pick_base(&self.data, self.node.branch(), head, true, rebase)?;
         let from = base.as_ref().map_or(0, |b| b.lsn);
         let base_time = base.as_ref().and_then(|b| {
             kronik_sched::snapshots::list(&self.data, self.node.branch())

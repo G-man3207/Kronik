@@ -223,3 +223,45 @@ fn snapshots_before_an_erasure_stay_until_one_after_it_exists() {
     assert_eq!(plan.base, None);
     assert_eq!(plan.keep.into_iter().collect::<Vec<_>>(), [50, 100]);
 }
+
+/// #2063: the erasure and rebase floors limit which snapshot a fork starts
+/// from, and come from the branch's `state.db`. With a snapshot to limit, a
+/// missing or corrupt `state.db` is an error, never "no erasure" or "no
+/// rebase". Without one they are not read: a member before its first start
+/// has no `state.db` yet.
+#[test]
+fn the_floors_of_a_missing_or_corrupt_state_db_are_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let state = data.join("branches/main/state.db");
+    std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+    let floors = || (erasure_floor(data, "main"), last_rebase_at(data, "main"));
+    std::fs::write(&state, b"not a SQLite database").unwrap();
+    assert!(matches!(floors(), (Ok(None), Ok(None))));
+    let snapshot = snapshots_dir(data, "main").join(dir_name(1));
+    std::fs::create_dir_all(&snapshot).unwrap();
+    let manifest = Manifest {
+        format: 1,
+        id: "main-1".into(),
+        branch: "main".into(),
+        lsn: 1,
+        engine_version: "test".into(),
+        created_wall_ms: 0,
+        logical_time_ms: 0,
+        segments: Vec::new(),
+        files: Vec::new(),
+        state_hash: String::new(),
+        reason: "manual".into(),
+        blobs: BlobTotals::default(),
+    };
+    std::fs::write(
+        snapshot.join("manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(floors(), (Err(_), Err(_))), "corrupt");
+    std::fs::remove_file(&state).unwrap();
+    assert!(matches!(floors(), (Err(_), Err(_))), "missing");
+    kronik_store::StateDb::open(rusqlite::Connection::open(&state).unwrap()).unwrap();
+    assert!(matches!(floors(), (Ok(None), Ok(None))), "sound");
+}

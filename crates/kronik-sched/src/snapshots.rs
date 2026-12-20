@@ -1088,29 +1088,43 @@ async fn relocate(
     Ok(())
 }
 
-/// The newest StateRebase switch of `branch` as its state database has it:
-/// (its LSN, its base LSN). Read-only, also while the node runs.
-pub fn last_rebase_at(data: &Path, branch: &str) -> Option<(Lsn, Lsn)> {
-    let state = data.join("branches").join(branch).join("state.db");
+/// The `state.db` at `path`, read-only, also while a node writes it. A
+/// missing or unreadable file is an error, never an empty state (#2063).
+pub(crate) fn read_state(path: &Path) -> Result<kronik_store::StateDb, kronik_store::StoreError> {
     let conn =
-        rusqlite::Connection::open_with_flags(&state, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .ok()?;
-    let get = |k: &str| -> Option<i64> {
-        conn.query_row("SELECT v FROM meta WHERE k = ?1", [k], |r| r.get(0))
-            .ok()
-    };
-    Some((get("rebase_lsn")? as Lsn, get("rebase_base")? as Lsn))
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    kronik_store::StateDb::read_only(conn)
 }
 
-pub fn erasure_floor(data: &Path, branch: &str) -> Option<Lsn> {
-    let state = data.join("branches").join(branch).join("state.db");
-    let conn =
-        rusqlite::Connection::open_with_flags(&state, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .ok()?;
-    let min: Option<i64> = conn
-        .query_row("SELECT min(lsn) FROM erasures", [], |r| r.get(0))
-        .ok()?;
-    min.map(|v| v as u64)
+/// `branch`'s `state.db`, for the floors that limit which snapshot a fork
+/// starts from. `None` when the branch has no snapshot for them to limit: a
+/// member before its first start has no `state.db` yet.
+fn branch_state(
+    data: &Path,
+    branch: &str,
+) -> Result<Option<kronik_store::StateDb>, kronik_store::StoreError> {
+    if list(data, branch).is_empty() {
+        return Ok(None);
+    }
+    read_state(&data.join("branches").join(branch).join("state.db")).map(Some)
+}
+
+/// The newest StateRebase switch of `branch` as its state database has it:
+/// (its LSN, its base LSN), or `None` when the branch has no snapshot for
+/// it to limit. Read-only, also while the node runs.
+pub fn last_rebase_at(
+    data: &Path,
+    branch: &str,
+) -> Result<Option<(Lsn, Lsn)>, kronik_store::StoreError> {
+    branch_state(data, branch)?.map_or(Ok(None), |db| db.last_rebase())
+}
+
+/// The LSN of `branch`'s earliest applied erasure, as its state database
+/// has it ([`kronik_store::StateDb::erasure_floor`]), or `None` when the
+/// branch has no snapshot for it to limit. Read-only, also while the node
+/// runs.
+pub fn erasure_floor(data: &Path, branch: &str) -> Result<Option<Lsn>, kronik_store::StoreError> {
+    branch_state(data, branch)?.map_or(Ok(None), |db| db.erasure_floor())
 }
 
 impl Node {
