@@ -147,7 +147,7 @@ impl hyper::body::Body for ResponseBody {
             }
             ResponseBody::Events(chunks) => chunks
                 .poll_recv(cx)
-                .map(|chunk| chunk.map(|c| Ok(hyper::body::Frame::data(Bytes::from(c))))),
+                .map(|chunk| chunk.map(|c| Ok(hyper::body::Frame::data(c)))),
         }
     }
 

@@ -6,6 +6,20 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Connections: a broadcast copies its payload once, not once per
+  connection (#2151).** The hub queued one frame for all the connections
+  of a broadcast, but the gateway made every connection's bytes from it:
+  each WebSocket connection copied the payload into a message of its own,
+  and each SSE stream converted and encoded the event again, four
+  allocations of the payload's size. The first writer of a protocol now
+  makes the payload of the WebSocket message, or the chunk of the SSE
+  event, and the broadcast's other connections send the same buffer. A
+  broadcast of 64 KiB to 1,000 connections makes 12 allocations of that
+  size, not 1,011 over WebSocket or 4,011 over SSE, and 1,000 SSE clients
+  that have not taken the event yet hold 64 KiB of it, not 63 MiB. A
+  client gets the bytes it got before. See
+  [performance](docs/perf.md#a-copy-of-a-broadcast-per-connection-issue-2151).
+
 - **API: reads check a turn's input for a sealed value in place (#2149).**
   To decide whether a caller without `pii:read` sees a sealed request's
   route pattern instead of its path, a history page, a turn, a trace and a

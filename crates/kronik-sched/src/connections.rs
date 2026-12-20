@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
+use bytes::Bytes;
 use kronik_core::env::Env;
 use kronik_core::error::{ApiError, ErrorCode};
 use kronik_core::ids::ActorRef;
@@ -170,11 +171,63 @@ pub enum SendNowStatus {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outgoing {
     /// A frame, with its outgoing seq; a broadcast's targets share it.
-    Frame { seq: u64, frame: Arc<pb::Frame> },
+    Frame { seq: u64, frame: Arc<SharedFrame> },
     /// The actor's close, after the frames before it, or a slow consumer's
     /// decided before the transport attached: send it, wait at most
     /// `close_timeout` for the client's, end, and report [`Hub::finished`].
     Close { code: u16, reason: String },
+}
+
+/// A queued frame, which a broadcast's targets share, and with it its bytes
+/// on the wire of each protocol: the first writer of a protocol makes them
+/// and the others send the same buffer, so a frame is converted once and
+/// not once per connection (#2151).
+#[derive(Debug)]
+pub struct SharedFrame {
+    frame: pb::Frame,
+    websocket: OnceLock<Bytes>,
+    sse: OnceLock<Bytes>,
+}
+
+impl std::ops::Deref for SharedFrame {
+    type Target = pb::Frame;
+
+    fn deref(&self) -> &pb::Frame {
+        &self.frame
+    }
+}
+
+impl SharedFrame {
+    /// The frame's bytes on the wire of `protocol`: what `encode` makes of
+    /// it, once for all its connections of that protocol.
+    pub fn wire(
+        &self,
+        protocol: pb::ConnectionProtocol,
+        encode: impl FnOnce(&pb::Frame) -> Bytes,
+    ) -> Bytes {
+        let made = match protocol {
+            pb::ConnectionProtocol::Sse => &self.sse,
+            _ => &self.websocket,
+        };
+        made.get_or_init(|| encode(&self.frame)).clone()
+    }
+}
+
+impl From<pb::Frame> for SharedFrame {
+    fn from(frame: pb::Frame) -> SharedFrame {
+        SharedFrame {
+            frame,
+            websocket: OnceLock::new(),
+            sse: OnceLock::new(),
+        }
+    }
+}
+
+/// The same frame, whichever of its bytes are made.
+impl PartialEq for SharedFrame {
+    fn eq(&self, other: &SharedFrame) -> bool {
+        self.frame == other.frame
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -784,7 +837,7 @@ impl Hub {
                     Some(pb::connection_op::Op::Send(frame)) => {
                         let bytes = conn::frame_bytes(frame);
                         // One copy for every target (review M6).
-                        let frame = Arc::new(frame.clone());
+                        let frame = Arc::new(SharedFrame::from(frame.clone()));
                         for (id, seq) in op.connections.iter().zip(&op.seqs) {
                             let Some(live) = inner.live.get_mut(id) else {
                                 continue;
@@ -1055,7 +1108,7 @@ impl Hub {
         timeout: Duration,
     ) -> SendNowStatus {
         let bytes = conn::frame_bytes(&frame);
-        let frame = Arc::new(frame);
+        let frame = Arc::new(SharedFrame::from(frame));
         let deadline = self.env.clock.monotonic() + timeout;
         let node = self.node();
         loop {
@@ -1613,7 +1666,8 @@ impl Transport for RecordingTransport {
             }
             match hub.next(&conn) {
                 Some(Outgoing::Frame { seq, frame }) => {
-                    lock(&self.record).frames.push((seq, (*frame).clone()));
+                    let frame = pb::Frame::clone(&frame);
+                    lock(&self.record).frames.push((seq, frame));
                     hub.written(&conn, seq);
                 }
                 Some(Outgoing::Close { code, reason }) => {

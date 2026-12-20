@@ -33,11 +33,12 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use hyper_util::rt::TokioIo;
 use kronik_core::sync::lock;
 use kronik_proto::log::v1 as pb;
-use kronik_sched::connections::{FinishGuard, Hub, Outgoing, Transport};
+use kronik_sched::connections::{FinishGuard, Hub, Outgoing, SharedFrame, Transport};
 use tokio::sync::Notify;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::error::ProtocolError;
-use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::frame::Frame;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::{CloseCode, Data, OpCode};
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
@@ -106,7 +107,9 @@ impl Limits {
     }
 }
 
-fn to_message(frame: &pb::Frame) -> Message {
+/// The payload of a frame's message: its data, which is text unless the
+/// frame is binary, with U+FFFD for what is not UTF-8.
+fn payload(frame: &pb::Frame) -> Bytes {
     // The hub gets the committed record's frames before they are sealed. The
     // one value that is not plain is the tombstone of a subject erased while
     // the turn ran (§6.8): it goes out empty.
@@ -116,9 +119,23 @@ fn to_message(frame: &pb::Frame) -> Message {
         .and_then(pb::Sealable::plain)
         .unwrap_or_default();
     match pb::frame::Kind::try_from(frame.kind) {
-        Ok(pb::frame::Kind::Binary) => Message::Binary(Bytes::copy_from_slice(data)),
+        Ok(pb::frame::Kind::Binary) => Bytes::copy_from_slice(data),
         // An event's data is a text frame on a WebSocket.
-        _ => Message::Text(String::from_utf8_lossy(data).into_owned().into()),
+        _ => String::from_utf8_lossy(data).into_owned().into(),
+    }
+}
+
+/// The message of a frame. The connections that share the frame share its
+/// payload: the first makes it, and each sends the same buffer (#2151).
+/// Text goes out as a text frame of that buffer, which is the message that
+/// `Message::Text` writes: that one takes a payload only after checking
+/// that it is UTF-8, which would be once more for every connection.
+fn to_message(frame: &SharedFrame) -> Message {
+    let bytes = frame.wire(pb::ConnectionProtocol::Websocket, payload);
+    if frame.kind == pb::frame::Kind::Binary as i32 {
+        Message::Binary(bytes)
+    } else {
+        Message::Frame(Frame::message(bytes, OpCode::Data(Data::Text), true))
     }
 }
 
@@ -417,4 +434,66 @@ where
     }
     *closing = Some(now + limits.close_timeout);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio_tungstenite::tungstenite::WebSocket;
+
+    use super::*;
+
+    fn frame(kind: pb::frame::Kind, data: Option<&[u8]>) -> SharedFrame {
+        SharedFrame::from(pb::Frame {
+            kind: kind as i32,
+            data: data.map(|d| pb::Sealable::new_plain(None, d.to_vec())),
+            ..Default::default()
+        })
+    }
+
+    /// The bytes a server writes for `message`.
+    fn written(message: Message) -> Vec<u8> {
+        let mut ws =
+            WebSocket::from_raw_socket(std::io::Cursor::new(Vec::new()), Role::Server, None);
+        ws.send(message).unwrap();
+        ws.get_ref().get_ref().clone()
+    }
+
+    /// #2151: a frame is on the wire what it was when every connection
+    /// made its own message of it: text and events as text, with U+FFFD
+    /// for what is not UTF-8, binary as it is, and no data as an empty
+    /// message.
+    #[test]
+    fn a_shared_frame_is_written_as_its_own_message_was() {
+        use pb::frame::Kind;
+        for data in [
+            Some(&b"{\"a\":1}"[..]),
+            Some(b"caf\xc3\xa9"),
+            Some(b"not \xff UTF-8 \xc3"),
+            Some(b""),
+            None,
+        ] {
+            let plain = data.unwrap_or_default();
+            for kind in [Kind::Text, Kind::Event, Kind::Unspecified] {
+                let text = Message::Text(String::from_utf8_lossy(plain).into_owned().into());
+                let message = to_message(&frame(kind, data));
+                assert_eq!(written(message), written(text), "{kind:?} {data:?}");
+            }
+            let binary = Message::Binary(Bytes::copy_from_slice(plain));
+            let message = to_message(&frame(Kind::Binary, data));
+            assert_eq!(written(message), written(binary), "{data:?}");
+        }
+    }
+
+    /// #2151: the messages of a frame share one payload, whichever
+    /// connection asks first.
+    #[test]
+    fn the_messages_of_a_frame_share_its_payload() {
+        use pb::frame::Kind;
+        for kind in [Kind::Text, Kind::Event, Kind::Binary] {
+            let frame = frame(kind, Some(b"not \xff UTF-8"));
+            let first = to_message(&frame).into_data();
+            let second = to_message(&frame).into_data();
+            assert_eq!(first.as_ptr(), second.as_ptr(), "{kind:?}");
+        }
+    }
 }

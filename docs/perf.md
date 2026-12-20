@@ -2518,6 +2518,63 @@ steps. `crates/kronik-sched/tests/input_copies.rs` counts both turns with
 the same allocator, and fails on a fifth allocation of the message turn
 or a sixth of the frame turn.
 
+## A copy of a broadcast per connection (issue #2151)
+
+The hub queues one frame for all the connections of a broadcast, but the
+gateway made every connection's bytes from it. Each WebSocket connection
+copied the payload into a message of its own. Each SSE stream converted
+the data to text, replaced its line ends in two passes and encoded the
+event: four allocations of the payload's size. A broadcast allocated and
+copied in proportion to its connections times its payload.
+
+A queued frame now carries its bytes on the wire: the first writer of a
+protocol makes the payload of the WebSocket message, or the chunk of the
+SSE event, and the broadcast's other connections send the same buffer.
+Text is checked to be UTF-8 once, and data without a CR is encoded without
+the two passes. A client gets the bytes it got before.
+
+### Results (2026-12-20)
+
+Release builds of `kronik-gateway`'s integration tests at `main`
+(`3e216e99`) and of the same commit with the change, on a machine with
+four vCPUs (AMD EPYC-Genoa) that ran nothing else. A `room` actor
+broadcast an event with 64 KiB of text to its 1,000 connections, whose
+drivers ran on a runtime of four workers: WebSocket connections over
+in-memory sockets whose clients read, and SSE streams whose response
+bodies took every chunk. The counts are the allocations of at least
+64 KiB from the message that asks for the broadcast until every client
+has the event. The times are of the same span: the median of eight
+broadcasts, and the range of three alternating runs.
+
+| | Before | After |
+| --- | ---: | ---: |
+| WebSocket: payload-sized allocations | 1,011 | 12 |
+| WebSocket: time | 26.9 to 31.6 ms | 20.8 to 26.1 ms |
+| SSE: payload-sized allocations | 4,011 | 12 |
+| SSE: time | 23.0 to 29.0 ms | 11.9 to 14.2 ms |
+| SSE: held for 1,000 clients that have not taken the event | 62.6 MiB | 64 KiB |
+
+Eleven of the allocations are the broadcasting turn's and the hub's, which
+copies the frame once for its targets; the twelfth is the payload or the
+chunk that the connections share. An SSE stream holds its chunk until the
+client takes it: with 1,000 clients that had not, resident memory grew by
+61 to 62 MiB before and by less than 1 MiB after.
+
+The WebSocket library keeps a write buffer for each connection and copies
+every frame into it. A connection's first frame of 64 KiB grows that
+buffer, so the first broadcast made 1,000 more allocations and added about
+66 MiB of resident memory, before and after; the table has the broadcasts
+that follow it. Every WebSocket connection still copies the frame into its
+buffer and writes it to its socket, whereas the SSE bodies of these runs
+took their chunks and wrote them nowhere.
+
+`crates/kronik-gateway/tests/fanout_copies.rs` counts a broadcast to 100
+connections of each protocol with the same allocator, and fails when it
+makes as many as 25 allocations of the payload's size, or when two SSE
+streams send different buffers. The runs above had that test's rooms with
+1,000 connections, nine broadcasts each, a clock, and an allocator that
+also adds up the bytes live.
+
 ## M32 benchmark and regression contract
 
 The M32 targets are unchanged:

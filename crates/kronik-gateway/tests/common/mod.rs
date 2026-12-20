@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kronik_core::env::Env;
-use kronik_gateway::HttpResponse;
+use kronik_gateway::{HttpRequest, HttpResponse};
 use kronik_proto::log::v1 as pb;
 use kronik_sched::connections::ConnectionsConfig;
 use kronik_sched::{Node, NodeConfig, start_local};
@@ -74,6 +74,44 @@ pub async fn ask(node: &Node, name: &str, body: &[u8]) -> String {
             _ => String::new(),
         },
         _ => String::new(),
+    }
+}
+
+/// The open of a connection: a WebSocket upgrade, or an SSE request.
+pub fn request(path_and_query: &str, websocket: bool) -> HttpRequest {
+    let (path, query) = path_and_query
+        .split_once('?')
+        .unwrap_or((path_and_query, ""));
+    let mut headers = vec![("host".to_owned(), "example.test".to_owned())];
+    if websocket {
+        for (n, v) in [
+            ("upgrade", "websocket"),
+            ("connection", "Upgrade"),
+            ("sec-websocket-version", "13"),
+            ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+        ] {
+            headers.push((n.to_owned(), v.to_owned()));
+        }
+    }
+    HttpRequest {
+        method: "GET".into(),
+        path: path.into(),
+        query: query.into(),
+        headers,
+        body: Vec::new(),
+        peer: None,
+    }
+}
+
+/// A WebSocket driver's limits under `cfg`.
+#[cfg(feature = "server")]
+pub fn limits(cfg: &ConnectionsConfig) -> kronik_gateway::connections::Limits {
+    kronik_gateway::connections::Limits {
+        max_message: cfg.max_frame_bytes,
+        outbound_queue_bytes: cfg.outbound_queue_bytes,
+        ping_interval: cfg.ping_interval,
+        ping_timeout: cfg.ping_timeout,
+        close_timeout: cfg.close_timeout,
     }
 }
 

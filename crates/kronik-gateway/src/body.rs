@@ -151,7 +151,7 @@ pub enum ResponseBody {
     /// An SSE event stream (M24): the encoded chunks a connection's driver
     /// sends, until it ends the stream. Dropping the receiver, which hyper
     /// does when the client goes away, tells the driver.
-    Events(tokio::sync::mpsc::Receiver<Vec<u8>>),
+    Events(tokio::sync::mpsc::Receiver<Bytes>),
 }
 
 type FrameRead = Pin<Box<dyn Future<Output = Result<Bytes, BlobError>> + Send>>;

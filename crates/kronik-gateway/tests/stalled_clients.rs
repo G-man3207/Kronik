@@ -16,11 +16,10 @@ mod common;
 
 use std::time::Duration;
 
-use common::{ask, room_node};
+use common::{ask, limits, request, room_node};
 use futures_util::{SinkExt as _, StreamExt as _};
 use hyper_util::rt::TokioIo;
-use kronik_gateway::connections::Limits;
-use kronik_gateway::{Gateway, GatewayConfig, HttpRequest};
+use kronik_gateway::{Gateway, GatewayConfig};
 use kronik_proto::log::v1 as pb;
 use kronik_sched::Node;
 use kronik_sched::connections::ConnectionsConfig;
@@ -40,41 +39,6 @@ fn quick() -> ConnectionsConfig {
         close_timeout: SHORT,
         inbound_rate: 10_000,
         ..ConnectionsConfig::default()
-    }
-}
-
-fn limits(cfg: &ConnectionsConfig) -> Limits {
-    Limits {
-        max_message: cfg.max_frame_bytes,
-        outbound_queue_bytes: cfg.outbound_queue_bytes,
-        ping_interval: cfg.ping_interval,
-        ping_timeout: cfg.ping_timeout,
-        close_timeout: cfg.close_timeout,
-    }
-}
-
-fn request(path_and_query: &str, websocket: bool) -> HttpRequest {
-    let (path, query) = path_and_query
-        .split_once('?')
-        .unwrap_or((path_and_query, ""));
-    let mut headers = vec![("host".to_owned(), "example.test".to_owned())];
-    if websocket {
-        for (n, v) in [
-            ("upgrade", "websocket"),
-            ("connection", "Upgrade"),
-            ("sec-websocket-version", "13"),
-            ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
-        ] {
-            headers.push((n.to_owned(), v.to_owned()));
-        }
-    }
-    HttpRequest {
-        method: "GET".into(),
-        path: path.into(),
-        query: query.into(),
-        headers,
-        body: Vec::new(),
-        peer: None,
     }
 }
 
