@@ -179,7 +179,9 @@ Secrets arrive with M2.
   keeps its value, which names the row's subject), messages, timers,
   compensations, output, effect requests and responses (each
   `EffectResult` before it is appended) and log events before anything is
-  written, so the value reaches neither the log nor a state file. Fork turns are scrubbed the same way. Responses from HTTP targets are scrubbed of the inserted
+  written, so the value reaches neither the log nor a state file. DDL
+  cannot be scrubbed, because it is replayed as written: a migration whose
+  DDL holds such a value fails instead. Fork turns are scrubbed the same way. Responses from HTTP targets are scrubbed of the inserted
   values before the guest sees them, and the API's views of actors,
   history, turns, timers and dead letters replace the values of all live
   secrets. A turn view also replaces them in a connection open's request,
