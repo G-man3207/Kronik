@@ -222,6 +222,13 @@ placeholders in order.
   erased row. DDL is recorded and replayed as written, so it cannot be
   scrubbed: a `migrate` turn whose DDL holds the value of a secret it used
   or revealed fails (`TURN_FAILED`) and changes nothing.
+- **Primary keys.** A statement that leaves a NULL in a primary-key column,
+  itself or through a trigger or a foreign-key action, fails with
+  `constraint` (`NOT NULL constraint failed: <table>.<column> ...`) and
+  changes nothing. SQLite allows that NULL unless the key is an `INTEGER
+  PRIMARY KEY` or the table is `WITHOUT ROWID`, but the changeset cannot
+  record such a row, so it would be lost when the turn ends
+  ([ADR 0213](../adr/0213-a-null-primary-key-fails-the-statement.md)).
 - **Subjects.** A row's subject is its `_subject` column, in any ASCII case
   of that name; rows of tables without one take the turn's default subject.
   The SQL function

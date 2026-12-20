@@ -206,3 +206,4 @@
 - [ADR 0210: serve --init makes the configured directories writable in the unit](adr/0210-init-makes-configured-directories-writable.md)
 - [ADR 0211: A follower stores fetched code as the code store does](adr/0211-follower-stores-code-as-the-code-store.md)
 - [ADR 0212: Roll an engine change member by member](adr/0212-roll-an-engine-change-member-by-member.md)
+- [ADR 0213: A NULL in a primary key fails the statement that writes it](adr/0213-a-null-primary-key-fails-the-statement.md)

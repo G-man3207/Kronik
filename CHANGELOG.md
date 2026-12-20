@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **SQL: a NULL in a primary key fails the statement instead of losing the
+  row (#1282).** SQLite lets a primary-key column that is not an `INTEGER
+  PRIMARY KEY` hold NULL in a rowid table, but the session that records a
+  turn's changes skips such a row. A statement that inserted one, or set a
+  key column to NULL, succeeded, and the row was gone after the turn. Such a
+  statement now fails with `constraint` (`NOT NULL constraint failed:
+  <table>.<column> ...`), whether it writes the NULL itself or through a
+  trigger or a foreign-key action. It changes nothing, and the turn goes on.
+  `INTEGER PRIMARY KEY`, `WITHOUT ROWID` tables and tables without a primary
+  key are unchanged. See
+  [ADR 0213](docs/adr/0213-a-null-primary-key-fails-the-statement.md).
+
 - **Cluster: a follower's forward drops every hop-by-hop header (#2141).**
   A follower of shard 0 removed a short list of its own before it forwarded
   a gateway request to the leader, so `Proxy-Authorization`,
