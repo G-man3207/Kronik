@@ -6,6 +6,10 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Admin UI: Enter in the logout reason no longer signs you out (#2157).**
+  It moves focus to **Sign out**, keeping the reason, **Dry run** setting
+  and current view. Press Enter or Space on the button to submit.
+
 - **Connections: a broadcast copies its payload once, not once per
   connection (#2151).** The hub queued one frame for all the connections
   of a broadcast, but the gateway made every connection's bytes from it:

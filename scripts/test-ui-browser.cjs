@@ -399,12 +399,35 @@ async function main() {
     return current;
   }
   async function logout(dryRun = false) {
-    await page.locator('#logout-reason').fill('Synthetic fixture logout; not human proof');
-    await page.locator('#logout-dry-run').setChecked(dryRun);
-    await Promise.all([page.waitForResponse(response => new URL(response.url()).pathname === '/v1/auth/logout' && response.request().method() === 'POST'), page.locator('#logout-button').click()]);
-    await page.waitForFunction(() => !document.getElementById('logout-button').disabled);
+    const cookie = (await session()).authenticated;
+    const label = cookie ? 'oidc' : 'bearer';
+    const posts = () => observed.get('POST /v1/auth/logout') || [];
+    const before = posts().length;
+    const status = page.locator('#session-status');
+    const signedIn = await status.textContent();
+    check(signedIn.startsWith(cookie ? 'OIDC: ' : 'Bearer token'), 'logout-current-session-' + label);
+    const view = await page.locator('#main').textContent();
+    const reason = page.locator('#logout-reason');
+    const dry = page.locator('#logout-dry-run');
+    const text = 'Synthetic fixture logout; not human proof';
+    await dry.setChecked(dryRun);
+    await reason.fill(text);
+    await reason.press('Enter');
+    check(await page.locator('#logout-button:focus').count() === 1, 'logout-enter-focuses-button-' + label);
+    check(await reason.inputValue() === text && await dry.isChecked() === dryRun &&
+      await status.textContent() === signedIn && await page.locator('#main').textContent() === view,
+      'logout-enter-preserves-form-session-and-view-' + label);
+    check(posts().length === before, 'logout-enter-sends-no-request-' + label);
+
+    await page.keyboard.press(dryRun ? 'Space' : 'Enter');
+    await page.locator('#status').filter({hasText: dryRun ? 'You remain signed in.' : 'Signed out of this tab.'}).waitFor();
     await drain();
-    check((await session()).authenticated === dryRun, dryRun ? 'logout-dry-run-preserves-session' : 'logout-revokes-session');
+    check(posts().length === before + (cookie ? 1 : 0), 'logout-request-count-' + label);
+    if (cookie) {
+      const body = JSON.parse(posts()[before].body);
+      check(body.reason === text && body.dry_run === dryRun, 'logout-submits-current-reason-and-dry-run');
+      check((await session()).authenticated === dryRun, dryRun ? 'logout-dry-run-preserves-session' : 'logout-revokes-session');
+    }
   }
   async function drain() {
     while (responseTasks.size) await Promise.all([...responseTasks]);
@@ -1353,13 +1376,12 @@ async function main() {
     await page.locator('#refresh-button').waitFor({state: 'visible'});
   }
   await connectBearer();
+  await logout(true);
   await navigate('#nav-history', '/v1/actors', 'bearer-memory-history');
   await storageSafe('bearer-connected');
   check(await page.locator('#bearer-token').inputValue() === '', 'bearer-password-cleared-after-connect');
   check(bearerRequests > 0, 'bearer-only-Authorization-observed');
-  await page.locator('#logout-reason').fill('Synthetic memory-only bearer logout');
-  await page.locator('#logout-dry-run').setChecked(false);
-  await page.locator('#logout-button').click();
+  await logout(false);
   await page.locator('#session-status').filter({hasText: 'Not signed in'}).waitFor({state: 'visible'});
   check(await page.locator('#logout-reason').inputValue() === '' &&
     await page.locator('#error').textContent() === '', 'logout-clears-auth-shell-sensitive-strings');

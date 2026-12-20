@@ -338,6 +338,14 @@
     return true;
   }
 
+  function focusSubmitOnEnter(reason, submit) {
+    reason.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" || event.isComposing) return;
+      event.preventDefault();
+      submit.focus();
+    });
+  }
+
   function reasonValue(input) {
     const reason = input.value;
     if (!reason.trim()) throw new Error("A non-blank reason is required.");
@@ -402,13 +410,7 @@
     }
     nameButton();
     dry.addEventListener("change", nameButton);
-    // Enter in the reason field must not submit: the button is the change.
-    // It moves focus to that button, whose name says what will change.
-    reason.addEventListener("keydown", (event) => {
-      if (event.key !== "Enter" || event.isComposing) return;
-      event.preventDefault();
-      submit.focus();
-    });
+    focusSubmitOnEnter(reason, submit);
     form.append(element("label", "Reason", { for: reason.id }), reason, check, submit);
     area.append(explanation, form);
     const result = element("div", null, { id: `${name}-result` });
@@ -1051,6 +1053,7 @@
     });
   });
 
+  focusSubmitOnEnter($("logout-reason"), $("logout-button"));
   $("logout-form").addEventListener("submit", (event) => {
     event.preventDefault();
     perform(async () => {
