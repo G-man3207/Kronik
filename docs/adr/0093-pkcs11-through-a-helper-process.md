@@ -1,7 +1,7 @@
 # 0093. PKCS#11 through an optional helper process
 
 - **Status:** Accepted narrow exception for M23 B6. The signed helper ships in every release since v0.5.0, and its SoftHSM2 proof passes with the shipping, staged-restore and migration drills and the failure cases of #1105; a physical or cloud HSM, a glibc floor, other distributions and ARM remain unproven (amendment 2026-12-04).
-- **Updated:** 2026-12-04 (what the integrated proof covers)
+- **Updated:** 2026-12-04 (what the integrated proof covers), 2026-12-20 (one definition of the protocol)
 - **Supersedes:** the parked approval gate, label/slot identity assumptions and unpatched cryptoki 0.10 recommendation.
 
 ## Context
@@ -82,3 +82,25 @@ The status said that integrated helper and release acceptance was not yet claime
 - **Unit tests only.** The exchange's fd3 cases, an untrusted PIN file, a bad exec, an overflow and a malformed response are tested with scripted helpers in `crates/kronik-core/src/env/real/exchange.rs`, as are the timeout, crash and cancellation that the drills also run; the helper's protocol in `crates/kronik-keyhelper` (the `keyhelper` step of `scripts/ci.sh`); the envelope's binding to the enrolled identity in `crates/kronik-privacy/src/key_source/pkcs11/tests.rs`.
 - **Not run against SoftHSM2:** the helper's own refusal of two tokens with one manufacturer, model and serial (SoftHSM2 cannot present them, and no test reaches it), its resource bounds, and the root/helper deny paths of the list above.
 - **Outside every proof here:** a physical or cloud HSM, a supported glibc floor, other distributions and ARM.
+
+## Amendment (2026-12-20): one definition of the protocol
+
+The daemon (`kronik-privacy`) and the helper each defined `kronik.pkcs11/v1`:
+the schema and purpose strings, the 4 KiB limit, the request, response and
+probe types, the field checks and the refusal codes. The copies had already
+diverged: the daemon refused a module path with a `..` component, and the
+helper accepted it ([#2139](https://github.com/G-man3207/Kronik/issues/2139)).
+
+They are now in one crate, `kronik-keyhelper-protocol`, which both import.
+It depends on serde, serde_json and zeroize only, so it brings no PKCS#11 code
+into the daemon and no daemon code into the helper. The helper parses a
+request with the same checks the daemon applies to its configuration, and the
+daemon maps the helper's typed refusal code to its `PKCS11_*` error by an
+exhaustive match. Fixtures of an enroll, a wrap and an unwrap request sit in
+the crate: its tests parse them, and a daemon test checks that the request a
+scripted helper reads for each operation is that fixture, byte for byte. The
+helper keeps the hex, the AES-GCM associated data and its bounded reads.
+
+The protocol is unchanged on the wire, except that the helper now refuses a
+module path with a `..` component, or `/` alone, as the daemon's configuration
+check always has; the daemon never sends one.

@@ -1,10 +1,10 @@
 //! Trusted PKCS#11 configuration goes only to the isolated, one-shot helper.
-use std::io::Cursor;
-use std::path::{Component, Path};
+use std::path::Path;
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use kronik_core::env::{Env, ProcessSpec, SensitiveProcessRequest, Stdio};
+use kronik_keyhelper_protocol::{self as protocol, LIMIT, PURPOSE, Request, SCHEMA, is_hex};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -13,54 +13,47 @@ use super::{
     config::{Pkcs11, Probe},
 };
 
-const SCHEMA: &str = "kronik.pkcs11/v1";
 const PAYLOAD_SCHEMA: &str = "kronik.pkcs11/envelope/v1";
-const PURPOSE: &str = "kronik master v1";
-const LIMIT: usize = 4096;
 const CONFIG: &str = "PKCS11_CONFIG";
 const PROTOCOL: &str = "PKCS11_PROTOCOL";
 
-fn text(value: &str, max: usize) -> bool {
-    !value.is_empty()
-        && value.len() <= max
-        && value.trim() == value
-        && value.chars().all(|c| !c.is_control())
-}
-
-fn is_hex(value: &str, bytes: usize) -> bool {
-    value.len() == bytes * 2
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 fn path(value: &Path) -> bool {
-    value.is_absolute()
-        && value.file_name().is_some()
-        && value.to_str().is_some_and(|s| text(s, 1024))
-        && value
-            .components()
-            .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+    value.to_str().is_some_and(protocol::is_path)
+}
+
+fn probe(value: &Probe) -> protocol::Probe<'_> {
+    protocol::Probe {
+        nonce: &value.nonce,
+        ciphertext: &value.ciphertext,
+    }
+}
+
+/// The fields every request carries; the caller adds its operation's own.
+fn identity<'a>(cfg: &'a Pkcs11, op: &'a str) -> Option<Request<'a>> {
+    Some(Request {
+        schema: SCHEMA,
+        op,
+        module: cfg.module.to_str()?.into(),
+        module_sha256: &cfg.module_sha256,
+        manufacturer: cfg.manufacturer.as_str().into(),
+        model: cfg.model.as_str().into(),
+        serial: cfg.serial.as_str().into(),
+        key_id: &cfg.key_id,
+        key_version: cfg.key_version.as_str().into(),
+        purpose: PURPOSE.into(),
+        probe: None,
+        plaintext: None,
+        nonce: None,
+        ciphertext: None,
+    })
 }
 
 pub(crate) fn check(cfg: &Pkcs11, require_probe: bool) -> Result<(), String> {
     if !path(&cfg.helper_path)
-        || !path(&cfg.module)
         || !path(&cfg.pin_file)
-        || !is_hex(&cfg.module_sha256, 32)
-        || !text(&cfg.manufacturer, 32)
-        || !text(&cfg.model, 16)
-        || !text(&cfg.serial, 16)
-        || !text(&cfg.key_version, 128)
-        || cfg.key_id.is_empty()
-        || cfg.key_id.len() > 128
-        || !cfg.key_id.len().is_multiple_of(2)
-        || !is_hex(&cfg.key_id, cfg.key_id.len() / 2)
+        || !identity(cfg, "enroll").is_some_and(|r| r.identity_is_valid())
         || (require_probe && cfg.probe.is_none())
-        || cfg
-            .probe
-            .as_ref()
-            .is_some_and(|p| !is_hex(&p.nonce, 12) || !is_hex(&p.ciphertext, 48))
+        || cfg.probe.as_ref().is_some_and(|p| !probe(p).is_valid())
     {
         return Err(CONFIG.into());
     }
@@ -88,149 +81,32 @@ pub(crate) fn key_ref(cfg: &Pkcs11) -> Result<String, String> {
     Ok(format!("pkcs11:b3:{}", hash.finalize().to_hex()))
 }
 
-#[derive(Serialize)]
-struct Request<'a> {
-    schema: &'static str,
-    op: &'a str,
-    module: &'a str,
-    module_sha256: &'a str,
-    manufacturer: &'a str,
-    model: &'a str,
-    serial: &'a str,
-    key_id: &'a str,
-    key_version: &'a str,
-    purpose: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    probe: Option<ProbeData<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    plaintext: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    nonce: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ciphertext: Option<&'a str>,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ProbeData<'a> {
-    nonce: &'a str,
-    ciphertext: &'a str,
-}
-
-// Missing is allowed, explicit null is not part of the helper's wire schema.
-fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    T::deserialize(deserializer).map(Some)
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Response<'a> {
-    schema: &'a str,
-    ok: bool,
-    #[serde(default, deserialize_with = "present")]
-    code: Option<&'a str>,
-    #[serde(borrow, default, deserialize_with = "present")]
-    probe: Option<ProbeData<'a>>,
-    #[serde(default, deserialize_with = "present")]
-    nonce: Option<&'a str>,
-    #[serde(default, deserialize_with = "present")]
-    ciphertext: Option<&'a str>,
-    #[serde(default, deserialize_with = "present")]
-    plaintext: Option<&'a str>,
-}
-
-fn response<'a>(bytes: &'a [u8], op: &str) -> Result<Response<'a>, String> {
-    if bytes.is_empty() || bytes.len() > LIMIT || bytes.contains(&b'\\') {
-        return Err(PROTOCOL.into());
-    }
-    let result: Response<'a> = serde_json::from_slice(bytes).map_err(|_| PROTOCOL)?;
-    if result.schema != SCHEMA {
-        return Err(PROTOCOL.into());
-    }
-    if !result.ok {
-        if result.probe.is_some()
-            || result.nonce.is_some()
-            || result.ciphertext.is_some()
-            || result.plaintext.is_some()
-        {
-            return Err(PROTOCOL.into());
+fn response<'a>(bytes: &'a [u8], op: &str) -> Result<protocol::Response<'a>, String> {
+    protocol::Response::parse(bytes, op).map_err(|code| {
+        match code {
+            protocol::Error::Protocol => PROTOCOL,
+            protocol::Error::Resource => "PKCS11_RESOURCE",
+            protocol::Error::Pin => "PKCS11_PIN",
+            protocol::Error::Module => "PKCS11_MODULE",
+            protocol::Error::Token => "PKCS11_TOKEN",
+            protocol::Error::Key => "PKCS11_KEY",
+            protocol::Error::Attributes => "PKCS11_ATTRIBUTES",
+            protocol::Error::Authentication => "PKCS11_AUTHENTICATION",
+            protocol::Error::Provider => "PKCS11_PROVIDER",
         }
-        return Err(match result.code {
-            Some("protocol") => PROTOCOL,
-            Some("resource") => "PKCS11_RESOURCE",
-            Some("pin") => "PKCS11_PIN",
-            Some("module") => "PKCS11_MODULE",
-            Some("token") => "PKCS11_TOKEN",
-            Some("key") => "PKCS11_KEY",
-            Some("attributes") => "PKCS11_ATTRIBUTES",
-            Some("authentication") => "PKCS11_AUTHENTICATION",
-            Some("provider") => "PKCS11_PROVIDER",
-            _ => PROTOCOL,
-        }
-        .into());
-    }
-    let valid = result.code.is_none()
-        && match op {
-            "enroll" => {
-                result
-                    .probe
-                    .as_ref()
-                    .is_some_and(|p| is_hex(p.nonce, 12) && is_hex(p.ciphertext, 48))
-                    && result.nonce.is_none()
-                    && result.ciphertext.is_none()
-                    && result.plaintext.is_none()
-            }
-            "wrap" => {
-                result.probe.is_none()
-                    && result.plaintext.is_none()
-                    && result.nonce.is_some_and(|n| is_hex(n, 12))
-                    && result.ciphertext.is_some_and(|c| is_hex(c, 48))
-            }
-            "unwrap" => {
-                result.probe.is_none()
-                    && result.nonce.is_none()
-                    && result.ciphertext.is_none()
-                    && result.plaintext.is_some_and(|p| is_hex(p, 32))
-            }
-            _ => false,
-        };
-    if !valid {
-        return Err(PROTOCOL.into());
-    }
-    Ok(result)
+        .into()
+    })
 }
 
 fn request<'a>(cfg: &'a Pkcs11, op: &'a str) -> Result<Request<'a>, String> {
     check(cfg, op != "enroll")?;
-    Ok(Request {
-        schema: SCHEMA,
-        op,
-        module: cfg.module.to_str().ok_or(CONFIG)?,
-        module_sha256: &cfg.module_sha256,
-        manufacturer: &cfg.manufacturer,
-        model: &cfg.model,
-        serial: &cfg.serial,
-        key_id: &cfg.key_id,
-        key_version: &cfg.key_version,
-        purpose: PURPOSE,
-        probe: None,
-        plaintext: None,
-        nonce: None,
-        ciphertext: None,
-    })
+    identity(cfg, op).ok_or_else(|| CONFIG.into())
 }
 
 fn serialize(request: &Request<'_>) -> Result<Zeroizing<Vec<u8>>, String> {
-    // A fixed writer cannot reallocate and abandon a previous plaintext buffer.
-    let mut buffer = Zeroizing::new([0u8; LIMIT]);
-    let mut cursor = Cursor::new(buffer.as_mut_slice());
-    serde_json::to_writer(&mut cursor, request).map_err(|_| CONFIG)?;
-    let len = cursor.position() as usize;
-    Ok(Zeroizing::new(buffer[..len].to_vec()))
+    let mut bytes = Zeroizing::new(Vec::with_capacity(LIMIT));
+    protocol::write(request, &mut *bytes).map_err(|_| CONFIG)?;
+    Ok(bytes)
 }
 
 async fn exchange(
@@ -272,29 +148,23 @@ fn decode_seed(value: &str) -> Result<Zeroizing<Vec<u8>>, String> {
 
 pub(crate) async fn enroll(env: &Env, cfg: &Pkcs11) -> Result<Probe, String> {
     check(cfg, false)?;
-    if let Some(probe) = &cfg.probe {
+    if let Some(enrolled) = &cfg.probe {
         // A wrap verifies the enrollment-domain probe inside the helper before encrypting.
         // Never replace a configured probe with a new key's successful enrollment.
-        let public = Zeroizing::new(crate::hex(&[0x4b; 32]));
+        let public = Zeroizing::new(crate::hex(&protocol::PROBE_PLAINTEXT));
         let mut req = request(cfg, "wrap")?;
-        req.probe = Some(ProbeData {
-            nonce: &probe.nonce,
-            ciphertext: &probe.ciphertext,
-        });
+        req.probe = Some(probe(enrolled));
         req.plaintext = Some(&public);
         let bytes = exchange(env, cfg, &req).await?;
         response(&bytes, "wrap")?;
-        return Ok(Probe {
-            nonce: probe.nonce.clone(),
-            ciphertext: probe.ciphertext.clone(),
-        });
+        return Ok(enrolled.clone());
     }
     let req = request(cfg, "enroll")?;
     let bytes = exchange(env, cfg, &req).await?;
-    let probe = response(&bytes, "enroll")?.probe.ok_or(PROTOCOL)?;
+    let sealed = response(&bytes, "enroll")?.probe.ok_or(PROTOCOL)?;
     Ok(Probe {
-        nonce: probe.nonce.into(),
-        ciphertext: probe.ciphertext.into(),
+        nonce: sealed.nonce.into(),
+        ciphertext: sealed.ciphertext.into(),
     })
 }
 
@@ -350,13 +220,10 @@ pub(crate) async fn encrypt(
     if aad != PURPOSE.as_bytes() {
         return Err(PROTOCOL.into());
     }
-    let probe = cfg.probe.as_ref().ok_or(CONFIG)?;
+    let enrolled = cfg.probe.as_ref().ok_or(CONFIG)?;
     let plaintext = Zeroizing::new(crate::hex(seed));
     let mut req = request(cfg, "wrap")?;
-    req.probe = Some(ProbeData {
-        nonce: &probe.nonce,
-        ciphertext: &probe.ciphertext,
-    });
+    req.probe = Some(probe(enrolled));
     req.plaintext = Some(&plaintext);
     let bytes = exchange(env, cfg, &req).await?;
     let result = response(&bytes, "wrap")?;

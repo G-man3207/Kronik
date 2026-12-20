@@ -19,11 +19,13 @@ required-features = ["pkcs11"]
 [dependencies]
 cryptoki = { workspace = true, optional = true }
 getrandom = { workspace = true }
+kronik-keyhelper-protocol = { workspace = true }
 libc = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
 sha2 = { workspace = true }
 zeroize = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

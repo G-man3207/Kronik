@@ -2198,10 +2198,19 @@ version = "0.7.0-dev"
 dependencies = [
  "cryptoki",
  "getrandom 0.4.3",
+ "kronik-keyhelper-protocol",
  "libc",
- "serde",
  "serde_json",
  "sha2 0.11.1",
+ "zeroize",
+]
+
+[[package]]
+name = "kronik-keyhelper-protocol"
+version = "0.7.0-dev"
+dependencies = [
+ "serde",
+ "serde_json",
  "zeroize",
 ]
 
@@ -2287,6 +2296,7 @@ dependencies = [
  "chacha20poly1305",
  "kronik-blob",
  "kronik-core",
+ "kronik-keyhelper-protocol",
  "kronik-proto",
  "ring",
  "rusqlite",

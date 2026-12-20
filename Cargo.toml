@@ -15,6 +15,7 @@ kronik-blob = { path = "crates/kronik-blob" }
 kronik-cluster = { path = "crates/kronik-cluster" }
 kronik-core = { path = "crates/kronik-core" }
 kronik-gateway = { path = "crates/kronik-gateway" }
+kronik-keyhelper-protocol = { path = "crates/kronik-keyhelper-protocol" }
 kronik-log = { path = "crates/kronik-log" }
 kronik-foreign = { path = "crates/kronik-foreign" }
 kronik-effects = { path = "crates/kronik-effects" }

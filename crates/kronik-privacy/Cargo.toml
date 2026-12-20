@@ -12,6 +12,7 @@ base64 = { workspace = true }
 bytes = { workspace = true }
 kronik-blob = { workspace = true }
 kronik-core = { workspace = true }
+kronik-keyhelper-protocol = { workspace = true }
 ring = { workspace = true }
 rustix = { workspace = true }
 serde = { workspace = true }

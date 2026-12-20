@@ -6,9 +6,10 @@ use cryptoki::mechanism::{Mechanism, MechanismType, aead::GcmParams};
 use cryptoki::object::{Attribute, AttributeType, KeyType, ObjectClass, ObjectHandle};
 use cryptoki::session::{Session, UserType};
 use cryptoki::types::RawAuthPin;
+use kronik_keyhelper_protocol::{Error, PROBE_PLAINTEXT, Request};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::protocol::{self, Error, Request};
+use crate::protocol;
 
 pub struct ResultBytes {
     pub nonce: Zeroizing<String>,
@@ -160,14 +161,14 @@ fn decrypt(
 fn operate(session: &Session, request: &Request<'_>) -> Result<ResultBytes, Error> {
     let key = find_key(session, request)?;
     match request.op {
-        "enroll" => encrypt(session, key, request, &protocol::PROBE_PLAINTEXT, true),
+        "enroll" => encrypt(session, key, request, &PROBE_PLAINTEXT, true),
         "wrap" => {
             let probe = request.probe.as_ref().ok_or(Error::Protocol)?;
             let mut nonce = protocol::decode(probe.nonce)?;
             let ciphertext = protocol::decode(probe.ciphertext)?;
             let aad = protocol::aad(request, true);
             let mut expected = decrypt(session, key, &mut nonce, &aad, &ciphertext)?;
-            if expected.as_slice() != protocol::PROBE_PLAINTEXT {
+            if expected.as_slice() != PROBE_PLAINTEXT {
                 return Err(Error::Authentication);
             }
             expected.zeroize();

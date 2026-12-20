@@ -7,10 +7,11 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
+use kronik_keyhelper_protocol::{Error, LIMIT, Request};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use crate::protocol::{self, Error, Request};
+use crate::protocol;
 
 pub fn protect() -> Result<(), Error> {
     // SAFETY: These process-local calls have no borrowed pointer arguments other than rlimit.
@@ -76,7 +77,7 @@ pub fn read_request() -> Result<Zeroizing<Vec<u8>>, Error> {
         }
         File::from_raw_fd(0)
     };
-    protocol::read_bounded(input, protocol::LIMIT)
+    protocol::read_bounded(input, LIMIT)
 }
 
 pub fn read_pin() -> Result<Zeroizing<Vec<u8>>, Error> {
