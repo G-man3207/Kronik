@@ -131,6 +131,13 @@ test('bodies, JSON and requests', () => {
     { name: 'content-type', value: { tag: 'text', val: 'application/json' } },
   ]);
   assert.deepEqual(out.body, { tag: 'inline', val: new TextEncoder().encode('{"amount":100}') });
+  const typed = toWitRequest({
+    method: 'POST',
+    url: 'https://api.example.com/items',
+    headers: { 'Content-Type': 'application/vnd.api+json' },
+    body: { n: 1 },
+  });
+  assert.deepEqual(typed.headers, [{ name: 'Content-Type', value: { tag: 'text', val: 'application/vnd.api+json' } }]);
 });
 
 test('query parameters match the SDK contract', () => {

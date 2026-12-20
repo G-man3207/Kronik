@@ -175,6 +175,15 @@ func TestBodiesAndRequests(t *testing.T) {
 	if string(out.Body.Inline().Slice()) != `{"amount":100}` {
 		t.Error("body")
 	}
+	typed, err := (&FetchRequest{
+		Method:  "POST",
+		URL:     "https://api.example.com/items",
+		Headers: []FetchHeader{{Name: "Content-Type", Value: "application/vnd.api+json"}},
+		Body:    map[string]int{"n": 1},
+	}).wit()
+	if h := typed.Headers.Slice(); err != nil || len(h) != 1 || *h[0].Value.Text() != "application/vnd.api+json" {
+		t.Errorf("an explicit content-type stays alone: %v %v", h, err)
+	}
 }
 
 func TestQueryParamContract(t *testing.T) {
