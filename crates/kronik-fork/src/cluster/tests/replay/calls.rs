@@ -1,0 +1,313 @@
+use super::*;
+use kronik_core::ids::TurnId;
+use prost::Message;
+
+fn caller() -> ActorRef {
+    ActorRef::new("caller", "origin").unwrap()
+}
+
+fn kinds(code: &CodeStore, callee: &str) -> [(String, ForkKind); 2] {
+    [
+        ("caller".into(), guest(code, "counter").1),
+        guest(code, callee),
+    ]
+}
+
+async fn recording(code: &CodeStore, inputs: Vec<pb::TurnRecord>) -> [Vec<pb::TurnRecord>; 3] {
+    let mut logs = [Vec::new(), Vec::new(), Vec::new()];
+    let mut sources = std::collections::BTreeMap::new();
+    for turn in reference(inputs, kinds(code, "counter").into()).await {
+        let mut t = turn.record;
+        let actor = ActorRef::from_pb(t.actor.as_ref().unwrap());
+        let shard = if actor == caller() || actor.key == "x" {
+            0
+        } else {
+            shard_of(&actor, 3)
+        };
+        let log = &mut logs[shard as usize];
+        let lsn = log.len() as Lsn + 1;
+        sources.insert(turn.lsn, TurnId::on("main", shard, lsn));
+        for effect in &mut t.effects {
+            if let Some(source) = &mut effect.callee_source {
+                let id = &sources[&source.lsn];
+                source.shard = Some(id.shard);
+                source.lsn = id.lsn;
+                source.branch = id.branch.clone();
+                let mut answer = answer(effect);
+                answer.turn_id = id.to_string();
+                effect.response = Some(pb::Sealable::new_plain(None, answer.encode_to_vec()));
+            }
+        }
+        log.push(t);
+    }
+    logs
+}
+
+fn history_of(logs: [Vec<pb::TurnRecord>; 3]) -> History {
+    let mut h = History::new(logs.each_ref().map(|l| l.len() as u64));
+    h.pins
+        .extend([caller(), ActorRef::new("counter", "x").unwrap()]);
+    for (i, records) in logs.into_iter().enumerate() {
+        let records: Vec<_> = records.into_iter().map(Record::TurnRecord).collect();
+        log(h.data.path(), i as u32, &records);
+    }
+    h
+}
+
+fn answer(e: &pb::EffectRecord) -> pb::CallEffectResponse {
+    pb::CallEffectResponse::decode(e.response.as_ref().unwrap().plain().unwrap()).unwrap()
+}
+
+fn check_source(caller: &ForkTurn, callee: &ForkTurn, shard: u32) {
+    let effect = &caller.record.effects[0];
+    let source = effect.callee_source.as_ref().unwrap();
+    assert_eq!(source.shard, Some(shard));
+    assert_eq!(source.lsn, callee.lsn);
+    assert_eq!(source.branch, "trial");
+    assert_eq!(answer(effect).turn_id, callee.id);
+    assert_ne!(caller.id, callee.id);
+}
+
+async fn fork(h: &History, code: &CodeStore, callee: &str, at: Point) -> ClusterReplay {
+    h.capture(Start::At(at), Point::Head)
+        .await
+        .into_replay("trial", code, &kinds(code, callee), None, |_| None)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn only_the_remote_callee_changes_and_the_caller_observes_its_fork_reply() {
+    let code = code();
+    let b = actor(2);
+    let h = history_of(
+        recording(
+            &code,
+            vec![input(&caller(), 10, "call", &format!("{b} increment"))],
+        )
+        .await,
+    );
+    for (kind, expected) in [("counter", "reply 1"), ("counter-step2", "reply 2")] {
+        let replay = fork(&h, &code, kind, Point::Lsn(0)).await;
+        let shards = replay.continuous().await.unwrap();
+        let trees = replay.isolated().await.unwrap();
+        assert_eq!(trees.len(), 1);
+        if kind == "counter" {
+            assert_identity(&shards, &trees);
+        }
+        for (a, b) in [
+            (&shards[0].turns, &shards[2].turns),
+            (&trees[0].shards[0], &trees[0].shards[2]),
+        ] {
+            assert_eq!((a.len(), b.len()), (1, 1));
+            assert_eq!(a[0].lsn, b[0].lsn);
+            assert_eq!(response(&a[0]), expected);
+            check_source(&a[0], &b[0], 2);
+        }
+    }
+    let mut changed = kinds(&code, "counter");
+    changed[0].1 = guest(&code, "notes").1;
+    let removed = h
+        .capture(Start::At(Point::Lsn(0)), Point::Head)
+        .await
+        .into_replay("trial", &code, &changed, None, |_| None)
+        .unwrap();
+    assert!(removed.continuous().await.unwrap()[2].turns.is_empty());
+    assert!(removed.isolated().await.unwrap()[0].shards[2].is_empty());
+}
+
+#[tokio::test]
+async fn a_call_waits_for_earlier_receiver_state_and_can_call_back_to_a_different_actor() {
+    let code = code();
+    let b = actor(2);
+    let mut logs = recording(
+        &code,
+        vec![
+            input(&b, 5, "increment", ""),
+            input(&caller(), 10, "call", &format!("{b} increment")),
+            input(&caller(), 30, "call", &format!("{b} call")),
+        ],
+    )
+    .await;
+    logs[2][0].logical_time_ms = 12;
+    logs[2][1].logical_time_ms = 15;
+    let h = history_of(logs);
+    let replay = fork(&h, &code, "counter", Point::Lsn(0)).await;
+    let shards = replay.continuous().await.unwrap();
+    let trees = replay.isolated().await.unwrap();
+    assert_identity(&shards, &trees);
+    assert_eq!(response(&shards[0].turns[0]), "reply 2");
+    assert_eq!(response(&shards[0].turns[2]), "reply reply 1");
+    check_source(&shards[0].turns[2], &shards[2].turns[2], 2);
+    check_source(&shards[2].turns[2], &shards[0].turns[1], 0);
+}
+
+#[tokio::test]
+async fn a_failed_caller_keeps_one_orphan_until_its_remote_compensation_commits() {
+    let code = code();
+    let b = actor(2);
+    for (suffix, n, unresolved) in [("", b"1", 1), (" increment", b"2", 0), (" fail", b"1", 1)] {
+        let mut logs = recording(
+            &code,
+            vec![input(
+                &caller(),
+                10,
+                "call-fail",
+                &format!("{b} increment{suffix}"),
+            )],
+        )
+        .await;
+        if let Some(compensation) = logs[2].get_mut(1) {
+            compensation.logical_time_ms = 20;
+        }
+        let turns = logs[2].len();
+        let h = history_of(logs);
+        for (at, count) in [
+            (Point::Lsn(0), turns),
+            (Point::Time(10), turns - 1),
+            (Point::Head, 0),
+        ] {
+            let mut window = h.capture(Start::At(at), Point::Head).await;
+            if let Some(retry) = window.start.pending.first().cloned() {
+                window.start.pending.push(retry);
+            }
+            let replay = window
+                .into_replay("trial", &code, &kinds(&code, "counter"), None, |_| None)
+                .unwrap();
+            let shards = replay.continuous().await.unwrap();
+            assert_eq!(shards[2].turns.len(), count);
+            assert_eq!(
+                shards[2]
+                    .store
+                    .db()
+                    .kv_get("counter", &b.key, "n")
+                    .unwrap()
+                    .unwrap(),
+                n
+            );
+            {
+                let db = shards[0].store.db();
+                assert_eq!(db.orphans(true).unwrap().len(), 1);
+                assert_eq!(db.orphans(false).unwrap().len(), unresolved);
+                assert!(db.mailbox().unwrap().is_empty());
+            }
+            let trees = replay.isolated().await.unwrap();
+            assert_eq!(
+                trees.iter().map(|t| t.shards[2].len()).sum::<usize>(),
+                count
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_lost_answer_does_not_rerun_the_callee_or_release_compensation_for_an_unrun_call() {
+    let code = code();
+    let b = actor(2);
+    let mut logs = recording(
+        &code,
+        vec![input(
+            &caller(),
+            10,
+            "call-fail",
+            &format!("{b} increment increment"),
+        )],
+    )
+    .await;
+    let effect = &mut logs[0][0].effects[0];
+    effect.status = pb::EffectStatus::Timeout as i32;
+    effect.response = None;
+    effect.callee_source = None;
+    logs[2][0].logical_time_ms = 20;
+    logs[2][1].logical_time_ms = 30;
+    for ran in [true, false] {
+        if !ran {
+            logs[2].truncate(1);
+            let closed = &mut logs[2][0];
+            closed.random_seed.clear();
+            closed.writes.clear();
+            closed.outcome = Some(pb::Outcome {
+                kind: pb::OutcomeKind::Failed as i32,
+                error_code: "UNAVAILABLE".into(),
+                message: "lost on restart".into(),
+                output: None,
+            });
+        }
+        let h = history_of(logs.clone());
+        let turns = logs[2].len();
+        for (at, count) in [
+            (Point::Lsn(0), turns),
+            (Point::Time(10), turns),
+            (Point::Time(20), turns - 1),
+            (Point::Head, 0),
+        ] {
+            let replay = fork(&h, &code, "counter", at).await;
+            let shards = replay.continuous().await.unwrap();
+            if let Some(caller) = shards[0].turns.first() {
+                assert!(caller.record.effects[0].timed_out_call());
+                assert!(
+                    caller
+                        .record
+                        .outcome
+                        .as_ref()
+                        .unwrap()
+                        .message
+                        .contains("Timeout")
+                );
+            }
+            assert_eq!(shards[2].turns.len(), count);
+            assert_eq!(
+                shards[2].store.db().kv_get("counter", &b.key, "n").unwrap(),
+                ran.then(|| b"2".to_vec())
+            );
+            {
+                let db = shards[0].store.db();
+                assert_eq!(db.orphans(true).unwrap().len(), usize::from(ran));
+                assert!(db.orphans(false).unwrap().is_empty());
+                assert!(db.waiting_timed_out_calls().unwrap().is_empty());
+                assert!(db.mailbox().unwrap().is_empty());
+            }
+            let trees = replay.isolated().await.unwrap();
+            assert_eq!(
+                trees.iter().map(|tree| tree.shards[2].len()).sum::<usize>(),
+                count
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn erased_answers_stay_erased_and_an_impossible_position_stops_replay() {
+    let code = code();
+    let b = actor(2);
+    let mut logs = recording(
+        &code,
+        vec![input(&caller(), 10, "call", &format!("{b} subject"))],
+    )
+    .await;
+    let effect = &mut logs[0][0].effects[0];
+    effect.status = pb::EffectStatus::Failed as i32;
+    effect.error = kronik_proto::ERASED_CALL_MESSAGE.into();
+    effect.response = None;
+    let h = history_of(logs.clone());
+    let replay = fork(&h, &code, "counter", Point::Lsn(0)).await;
+    let shards = replay.continuous().await.unwrap();
+    let trees = replay.isolated().await.unwrap();
+    for a in [&shards[0].turns[0], &trees[0].shards[0][0]] {
+        assert!(kronik_sched::effects::erased_answer_recorded(
+            &a.record.effects[0]
+        ));
+        assert!(response(a).starts_with("error"));
+    }
+    assert_eq!(shards[2].turns[0].record.writes.len(), 2);
+    logs[2][0].logical_time_ms = 9;
+    let h = history_of(logs);
+    let replay = fork(&h, &code, "counter", Point::Lsn(0)).await;
+    assert!(matches!(
+        replay.continuous().await,
+        Err(ReplayError::Unavailable(_))
+    ));
+    assert!(matches!(
+        replay.isolated().await,
+        Err(ReplayError::Unavailable(_))
+    ));
+}

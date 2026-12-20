@@ -129,7 +129,10 @@ the root id).
   turn's LSN in the fork's store), as production names the callee's turn
   in its log, so a reply over what the caller may take is withheld and
   recorded as `HOST_REDACTION_FAILURE` with the callee's status, as in
-  production.
+  production. In a [cluster fork](../adr/0216-delivery-and-execution-in-a-cluster-fork.md)
+  the source also names the callee's shard. The caller waits for the
+  destination's fork turn, not for a recorded reply. If no turn can
+  satisfy a dependency in receiver order, replay stops without a diff.
 - **Calls whose answer an erasure tombstoned.** The callee committed and its
   reply is the erasure's tombstone. The fork replays the callee at
   production's position and answers the caller the recorded
@@ -158,7 +161,10 @@ the root id).
   uses, whether the failed record queues the compensation or the callee's
   turn releases it. Its KV writes, SQL rows and outgoing messages are
   attributed as they were on main. A body with no subject runs with no
-  default subject.
+  default subject. Across shards the caller's store owns the orphan and
+  the held compensation. The destination's commit releases the hold for a
+  late call and resolves the orphan for a successful compensation. A lost
+  acknowledgement does not cause another execution.
 - **Fork-only timers** (continuous): a timer due at `d` fires at the first
   production position whose logical time is ≥ `d`, before that root input:
   its order key is `[that root input's LSN - 1, u64::MAX, seq]`, which sorts

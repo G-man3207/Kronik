@@ -163,6 +163,72 @@ fn saved_positions_and_code_survive_restart_and_new_commits_on_both_shards() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_saved_call_uses_the_fork_reply_and_leaves_both_live_shards_untouched() {
+    use kronik_fork::ForkKind;
+    use kronik_proto::log::v1 as pb;
+    use kronik_runtime::{CodeStore, PoolSize, build_engine};
+
+    let dir = tempdir();
+    let two = Two::start(dir.path()).await;
+    deploy(&two, "counter").await;
+    let (a, b) = (counter(0), counter(1));
+    *two.link.next_run_fault.lock().unwrap() = Some(shards::RunFault::LoseAnswer);
+    send(&two.zero, &a, "call", &format!("{b} increment")).await;
+    let end = heads(&two);
+    let committed = |s: u32| end.get(s as usize).copied();
+    let privacy = ForkPrivacy::plain();
+    let source = history(dir.path(), two.zero.env(), &privacy, &committed);
+    let saved = tempdir();
+    source
+        .capture(Start::Window(DAY_MS), Point::Head)
+        .await
+        .unwrap()
+        .save(saved.path())
+        .unwrap();
+    let code = CodeStore::new(build_engine(PoolSize::instances(8)).unwrap(), None).unwrap();
+    for (name, expected) in [("counter", b"reply 1"), ("counter-step2", b"reply 2")] {
+        let (hash, program) = code.add(&std::fs::read(guest(name)).unwrap()).unwrap();
+        let kind = ForkKind {
+            hash,
+            program,
+            schema_version: 0,
+        };
+        let fork = source
+            .reopen(saved.path())
+            .await
+            .unwrap()
+            .into_replay("trial", &code, &[("counter".into(), kind)], None, |_| None)
+            .unwrap();
+        let shards = fork.continuous().await.unwrap();
+        let trees = fork.isolated().await.unwrap();
+        assert_eq!(trees.len(), 1);
+        for (caller, callee) in [
+            (&shards[0].turns, &shards[1].turns),
+            (&trees[0].shards[0], &trees[0].shards[1]),
+        ] {
+            assert_eq!((caller.len(), callee.len()), (1, 1));
+            let out = caller[0].record.outcome.as_ref().unwrap();
+            let Some(pb::outcome::Output::Reply(msg)) = &out.output else {
+                panic!("{out:?}")
+            };
+            assert_eq!(msg.body.as_ref().unwrap().plain().unwrap(), expected);
+            let source = caller[0].record.effects[0].callee_source.as_ref().unwrap();
+            assert_eq!((source.shard, source.lsn), (Some(1), callee[0].lsn));
+        }
+    }
+    assert_eq!(heads(&two), end);
+    assert_eq!(
+        two.one
+            .store()
+            .db()
+            .kv_get("counter", &b.key, "n")
+            .unwrap()
+            .unwrap(),
+        b"1"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_compacted_shard_continues_its_snapshot_but_cannot_supply_an_earlier_cut() {
     let dir = tempdir();
     let two = Two::start_with(dir.path(), Some(1)).await;

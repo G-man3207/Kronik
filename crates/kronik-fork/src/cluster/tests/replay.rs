@@ -1,6 +1,11 @@
+mod calls;
+
 use super::*;
 use crate::diff::{ContinuousView, DiffInput, build};
-use crate::replay::{cluster::ClusterReplay, production_store};
+use crate::replay::{
+    cluster::{ClusterReplay, ClusterTree, ShardResult},
+    production_store,
+};
 use crate::{Continuous, DiffOptions, ForkKind, ForkTurn, Mode, ReplayError, ReplaySetup};
 use kronik_log::{Committed, Position};
 use kronik_runtime::{CodeStore, PoolSize, build_engine};
@@ -52,7 +57,10 @@ fn response(t: &ForkTurn) -> String {
     String::from_utf8(bytes.clone()).unwrap()
 }
 
-async fn history(inputs: Vec<pb::TurnRecord>, pins: &[ActorRef], code: &CodeStore) -> History {
+async fn reference(
+    inputs: Vec<pb::TurnRecord>,
+    kinds: std::collections::BTreeMap<String, ForkKind>,
+) -> Vec<ForkTurn> {
     let records: Vec<_> = inputs
         .into_iter()
         .enumerate()
@@ -70,14 +78,18 @@ async fn history(inputs: Vec<pb::TurnRecord>, pins: &[ActorRef], code: &CodeStor
     let setup = ReplaySetup::recorded(
         "reference".into(),
         Arc::new(index),
-        [guest(code, "counter")].into(),
+        kinds,
         Default::default(),
         None,
     );
     let mut reference = Continuous::start(Arc::new(setup), &[]).unwrap();
     reference.run().await.unwrap();
+    reference.turns()
+}
+
+async fn history(inputs: Vec<pb::TurnRecord>, pins: &[ActorRef], code: &CodeStore) -> History {
     let mut logs = [Vec::new(), Vec::new(), Vec::new()];
-    for turn in reference.turns() {
+    for turn in reference(inputs, [guest(code, "counter")].into()).await {
         let mut t = turn.record;
         let a = ActorRef::from_pb(t.actor.as_ref().unwrap());
         let shard = if pins.contains(&a) {
@@ -151,6 +163,10 @@ async fn matched_sends_execute_b_then_a_with_no_identity_diff() {
             .collect::<Vec<_>>(),
         [1, 2, 3]
     );
+    assert_identity(&results, &trees);
+}
+
+fn assert_identity(results: &[ShardResult], trees: &[ClusterTree]) {
     for (i, shard) in results.iter().enumerate() {
         let prod = production_store(&shard.index).unwrap();
         let diff = build(DiffInput {
@@ -674,12 +690,15 @@ async fn the_fork_never_uses_live_effects_or_a_recorded_remote_call_answer() {
     );
     log(h.data.path(), 2, &[]);
     let fork = replay(&h, &code, "counter", Point::Lsn(0)).await;
-    assert!(matches!(
-        fork.continuous().await,
-        Err(ReplayError::Unavailable(_))
-    ));
-    assert!(matches!(
-        fork.isolated().await,
-        Err(ReplayError::Unavailable(_))
-    ));
+    let shards = fork.continuous().await.unwrap();
+    let trees = fork.isolated().await.unwrap();
+    assert_eq!(trees.len(), 1);
+    for (caller, callee) in [
+        (&shards[1].turns, &shards[2].turns),
+        (&trees[0].shards[1], &trees[0].shards[2]),
+    ] {
+        assert_eq!((caller.len(), callee.len()), (1, 1));
+        assert_eq!(callee[0].prod_lsn, None);
+        assert_eq!(response(&caller[0]), "reply 0");
+    }
 }
