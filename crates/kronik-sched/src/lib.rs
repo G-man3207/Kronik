@@ -398,6 +398,9 @@ pub struct SwitchHold {
     pub park_turn_commit: std::sync::atomic::AtomicBool,
     pub turn_commit_parked: std::sync::atomic::AtomicUsize,
     pub turn_commit_release: tokio::sync::Semaphore,
+    /// The times a worker left its actor's queued jobs to a drain: none of
+    /// them was a call, so none started.
+    pub drain_held: std::sync::atomic::AtomicUsize,
     /// When each drain that has ended closed admission and when it reopened
     /// it, on the environment's monotonic clock.
     pub drains: std::sync::Mutex<Vec<(Duration, Duration)>>,
@@ -415,6 +418,7 @@ impl Default for SwitchHold {
             park_turn_commit: Default::default(),
             turn_commit_parked: Default::default(),
             turn_commit_release: tokio::sync::Semaphore::new(0),
+            drain_held: Default::default(),
             drains: Default::default(),
         }
     }

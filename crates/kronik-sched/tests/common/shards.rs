@@ -53,6 +53,10 @@ pub struct Link {
     /// While above 0, a close's turn on shard 1 fails there without a
     /// record (`NodeConfig::test_fail_closes`).
     pub fail_closes: Arc<AtomicU32>,
+    /// The asks for a key or the keystore that were refused for now
+    /// (`UNAVAILABLE`), as shard 0 refuses a key of a subject whose erasure
+    /// the asking shard has not copied yet.
+    pub keys_refused: Arc<AtomicU32>,
 }
 
 pub type Operators = Arc<dyn Fn(&str, AuthLease) -> Result<AuthLease, ApiError> + Send + Sync>;
@@ -197,10 +201,17 @@ impl ClusterLink for Link {
     ) -> BoxFuture<'static, Result<PrivacyAnswer, ApiError>> {
         let down = shard == 1 && self.one_down.load(Ordering::SeqCst);
         let node = self.node(if down { u32::MAX } else { shard });
+        let refused = self.keys_refused.clone();
         Box::pin(async move {
+            let key = query.is_short();
             let query = PrivacyQuery::decode(query.encode_to_vec().as_slice()).unwrap();
             let answer = node?.answer_privacy(query).await.encode_to_vec();
-            Ok(PrivacyAnswer::decode(answer.as_slice()).unwrap())
+            let answer = PrivacyAnswer::decode(answer.as_slice()).unwrap();
+            let code = answer.clone().result().err().map(|e| e.code);
+            if key && code == Some(ErrorCode::Unavailable) {
+                refused.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(answer)
         })
     }
 

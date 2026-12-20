@@ -290,7 +290,7 @@
 6 a7b6385ce8070c52d368 crates/kronik-sched/tests/shard_privacy.rs
 80 73b22dc44767abaf1892 crates/kronik-sched/tests/snapshots.rs
 4 3d744cb033cea0238874 crates/kronik-sched/tests/start_fatal.rs
-26 ab7c3be69403d5f8ae24 crates/kronik-sched/tests/switch.rs
+24 ab8426af07fd1e17ff6b crates/kronik-sched/tests/switch.rs
 3 40c7aa59baab9b9b499a crates/kronik-sched/tests/wasi_http_blobs.rs
 28 8827b613205b6cc6c00e crates/kronik-ship/src/blobs.rs
 10 81578d719b7e4d92ad1a crates/kronik-ship/src/bucket_tests.rs

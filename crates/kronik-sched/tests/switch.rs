@@ -362,6 +362,7 @@ async fn a_held_resend_of_a_dead_letter_gone_by_the_switch_is_dropped() {
         .await
         .unwrap();
     let started = hold.arrived.load(Ordering::SeqCst);
+    let held = hold.drain_held.load(Ordering::SeqCst);
     // The resend is polled once, here: it checks its dead letter and queues
     // behind the pause before the poll returns, so the switch finds it held
     // whatever the scheduler does. A spawned task, even after a sleep, can
@@ -370,9 +371,14 @@ async fn a_held_resend_of_a_dead_letter_gone_by_the_switch_is_dropped() {
     let mut resend = Box::pin(node.resend(dead, audit(), false, owner(&node)));
     let polled = std::future::poll_fn(|cx| std::task::Poll::Ready(resend.as_mut().poll(cx))).await;
     assert!(polled.is_pending(), "held by the pause: {polled:?}");
-    // Only a failure to hold it is waited for: a worker that wrongly starts
-    // the turn has the time to do it.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    wait_until(
+        "the worker leaving the resend to the pause, or its turn",
+        || {
+            hold.drain_held.load(Ordering::SeqCst) > held
+                || hold.arrived.load(Ordering::SeqCst) != started
+        },
+    )
+    .await;
     assert_eq!(hold.arrived.load(Ordering::SeqCst), started, "a turn ran");
     hold.release.add_permits(1);
     node.rebase_switch(pause, "r-dead", sw, kinds, not_after, audit(), owner(&node))

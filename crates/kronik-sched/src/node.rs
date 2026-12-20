@@ -1884,7 +1884,12 @@ impl Node {
                         actors.remove(&actor);
                         return;
                     }
-                    None => None,
+                    None => {
+                        if let Some(hold) = &self.cfg.test_hold_switch {
+                            hold.drain_held.fetch_add(1, Ordering::SeqCst);
+                        }
+                        None
+                    }
                 }
             };
             let Some(job) = next else {
