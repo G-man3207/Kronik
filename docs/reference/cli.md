@@ -1754,13 +1754,18 @@ turn, read or answer uses it. The value must match the version's keyed hash
 in the log, so only the exact value is accepted (`BAD_REQUEST` otherwise),
 and only for a version whose value the node lacks (`BAD_REQUEST` for one
 whose row or copy it holds, whatever the value).
-`--dry-run` checks that the version qualifies, not the value. Each attempt
-is an audit event, `secret.restore` or `secret.restore.failed`; as for
-`secret set`, its reason is withheld while the inventory cannot be
-certified. The answer says whether the secret inventory is complete again;
-if not, the log names the next missing version.
+`--dry-run` checks that the version qualifies, not the value, and reads no
+value from stdin. Each attempt is an audit event, `secret.restore` or
+`secret.restore.failed`; as for `secret set`, its reason is withheld while
+the inventory cannot be certified. The answer says whether the secret
+inventory is complete again; if not, the log names the next missing
+version.
 
 ```text
+$ kronik secret restore api-key --version 3 --reason "lost with the old host" --dry-run
+Dry run: this node lacks version 3 of secret api-key, which can be restored; the value was not checked and nothing was written
+Next     kronik secret restore api-key --version 3 --reason 'lost with the old host'
+
 $ printf %s "$VALUE" | kronik secret restore api-key --version 3 --reason "lost with the old host"
 Restored the value of secret api-key, version 3
   Version hash  4f1c09a2d7e3b5c86a90e1f2d3c4b5a6

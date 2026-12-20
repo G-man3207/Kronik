@@ -2669,7 +2669,7 @@ impl Api {
         let r: SecretRestoreRequest = json(&req.body)?;
         reason(&r.reason)?;
         let value = r.value.to_bytes().map_err(bad)?;
-        if value.is_empty() {
+        if value.is_empty() && !r.dry_run {
             return Err(bad("The secret value is empty"));
         }
         // The node scrubs the reason with the candidate and retained values.
