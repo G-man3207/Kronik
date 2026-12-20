@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **An RFC 3339 time must be a real date, second and offset (#2060).**
+  `fork create --at` (`POST /v1/forks`) and the `deletion_time` of an
+  OpenBao KV v2 version took a day up to 31 in every month and moved it
+  into the next one, so `2026-02-30T00:00:00Z` meant 2 March. They took
+  second 60 on any minute, an offset of one digit such as `+0:0`, and a
+  sign before a number such as `2026-+1-01`. A day now has to exist in its
+  month and year (`2024-02-29` does, `2025-02-29` does not), each field is
+  its exact number of digits, and second 60 is a leap second, taken only as
+  the last second of a month in UTC and read as that second's last
+  millisecond, as contract literals already are. Anything else is refused,
+  as other RFC 3339 times were.
+
 - **A fetch's `Host` header must name its URL's authority (#2058).** The gate
   checked the capability against the URL's host and connected there, but sent
   a guest's `Host` header as given, so an actor granted `http:shared.example`
