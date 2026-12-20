@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **An HTTP effect is framed by its body, not by the actor's headers
+  (#2059).** Kronik sent an actor's `Content-Length` with an inline request
+  body, and its `Transfer-Encoding`, `Connection`, `TE`, `Trailer`,
+  `Upgrade` and other hop-by-hop headers with any body (`wasi:http` already
+  refused some of them). A mismatched `Content-Length` or
+  `Transfer-Encoding` could truncate the request, hang the upstream, or let
+  a proxy in front of it read a second, smuggled request. The host now drops
+  an actor's `Content-Length`, `Transfer-Encoding`, `Connection`,
+  `Keep-Alive`, `TE`, `Trailer`, `Upgrade` and `Proxy-*` headers and frames
+  every request from its actual body.
+
 - **A diff hides bodies and URL queries from a caller without `pii:read`
   (#2057).** `GET /v1/forks/{name}/diff`, `GET /v1/proposals/{id}/diff`
   (JSON and Markdown, so `kronik diff show` and MCP `get_diff`) and
