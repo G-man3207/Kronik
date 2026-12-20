@@ -900,6 +900,23 @@ fn ids(list: &Value, field: &str) -> Vec<String> {
         .collect()
 }
 
+/// The `--source` values that the CLI reference's synopses of
+/// `kronik events list` and `kronik events tail` name, `actor-N` for a
+/// shard above 0. The OpenAPI document names the same, and the event feed
+/// serves those and only those (#2070).
+fn documented_sources() -> Vec<&'static str> {
+    const REFERENCE: &str = include_str!("../../../docs/reference/cli.md");
+    let synopsis = |command: &str| -> Vec<&'static str> {
+        let (_, after) = REFERENCE
+            .split_once(&format!("`kronik events {command} [--source "))
+            .unwrap();
+        after.split_once(']').unwrap().0.split('|').collect()
+    };
+    let list = synopsis("list");
+    assert_eq!(list, synopsis("tail"));
+    list
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lists_and_resends_reach_every_shard() {
     let (dir0, dir1) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1072,6 +1089,42 @@ async fn lists_and_resends_reach_every_shard() {
     assert!(!events.is_empty(), "{v}");
     assert!(events.iter().all(|e| e["source"]["shard"] == 1), "{v}");
     assert!(v["cursor"]["streams"]["actor-1"].is_object(), "{v}");
+
+    let documented = documented_sources();
+    let (s, openapi) = call(&api, "GET", "/v1/openapi.json", Value::Null).await;
+    assert_eq!(s, 200, "{openapi}");
+    let described = openapi["paths"]["/v1/events"]["get"]["parameters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "source")
+        .and_then(|p| p["description"].as_str())
+        .unwrap();
+    let named: Vec<_> = described
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+        .filter(|w| w.starts_with("actor-") || *w == "metadata")
+        .collect();
+    assert_eq!(named, documented, "{described}");
+    for source in ["actor-native", "actor-0", "actor-1", "metadata"] {
+        let listed = documented.contains(&source)
+            || documented.contains(&"actor-N")
+                && source
+                    .strip_prefix("actor-")
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .is_some_and(|n| n > 0);
+        let path = format!("/v1/events?source={source}&limit=1");
+        let (s, v) = settled(&api, "GET", &path, Value::Null).await;
+        if listed {
+            assert_eq!(s, 200, "{source}: {v}");
+        } else {
+            assert_eq!(
+                (s, v["error"]["code"].as_str()),
+                (400, Some("BAD_REQUEST")),
+                "{source}: {v}"
+            );
+        }
+    }
+
     let mut cursor: Option<Value> = None;
     let mut seen = Vec::new();
     for _ in 0..20 {
