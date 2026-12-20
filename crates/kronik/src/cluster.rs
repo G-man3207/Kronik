@@ -4516,12 +4516,23 @@ impl Prerequisites {
             if hex(blake3::hash(&bytes).as_bytes()) != name {
                 return Err(format!("code {name}: the bytes do not match"));
             }
-            // Concurrent fetches of the same hash have distinct temporary files.
-            write_private(&code.join(format!("{name}.wasm")), &bytes).map_err(|e| e.to_string())?;
+            store_code(code, &name, &bytes)?;
             tracing::info!(code = %name, "fetched a deployment's code from the leader");
         }
         Ok(())
     }
+}
+
+/// Stores the code `name` that a follower fetched as the code store stores a
+/// deployment's, in the `code` directory the daemon creates under the
+/// service's umask: group-writable under the root unit's `UMask=0007`. The
+/// code is not a secret (ADR 0211).
+fn store_code(code: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+    let path = code.join(format!("{name}.wasm"));
+    // Concurrent fetches of the same hash have distinct temporary files.
+    std::fs::create_dir_all(code)
+        .and_then(|()| kronik_runtime::engine::write_durable(&path, bytes))
+        .map_err(|e| format!("storing code in {}: {e}", path.display()))
 }
 
 /// Before a follower writes a leader's entries, it brings its keystore up
@@ -6232,6 +6243,42 @@ mod tests {
         assert!(sync.behind(1), "the leader's node has its own store now");
         locked(&sync.synced).insert(1, (11, 5));
         assert!(!sync.behind(1));
+    }
+
+    /// #2087: under the root unit's `UMask=0007` the daemon creates
+    /// `<data>/code` group-writable, and an earlier version left it so. A
+    /// follower stores the code it fetched there, or in the directory it
+    /// creates; a failure names the file.
+    #[test]
+    fn a_follower_stores_code_in_a_group_writable_code_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let data = tempfile::tempdir().unwrap();
+        let code = data.path().join("code");
+        std::fs::create_dir(&code).unwrap();
+        std::fs::set_permissions(&code, std::fs::Permissions::from_mode(0o770)).unwrap();
+        let name = hex(blake3::hash(b"component").as_bytes());
+        store_code(&code, &name, b"component").unwrap();
+        let stored = code.join(format!("{name}.wasm"));
+        assert_eq!(std::fs::read(&stored).unwrap(), b"component");
+        assert_eq!(
+            serve_code(&code, &name).unwrap(),
+            (200, Bytes::from_static(b"component"))
+        );
+
+        let fresh = data.path().join("fresh");
+        store_code(&fresh, &name, b"component").unwrap();
+        assert_eq!(
+            std::fs::read(fresh.join(format!("{name}.wasm"))).unwrap(),
+            b"component"
+        );
+
+        let file = data.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        let error = store_code(&file, &name, b"component").unwrap_err();
+        assert!(
+            error.contains(&format!("{}", file.join(format!("{name}.wasm")).display())),
+            "{error}"
+        );
     }
 
     /// #1874: a failure removing the old WAL must stop the install before

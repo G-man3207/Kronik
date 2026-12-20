@@ -336,8 +336,9 @@ impl CodeStore {
 }
 
 /// Publish a fresh inode even on replacement. Never truncate another
-/// attempt's temporary file, including one left behind by a crash.
-fn write_durable(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+/// attempt's temporary file, including one left behind by a crash. A
+/// cluster follower stores the code it fetches with this too (#2087).
+pub fn write_durable(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering};
 
