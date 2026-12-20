@@ -1334,7 +1334,8 @@ Lists orphaned changes (M2): a change that a called actor committed in a
 turn, the caller and its failed turn, and the compensation's state (`none`,
 `pending`, `dead letter` or `done`). A change stays orphaned until a
 compensation for it succeeds; `--all` includes the resolved ones, with the
-turn that resolved them. `--orphans` takes no actor.
+turn that resolved them, until retention deletes the log segment that holds
+that turn. `--orphans` takes no actor.
 
 ```text
 $ kronik send counter/c call-fail --text "counter/d increment" --reason "see an orphan"

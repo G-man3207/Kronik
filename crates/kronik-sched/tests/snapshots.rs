@@ -1012,6 +1012,80 @@ fn a_rebuild_from_the_log_drops_the_responses_retention_deleted() {
     assert_eq!(p.node.store().state_hash().unwrap(), live);
 }
 
+/// The call message ids of the orphans `store` holds, resolved or not.
+fn orphan_ids(store: &Store) -> Vec<String> {
+    let rows = store.db().orphans(true).unwrap();
+    rows.into_iter().map(|o| o.call_message_id).collect()
+}
+
+/// Compaction forgets an orphan resolved below the log's first LSN and keeps
+/// an unresolved one. A snapshot copied before that compaction still has the
+/// resolved one, and a start from it deletes it after the replay: the
+/// rebuilt state holds the live orphans (#2054).
+#[test]
+fn compaction_and_the_start_forget_the_orphans_resolved_before_the_log() {
+    let dir = tempdir();
+    let log_dir = dir.path().join("branches/main/log");
+    let p = start_with(dir.path(), 2, Some(Duration::ZERO), Some(4096), None);
+    p.deploy("counter");
+    let fail = |body: &str| {
+        let to = ActorRef::parse("counter/a").unwrap();
+        let r =
+            p.rt.block_on(
+                p.node
+                    .send(to, msg("call-fail", body), audit(), false, p.owner()),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(!r.committed(), "{r:?}");
+    };
+    fail("counter/b increment increment");
+    for _ in 0..500 {
+        if p.node.store().db().orphans(false).unwrap().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let resolved = p.node.store().db().orphans(true).unwrap();
+    assert_eq!(resolved.len(), 1, "{resolved:?}");
+    let resolved_lsn = resolved[0]
+        .resolved_lsn
+        .expect("the compensation resolved it");
+    fail("counter/c increment");
+    let unresolved = p.node.store().db().orphans(false).unwrap();
+    assert_eq!(unresolved.len(), 1, "{unresolved:?}");
+    let live = vec![unresolved[0].call_message_id.clone()];
+    for i in 0..80 {
+        p.send(&format!("counter/k{}", i % 5), "increment", "");
+    }
+    let m = p.rt.block_on(p.node.snapshot("manual", p.owner())).unwrap();
+    p.age();
+    let storage = p.node.storage_config().unwrap().clone();
+    let first = p.node.compact(&storage).unwrap();
+    assert_eq!(kronik_log::segment_starts(&log_dir).unwrap()[0], first);
+    assert!(
+        resolved_lsn < first && first <= m.lsn + 1,
+        "{resolved_lsn} {first} {}",
+        m.lsn
+    );
+    assert_eq!(orphan_ids(p.node.store()), live);
+    let snapshot = Store::open_snapshot_in_memory(
+        &dir.path()
+            .join("snapshots/main")
+            .join(format!("{:020}", m.lsn)),
+    )
+    .unwrap();
+    assert_eq!(orphan_ids(&snapshot).len(), 2);
+    drop(p);
+    let branch = dir.path().join("branches/main");
+    for f in ["state.db", "state.db-wal", "state.db-shm"] {
+        let _ = std::fs::remove_file(branch.join(f));
+    }
+    let _ = std::fs::remove_dir_all(branch.join("sql"));
+    let p = start_with(dir.path(), 2, Some(Duration::ZERO), Some(4096), None);
+    assert_eq!(orphan_ids(p.node.store()), live);
+}
+
 /// A snapshot pass deletes the saved responses past the TTL before it copies
 /// the state, not after: the snapshot it publishes does not keep an outcome
 /// the live node no longer has, and its hash is the live one (#1563).

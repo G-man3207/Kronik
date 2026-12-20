@@ -71,6 +71,7 @@ CREATE TABLE IF NOT EXISTS orphans (
   call_message_id TEXT PRIMARY KEY, callee_kind TEXT NOT NULL, callee_key TEXT NOT NULL,
   callee_turn TEXT NOT NULL, caller_kind TEXT NOT NULL, caller_key TEXT NOT NULL,
   caller_lsn INTEGER NOT NULL, compensation_id TEXT, resolved_lsn INTEGER) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS orphans_resolved ON orphans (resolved_lsn);
 CREATE TABLE IF NOT EXISTS timed_out_calls (
   call_message_id TEXT PRIMARY KEY, caller_kind TEXT NOT NULL, caller_key TEXT NOT NULL,
   caller_lsn INTEGER NOT NULL, compensation_id TEXT, released_lsn INTEGER) WITHOUT ROWID;
@@ -345,6 +346,7 @@ fn rerun_unavailable_key(branch: &str, execution_id: &str) -> String {
 const COMPACT_TREES: &str = "DELETE FROM trees WHERE lsn < ?1";
 const COMPACT_INGRESS: &str = "DELETE FROM ingress_keys WHERE logical_time_ms < ?1";
 const COMPACT_DELIVERIES: &str = "DELETE FROM deliveries WHERE lsn < ?1";
+const COMPACT_ORPHANS: &str = "DELETE FROM orphans WHERE resolved_lsn < ?1";
 const INGRESS_BEFORE: &str = "SELECT 1 FROM ingress_keys WHERE logical_time_ms < ?1 LIMIT 1";
 const DELIVERIES_BEFORE: &str = "SELECT 1 FROM deliveries WHERE lsn < ?1 LIMIT 1";
 
@@ -1758,7 +1760,8 @@ impl StateDb {
 
     /// Compaction (m6-storage §5): forgets index rows of LSNs below
     /// `first_lsn` (their segments are gone), ingress keys older than
-    /// `ingress_before_ms`, and saved call outcomes below the history floor.
+    /// `ingress_before_ms`, saved call outcomes below the history floor, and
+    /// orphans resolved below it (#2054); an unresolved orphan stays.
     /// A delivery an open turn began before stays, so a re-run can still
     /// find the saved answer (ADR 0120, ADR 0157). The deletes search (#162, #196),
     /// except the one of `trees`, which runs only when a `segments` row goes.
@@ -1790,7 +1793,20 @@ impl StateDb {
         )?;
         tx.execute(COMPACT_INGRESS, params![i(ingress_before_ms)])?;
         tx.execute(COMPACT_DELIVERIES, params![i(deliveries_before)])?;
+        tx.execute(COMPACT_ORPHANS, params![i(first_lsn)])?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Deletes the orphans resolved below `first_lsn`, the log's first LSN,
+    /// as compaction does. That delete is not a log record: a snapshot
+    /// copied before its pass compacted, or a crash between a segment's
+    /// delete and the compaction, leaves them, so the node runs this at
+    /// start, after the replay (#2054).
+    pub fn expire_orphans(&self, first_lsn: Lsn) -> Result<(), StoreError> {
+        self.conn
+            .prepare_cached(COMPACT_ORPHANS)?
+            .execute(params![i(first_lsn)])?;
         Ok(())
     }
 
@@ -5301,6 +5317,7 @@ mod tests {
         for sql in [
             super::COMPACT_INGRESS,
             super::COMPACT_DELIVERIES,
+            super::COMPACT_ORPHANS,
             super::INGRESS_BEFORE,
             super::DELIVERIES_BEFORE,
         ] {
@@ -5413,6 +5430,37 @@ mod tests {
         assert_eq!(ids, ["after".to_owned()]);
     }
 
+    /// Issue #2054: compaction and the start forget the orphans resolved
+    /// below the floor, keep those resolved at or above it, and keep an
+    /// unresolved one whatever its age.
+    #[test]
+    fn compaction_forgets_the_orphans_resolved_below_the_floor() {
+        let mut db = StateDb::open(Connection::open_in_memory().unwrap()).unwrap();
+        db.conn
+            .execute_batch(
+                "INSERT INTO orphans (call_message_id, callee_kind, callee_key, callee_turn, \
+                 caller_kind, caller_key, caller_lsn, resolved_lsn) VALUES \
+                 ('unresolved', 'counter', 'c', 'main:1', 'counter', 'a', 2, NULL), \
+                 ('below', 'counter', 'b', 'main:3', 'counter', 'a', 4, 7), \
+                 ('at', 'counter', 'b', 'main:5', 'counter', 'a', 6, 8), \
+                 ('above', 'counter', 'b', 'main:9', 'counter', 'a', 10, 11);",
+            )
+            .unwrap();
+        let ids = |db: &StateDb| -> Vec<String> {
+            db.orphans(true)
+                .unwrap()
+                .into_iter()
+                .map(|o| o.call_message_id)
+                .collect()
+        };
+        db.compact(8, 0).unwrap();
+        assert_eq!(ids(&db), ["unresolved", "at", "above"]);
+        db.expire_orphans(11).unwrap();
+        assert_eq!(ids(&db), ["unresolved", "above"]);
+        db.expire_orphans(12).unwrap();
+        assert_eq!(ids(&db), ["unresolved"]);
+    }
+
     /// Issue #322: one lookup selects from the completed and the open
     /// turns, up to `at_most` inclusive and strictly after `after`.
     #[test]
@@ -5477,12 +5525,17 @@ mod tests {
             let db = StateDb::open(Connection::open(&path).unwrap()).unwrap();
             db.conn
                 .execute_batch(
-                    "CREATE INDEX trees_lsn ON trees (lsn); DROP INDEX ingress_keys_time;",
+                    "CREATE INDEX trees_lsn ON trees (lsn); DROP INDEX ingress_keys_time; \
+                     DROP INDEX orphans_resolved;",
                 )
                 .unwrap();
         }
         let db = StateDb::open(Connection::open(&path).unwrap()).unwrap();
-        for sql in [super::COMPACT_INGRESS, super::INGRESS_BEFORE] {
+        for sql in [
+            super::COMPACT_INGRESS,
+            super::INGRESS_BEFORE,
+            super::COMPACT_ORPHANS,
+        ] {
             crate::assert_search(&db.conn, sql, 1);
         }
         let trees_lsn: i64 = db
