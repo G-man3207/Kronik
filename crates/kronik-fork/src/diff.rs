@@ -4329,6 +4329,15 @@ action = "deny"
             (frame.path.as_str(), &frame.prod, &frame.fork),
             ("/[redacted]/[redacted]", &hidden, &hidden)
         );
+        let guide = kronik_core::explain::lookup("agent").unwrap().text;
+        let url = &diff.effects.items[0].fields[0];
+        for example in [
+            frame.path.as_str(),
+            url.prod.as_str().unwrap(),
+            url.fork.as_str().unwrap(),
+        ] {
+            assert!(guide.contains(example), "agent guide misses {example}");
+        }
         for url in ["https://api.example.com/v1/a@b", "/relative/path"] {
             assert_eq!(url_without_credentials(url), url);
         }

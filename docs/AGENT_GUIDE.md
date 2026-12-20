@@ -168,9 +168,11 @@ Call `get_diff` with `{"proposal": "<id>"}` for the whole diff
   `{"blob": "b3:…", "size": N}`, never its bytes.
 - `frames`, when present: what the root inputs sent to WebSocket and SSE
   connections. `frames.changed` counts the inputs whose outgoing frames or
-  whose open answers differ. Each item shows the changed frames as JSON
-  diffs of their data. `frames.skipped` counts the inputs of connections
-  that the fork's code never accepted, which continuous replay does not run.
+  whose open answers differ. Each item shows a JSON diff of the frame
+  data. Without `pii:read` you see the operation, not the values or the
+  JSON keys: a change at `/room/0` shows up at `/[redacted]/[redacted]`.
+  `frames.skipped` counts the inputs of connections that the fork's code
+  never accepted, which continuous replay does not run.
 - `effects`: calls to the outside world that were added, removed or
   changed, with the changed fields (`url`, `method`, `header:<name>`,
   `body`). They are paired with production by the turn's operation ordinal,
@@ -197,9 +199,16 @@ Call `get_diff` with `{"proposal": "<id>"}` for the whole diff
 - `options.no_pii`: `true` when the fork ran without personal data, as
   yours do unless your token has `pii:read`.
 
-Unless your token has `pii:read`, the diff you get shows `[redacted]` for
-body values, the keys of a JSON body's path, credential headers and the
-query of an effect's URL: you see where a body or URL changed, not to what.
+Unless your token has `pii:read`, the diff shows `[redacted]` for:
+
+- Credential header values.
+- Values in response bodies, frame data and HTTP effect bodies. Blob
+  references, sealed markers and a subject's already redacted value stay
+  visible.
+- Each key and index in a JSON Pointer path.
+- The user info, query and fragment of an HTTP effect's URL. For example,
+  you might see `https://[redacted]@api.example.com/v1/me?[redacted]` or
+  `https://api.example.com/v1/me#[redacted]`.
 
 To try one input by hand, call `create_fork` with
 `{"at": "now", "reason": "..."}`. Then call `send_to_fork` with
