@@ -770,9 +770,13 @@ the key that signs join tokens and every shard's Raft state. `--listen`
 (default `0.0.0.0:7480`) is where the member listens for the others,
 `--advertise` where they reach it, and `--gateway` where the others forward
 gateway requests while this member leads (default: the advertised host and
-the gateway's port). `--shards` (default 256, 1 to 4096) is the number of
-shards, fixed for the cluster's life: actors are placed by a hash of
-`kind/key`, and the actors the node has so far stay on shard 0 with their
+the gateway's port). `--advertise` is host:port, the host a DNS name of
+ASCII letters, digits, hyphens, dots and underscores that does not begin
+with a hyphen or a dot, an IPv4 address, or an IPv6 address in brackets:
+`kronik upgrade roll` gives the host to `ssh`. `--shards` (default 256, 1
+to 4096) is the number of shards, fixed for the cluster's life: actors are
+placed by a hash of `kind/key`, and the actors the node has so far stay on
+shard 0 with their
 history (ADR 0171). A cluster of more than one shard refuses state rebases
 with `NOT_IMPLEMENTED`; `--shards 1` keeps the whole node on one replicated
 log with them.
@@ -854,9 +858,10 @@ token, asks the leader for a member id and a certificate, and writes
 `<data>/cluster/`, and the cluster's master key to `[keys] master_key_file`
 when that file does not exist yet (a different key there is refused). Start
 the daemon afterwards: the member catches up as a learner on each shard
-and becomes a voter only where selected. `--zone` has the same rules as on
-[init](#kronik-cluster-init). Both dry runs show the zone when supplied.
-Nodes can join at the same time, with one token or with
+and becomes a voter only where selected. `--advertise` and `--zone` have the
+same rules as on [init](#kronik-cluster-init), and the leader refuses a
+join at another address with `BAD_REQUEST`. Both dry runs show the zone when
+supplied. Nodes can join at the same time, with one token or with
 several: the leader takes one join at a time, and each address gets a member
 id of its own. A join at an address still in use is refused, even if the
 member is down. If an interrupted join left no usable identity, retire its

@@ -106,7 +106,7 @@ pub struct InitArgs {
     #[command(flatten)]
     config: ConfigArg,
     /// Where the other members reach this one, as host:port.
-    #[arg(long)]
+    #[arg(long, value_parser = parse_advertise)]
     advertise: String,
     /// Where this member listens for the others.
     #[arg(long, default_value = DEFAULT_LISTEN)]
@@ -143,7 +143,7 @@ pub struct TokenArgs {
 pub struct JoinArgs {
     #[command(flatten)]
     config: ConfigArg,
-    #[arg(long)]
+    #[arg(long, value_parser = parse_advertise)]
     advertise: String,
     #[arg(long, default_value = DEFAULT_LISTEN)]
     listen: String,
@@ -412,18 +412,13 @@ fn write_member_keys(
 /// The address other members dial for this member's gateway: `gateway`, or
 /// the advertised host and the gateway's port. When `[tls]` is on, that port
 /// speaks TLS and the dial checks the member certificate; the address is not
-/// a plaintext forward target (#1229).
-fn gateway_of(config: &Config, advertise: &str, gateway: Option<String>) -> anyhow::Result<String> {
-    if let Some(g) = gateway {
-        return Ok(g);
-    }
-    let host = advertise.rsplit_once(':').map(|(h, _)| h).ok_or_else(|| {
-        coded(
-            ApiError::new(ErrorCode::BadRequest, "--advertise must be host:port")
-                .with_hint("Pass `--advertise` as host:port, for example 192.0.2.1:7480."),
-        )
-    })?;
-    Ok(format!("{host}:{}", config.http_listen().port()))
+/// a plaintext forward target (#1229). `advertise` is host:port
+/// ([`parse_advertise`]).
+fn gateway_of(config: &Config, advertise: &str, gateway: Option<String>) -> String {
+    gateway.unwrap_or_else(|| {
+        let host = advertise.rsplit_once(':').map_or(advertise, |(h, _)| h);
+        format!("{host}:{}", config.http_listen().port())
+    })
 }
 
 /// Whether the gateway speaks TLS, so the hop to it must too (#1229).
@@ -737,6 +732,35 @@ fn parse_zone(zone: &str) -> Result<String, &'static str> {
     Ok(zone.to_owned())
 }
 
+/// What an advertised address must be.
+const ADVERTISE: &str = "an advertised address needs host:port, the host a DNS name, an IPv4 \
+                         address or an IPv6 address in brackets";
+
+/// The host of an advertised address, `host:port`: a DNS name, an IPv4
+/// address or an IPv6 address in brackets, given without them. None for
+/// anything else: `kronik upgrade roll` gives the host to `ssh`, which takes
+/// one that begins with a hyphen for an option (#2136).
+pub(crate) fn advertised_host(address: &str) -> Option<&str> {
+    let (host, port) = address.rsplit_once(':')?;
+    port.parse::<u16>().ok()?;
+    if let Some(ip) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        return ip.parse::<std::net::Ipv6Addr>().is_ok().then_some(ip);
+    }
+    let name = (1..=253).contains(&host.len())
+        && !host.starts_with(['-', '.'])
+        && host
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.' | b'_'));
+    name.then_some(host)
+}
+
+/// `--advertise`, as [`advertised_host`] takes it.
+fn parse_advertise(address: &str) -> Result<String, &'static str> {
+    advertised_host(address)
+        .map(|_| address.to_owned())
+        .ok_or(ADVERTISE)
+}
+
 fn zone_labels(zone: Option<String>) -> BTreeMap<String, String> {
     zone.into_iter().map(|z| ("zone".to_owned(), z)).collect()
 }
@@ -760,7 +784,7 @@ fn init(args: InitArgs) -> anyhow::Result<()> {
     if dir.join("member.json").exists() {
         return Err(already_member(&config.server.data_dir));
     }
-    let gateway = gateway_of(&config, &args.advertise, args.gateway)?;
+    let gateway = gateway_of(&config, &args.advertise, args.gateway);
     // The actors the node has so far, which stay on shard 0 with their
     // history: committed records of the log's term 0.
     let pinned = runtime()?.block_on(pinned_actors(&config, args.shards, dry_run))?;
@@ -1143,7 +1167,7 @@ fn join(args: JoinArgs) -> anyhow::Result<()> {
         .try_into()
         .map_err(|_| anyhow!("a malformed join token"))?;
     let tls = transport::pinned_config(pin)?;
-    let gateway = gateway_of(&config, &args.advertise, args.gateway)?;
+    let gateway = gateway_of(&config, &args.advertise, args.gateway);
     if dry_run {
         let key = config
             .keys
@@ -3521,6 +3545,9 @@ async fn handle_join(
         Ok(zone) => zone,
         Err(why) => return Ok((400, Bytes::from_static(why.as_bytes()))),
     };
+    if advertised_host(&req.advertise).is_none() {
+        return Ok((400, Bytes::from_static(ADVERTISE.as_bytes())));
+    }
     // The id is chosen where it is recorded, one join at a time (#1172).
     let node = match member
         .add_labeled(
@@ -7205,6 +7232,75 @@ mod tests {
         assert_eq!(three.zones, two.zones);
     }
 
+    /// #2136: a join at an address that `ssh` could read as an option, or
+    /// at anything else that is not host:port, adds no member.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn join_checks_the_advertised_address_before_adding_a_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let (member, file) = first_member(dir.path()).await;
+        let token = make_token(dir.path(), &file, Duration::from_secs(60)).unwrap();
+        let join = |advertise: &str| {
+            let body = serde_json::json!({
+                "token": token, "advertise": advertise, "gateway": "two.test:80",
+            });
+            handle_join(
+                &member,
+                dir.path(),
+                &file.cluster_id,
+                None,
+                true,
+                body.to_string().into(),
+            )
+        };
+        let last = member.status().last;
+        for advertise in [
+            "-oProxyCommand=touch x:7480",
+            "two.test",
+            "2001:db8::2:7480",
+        ] {
+            let (status, reply) = join(advertise).await.unwrap();
+            assert_eq!(status, 400, "{advertise}");
+            assert_eq!(&reply[..], ADVERTISE.as_bytes());
+        }
+        assert_eq!(member.status().last, last);
+        assert_eq!(join("[2001:db8::2]:7480").await.unwrap().0, 200);
+    }
+
+    /// #2136: an advertised address is host:port, the host a DNS name, an
+    /// IPv4 address or an IPv6 address in brackets, and never begins with a
+    /// hyphen.
+    #[test]
+    fn an_advertised_address_is_a_host_and_a_port() {
+        for (address, host) in [
+            ("192.0.2.2:7480", "192.0.2.2"),
+            ("m2.example:7480", "m2.example"),
+            ("kronik_2:7480", "kronik_2"),
+            ("[2001:db8::2]:7480", "2001:db8::2"),
+        ] {
+            assert_eq!(advertised_host(address), Some(host));
+            assert_eq!(parse_advertise(address).unwrap(), address);
+        }
+        for address in [
+            "-oProxyCommand=touch x:7480",
+            "-m2:7480",
+            ".m2:7480",
+            "m2 x:7480",
+            "m2\n:7480",
+            "m2",
+            "m2:",
+            "m2:ssh",
+            "m2:65536",
+            ":7480",
+            "2001:db8::2:7480",
+            "[m2]:7480",
+            "[-oProxyCommand=x]:7480",
+            "é:7480",
+        ] {
+            assert_eq!(advertised_host(address), None, "{address:?}");
+            assert_eq!(parse_advertise(address), Err(ADVERTISE));
+        }
+    }
+
     #[test]
     fn joins_without_zones_keep_the_previous_wire_format() {
         let request = serde_json::json!({
@@ -8738,20 +8834,11 @@ mod tests {
         )
         .unwrap();
         let off = crate::config::Config::parse("", path).unwrap();
-        assert_eq!(
-            gateway_of(&files, "192.0.2.1:7480", None).unwrap(),
-            "192.0.2.1:443"
-        );
-        assert_eq!(
-            gateway_of(&acme, "192.0.2.1:7480", None).unwrap(),
-            "192.0.2.1:443"
-        );
+        assert_eq!(gateway_of(&files, "192.0.2.1:7480", None), "192.0.2.1:443");
+        assert_eq!(gateway_of(&acme, "192.0.2.1:7480", None), "192.0.2.1:443");
         assert!(gateway_speaks_tls(&files));
         assert!(gateway_speaks_tls(&acme));
-        assert_eq!(
-            gateway_of(&off, "192.0.2.1:7480", None).unwrap(),
-            "192.0.2.1:8080"
-        );
+        assert_eq!(gateway_of(&off, "192.0.2.1:7480", None), "192.0.2.1:8080");
         assert!(!gateway_speaks_tls(&off));
     }
 
