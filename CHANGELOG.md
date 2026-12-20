@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A turn builds its secret matchers once, not once per effect or frame
+  (#2053).** Each fetch, a streamed fetch twice, and each call built the
+  matcher of the secrets the turn had revealed or used, and each `send-now`
+  frame, the turn's logs and its output built its output matcher, which
+  also finds Kronik credentials. A fork turn built one for each fetch and
+  call. A build costs more the more secrets the turn holds, 0.4 ms for one
+  and 7 to 9 ms for a hundred. A turn now builds each matcher once, and
+  again only after it reveals or uses another secret: a connection turn
+  that sends 100 frames builds one output matcher, not 101. What a turn
+  records, sends and logs is the same. See
+  [performance](docs/perf.md#a-secret-matcher-per-effect-and-frame-of-a-turn-issue-2053).
+
 - **Compaction deletes resolved orphans that are past retention (#2054).**
   Every failed call whose callee committed left a row in `state.db`'s
   `orphans` table for the life of the node, also once its compensation

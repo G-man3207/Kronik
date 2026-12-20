@@ -16,7 +16,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use common::{
-    Proc, audit, http, log_records, msg, repoint_open_turn, start_proc, start_proc_env, wait_parked,
+    Proc, audit, http, log_records, matcher_builds, msg, repoint_open_turn, start_proc,
+    start_proc_env, start_proc_here, wait_parked,
 };
 use kronik_core::env::Env;
 use kronik_core::ids::ActorRef;
@@ -33,6 +34,10 @@ const COUNTER: &str = concat!(
 const COUNTER_BODY_V2: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../tests/guests/counter-body-v2.wasm"
+);
+const COUNTER_FETCH_EXTRA: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../tests/guests/counter-fetch-extra.wasm"
 );
 
 #[derive(Debug, Clone)]
@@ -1558,6 +1563,42 @@ fn a_rerun_after_an_echoed_revealed_value_does_not_diverge() {
         next.iter().map(|s| &s.path).collect::<Vec<_>>()
     );
     server.release();
+}
+
+/// A turn builds its literal matcher once for all its fetches and calls,
+/// and again only once it revealed another secret; its output matcher once
+/// (#2053). Each fetch and each call built one from the turn's secrets.
+/// The turn makes five fetches and two calls, and each callee turn builds
+/// its own output matcher.
+#[test]
+fn a_turn_builds_its_secret_matchers_once_for_all_its_effects() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start();
+    let mut config = NodeConfig {
+        concurrency: 8,
+        ..NodeConfig::default()
+    };
+    config.secret_settings.fetch_timeout = Duration::from_secs(30);
+    let p = start_proc_here(dir.path(), config);
+    p.deploy_file(COUNTER_FETCH_EXTRA);
+    p.grant("http:127.0.0.1", None, None);
+    p.grant("secret-reveal:k1", None, None);
+    p.rt.block_on(p.node.secret_set(
+        "k1",
+        b"VALUE-once-5d2c80".to_vec(),
+        &audit(),
+        false,
+        p.owner(),
+    ))
+    .unwrap();
+    let effects = "T extra\nT call counter/b get\nT extra\nT call counter/b get\nT extra";
+    for (reveal, literal) in [("", 1), ("T reveal k1\n", 2)] {
+        let spec = format!("GET {}\n{reveal}{effects}", server.url("/ok"));
+        let (r, literals, outputs) = matcher_builds(|| p.send("counter/a", msg("fetch-ok", spec)));
+        assert!(r.committed(), "{r:?}");
+        assert!(reply(&r).starts_with("200 ok"), "{}", reply(&r));
+        assert_eq!((literals, outputs), (literal, 3), "{reveal:?}");
+    }
 }
 
 /// Copies a data directory (the daemon is dead).

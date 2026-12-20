@@ -1395,16 +1395,22 @@ impl Runner {
             }
         };
         drop(out.sql.take());
-        let gs = std::mem::take(&mut *lock(&gate.state));
-        let matcher =
-            match CompiledScrubber::new(&gs.secrets, kronik_sched::scrub::MAX_SECRET_PATTERN_BYTES)
-            {
-                Ok(matcher) => matcher.into_owned(),
-                Err(_) => {
-                    let _ = lock(&sql).end(false, &[] as &[(&str, &[u8])]);
-                    return Err(ReplayError::Prerequisite(ErrorCode::SecretUnavailable));
-                }
-            };
+        let mut gs = std::mem::take(&mut *lock(&gate.state));
+        let secrets = &gs.secrets;
+        let matcher = match kronik_sched::scrub::turn_matcher(
+            &mut gs.matcher,
+            (SnapshotIdentity(None), secrets.len()),
+            || {
+                CompiledScrubber::new(secrets, kronik_sched::scrub::MAX_SECRET_PATTERN_BYTES)
+                    .map(CompiledScrubber::into_owned)
+            },
+        ) {
+            Ok(matcher) => matcher,
+            Err(_) => {
+                let _ = lock(&sql).end(false, &[] as &[(&str, &[u8])]);
+                return Err(ReplayError::Prerequisite(ErrorCode::SecretUnavailable));
+            }
+        };
         // Output larger than one log record holds fails the turn with
         // TURN_TOO_LARGE, as in production.
         let output = kronik_sched::scrub::output(&mut out, &matcher);
@@ -1857,6 +1863,11 @@ struct GateState {
     /// The keys this turn computed with on the host, for scrubbing. Not
     /// every secret use: see [`used_a_secret`].
     secrets: Vec<(String, Vec<u8>)>,
+    /// The literal matcher over the model's secret snapshot and `secrets`,
+    /// keyed by that snapshot and their count: the turn only adds secrets.
+    /// The turn's output takes `secrets` alone, so it reuses a matcher
+    /// built without a snapshot.
+    matcher: kronik_sched::scrub::TurnMatcher<(SnapshotIdentity, usize)>,
     /// A callee used SQL ([`ForkTurn::sql`]).
     sql: bool,
     /// A callee's values may hold personal data ([`ForkTurn::personal`]).
@@ -1868,6 +1879,16 @@ struct GateState {
     /// [`ReplayError::BlobMissing`]): the caller could not either, and the
     /// replay stops with that.
     callee_stopped: Option<ReplayError>,
+}
+
+/// A model's secret snapshot compared by identity: another publication is
+/// another source of secrets.
+struct SnapshotIdentity(Option<Arc<kronik_sched::secrets::CertifiedSecretSnapshot>>);
+
+impl PartialEq for SnapshotIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_ref().map(Arc::as_ptr) == other.0.as_ref().map(Arc::as_ptr)
+    }
 }
 
 /// The inline bytes of a fork turn's request body. Blob request bodies
@@ -2365,33 +2386,39 @@ impl ReplayGate {
         let snapshot = source
             .as_ref()
             .map(crate::simulators::ModelSecretSnapshot::snapshot);
-        let state = lock(&self.state);
-        let patterns: Vec<_> = snapshot
-            .into_iter()
-            .flat_map(|snapshot| {
-                snapshot
-                    .values
-                    .iter()
-                    .map(|(name, value)| (name.as_str(), value.as_slice()))
-            })
-            .chain(
-                state
-                    .secrets
-                    .iter()
-                    .map(|(name, value)| (name.as_str(), value.as_slice())),
-            )
-            .collect();
-        let scope = if state.secrets.is_empty() {
+        let mut guard = lock(&self.state);
+        let state = &mut *guard;
+        let secrets = &state.secrets;
+        let scope = if secrets.is_empty() {
             snapshot.and_then(|snapshot| snapshot.references.clone())
         } else {
             // These older observations have no certified identity in this
             // profile; do not invent an empty complete source scope.
             None
         };
-        let matcher =
-            CompiledScrubber::new(&patterns, kronik_sched::scrub::MAX_SECRET_PATTERN_BYTES)
-                .map(CompiledScrubber::into_owned)
-                .map_err(|_| GateError::Prerequisite(ErrorCode::SecretUnavailable))?;
+        let matcher = kronik_sched::scrub::turn_matcher(
+            &mut state.matcher,
+            (SnapshotIdentity(snapshot.cloned()), secrets.len()),
+            || {
+                let patterns: Vec<_> = snapshot
+                    .into_iter()
+                    .flat_map(|snapshot| {
+                        snapshot
+                            .values
+                            .iter()
+                            .map(|(name, value)| (name.as_str(), value.as_slice()))
+                    })
+                    .chain(
+                        secrets
+                            .iter()
+                            .map(|(name, value)| (name.as_str(), value.as_slice())),
+                    )
+                    .collect();
+                CompiledScrubber::new(&patterns, kronik_sched::scrub::MAX_SECRET_PATTERN_BYTES)
+                    .map(CompiledScrubber::into_owned)
+            },
+        )
+        .map_err(|_| GateError::Prerequisite(ErrorCode::SecretUnavailable))?;
         Ok((matcher, scope))
     }
 
