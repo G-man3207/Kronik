@@ -1185,7 +1185,7 @@ pub const OPERATIONS: &[Operation] = &[
             Param {
                 name: "source",
                 kind: "string",
-                description: "One actual configured actor-native, actor-N or metadata source; defaults to the first configured source, in order, with events at the cursor.",
+                description: "One actual configured source: actor-native, or actor-N for a shard N above 0 of a cluster; defaults to the first configured source, in order, with events at the cursor.",
             },
             Param {
                 name: "limit",

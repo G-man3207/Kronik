@@ -19,23 +19,18 @@ use super::{Ctx, Error, Mutation, http, reason};
 pub enum EventSource {
     Native,
     Actor(u32),
-    Metadata,
 }
 
 impl std::str::FromStr for EventSource {
     type Err = &'static str;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "actor-native" => return Ok(Self::Native),
-            "metadata" => return Ok(Self::Metadata),
-            _ => {}
+        if value == "actor-native" {
+            return Ok(Self::Native);
         }
-        let bad = "source must be actor-native, metadata, or actor-N with a canonical in-range shard number";
+        let bad = "source must be actor-native, or actor-N with N a canonical in-range shard number above 0";
         let number = value.strip_prefix("actor-").ok_or(bad)?;
-        if !number.bytes().all(|byte| byte.is_ascii_digit())
-            || (number.starts_with('0') && number != "0")
-        {
+        if !number.bytes().all(|byte| byte.is_ascii_digit()) || number.starts_with('0') {
             return Err(bad);
         }
         let shard = number.parse::<u32>().map_err(|_| bad)?;
@@ -51,7 +46,6 @@ impl std::fmt::Display for EventSource {
         match self {
             Self::Native => out.write_str("actor-native"),
             Self::Actor(shard) => write!(out, "actor-{shard}"),
-            Self::Metadata => out.write_str("metadata"),
         }
     }
 }
@@ -66,7 +60,7 @@ impl EventSource {
 pub enum EventsCommand {
     /// Read a bounded page of operational events.
     List {
-        /// One actual source: actor-native, actor-N, or metadata; omission uses the API's configured default.
+        /// One actual source: actor-native, or actor-N for a shard N above 0 of a cluster; omission uses the API's configured default.
         #[arg(long, value_name = "SOURCE")]
         source: Option<EventSource>,
         /// Resume cursor JSON, or `-` to read its bounded JSON from stdin.
@@ -654,8 +648,7 @@ mod tests {
         for command in ["list", "tail"] {
             for (name, expected) in [
                 ("actor-native", EventSource::Native),
-                ("actor-0", EventSource::Actor(0)),
-                ("metadata", EventSource::Metadata),
+                ("actor-1", EventSource::Actor(1)),
                 (
                     last.as_str(),
                     EventSource::Actor(kronik_proto::MAX_SHARD_COUNT - 1),
@@ -693,6 +686,8 @@ mod tests {
                 "actor",
                 "0",
                 "actor-",
+                "actor-0",
+                "metadata",
                 "actor-00",
                 "actor-01",
                 "actor-+1",
@@ -735,8 +730,8 @@ mod tests {
             "/v1/events?source=actor-native&limit=2"
         );
         assert_eq!(
-            target("/v1/events/stream", Some(EventSource::Metadata), None),
-            "/v1/events/stream?source=metadata"
+            target("/v1/events/stream", Some(EventSource::Actor(1)), None),
+            "/v1/events/stream?source=actor-1"
         );
         let domains = [
             (
@@ -760,7 +755,6 @@ mod tests {
                     lsn: 53,
                 },
             ),
-            (EventSource::Metadata, SourcePos::Metadata { index: 53 }),
         ];
         for (selected, _) in domains {
             for (actual, position) in domains {
@@ -770,20 +764,14 @@ mod tests {
     }
 
     #[test]
-    fn selected_metadata_and_actor_zero_reach_native_http_and_framed_consumer_without_cursor_changes()
-     {
+    fn selected_sources_reach_http_and_framed_consumer_without_cursor_changes() {
         use std::io::Write as _;
         // Unit HTTP/framing coverage with real projections, not a member installation proof.
-        for (selected, position) in [
-            (EventSource::Metadata, SourcePos::Metadata { index: 53 }),
-            (
-                EventSource::Actor(0),
-                SourcePos::Actor {
-                    shard: Some(0),
-                    lsn: 53,
-                },
-            ),
+        for (selected, shard) in [
+            (EventSource::Native, None),
+            (EventSource::Actor(1), Some(1)),
         ] {
+            let position = SourcePos::Actor { shard, lsn: 53 };
             let (event, _) = projected_event_at(position);
             let mut resume = full_event_cursor();
             resume
@@ -965,11 +953,7 @@ mod tests {
             more: false,
         })
         .unwrap();
-        for selected in [
-            EventSource::Native,
-            EventSource::Actor(1),
-            EventSource::Metadata,
-        ] {
+        for selected in [EventSource::Native, EventSource::Actor(1)] {
             for frame in [&event_frame, &page_frame] {
                 let mut checkpoint = Some(start.clone());
                 let mut output = Vec::new();

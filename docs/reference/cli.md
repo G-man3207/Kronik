@@ -3698,16 +3698,19 @@ kronik fleet revoke --reason "revoke the owned fixture's enrollment" --dry-run
 Part of M30 (operational events), which is not accepted yet: the command and
 its output may still change.
 
-`kronik events list [--source actor-native|actor-N|metadata] [--cursor <CURSOR>] [--limit <N>]`
+`kronik events list [--source actor-native|actor-N] [--cursor <CURSOR>] [--limit <N>]`
 
 Reads a bounded page from `GET /v1/events`; the limit is 1–256 (default 100). A secrets refresh does not fail the page: the daemon waits for the next certified inventory, for the same bound a mutation waits, and then reads it. A lasting `SECRET_UNAVAILABLE` still fails the command.
 Pass the returned opaque cursor unchanged to continue. Cursors track installation,
 branch and typed source positions, never a fabricated global LSN: actor positions
-use the actual native/sharded actor-log LSN; metadata positions use the actual
-consensus index. Cursor keys are canonical `actor-native`, `actor-<u32>` or
-`metadata`, not arbitrary shard labels.
-`--source` selects only an actual configured source. An unavailable source fails;
-it is never substituted with actor zero, a native node or an empty metadata feed.
+use the actual native/sharded actor-log LSN. Cursor keys are canonical
+`actor-native` or `actor-<u32>`, not arbitrary shard labels; the cursor format
+also reserves `metadata`, a source no daemon serves yet.
+`--source` selects only an actual configured source: `actor-native`, shard 0's
+and the only one on a single node, or on a cluster `actor-N` for a shard N
+above 0. The CLI refuses `actor-0` and `metadata` before any request. A source
+the daemon does not have, such as a shard the cluster lacks, fails; it is never
+substituted with another source.
 Without `--source`, the page is the first configured source's, in order, with
 events at the cursor: on a cluster of several shards, `actor-native` (shard 0),
 then `actor-1`, and so on, so paging with each returned cursor until `more` is
@@ -3729,7 +3732,7 @@ kronik events list --source actor-native --limit 100
 
 ## kronik events tail
 
-`kronik events tail [--source actor-native|actor-N|metadata] [--cursor <CURSOR>] [--limit <N>] [--json]`
+`kronik events tail [--source actor-native|actor-N] [--cursor <CURSOR>] [--limit <N>] [--json]`
 
 Opens the actual long-lived `GET /v1/events/stream` SSE response over the same
 Unix socket or verified TLS transport as every other API command. It does not

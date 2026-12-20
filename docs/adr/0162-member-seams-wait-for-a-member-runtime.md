@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-11-26, amended 2026-12-04 (M16 brought the cluster-status
-  seam back)
+  seam back) and 2026-12-20 (the CLI's event sources)
 
 ## Context
 
@@ -156,3 +156,17 @@ this is what the restore did.
   ([ADR 0176](0176-lists-ask-every-shard.md); `docs/design/m16-cluster.md`
   §8, item 4). The Member sections of ADRs 0103, 0105, 0106 and 0107 still
   describe no code in this repository.
+
+## Amendment (2026-12-20): the CLI selects only sources a daemon serves
+
+#331 removed the metadata source from the daemon, but `kronik events list`
+and `events tail` still took `--source metadata`, and `--source actor-0`
+for a Member's shard 0, and the CLI reference, the API examples and the
+OpenAPI document still listed `metadata` (#2070). The daemon refused both
+with `unknown event source`. The CLI now takes `actor-native` and `actor-N`
+for a shard N above 0 only, the sources of a single node and of an M16
+cluster, and the documents say so. `SourcePos::Metadata`, the event
+schema's `metadata` source and the cursor's `metadata` key stay, as the
+decision above keeps them, and the CLI still prints a metadata event it
+reads. A Member that serves a metadata source brings the CLI's selection of
+it back with the producer.

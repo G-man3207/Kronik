@@ -6,6 +6,18 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **`kronik events` refuses the `metadata` and `actor-0` sources (#2070).**
+  `kronik events list` and `events tail` accepted `--source metadata` and
+  `--source actor-0`, and the CLI reference, the API examples and the
+  OpenAPI document listed `metadata`, but the daemon serves neither: it
+  answered `400 BAD_REQUEST` with `unknown event source`. The CLI now
+  refuses both before it sends a request, and the documents name the
+  sources the daemon serves: `actor-native`, shard 0's, and on a cluster
+  `actor-N` for each shard N above 0. A test checks the reference and the
+  OpenAPI document against the sources the daemon accepts. The event and
+  cursor formats keep `metadata` for a future Member source. See
+  [ADR 0162](docs/adr/0162-member-seams-wait-for-a-member-runtime.md).
+
 - **Export streams share their cursor saves (#2065).** Every export
   stream of a data directory keeps its cursor in `<data>/export.json`, and
   each save rewrote and fsynced the whole file, one save at a time. A

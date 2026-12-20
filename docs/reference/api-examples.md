@@ -181,11 +181,12 @@ curl --fail --silent --show-error --unix-socket /owned/fixture/api.sock \
 
 ## GET /v1/events
 
-Read a bounded metadata-only operational page for an actual source. The
-default source is `actor-native`, **not** member shard `actor-0`. Member actor
-sources and the `metadata` source have separate coordinate namespaces; never
-derive a global order by taking their maximum. Keep the returned `cursor`
-unchanged with its installation and branch identity.
+Read a bounded metadata-only operational page for an actual source:
+`actor-native`, shard 0's, or on a cluster `actor-N` for a shard N above 0.
+There is no `actor-0` or `metadata` source; asking for one answers
+`400 BAD_REQUEST`. Each source has its own coordinate namespace; never derive
+a global order by taking their maximum. Keep the returned `cursor` unchanged
+with its installation and branch identity.
 
 ```http
 GET /v1/events?source=actor-native&limit=100 HTTP/1.1
