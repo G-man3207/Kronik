@@ -42,6 +42,12 @@ class Wrong(unittest.TestCase):
                          ["member 3 sees member 3 lead shard 3"])
         self.assertIn("member 3 has member 1 as", wrong({3: status([2, 2, 3, 1])}, 1, False)[0])
 
+    def test_a_shard_stays_with_another_leader_only_while_its_own_leads(self):
+        spread = status([2, 1, 3, 3], drained=False)
+        self.assertEqual(wrong({2: spread}, 1, False), [])
+        self.assertEqual(wrong({2: status([2, 2, 3, 2], drained=False)}, 1, False),
+                         ["member 2 sees member 2 lead shard 3"])
+
     def test_a_shard_that_its_member_opens_again_has_not_returned(self):
         opening = status([2, 2, 3, None], drained=False)
         opening["shards"][3]["local"]["voters"] = []

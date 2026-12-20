@@ -6,6 +6,19 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Shard leadership follows the load (M17, #2002).** A cluster's members
+  now even out what their shards carry, not only how many each leads. A
+  shard's load is the log records it committed in the last 60 seconds, and a
+  member's is the sum over the shards it leads. A shard that commits a record
+  a second or more stays with its leader while its preferred member would
+  carry more with it, and the most loaded member hands one such shard a
+  second to a voter that carries over 10 % less. A member that joins gets
+  shards on its own until the members are within 20 % of each other; an idle
+  cluster keeps the placement it had. The new gauge
+  `kronik_cluster_member_load` shows each member's load, and
+  `scripts/cluster-balance.py` checks a join and a leave under uneven work.
+  `kronik cluster status` is unchanged ([ADR 0206](docs/adr/0206-balance-leadership-by-committed-records.md)).
+
 - **SQL end of a turn that reveals a new secret reads each table once per
   value (#2051).** The first write that presents a secret value replaces
   it in every cell of the actor's SQL database. That scan ran two

@@ -92,6 +92,17 @@ def request(gateway, method, path, key=None, timeout=10.0):
         return None, f"{type(e).__name__}: {e}"
 
 
+def read(gateway, path, wait=60.0):
+    """A GET that is asked again while its answer is not 200: a shard whose
+    leadership moves answers 503 until its next leader runs it (ADR 0206)."""
+    deadline = time.time() + wait
+    while True:
+        code, text = request(gateway, "GET", path)
+        if code == 200 or time.time() > deadline:
+            return code, text
+        time.sleep(0.5)
+
+
 def settled(statuses, stay, left):
     """What is still wrong with the shards as the members that stay see
     them; empty once every shard has left the member behind."""
@@ -228,7 +239,7 @@ def main():
         if got != [str(v) for v in range(1, n + 1)]:
             failures.append({"actor": f"counter/{key}", "increments": n, "answers": got})
             continue
-        code, text = request(gateways[0], "GET", f"/counter/{key}")
+        code, text = read(gateways[0], f"/counter/{key}")
         if (code, text.strip()) != (200, str(n)):
             failures.append({"actor": f"counter/{key}", "increments": n,
                              "counter": f"{code} {text[:200]}"})

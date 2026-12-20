@@ -3,7 +3,7 @@
 //! membership changes and leadership moves its leaderships make. Shard 0's
 //! group is the metadata group: its log carries the cluster's records.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -34,6 +34,8 @@ const COVERAGE_LEN: usize = 20;
 /// How long a leader passes over a voter that it has asked to take a shard
 /// over, and that did not (#1999).
 const ASK_AGAIN: Duration = Duration::from_secs(10);
+/// The seconds of commits that a shard's load covers (ADR 0206).
+const LOAD_WINDOW: usize = if cfg!(test) { 3 } else { 60 };
 
 /// How a member reaches the others.
 pub trait Network: Send + Sync + 'static {
@@ -1097,7 +1099,9 @@ impl Member {
 
     /// The upkeep of the shards this member leads, every second: members the
     /// book names join as learners, the selected voters catch up and take
-    /// over, removed members leave, and a shard moves to its preferred leader.
+    /// over, removed members leave, and a shard moves to its preferred leader
+    /// unless that leader would then carry more than this member does. The
+    /// most loaded member hands one shard to a less loaded voter (ADR 0206).
     /// A member that leaves or is drained hands its shards over, a drained one
     /// shard 0 last: losing it restarts the member (ADR 0201). A transfer
     /// holds the shard's appends until it is done or given up, so a voter that
@@ -1105,6 +1109,8 @@ impl Member {
     async fn manage(&self) {
         let mut moved_at = Duration::ZERO;
         let mut asked = BTreeMap::<(GroupId, NodeId), Duration>::new();
+        let mut relieved = BTreeMap::<GroupId, Duration>::new();
+        let mut load = Load::default();
         loop {
             self.env.clock.sleep(Duration::from_secs(1)).await;
             self.read_through(self.meta().commit()).await;
@@ -1113,6 +1119,13 @@ impl Member {
             let drained = members.get(&self.id).is_some_and(|m| m.drained());
             let leaving = self.is_removed();
             let book: Vec<_> = members.into_values().collect();
+            let commits = self.groups.iter().map(|g| {
+                let status = lock(g).status();
+                (status.commit, status.leader)
+            });
+            load.observe(self.id, commits);
+            load.export(&book);
+            let mut led = Vec::new();
             for s in 0..self.shards() {
                 let Some(g) = self.group(s) else { continue };
                 let status = g.status();
@@ -1147,6 +1160,7 @@ impl Member {
                     let _one = self.changes.lock().await;
                     self.read_through(self.meta().commit()).await;
                     if !current_book(&self.book).members.values().eq(&book) {
+                        led.clear();
                         break;
                     }
                     let latest = g.status();
@@ -1176,17 +1190,227 @@ impl Member {
                 if leaving || drained || now < moved_at + Duration::from_secs(1) {
                     continue;
                 }
-                if let Some(to) = placement_target(s, &mut able, &book, voters.as_ref())
-                    && to != self.id
-                {
+                led.push((s, able, voters));
+            }
+            let now = self.env.clock.monotonic();
+            let window = Duration::from_secs(LOAD_WINDOW as u64);
+            let rested = |s: GroupId| relieved.get(&s).is_none_or(|at| now >= *at + window);
+            if let Some((s, to, after)) = next_move(self.id, &led, &book, &load, rested)
+                && let Some(g) = self.group(s)
+            {
+                if let Some(after) = after {
+                    let (mine, moved) = (load.of(self.id), load.shard(s));
+                    tracing::info!(
+                        shard = s,
+                        to,
+                        mine,
+                        moved,
+                        after,
+                        "moving the shard to a less loaded member"
+                    );
+                    relieved.insert(s, now);
+                } else {
                     tracing::info!(shard = s, to, "moving the shard to its preferred leader");
-                    g.transfer_leadership(to);
-                    asked.insert((s, to), now);
-                    moved_at = now;
                 }
+                g.transfer_leadership(to);
+                asked.insert((s, to), now);
+                moved_at = now;
             }
         }
     }
+}
+
+/// The one move of an upkeep among the shards that member `me` leads, each
+/// with its status and the voters that the zones select: a shard, its next
+/// leader, and for a move to a less loaded member the higher of the two
+/// loads after it (ADR 0206). An idle shard goes to its preferred leader
+/// first. A busy one goes there when that member would not carry more than
+/// `me` does, unless a shard that has `rested` can relieve `me`.
+fn next_move(
+    me: NodeId,
+    led: &[(GroupId, GroupStatus, Option<BTreeSet<NodeId>>)],
+    book: &[pb::ClusterMember],
+    load: &Load,
+    rested: impl Fn(GroupId) -> bool,
+) -> Option<(GroupId, NodeId, Option<u64>)> {
+    let (mut home, mut relief) = (None, None::<(GroupId, NodeId, u64)>);
+    for (s, status, voters) in led {
+        let placed = voters
+            .as_ref()
+            .is_none_or(|want| *want == status.membership.voters);
+        let mut able = status.clone();
+        let prefers = placement_target(*s, &mut able, book, voters.as_ref())
+            .filter(|to| *to != me && !(placed && load.keeps(*s, me, *to)));
+        match prefers {
+            Some(to) if !(placed && load.busy(*s)) => return Some((*s, to, None)),
+            Some(to) => home = home.or(Some((*s, to, None))),
+            None => {}
+        }
+        if placed
+            && rested(*s)
+            && let Some((to, after)) = load.relief(me, *s, &able, book)
+            && relief.is_none_or(|(_, _, least)| after < least)
+        {
+            relief = Some((*s, to, after));
+        }
+    }
+    relief.map(|(s, to, after)| (s, to, Some(after))).or(home)
+}
+
+/// The log records that each shard committed over the last [`LOAD_WINDOW`]
+/// seconds on this member's replica, and each member's sum over the shards
+/// it leads (ADR 0206).
+#[derive(Debug, Default)]
+struct Load {
+    /// Each shard's commit index at the last upkeeps, a window of them.
+    seen: Vec<VecDeque<Lsn>>,
+    /// Whether this member has led a shard since it started.
+    led: bool,
+    shards: Vec<u64>,
+    leaders: Vec<Option<NodeId>>,
+    members: BTreeMap<NodeId, u64>,
+}
+
+impl Load {
+    /// Takes each shard's commit index and leader, in the shards' order.
+    /// Until member `me` first leads a shard its replicas were catching
+    /// up, so its figures start again then.
+    fn observe(&mut self, me: NodeId, shards: impl Iterator<Item = (Lsn, Option<NodeId>)>) {
+        let shards: Vec<_> = shards.collect();
+        if !self.led && shards.iter().any(|(_, leader)| *leader == Some(me)) {
+            self.led = true;
+            self.seen.clear();
+        }
+        self.shards.clear();
+        self.leaders.clear();
+        self.members.clear();
+        for (s, (commit, leader)) in shards.into_iter().enumerate() {
+            if self.seen.len() == s {
+                self.seen.push(VecDeque::new());
+            }
+            let seen = &mut self.seen[s];
+            seen.push_back(commit);
+            if seen.len() > LOAD_WINDOW + 1 {
+                seen.pop_front();
+            }
+            let load = commit.saturating_sub(seen[0]);
+            self.shards.push(load);
+            self.leaders.push(leader);
+            if let Some(leader) = leader {
+                *self.members.entry(leader).or_default() += load;
+            }
+        }
+    }
+
+    /// The seconds that the figures cover: a window, or less after a start.
+    fn seconds(&self) -> u64 {
+        self.seen.first().map_or(0, |seen| seen.len() as u64 - 1)
+    }
+
+    /// A member hands no shard to a less loaded one before its figures
+    /// cover a window.
+    fn cold(&self) -> bool {
+        !self.led || self.seconds() < LOAD_WINDOW as u64
+    }
+
+    fn shard(&self, shard: GroupId) -> u64 {
+        self.shards.get(shard as usize).copied().unwrap_or(0)
+    }
+
+    fn of(&self, member: NodeId) -> u64 {
+        self.members.get(&member).copied().unwrap_or(0)
+    }
+
+    /// Whether `shard` committed a record a second or more. Under that it
+    /// moves as an idle shard does.
+    fn busy(&self, shard: GroupId) -> bool {
+        let load = self.shard(shard);
+        load > 0 && load >= self.seconds()
+    }
+
+    /// Whether `shard` stays with its leader `from` although it prefers
+    /// `to`: with it, `to` would carry more than `from` does now.
+    fn keeps(&self, shard: GroupId, from: NodeId, to: NodeId) -> bool {
+        self.busy(shard) && self.of(to) + self.shard(shard) > self.of(from)
+    }
+
+    /// The voter that takes `shard` off `me`, the most loaded member, and
+    /// the higher of their two loads after that. The least loaded of the
+    /// voters that can lead it, when it carries over 10 % less than `me`
+    /// and, with the shard, still at least 5 % less than `me` does now.
+    ///
+    /// Or in exchange: the voter then carries about what `me` does, and
+    /// leads a smaller busy shard that its own upkeep hands back by this
+    /// rule, after which each is at least 5 % below what `me` carries now.
+    fn relief(
+        &self,
+        me: NodeId,
+        shard: GroupId,
+        status: &GroupStatus,
+        book: &[pb::ClusterMember],
+    ) -> Option<(NodeId, u64)> {
+        let (mine, load) = (self.of(me), self.shard(shard));
+        let most = !self.members.values().any(|l| *l > mine);
+        if self.cold() || shard == SHARD_0 || !self.busy(shard) || !most {
+            return None;
+        }
+        let (theirs, to) = status
+            .peers
+            .iter()
+            .filter(|p| can_lead(p, status, book, false))
+            .map(|p| (self.of(p.id), p.id))
+            .min()?;
+        let after = theirs + load;
+        if (mine - theirs) * 10 <= mine {
+            return None;
+        }
+        if after * 20 <= mine * 19 {
+            return Some((to, after.max(mine - load)));
+        }
+        let returns = |back: GroupId| {
+            let net = load.saturating_sub(self.shard(back));
+            back != SHARD_0
+                && self.leaders.get(back as usize) == Some(&Some(to))
+                && self.busy(back)
+                && net * 20 >= mine
+                && (theirs + net) * 20 <= mine * 19
+                && (mine - net) * 20 <= after * 18
+        };
+        let exchange = after * 20 <= mine * 21 && (0..self.shards.len() as GroupId).any(returns);
+        exchange.then_some((to, mine))
+    }
+
+    /// Sets `kronik_cluster_member_load` to the load of each member of
+    /// `book`.
+    fn export(&self, book: &[pb::ClusterMember]) {
+        let members: Vec<(String, f64)> = book
+            .iter()
+            .filter(|m| !m.removed)
+            .map(|m| (m.node.to_string(), self.of(m.node) as f64))
+            .collect();
+        let series: Vec<_> = members
+            .iter()
+            .map(|(id, load)| ([("member", id.as_str())], *load))
+            .collect();
+        kronik_metrics::set_all("kronik_cluster_member_load", &series);
+    }
+}
+
+/// Whether voter `p` of a shard can take it over now: it stays in the
+/// cluster, is drained or not as `drained` says, and has every committed
+/// entry.
+fn can_lead(
+    p: &raft::PeerStatus,
+    status: &GroupStatus,
+    book: &[pb::ClusterMember],
+    drained: bool,
+) -> bool {
+    p.active
+        && p.matched >= status.commit
+        && status.membership.voters.contains(&p.id)
+        && book
+            .iter()
+            .any(|m| m.node == p.id && !m.removed && m.drained() == drained)
 }
 
 /// Who takes over a shard of a member that is `leaving`, or else drained: a
@@ -1205,14 +1429,7 @@ fn handover_target(
         status
             .peers
             .iter()
-            .rfind(|p| {
-                p.active
-                    && p.matched >= status.commit
-                    && status.membership.voters.contains(&p.id)
-                    && book
-                        .iter()
-                        .any(|m| m.node == p.id && !m.removed && m.drained() == drained)
-            })
+            .rfind(|p| can_lead(p, status, book, drained))
             .map(|p| p.id)
     };
     if leaving {
@@ -2829,6 +3046,295 @@ mod tests {
         );
     }
 
+    /// A window's load: each shard's records in it and its leader.
+    fn measured(shards: &[(u64, NodeId)]) -> Load {
+        let window = VecDeque::from(vec![0; LOAD_WINDOW + 1]);
+        let mut load = Load {
+            led: true,
+            ..Load::default()
+        };
+        for (records, leader) in shards {
+            load.seen.push(window.clone());
+            load.shards.push(*records);
+            load.leaders.push(Some(*leader));
+            *load.members.entry(*leader).or_default() += records;
+        }
+        load
+    }
+
+    /// #2002: a shard's load is what it committed over the window, on the
+    /// member that leads it now. A member starts its figures when it first
+    /// leads a shard, and relies on them once they cover a window.
+    #[test]
+    fn a_shards_load_is_what_it_committed_in_the_window() {
+        let window = LOAD_WINDOW as u64;
+        let mut load = Load::default();
+        load.observe(1, [(0, Some(2)), (0, Some(2))].into_iter());
+        load.observe(1, [(40, Some(2)), (5000, Some(2))].into_iter());
+        assert_eq!(load.members, BTreeMap::from([(2, 5040)]), "catching up");
+        assert!(load.cold());
+        for upkeep in 0..=window {
+            assert!(load.cold(), "after {upkeep} upkeeps");
+            let commits = [(40, Some(1)), (5000 + 10 * upkeep, Some(2))];
+            load.observe(1, commits.into_iter());
+            assert_eq!(load.shards, [0, 10 * upkeep]);
+            assert_eq!(load.seconds(), upkeep);
+        }
+        assert!(!load.cold());
+        assert_eq!(load.members, BTreeMap::from([(1, 0), (2, 10 * window)]));
+        load.observe(
+            1,
+            [(40, None), (5000 + 10 * window + 7, Some(1))].into_iter(),
+        );
+        assert_eq!(
+            load.shards,
+            [0, 10 * window - 3],
+            "the window does not grow"
+        );
+        assert_eq!(load.members, BTreeMap::from([(1, 10 * window - 3)]));
+        load.observe(1, [(0, Some(1)), (0, Some(1))].into_iter());
+        assert_eq!(load.shards, [0, 0], "a log that was opened again");
+        assert!(!load.cold());
+    }
+
+    /// #2002: a shard does not go to its preferred leader when that member
+    /// would then carry more than the leader does now. A shard goes when it
+    /// is idle, or commits under one record a second.
+    #[test]
+    fn a_loaded_shard_stays_where_its_preferred_leader_would_carry_more() {
+        let slow = LOAD_WINDOW as u64 - 1;
+        let load = measured(&[(50, 1), (40, 1), (60, 2), (0, 1), (slow, 1)]);
+        assert!(load.keeps(1, 1, 2), "60 + 40 is more than 90");
+        assert!(!load.keeps(3, 1, 2), "an idle shard");
+        assert!(!load.keeps(4, 1, 2), "under one record a second");
+        assert!(!load.keeps(1, 1, 3), "member 3 leads nothing");
+        let load = measured(&[(50, 1), (20, 1), (50, 2)]);
+        assert!(!load.keeps(1, 1, 2), "50 + 20 is what member 1 has");
+        let mut starting = measured(&[(slow, 1), (1, 2)]);
+        starting.seen.iter_mut().for_each(|seen| seen.truncate(2));
+        assert!(starting.keeps(0, 1, 2), "{slow} records in a second");
+    }
+
+    /// #2002: only the most loaded member hands a shard over, to the least
+    /// loaded voter that can lead it, and only a move that leaves that
+    /// voter clearly below what the member carried. Shard 0 stays.
+    #[test]
+    fn the_most_loaded_member_hands_a_shard_to_the_least_loaded_voter() {
+        let book = [member(1, false), member(2, false), member(3, false)];
+        let all = status(&[1, 2, 3], &[], &[(2, 100), (3, 100)]);
+        let load = measured(&[(30, 1), (40, 1), (30, 1), (50, 2), (20, 3)]);
+        assert_eq!(load.relief(1, 1, &all, &book), Some((3, 60)));
+        assert_eq!(load.relief(1, 2, &all, &book), Some((3, 70)));
+        assert_eq!(load.relief(1, 0, &all, &book), None, "shard 0");
+        assert_eq!(load.relief(2, 3, &all, &book), None, "not the most loaded");
+        assert_eq!(load.relief(3, 4, &all, &book), None);
+
+        let behind = status(&[1, 2, 3], &[], &[(2, 100), (3, 99)]);
+        assert_eq!(load.relief(1, 1, &behind, &book), Some((2, 90)));
+        let no_vote = status(&[1, 2], &[3], &[(2, 100), (3, 100)]);
+        assert_eq!(load.relief(1, 1, &no_vote, &book), Some((2, 90)));
+        let on_leave = [member(1, false), member(2, false), drained(3)];
+        assert_eq!(load.relief(1, 1, &all, &on_leave), Some((2, 90)));
+        let leaving = [member(1, false), member(2, false), member(3, true)];
+        assert_eq!(load.relief(1, 1, &all, &leaving), Some((2, 90)));
+        let alone = status(&[1], &[], &[]);
+        assert_eq!(load.relief(1, 1, &alone, &book), None);
+
+        let close = measured(&[(60, 1), (40, 1), (91, 2), (90, 3)]);
+        assert_eq!(close.relief(1, 1, &all, &book), None, "within 10 %");
+        let coarse = measured(&[(0, 1), (50, 1), (50, 1), (46, 2), (80, 3)]);
+        assert_eq!(coarse.relief(1, 1, &all, &book), None, "46 + 50 is over 95");
+        let fits = measured(&[(0, 1), (50, 1), (50, 1), (45, 2), (80, 3)]);
+        assert_eq!(fits.relief(1, 1, &all, &book), Some((2, 95)));
+        let swap = measured(&[(0, 1), (60, 1), (60, 1), (30, 2), (30, 2), (90, 3)]);
+        assert_eq!(swap.relief(1, 1, &all, &book), Some((2, 120)), "60 for 30");
+        let twice = measured(&[(0, 1), (60, 1), (60, 1), (60, 2), (90, 3)]);
+        assert_eq!(twice.relief(1, 1, &all, &book), None, "nothing smaller");
+        let near = measured(&[(0, 1), (60, 1), (60, 1), (56, 2), (90, 3)]);
+        assert_eq!(near.relief(1, 1, &all, &book), None, "4 of 120 is no gain");
+        let pinned = measured(&[(30, 2), (60, 1), (60, 1), (30, 2), (90, 3)]);
+        assert_eq!(pinned.relief(1, 1, &all, &book), Some((2, 120)));
+        let only_0 = measured(&[(57, 2), (60, 1), (60, 1), (2, 2), (90, 3)]);
+        assert_eq!(only_0.relief(1, 1, &all, &book), None, "shard 0 stays");
+
+        let slow = LOAD_WINDOW as u64 - 1;
+        let idle = measured(&[(100, 1), (0, 1), (slow, 1), (0, 2)]);
+        assert_eq!(idle.relief(1, 1, &all, &book), None);
+        assert_eq!(idle.relief(1, 2, &all, &book), None, "under one a second");
+        let mut cold = measured(&[(30, 1), (40, 1), (30, 1), (50, 2), (20, 3)]);
+        cold.seen
+            .iter_mut()
+            .for_each(|seen| seen.truncate(LOAD_WINDOW));
+        assert_eq!(cold.relief(1, 1, &all, &book), None);
+        let never_led = Load {
+            led: false,
+            ..measured(&[(30, 1), (40, 1), (30, 1), (50, 2), (20, 3)])
+        };
+        assert_eq!(never_led.relief(1, 1, &all, &book), None);
+    }
+
+    /// One upkeep of every member in turn, with the move [`next_move`]
+    /// gives it; the moves made. Every member is a voter of every shard and
+    /// has every entry.
+    fn upkeep(leaders: &mut [NodeId], records: &[u64], book: &[pb::ClusterMember]) -> usize {
+        let ids: Vec<NodeId> = book.iter().map(|m| m.node).collect();
+        let mut moves = 0;
+        for me in &ids {
+            let shards: Vec<_> = records
+                .iter()
+                .copied()
+                .zip(leaders.iter().copied())
+                .collect();
+            let load = measured(&shards);
+            let others = ids.iter().filter(|id| *id != me);
+            let peers: Vec<_> = others.map(|id| (*id, 100)).collect();
+            let mut status = status(&ids, &[], &peers);
+            status.leader = Some(*me);
+            let led: Vec<_> = (0..leaders.len())
+                .filter(|s| leaders[*s] == *me)
+                .map(|s| (s as GroupId, status.clone(), None))
+                .collect();
+            if let Some((s, to, _)) = next_move(*me, &led, book, &load, |_| true) {
+                leaders[s as usize] = to;
+                moves += 1;
+            }
+        }
+        moves
+    }
+
+    /// The members' loads, and how far the least loaded is below the most
+    /// loaded one, in percent of the latter.
+    fn spread(leaders: &[NodeId], records: &[u64], ids: &[NodeId]) -> (Vec<u64>, u64) {
+        let of = |id: &NodeId| {
+            let led = leaders
+                .iter()
+                .zip(records)
+                .filter(|(leader, _)| *leader == id);
+            led.map(|(_, records)| records).sum::<u64>()
+        };
+        let loads: Vec<u64> = ids.iter().map(of).collect();
+        let (most, least) = (loads.iter().max().unwrap(), loads.iter().min().unwrap());
+        let percent = (most - least) * 100 / most.max(&1);
+        (loads, percent)
+    }
+
+    /// #2002, M17's first criterion: three members lead the shards that
+    /// prefer them, with most of the work on the shards of one. A fourth
+    /// joins and gets shards without being given any, until the members'
+    /// loads are within the brief's 20 %, and then nothing moves. A planned
+    /// leave spreads its shards over the three that stay. Once the work
+    /// stops, every shard returns to its preferred leader.
+    #[test]
+    fn a_new_member_gets_shards_until_the_loads_are_within_a_fifth() {
+        let records: Vec<u64> = (0..16)
+            .map(|s| [120, 900, 150, 200][s % 4] + 7 * s as u64)
+            .collect();
+        let three = [1, 2, 3].map(|id| member(id, false));
+        let mut leaders: Vec<NodeId> = (0..16).map(|s| [1, 2, 3][s % 3]).collect();
+        let settle = |leaders: &mut [NodeId], book: &[pb::ClusterMember]| {
+            let mut moves = Vec::new();
+            while moves.last() != Some(&0) {
+                moves.push(upkeep(leaders, &records, book));
+                assert!(moves.len() < 60, "the shards keep moving: {moves:?}");
+            }
+            assert_eq!(upkeep(leaders, &records, book), 0);
+            moves.iter().sum::<usize>()
+        };
+        settle(&mut leaders, &three);
+        let (before, _) = spread(&leaders, &records, &[1, 2, 3]);
+
+        let four = [1, 2, 3, 4].map(|id| member(id, false));
+        let moved = settle(&mut leaders, &four);
+        let (after, percent) = spread(&leaders, &records, &[1, 2, 3, 4]);
+        assert!(
+            percent <= 20,
+            "{before:?} became {after:?}: {percent} % apart"
+        );
+        assert!(after[3] > 0 && moved <= 16, "{moved} moves to {leaders:?}");
+        assert_eq!(leaders[0], 1, "shard 0 moved");
+
+        let on_leave = [
+            member(1, false),
+            member(2, false),
+            drained(3),
+            member(4, false),
+        ];
+        leaders.iter_mut().filter(|l| **l == 3).for_each(|l| *l = 4);
+        settle(&mut leaders, &on_leave);
+        let (left, percent) = spread(&leaders, &records, &[1, 2, 4]);
+        assert!(
+            percent <= 20,
+            "{after:?} became {left:?}: {percent} % apart"
+        );
+        assert!(!leaders.contains(&3), "a drained member leads {leaders:?}");
+
+        let idle = vec![0; 16];
+        while upkeep(&mut leaders, &idle, &four) > 0 {}
+        let preferred: Vec<NodeId> = (0..16).map(|s| [1, 2, 3, 4][s % 4]).collect();
+        assert_eq!(leaders[1..], preferred[1..]);
+        let (by_count, percent) = spread(&preferred, &records, &[1, 2, 3, 4]);
+        assert!(percent > 20, "equal counts were enough: {by_count:?}");
+    }
+
+    /// #2002: shards too coarse for one move. Half the shards are busy, one
+    /// in two of them twice as much as the others, as
+    /// `scripts/cluster-balance.py` has them. After the join one member
+    /// leads two of the heavy ones and the least loaded two light ones: no
+    /// move of one shard brings them closer, an exchange does. Two equal
+    /// shards are not exchanged, however often the members look.
+    #[test]
+    fn members_exchange_a_heavy_shard_for_a_light_one() {
+        let records: Vec<u64> = (0..16).map(|s| [0, 610, 305, 0][s % 4]).collect();
+        let three = [1, 2, 3].map(|id| member(id, false));
+        let four = [1, 2, 3, 4].map(|id| member(id, false));
+        let mut leaders: Vec<NodeId> = (0..16).map(|s| [1, 2, 3][s % 3]).collect();
+        for book in [&three[..], &four[..]] {
+            let mut moves = Vec::new();
+            while moves.last() != Some(&0) {
+                moves.push(upkeep(&mut leaders, &records, book));
+                assert!(moves.len() < 60, "the shards keep moving: {moves:?}");
+            }
+            let ids: Vec<NodeId> = book.iter().map(|m| m.node).collect();
+            let (loads, percent) = spread(&leaders, &records, &ids);
+            assert!(
+                percent <= 20,
+                "{loads:?} with {leaders:?}: {percent} % apart"
+            );
+        }
+
+        let mut received: Vec<NodeId> = (0..16).map(|s| [1, 2, 3, 4][s % 4]).collect();
+        for (s, leader) in [(1, 1), (6, 1), (10, 1), (5, 3), (9, 4), (14, 4)] {
+            received[s] = leader;
+        }
+        assert_eq!(upkeep(&mut received, &records, &four), 1);
+        assert_eq!(
+            (received[1], received[6]),
+            (1, 2),
+            "the heavy shard went back"
+        );
+        assert_eq!(upkeep(&mut received, &records, &four), 0, "{received:?}");
+
+        let mut one_fits: Vec<NodeId> = (0..16).map(|s| [1, 2, 3][s % 3]).collect();
+        for (s, leader) in [(5, 2), (6, 2), (9, 3), (10, 1), (13, 1)] {
+            one_fits[s] = leader;
+        }
+        assert_eq!(upkeep(&mut one_fits, &records, &three), 1);
+        assert_eq!(
+            (one_fits[1], one_fits[6]),
+            (2, 1),
+            "an exchange where one move fits"
+        );
+        assert_eq!(upkeep(&mut one_fits, &records, &three), 0, "{one_fits:?}");
+
+        let two_busy = [0, 600, 0, 0, 598, 0, 0];
+        let mut leaders: Vec<NodeId> = vec![1, 2, 3, 1, 2, 3, 1];
+        assert_eq!(upkeep(&mut leaders, &two_busy, &three), 1);
+        assert_eq!(leaders, [1, 1, 3, 1, 2, 3, 1]);
+        for _ in 0..10 {
+            assert_eq!(upkeep(&mut leaders, &two_busy, &three), 0, "{leaders:?}");
+        }
+    }
+
     /// The shards that each of `members` leads.
     fn shards_led(members: &[Arc<Member>]) -> Vec<Vec<GroupId>> {
         let leads = |m: &Member, s| m.group(s).unwrap().status().leads();
@@ -2970,6 +3476,62 @@ mod tests {
             led[gone].is_empty() && led.iter().flatten().count() == 4
         })
         .await;
+        for (id, member) in (1..).zip(&members) {
+            settled(member, &dir.path().join(format!("{id}"))).await;
+        }
+    }
+
+    /// #2002: two busy shards with one leader do not stay there: the member
+    /// hands one to a voter that leads less, which keeps it although the
+    /// shard prefers the first, and nothing moves after that. Once both are
+    /// idle the shard returns.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_member_hands_one_of_two_busy_shards_over_until_they_are_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let (members, _) = three_connected(dir.path(), 7).await;
+        until_led(&members, "each leads its shards", balanced(7)).await;
+        let busy = shards_led(&members)[(first(&members) + 1) % 3].clone();
+        assert_eq!(busy.len(), 2, "{busy:?}");
+        let (writers, written, env) = (members.clone(), busy.clone(), members[0].env.clone());
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let writing = members[0].env.spawn("test-writer", async move {
+            while !stopped.load(Ordering::SeqCst) {
+                for s in &written {
+                    let mut groups = writers.iter().map(|m| m.group(*s).unwrap());
+                    if let Some(leader) = groups.find(|g| g.status().leads()) {
+                        let record = Record::SnapshotMarker(pb::SnapshotMarker::default());
+                        let written = leader.propose(record);
+                        let _ = env.timeout(Duration::from_millis(100), written).await;
+                    }
+                }
+                env.clock.sleep(Duration::from_millis(5)).await;
+            }
+        });
+        until_led(&members, "the busy shards have a leader each", |led| {
+            let together = |led: &Vec<GroupId>| busy.iter().all(|s| led.contains(s));
+            led.iter().flatten().count() == 7 && !led.iter().any(together)
+        })
+        .await;
+        let moved = shards_led(&members);
+        for _ in 0..4 * LOAD_WINDOW {
+            members[0].env.clock.sleep(Duration::from_secs(1)).await;
+            assert_eq!(shards_led(&members), moved, "a shard moved again");
+        }
+        let exported = kronik_metrics::render();
+        let loads: Vec<bool> = (1..=3)
+            .map(|id| format!("kronik_cluster_member_load{{member=\"{id}\"}} "))
+            .map(|series| exported.split_once(&series).expect("a member's load").1)
+            .map(|rest| !rest.starts_with("0\n"))
+            .collect();
+        let busy_leaders: Vec<bool> = moved
+            .iter()
+            .map(|led| busy.iter().any(|s| led.contains(s)))
+            .collect();
+        assert_eq!(loads, busy_leaders, "{exported}");
+        stop.store(true, Ordering::SeqCst);
+        writing.await.unwrap();
+        until_led(&members, "the idle shard returns", balanced(7)).await;
         for (id, member) in (1..).zip(&members) {
             settled(member, &dir.path().join(format!("{id}"))).await;
         }

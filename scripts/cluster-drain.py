@@ -22,13 +22,16 @@ service then runs for --window seconds, is stopped for as long and runs again
 for as long, and the drain is ended. Every actor is incremented once more
 after the shards are back. The test fails when
 
-- a command fails, or does not name the shards that the member led,
+- a command fails, or does not name shard 0 among the shards that the
+  member led (the others can move to a member that carries less, ADR 0206),
 - from the drain's success until its end is asked for, a member that runs
   sees the drained one lead a shard, or does not have it as the ACTIVE and
   drained member of the same id,
 - no increment is answered while the member is stopped,
 - within --wait seconds of its start the member has not caught up, or of the
-  end every shard but 0 is not with its preferred leader,
+  end a shard but 0 is not with its preferred leader while that member
+  leads no shard (one that leads can carry more than the shard's leader,
+  and then the shard stays, ADR 0206),
 - the member's own identity file has changed,
 - an increment has no answer within two minutes, or
 - an actor's answers are not 1, 2, ... up to its increments, each once, or
@@ -84,9 +87,22 @@ def request(gateway, method, path, key=None, timeout=10.0):
         return None, f"{type(e).__name__}: {e}"
 
 
+def read(gateway, path, wait=60.0):
+    """A GET that is asked again while its answer is not 200: a shard whose
+    leadership moves answers 503 until its next leader runs it (ADR 0206)."""
+    deadline = time.time() + wait
+    while True:
+        code, text = request(gateway, "GET", path)
+        if code == 200 or time.time() > deadline:
+            return code, text
+        time.sleep(0.5)
+
+
 def wrong(statuses, node, drained):
     """What in the members' statuses is not as it has to be while `node` is
-    `drained`, or after the end of its drain; empty once nothing is."""
+    `drained`, or after the end of its drain; empty once nothing is. After
+    the end a shard is with its preferred leader, or that member leads
+    another: then it can carry more than the shard's leader (ADR 0206)."""
     out = []
     for n, s in statuses.items():
         if s is None:
@@ -95,12 +111,15 @@ def wrong(statuses, node, drained):
         book = [(m["persisted_phase"], m["drained"]) for m in s["members"] if m["member_id"] == node]
         if book != [("ACTIVE", drained)]:
             out.append(f"member {n} has member {node} as {book}")
+        leading = {g["leader_member_id"] for g in s["shards"]}
         for g in s["shards"]:
             shard, leader = g["shard_id"], g["leader_member_id"]
             voters = sorted(g["local"]["voters"])
             if drained and leader == node:
                 out.append(f"member {n} sees member {node} lead shard {shard}")
-            if not drained and shard and (not voters or leader != voters[shard % len(voters)]):
+            prefers = voters[shard % len(voters)] if voters else None
+            if not drained and shard and (
+                    leader is None or leader != prefers and prefers not in leading):
                 out.append(f"member {n} sees member {leader} lead shard {shard}")
     return out
 
@@ -181,8 +200,10 @@ def main():
         commands[name] = {"took_s": round(time.time() - start, 1), "answered": answered(),
                           "output": (r.stdout + r.stderr).strip()[-2000:]}
         want = {"dry_run": name == "plan", "cluster_id": s["cluster_id"], "member_id": node,
-                "drained": name != "end", "led_shards": [] if name == "end" else led}
-        if r.returncode != 0 or json.loads(r.stdout) != want:
+                "drained": name != "end"}
+        answer = json.loads(r.stdout) if r.returncode == 0 else {}
+        shards = answer.pop("led_shards", None)
+        if answer != want or (shards != [] if name == "end" else 0 not in (shards or [])):
             raise SystemExit(f"{name}: {commands[name]['output']}")
 
     def ask(nodes):
@@ -241,7 +262,7 @@ def main():
         if got != [str(v) for v in range(1, n + 1)]:
             failures.append({"actor": f"counter/{key}", "increments": n, "answers": got})
             continue
-        code, text = request(gateways[0], "GET", f"/counter/{key}")
+        code, text = read(gateways[0], f"/counter/{key}")
         if (code, text.strip()) != (200, str(n)):
             failures.append({"actor": f"counter/{key}", "increments": n,
                              "counter": f"{code} {text[:200]}"})

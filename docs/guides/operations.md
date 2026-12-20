@@ -1874,6 +1874,50 @@ rather than starting it from an older copy. A member that refuses a shard
 for its engine logs `ENGINE_VERSION_MISMATCH` without `refusing leadership`
 and [leads the shard again without a restart](#cluster-members).
 
+### Leadership follows the load
+
+A shard's leader runs its turns, so a member's work is that of the shards it
+leads. Each shard above 0 prefers one of its voters by its number, which
+gives the members equal numbers of shards. Members also even out what the
+shards carry (M17, [ADR 0206](../adr/0206-balance-leadership-by-committed-records.md)):
+
+- A shard's load is the log records it committed in the last 60 seconds.
+  A member's load is the sum over the shards it leads.
+- A busy shard, one that commits a record a second or more, does not move
+  to its preferred leader while that member, with it, would carry more
+  than the shard's leader does now.
+- The most loaded member hands one busy shard a second to the least loaded
+  voter that can lead it, while that one carries more than 10 % less and
+  the move leaves it at least 5 % below. Shard 0 never moves this way.
+  Where no shard is small enough, the two exchange a heavy one for a light
+  one.
+
+So a member that joins gets shards without anybody assigning them, until
+the members are within the brief's 20 % of each other. A cluster without
+work keeps every shard with its preferred leader, and one whose work
+stopped returns to that within about a minute. Each handover interrupts the
+shard's turns in flight, which the next leader resumes.
+
+To see it, read the gauge `kronik_cluster_member_load` at
+[`/metrics`](#metrics-and-healthz) of the member that leads shard 0 (under
+the root service the others do not serve it): one series per member, as
+that member's replicas saw it. The share that the lowest is below the
+highest is the figure to hold against 20 %. The same numbers follow from
+`kronik cluster status --json` alone: read `local.commit_index` of every
+shard twice, 60 seconds apart, and sum the advances by `leader_member_id`.
+Each move is logged by the member that gives the shard away, as `moving the
+shard to a less loaded member` with the shard, the member that takes it,
+the load it moved and the giver's own.
+
+Limits. A member gives no shard away in the minute after it first leads
+one: it starts its figures then, because its replicas were catching up
+before. Two members can hand a new member a shard in the same second, so it
+can carry more than they do for that minute, and then gives one back. A
+member gives the same shard away at most once a minute. One shard that
+carries most of a member's load cannot be split, so the members stay apart.
+The measure counts records, not what a turn costs to run. A drain or a leave
+hands a shard over whatever it carries.
+
 ### Placing voters across failure zones
 
 Use the same placement-aware build on every member. Give each a label for
@@ -1942,7 +1986,8 @@ not use `kronik cluster leave` for it, which retires the id for good.
    `live` with `metadata_lag: 0`, and no leader shows a shard as
    `under_replicated`.
 5. End the drain. The member may lead shards from then on, and those that
-   prefer it return within seconds:
+   prefer it return within seconds. A busy one stays with its leader once
+   the member carries as much ([Leadership follows the load](#leadership-follows-the-load)):
 
    ```sh
    kronik node drain 2 --reason "kernel updated" --end
@@ -1996,11 +2041,13 @@ What a cluster does not do yet (the features refused above) is listed in the
 design's §9.
 
 The scripts `scripts/cluster-*.py` check a running cluster: partitions, a
-slow call, failover, the lists, secrets, connections, retention, privacy, and
-a member that leaves or is drained under load. Each takes the members as
+slow call, failover, the lists, secrets, connections, retention, privacy, a
+member that leaves or is drained under load, and a member that joins uneven
+work and gets its share (`cluster-balance.py`, which also takes the machine
+that joins). Each takes the members as
 `--hosts`, SSH targets, or `docker:CONTAINER` for a member in a container on
 the machine that runs it. The `cluster` job of the `nightly` workflow runs each
-of the ten against a cluster of its own, three members in containers on one
+of the eleven against a cluster of its own, three members in containers on one
 runner (`scripts/cluster-docker.py`); each run
 keeps their output and every member's configuration, cluster status and
 journal as its `cluster` artifact, for 30 days (`docs/perf.md`, "Nightly
@@ -2156,6 +2203,7 @@ with OIDC, Host must match the configured admin origin:
 | `kronik_foreign_cpu_seconds` | gauge | `isolation`, `name` | CPU time the foreign actor's sandbox has used since it started. It starts again at 0 with every start, so use `rate()` |
 | `kronik_foreign_memory_bytes` | gauge | `isolation`, `name` | Memory of the foreign actor's sandbox, as its memory limit counts it |
 | `kronik_foreign_pids` | gauge | `isolation`, `name` | Processes and threads of the foreign actor's sandbox on the host |
+| `kronik_cluster_member_load` | gauge | `member` | On a cluster member: the log records that the shards each member leads committed in the last 60 seconds, as this member's replicas saw them. See [Leadership follows the load](#leadership-follows-the-load) |
 
 Label values are scrubbed as span attributes are (ADR 0082): a secret value
 or a token spelling in a secret's name, an actor kind or a foreign actor's
