@@ -24,7 +24,8 @@ of their sorted texts, including duplicates. A clean or new path starts at
 zero. On removal, `--ratchet` checks the remaining texts against the file in
 `HEAD` and writes the smaller baseline only if the whole tree passes. Review
 that change alongside the source. Keep documentation, directives, notices
-and safety proofs in place; see [Contributing](../../CONTRIBUTING.md#implementation-comments)
+and safety proofs in place; see
+[Contributing](https://github.com/G-man3207/Kronik/blob/main/CONTRIBUTING.md#implementation-comments)
 for scope.
 
 ## Alternatives
