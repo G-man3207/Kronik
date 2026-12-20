@@ -126,7 +126,14 @@ pub(super) fn scrub_error(error: ScrubError) -> ApiError {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static BUDGET_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn encoded_len<T: Serialize + ?Sized>(value: &T, limit: usize) -> Result<usize> {
+    #[cfg(test)]
+    BUDGET_PASSES.set(BUDGET_PASSES.get() + 1);
     let mut output = BoundedWriter::counting(limit);
     if let Err(error) = serde_json::to_writer(&mut output, value) {
         return Err(if output.exceeded() {
@@ -223,7 +230,7 @@ fn payload(value: &mut Payload, context: &mut Context<'_>) -> Result<()> {
         return Err(scrub_error(error));
     }
     // Reject an oversized encoded source before decoding allocates its byte buffer.
-    encoded_len(value, MAX_JSON_OUTPUT_BYTES)?;
+    let source_size = encoded_len(value, MAX_JSON_OUTPUT_BYTES)?;
     let bytes = value
         .to_bytes()
         .map_err(|_| scrub_error(ScrubError::InvalidText))?;
@@ -234,7 +241,10 @@ fn payload(value: &mut Payload, context: &mut Context<'_>) -> Result<()> {
         .and_then(|matcher| matcher.scrub_if_matched(&bytes, context.remaining))
         .map_err(scrub_error)?;
     let Some(clean) = clean else {
-        context.remaining -= encoded_len(value, context.remaining)?;
+        context.remaining = context
+            .remaining
+            .checked_sub(source_size)
+            .ok_or_else(|| scrub_error(ScrubError::OutputLimit))?;
         return Ok(());
     };
     let text = std::str::from_utf8(&clean).ok();
@@ -1388,6 +1398,39 @@ mod tests {
         assert_eq!(key, expected);
         assert_eq!(body.to_bytes().unwrap(), expected.as_bytes());
         assert_eq!(body.text.as_deref(), Some(expected));
+    }
+
+    #[test]
+    fn large_unchanged_payload_needs_one_budget_pass() {
+        let inventory = [("key", "absent")];
+        let mut value = Payload::from_bytes(&vec![b'a'; 1 << 20]);
+        let mut context = Context::new(&inventory, MAX_JSON_OUTPUT_BYTES);
+        let before = BUDGET_PASSES.get();
+        payload(&mut value, &mut context).unwrap();
+        assert_eq!(BUDGET_PASSES.get() - before, 1);
+        let body = bounded_json(&value).unwrap();
+        assert_eq!(MAX_JSON_OUTPUT_BYTES - context.remaining, body.len());
+    }
+
+    #[test]
+    fn payload_budget_charges_the_exact_encoded_twins_after_scrubbing() {
+        let inventory = [("pin", "X"), ("key", "longer than its replacement")];
+        for (input, expected) in [
+            ("ordinary\n\"", "ordinary\n\""),
+            ("X\n\"", "[secret:pin]\n\""),
+            ("longer than its replacement", "[secret:key]"),
+        ] {
+            let expected = serde_json::to_vec(&Payload::from_bytes(expected.as_bytes())).unwrap();
+            let mut value = Payload::from_bytes(input.as_bytes());
+            let mut short = Context::new(&inventory, expected.len() - 1);
+            let error = payload(&mut value, &mut short).unwrap_err();
+            assert_eq!(error.code, ErrorCode::PayloadTooLarge);
+
+            let mut exact = Context::new(&inventory, expected.len());
+            payload(&mut value, &mut exact).unwrap();
+            assert_eq!(exact.remaining, 0);
+            assert_eq!(bounded_json(&value).unwrap(), expected);
+        }
     }
 
     #[test]
