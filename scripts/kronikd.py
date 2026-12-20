@@ -124,10 +124,12 @@ def unix_api(sock, method, path, data=None, status=200, timeout=60, token=None):
 class Daemon:
     """`kronik serve` on a data directory, its output appended to `log`."""
 
-    def __init__(self, bin, data, sock, port, log, healthy_timeout=60.0, config=None):
+    def __init__(self, bin, data, sock, port, log, healthy_timeout=60.0, config=None, prefix=()):
         """`config`, if given, is a configuration file for --config; the
-        data directory, gateway address and API socket flags override it."""
+        data directory, gateway address and API socket flags override it.
+        A launch prefix must exec the daemon so its PID stays the same."""
         self.bin, self.data, self.sock, self.port = bin, data, sock, port
+        self.prefix = prefix
         self.config = config
         self.healthy_timeout = healthy_timeout
         self.log = open(log, "ab")
@@ -136,7 +138,7 @@ class Daemon:
     def spawn(self, env=None):
         """Starts the process, with `env` added to its environment if given,
         without waiting: a follower of a cluster never answers as healthy."""
-        args = [self.bin, "serve", "--data-dir", self.data, "--http-listen", f"127.0.0.1:{self.port}",
+        args = [*self.prefix, self.bin, "serve", "--data-dir", self.data, "--http-listen", f"127.0.0.1:{self.port}",
                 "--api-socket", self.sock]
         if self.config:
             args += ["--config", self.config]

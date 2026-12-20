@@ -1293,14 +1293,33 @@ and one close per member.
   (`SECONDS`, 600 by default), about 100 incoming and 2,000 outgoing frames
   per second, then every client closing.
 - The driver samples the daemon's `VmRSS`, `RssAnon`, `RssFile`, `VmHWM`
-  and CPU time from `/proc` every 10 s. The growth is from the first sample
-  60 s into the steady phase to the last.
+  and CPU time from `/proc` every 10 s by default. The growth is from the
+  first sample 60 s into the steady phase to the last steady sample.
 - `scripts/acceptance_m24.py restart` (criterion 4) runs 200 clients in 10
   rooms for 90 s, with a graceful restart after a third of it and a
   `SIGKILL` after two thirds; the clients reconnect.
-- The runs below used the test machine, confined as above, and each run's
-  daemon flags came from the driver's defaults plus, where the table says
-  so, `--concurrency 8`.
+- The November runs used the test machine, confined as above, and each
+  run's daemon flags came from the driver's defaults plus, where the table
+  says so, `--concurrency 8`.
+
+To separate delays in the daemon from delays on the host, run
+`M24_DIAGNOSTICS=1 scripts/acceptance-m24.sh load` on Linux with CPUs 0–3,
+cgroup v2 with CPU pressure accounting and permission to start systemd
+scopes. This confines the daemon to CPUs 0–1 and 4 GiB and the clients to
+CPUs 2–3. It does not reserve the underlying physical CPUs. To alternate
+binaries without rebuilding, set `NO_BUILD=1`, `KRONIK_BIN`, `LOADGEN` and
+`CHAT` to use the same load generator and component. Give each run a fresh
+`WORKDIR`: the driver removes the previous contents.
+
+This mode samples every second. In `WORKDIR/report.json`, each steady
+sample's `host` gives the wall time (`unix_s`), the cumulative CPU pressure
+of each scope (`daemon_some_us` and `loadgen_some_us`, PSI `some`), the
+guest's cumulative steal ticks from `/proc/stat` and the time to hash
+1 MiB with SHA-256 on CPU 3 (`probe_us`). `turns` and `over_250_ms` are
+cumulative counts from the chat turn histogram at `/metrics`, not client
+latencies. Subtract adjacent samples to place slow turns in time. A 503
+appears as `metrics_status` instead of counts; it is not a second with
+zero slow turns. The pass thresholds are unchanged.
 
 ### Results with the release build (2026-11-14)
 
