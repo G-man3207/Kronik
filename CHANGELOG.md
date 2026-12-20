@@ -6,6 +6,14 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **SQL: a migration's DDL may not hold a secret's value (#2134).** Secret
+  scrubbing covered the cells a turn wrote but not its DDL, which is
+  recorded and replayed as written. A migration that revealed a secret
+  could put the value in a table default, a view, a trigger or an index,
+  and it stayed in the log, the actor's database, snapshots and backups.
+  Such a migration now fails with `TURN_FAILED`, the error naming the
+  secret, and changes nothing. See [ADR 0005](docs/adr/0005-sql-state.md).
+
 - **SQL: a view, index or trigger cannot take a `_kronik` name (#2133).**
   The prefix was reserved for tables only. A migrate turn could create a
   view, index or trigger named `_kronik_scrubbed` or `_kronik_omitted`,

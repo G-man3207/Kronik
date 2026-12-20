@@ -219,7 +219,9 @@ placeholders in order.
   trigger runs on ordinary turns, and its effects are captured in the
   turn's changeset with the statement's own. Secret scrubbing and erasure
   run with guest triggers off, so a trigger cannot copy a secret or an
-  erased row.
+  erased row. DDL is recorded and replayed as written, so it cannot be
+  scrubbed: a `migrate` turn whose DDL holds the value of a secret it used
+  or revealed fails (`TURN_FAILED`) and changes nothing.
 - **Subjects.** A row's subject is its `_subject` column, in any ASCII case
   of that name; rows of tables without one take the turn's default subject.
   The SQL function

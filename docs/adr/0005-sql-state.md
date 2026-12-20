@@ -15,7 +15,9 @@
 - DDL is allowed only in `migrate` and only before the first DML of the
   `migrate` turn; a statement that is both DDL and DML, such as
   `CREATE TABLE … AS SELECT`, is denied; and DDL text is recorded exactly as
-  executed and replayed before the turn's changesets (§2).
+  executed and replayed before the turn's changesets, so a `migrate` turn
+  whose DDL holds the value of a secret it used or revealed fails (§2;
+  amendment 2026-12-20).
 - Each connection's VFS clock returns the turn's logical time, which covers
   `datetime/date/time/julianday/strftime`, `unixepoch()`,
   `CURRENT_TIMESTAMP/DATE/TIME` and `DEFAULT CURRENT_TIMESTAMP`, and
@@ -795,3 +797,21 @@ table does: the host's table is the first candidate stored as a table under
 exactly that name, or else the first that no name in the schema matches in
 any case, and the check of `_kronik_meta` at open reads tables only. Issue
 #2133.
+
+## Amendment (2026-12-20): DDL may not hold a secret's value
+
+Secret scrub replaced a used or revealed value in the cells a turn wrote,
+not in its DDL, which is recorded and replayed as written. A migration that
+revealed a secret could put the value in a table default, a view, a trigger
+or an index, and it stayed in the turn record, the actor's schema, snapshots
+and backups after the secret was deleted.
+
+When a committed turn used or revealed a secret, scrub first checks its DDL
+for the exact bytes of each value it scrubs (4 bytes or more). A statement
+that holds one fails the scrub, and with it the turn: the savepoint rolls
+back and the record has no schema change. The error names the secret, not
+the value. A fork replays the same check.
+
+Rewriting the DDL with the marker and running it again was not chosen: a
+marker in a default, a view or an index expression changes what the schema
+does. Issue #2134.

@@ -1191,6 +1191,10 @@ fn scan(dir: &Path, needle: &[u8], hits: &mut Vec<String>) {
 }
 
 const NOTES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/guests/notes.wasm");
+const NOTES_SECRET_DDL: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../tests/guests/notes-secret-ddl.wasm"
+);
 
 #[test]
 fn failed_compensation_resend_resolves_the_orphan() {
@@ -1278,6 +1282,88 @@ fn revealed_values_are_scrubbed_from_state_messages_replies_sql_and_files() {
     let mut leaks = Vec::new();
     scan(dir.path(), SECRET.as_bytes(), &mut leaks);
     assert!(leaks.is_empty(), "the revealed value is in {leaks:?}");
+}
+
+/// #2134: DDL is recorded and replayed as written, so it cannot be scrubbed.
+/// A migration that puts a revealed value in a table default, a view, a
+/// trigger and an index fails without a schema change in its record, and the
+/// value reaches neither the log, a snapshot nor the actor's database, also
+/// after a restart and a compaction.
+#[test]
+fn a_migration_whose_ddl_holds_a_revealed_value_fails_and_writes_it_nowhere() {
+    const SECRET: &str = "ddl-scrub-value-3f8a21";
+    let dir = tempfile::tempdir().unwrap();
+    let config = || {
+        let mut storage = kronik_sched::snapshots::StorageConfig::new(dir.path().to_path_buf());
+        storage.history = Duration::ZERO;
+        storage.snapshots_kept = 1;
+        NodeConfig {
+            concurrency: 8,
+            storage: Some(storage),
+            segment_max_bytes: Some(1024),
+            ..NodeConfig::default()
+        }
+    };
+    let leaks = || {
+        let mut leaks = Vec::new();
+        scan(dir.path(), SECRET.as_bytes(), &mut leaks);
+        leaks
+    };
+    let p = start_with(dir.path(), config());
+    p.deploy();
+    p.deploy_file(NOTES_SECRET_DDL);
+    p.rt.block_on(p.node.secret_set(
+        "ddl-key",
+        SECRET.as_bytes().to_vec(),
+        &audit(),
+        false,
+        p.owner(),
+    ))
+    .unwrap();
+    p.rt.block_on(p.node.grant(
+        "notes",
+        "secret-reveal:ddl-key",
+        None,
+        None,
+        kronik_effects::InForks::Recorded,
+        audit(),
+        false,
+        p.owner(),
+    ))
+    .unwrap();
+    let r = p.send("notes/n", msg("count", ""));
+    assert!(!r.committed(), "{r:?}");
+    let migration = turn_records(&p.records())
+        .into_iter()
+        .find(|t| {
+            matches!(
+                t.input.as_ref().and_then(|i| i.kind.as_ref()),
+                Some(pb::input::Kind::Migrate(_))
+            )
+        })
+        .unwrap();
+    let outcome = migration.outcome.clone().unwrap();
+    assert_eq!(outcome.kind, pb::OutcomeKind::Failed as i32);
+    assert!(outcome.message.contains("(ddl-key)"), "{}", outcome.message);
+    assert!(migration.sql_schema.is_empty() && migration.sql_changes.is_empty());
+    drop(p);
+    assert!(leaks().is_empty(), "the revealed value is in {:?}", leaks());
+
+    let p = start_with(dir.path(), config());
+    for _ in 0..2 {
+        for i in 0..30 {
+            assert!(
+                p.send(&format!("counter/x{}", i % 3), msg("increment", ""))
+                    .committed()
+            );
+        }
+        p.rt.block_on(p.node.snapshot("manual", p.owner())).unwrap();
+    }
+    let first = kronik_log::segment_starts(&dir.path().join("branches/main/log")).unwrap()[0];
+    assert!(first > 1, "compaction deleted nothing");
+    drop(p);
+    drop(start_with(dir.path(), config()));
+    assert!(leaks().is_empty(), "the revealed value is in {:?}", leaks());
 }
 
 /// Adds 8 KiB notes until one fails with `TooLarge` after more than two,

@@ -1773,6 +1773,60 @@ fn a_read_only_sql_turn_does_not_scrub() {
     assert_eq!(rows.values, [[Value::Text(text.into())]]);
 }
 
+/// #2134: DDL is recorded and replayed as written, so scrub cannot replace a
+/// value in it. A migration that puts a value in a table default, a view, a
+/// trigger or an index fails the scrub, and the discarded turn leaves no
+/// schema that holds it. The same DDL without the value commits, and a
+/// rebuild has the same hash.
+#[test]
+fn a_secret_value_in_ddl_fails_the_scrub() {
+    let secret = "sk-live-0123456789";
+    let notes = "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)";
+    for ddl in [
+        format!("CREATE TABLE kept (x TEXT DEFAULT '{secret}')"),
+        format!("CREATE VIEW shown AS SELECT '{secret}' AS v"),
+        format!("CREATE TRIGGER noted AFTER INSERT ON notes BEGIN SELECT '{secret}'; END"),
+        format!("CREATE INDEX picked ON notes(body) WHERE body <> '{secret}'"),
+    ] {
+        let mut a = actor("ddl-secret");
+        a.begin_turn(&opts(1, 1, true)).unwrap();
+        a.execute(notes, &[]).unwrap();
+        a.execute(&ddl, &[]).unwrap();
+        let err = a
+            .scrub(&[
+                ("public", b"not-in-it".as_slice()),
+                ("api", secret.as_bytes()),
+            ])
+            .unwrap_err();
+        assert!(err.contains("(api)") && !err.contains(secret), "{err}");
+        a.end_turn(false).unwrap();
+        a.begin_turn(&opts(2, 2, false)).unwrap();
+        let held = a
+            .query(
+                "SELECT count(*) FROM sqlite_schema WHERE instr(sql, ?1) > 0",
+                &[Value::Text(secret.into())],
+            )
+            .unwrap();
+        a.end_turn(false).unwrap();
+        assert_eq!(held.values, [[Value::Integer(0)]], "{ddl}");
+
+        let public = ddl.replace(secret, "public-value");
+        a.begin_turn(&opts(3, 3, true)).unwrap();
+        a.execute(notes, &[]).unwrap();
+        a.execute(&public, &[]).unwrap();
+        assert_eq!(a.scrub(&[("api", secret.as_bytes())]), Ok(0), "{ddl}");
+        let t = a.end_turn(true).unwrap();
+        assert_eq!(t.ddl, [notes, public.as_str()]);
+        a.apply(&t, 1, &BTreeSet::new()).unwrap();
+        let mut rebuilt = actor("rebuilt");
+        rebuilt.apply(&t, 1, &BTreeSet::new()).unwrap();
+        assert_eq!(
+            a.canonical_hash().unwrap(),
+            rebuilt.canonical_hash().unwrap()
+        );
+    }
+}
+
 /// #198: the first write that sees a secret removes it from cells that turn
 /// did not write, and a rebuild applies the same replacement.
 #[test]

@@ -1185,6 +1185,8 @@ impl SqlActor {
     /// of this turn's changeset. A later turn replaces the secret only in
     /// the rows it wrote. A blob cell stays a blob. A value that is not
     /// UTF-8 can only be in a blob. Values shorter than 4 bytes are skipped.
+    /// DDL is recorded and replayed as written, so a value in the turn's DDL
+    /// cannot be replaced: that fails the scrub, and with it the turn (#2134).
     /// Returns the number of changed cells.
     pub fn scrub<N: AsRef<str>, V: AsRef<[u8]>>(
         &mut self,
@@ -1204,6 +1206,16 @@ impl SqlActor {
             .collect();
         if secrets.is_empty() {
             return Ok(0);
+        }
+        if let Some((name, _)) = secrets.iter().find(|(_, value)| {
+            self.ddl
+                .iter()
+                .any(|ddl| contains_bytes(ddl.as_bytes(), value))
+        }) {
+            return Err(format!(
+                "DDL may not hold the value of a secret the turn used or revealed ({name}): \
+                 it is recorded and replayed as written"
+            ));
         }
         lock(&self.shared).host = true;
         let Some(session) = self.session.as_ref() else {
