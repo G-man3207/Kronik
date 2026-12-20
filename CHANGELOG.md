@@ -6,6 +6,14 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **`kronik propose` follows its proposal through a secret inventory
+  rebuild (#2126).** The command polls its proposal until the replay is
+  done, and ended with `SECRET_UNAVAILABLE` ("following it failed") when a
+  poll came while the daemon certified its secret inventory again, as it
+  does after every deployment. It now retries a poll answered with 503
+  `SECRET_UNAVAILABLE` or `UNAVAILABLE` for up to 30 seconds, as
+  `kronik watch` does.
+
 - **A secret inventory rebuild that a configuration change interrupts is
   followed by another at once (#2126).** A configuration change, such as
   a deployment, refuses the inventory of a rebuild that was running when
