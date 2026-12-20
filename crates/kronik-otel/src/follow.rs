@@ -1229,6 +1229,115 @@ mod retained_file_tests {
         );
     }
 
+    async fn padded_audit_events(node: &kronik_sched::Node, original: &AuthLease, count: usize) {
+        for n in 0..count {
+            node.record_audit_event_authorized(
+                "test.export.read",
+                &n.to_string(),
+                [("padding".to_owned(), "x".repeat(512))].into(),
+                pb::Audit {
+                    token_id: "unix:uid=0".into(),
+                    reason: "segments for the follower to cross".into(),
+                    wall_time_ms: node.env().clock.wall_ms(),
+                },
+                original.clone(),
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    async fn caught_up(node: &kronik_sched::Node, stream: &Stream) {
+        let applied = node.applied_lsn();
+        let env = node.env();
+        env.timeout(Duration::from_secs(20), async {
+            while stream.progress().cursor < applied {
+                env.clock.sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    /// #2066: the retention-gap check before each batch looks up the oldest
+    /// segment it knows instead of listing the log. Across dozens of segments
+    /// and a batch per record, each batch lists the log once, for its reader,
+    /// and the check lists it once in all, then once more after retention
+    /// deleted that segment.
+    #[tokio::test]
+    async fn the_gap_check_lists_the_log_once_and_again_after_retention() {
+        use kronik_core::env::test_fs::{FsCall, Then, hooked};
+        let data = tempfile::tempdir().unwrap();
+        let real = Env::real(tokio::runtime::Handle::current());
+        let listed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let env = Env {
+            fs: hooked(real.fs.clone(), {
+                let listed = listed.clone();
+                move |call| {
+                    if let FsCall::ReadDir(dir) = call
+                        && dir.ends_with("log")
+                    {
+                        listed.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Then::Forward
+                }
+            }),
+            ..real
+        };
+        let node = kronik_sched::start_local(
+            env.clone(),
+            data.path(),
+            kronik_sched::NodeConfig {
+                segment_max_bytes: Some(1),
+                ..kronik_sched::NodeConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let original = node.local_operator_authority().unwrap();
+        padded_audit_events(&node, &original, 40).await;
+        settled(&node).await;
+        let starts = node.reader().starts().await.unwrap();
+        assert!(starts.len() >= 20, "{starts:?}");
+        let cursors = Arc::new(Cursors::load(env.clone(), data.path()).await.unwrap());
+        let stream = Stream::new("listings", true, String::new(), 0, cursors);
+        let probe = Probe::default();
+        let listings = || listed.load(Ordering::SeqCst);
+        let batches = || probe.captured.load(Ordering::SeqCst);
+        let before = listings();
+        stream.own_task(env.spawn(
+            "listings-follow",
+            follow(
+                node.clone(),
+                stream.clone(),
+                Options {
+                    batch: 1,
+                    interval: Duration::from_millis(10),
+                },
+                probe.clone(),
+                original.clone(),
+            ),
+        ));
+        caught_up(&node, &stream).await;
+        assert!(batches() >= 20, "{} batches", batches());
+        assert_eq!(listings() - before, batches() + 1);
+
+        for start in &starts[..2] {
+            kronik_log::delete_segment(node.reader().dir(), *start).unwrap();
+        }
+        let (before, done) = (listings(), batches());
+        padded_audit_events(&node, &original, 5).await;
+        caught_up(&node, &stream).await;
+        stream.stop_and_join().await.unwrap();
+        assert!(batches() >= done + 5, "{} batches", batches() - done);
+        assert_eq!(listings() - before, batches() - done + 1);
+        let delivered: Vec<_> = (1..=stream.progress().cursor)
+            .map(|lsn| (lsn, lsn))
+            .collect();
+        assert_eq!(lock(&probe.delivered).clone(), delivered);
+        assert_eq!(stream.progress().gaps, 0);
+    }
+
     // Source fixture for the existing Root Node::secret_hmac(..., OriginalLAST)
     // immutable FILE port. No provider echo or general-resolver cache grants.
     #[tokio::test]
@@ -1830,6 +1939,7 @@ async fn follow_log<S: Sink + 'static>(
         ..Entry::default()
     });
     let mut noticed = entry.lsn;
+    let mut oldest = None;
     let mut gap_backoff = FIRST_BACKOFF;
     let mut prepare_backoff = FIRST_BACKOFF;
     let mut resume: Option<ExportResume> = None;
@@ -1912,6 +2022,7 @@ async fn follow_log<S: Sink + 'static>(
             &sink,
             &stream,
             cursor,
+            &mut oldest,
             &mut noticed,
             &mut gap_backoff,
             control.clone(),
@@ -2196,6 +2307,7 @@ async fn follow_log<S: Sink + 'static>(
                             &sink,
                             &stream,
                             upto,
+                            &mut oldest,
                             &mut noticed,
                             &mut gap_backoff,
                             control.clone(),
@@ -2503,6 +2615,11 @@ async fn pause(env: &Env, stream: &Stream, duration: Duration) {
     }
 }
 
+/// The last LSN of the retention gap after `after`, once the sink recorded
+/// it, or `None` when there is none. `oldest` is the first segment of the
+/// last listing: while it is still there and starts at or before
+/// `after + 1`, there is no gap, and a batch looks it up instead of listing
+/// every segment (#2066). Only a listing finds a gap.
 #[allow(clippy::too_many_arguments)]
 async fn gap_after<S: Sink>(
     node: &Node,
@@ -2510,12 +2627,18 @@ async fn gap_after<S: Sink>(
     sink: &Arc<tokio::sync::Mutex<S>>,
     stream: &Stream,
     after: Lsn,
+    oldest: &mut Option<Lsn>,
     noticed: &mut Lsn,
     backoff: &mut Duration,
     original: AuthLease,
 ) -> Result<Option<Lsn>, ()> {
     // Another shard's batch shows its gap: its records start after it.
     if shard.is_some() {
+        return Ok(None);
+    }
+    if let Some(start) = oldest.filter(|start| *start <= after.saturating_add(1))
+        && matches!(node.reader().has_segment(start).await, Ok(true))
+    {
         return Ok(None);
     }
     let first = match node.reader().starts().await {
@@ -2526,6 +2649,7 @@ async fn gap_after<S: Sink>(
             return Err(());
         }
     };
+    *oldest = first;
     let Some(first) = first.filter(|first| *first > after.saturating_add(1)) else {
         return Ok(None);
     };

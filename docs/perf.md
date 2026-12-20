@@ -2387,6 +2387,44 @@ through the test `Env`'s file system: catching up across 301 segments with a
 reader per page, every capture opens only the head's segment and every page
 only the segments of its records.
 
+## An export batch listed the log to find a retention gap (issue #2066)
+
+Before each batch, and every second while a sink asked for a retry, the
+export follower listed and sorted every retained segment only to compare
+the oldest with its cursor. A webhook exports one record a batch, so the
+node listed the log once a record for each webhook, on top of the listing
+of the batch's own reader (#2064).
+
+The follower now keeps the oldest segment of its last listing and looks
+that one file up. Retention deletes the oldest segment first, so while it is
+there and starts at or before the next record, no record after the cursor
+went. The follower lists the log again only when the file is gone or the
+cursor is before it, and only a listing reports a gap.
+
+### Results (2026-12-20)
+
+Debug builds of `kronik` at `main` (`f1be7915`) and of the same commit with
+the change, on a development machine with eight vCPUs that other builds
+shared. Each daemon ran with `segment_max_age_s = 1` and a `file://` audit
+sink with `batch_records = 1`, so every record is a batch, as for a
+webhook. A throwaway script sent 400 `counter` turns over about 40 s, which
+left about 50 segments, waited for the export to catch up, then counted
+with `strace` the daemon's listings of the log directory while the export
+sent 200 more records. Two runs of each gave the same counts.
+
+| | Before | After |
+| --- | ---: | ---: |
+| Segments | 48 to 50 | 50 to 51 |
+| Records exported | 200 | 200 |
+| Listings of the log | 400 | 200 |
+
+The listing left is the one each batch's reader takes to find the segments
+of its records. `the_gap_check_lists_the_log_once_and_again_after_retention`
+in `crates/kronik-otel/src/follow.rs` counts the same through the test
+`Env`'s file system: over dozens of segments and a batch per record, the
+log is listed once a batch and once more, and once more again after the
+oldest segments are deleted.
+
 ## M32 benchmark and regression contract
 
 The M32 targets are unchanged:
