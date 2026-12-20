@@ -1,27 +1,25 @@
 //! Human units on the command line and in output: sizes such as `128Mi`,
 //! counts such as `100M`, durations such as `10s`, and UTC times.
 
-/// A size in bytes: a number, optionally with a binary suffix (`Ki`, `Mi`,
-/// `Gi`, `Ti`, powers of 1024) or a decimal one (`k`, `M`, `G`, `T`, powers
-/// of 1000), e.g. `128Mi`.
+/// A size in bytes: a number, optionally with a binary unit as
+/// `kronik.toml` spells it ([`crate::config::Size::unit`]: `B`, or `Ki`,
+/// `Mi`, `Gi`, `Ti`, powers of 1024, with or without a trailing `B`) or a
+/// decimal one (`k`, `M`, `G`, `T`, powers of 1000), e.g. `128Mi` or
+/// `128MiB`.
 pub fn parse_size(s: &str) -> Result<u64, String> {
     let (n, unit) = number(s)?;
     let factor: u64 = match unit {
         "" => 1,
-        "Ki" => 1 << 10,
-        "Mi" => 1 << 20,
-        "Gi" => 1 << 30,
-        "Ti" => 1 << 40,
         "k" => 1_000,
         "M" => 1_000_000,
         "G" => 1_000_000_000,
         "T" => 1_000_000_000_000,
-        _ => {
-            return Err(format!(
+        _ => crate::config::Size::unit(unit).ok_or_else(|| {
+            format!(
                 "unknown size unit {unit:?}: give bytes, or a number with Ki, Mi, Gi or Ti \
-                 (1024) or k, M, G or T (1000), e.g. 128Mi"
-            ));
-        }
+                 (1024; also KiB to TiB) or k, M, G or T (1000), e.g. 128Mi"
+            )
+        })?,
     };
     scale(s, n, factor)
 }
@@ -171,8 +169,28 @@ mod tests {
         assert_eq!(parse_size("64Ki"), Ok(64 << 10));
         assert_eq!(parse_size("10M"), Ok(10_000_000));
         assert_eq!(parse_size("5k"), Ok(5_000));
-        for bad in ["", "Mi", "12XB", "1.5Gi", "-1", "1 Mi", "99999999999Ti"] {
+        for bad in [
+            "",
+            "Mi",
+            "12XB",
+            "1MB",
+            "1.5Gi",
+            "-1",
+            "1 Mi",
+            "99999999999Ti",
+            "99999999999TiB",
+        ] {
             assert!(parse_size(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn sizes_spelled_as_in_kronik_toml_parse_alike() {
+        for s in [
+            "0B", "512B", "64Ki", "64KiB", "512Mi", "512MiB", "2Gi", "2GiB", "1Ti", "1TiB",
+        ] {
+            let config: Result<crate::config::Size, _> = s.parse();
+            assert_eq!(parse_size(s), config.map(|size| size.0), "{s}");
         }
     }
 

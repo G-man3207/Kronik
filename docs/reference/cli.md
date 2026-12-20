@@ -1591,8 +1591,11 @@ configuration epoch. The output shows every limit in force afterwards.
 
 - `<N>` is a number, optionally with `k`, `M` or `G` (powers of 1000), e.g.
   `100M`.
-- `<SIZE>` is bytes, optionally with `Ki`, `Mi`, `Gi` or `Ti` (powers of
-  1024) or `k`, `M`, `G` or `T` (powers of 1000), e.g. `128Mi`.
+- `<SIZE>`, here and on every other command, is bytes, optionally with
+  `Ki`, `Mi`, `Gi` or `Ti` (powers of 1024), which may end in `B` as in
+  `kronik.toml` (`KiB` to `TiB`, and `B` alone), or with `k`, `M`, `G` or
+  `T` (powers of 1000), e.g. `128Mi` or `128MiB`. `serve --disk-reserve`
+  reads it as `kronik.toml` does: it needs a binary unit.
 - `<DURATION>` is a number with `ms`, `s`, `m`, `h` or `d`, e.g. `10s`.
 
 | Option | Limit | Default |

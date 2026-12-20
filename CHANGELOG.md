@@ -6,6 +6,14 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Every size takes both `512Mi` and `512MiB` (#2050).** `kronik limits
+  set` and `kronik foreign add --memory` now also accept `B`, `KiB`,
+  `MiB`, `GiB` and `TiB`, as `kronik.toml` writes sizes, and
+  `kronik.toml` and `kronik serve --disk-reserve` now also accept `Ki`,
+  `Mi`, `Gi` and `Ti`. A size copied between the file and a flag no
+  longer fails in one direction. Both read the binary units from one
+  table; the flags still also take plain bytes and `k`, `M`, `G` and `T`.
+
 - **The admin UI's page title names the proposal, turn or dead letter
   (#2047).** `#proposals/p-0123456789ab` is titled `Kronik · Proposals ·
   p-0123456789ab` and `#turn/main:12` `Kronik · Turn & causal tree ·

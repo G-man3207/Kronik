@@ -324,7 +324,8 @@ the file, the line and the reason, for example `kronik.toml:3: unknown field
 
 Durations are written like `"30s"`, `"5m"`, `"24h"` or `"7d"` (also `ms`).
 Sizes are written like `"512MiB"` or `"1GiB"` (`B`, `KiB`, `MiB`, `GiB`,
-`TiB`), and percentages like `"10%"`.
+`TiB`, or `Ki`, `Mi`, `Gi`, `Ti` as on the command line), and percentages
+like `"10%"`.
 
 The file holds only the server's basics. Grants, limits, policy, privacy
 mode and foreign actors are part of the recorded history and are set with
