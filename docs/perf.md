@@ -2292,6 +2292,60 @@ tables with and without the probe and compares the cells and the
 changesets byte for byte, and checks that a table too wide for the probe
 still runs every statement.
 
+## A secret matcher per effect and frame of a turn (issue #2053)
+
+#1914, #1938, #1949 and #1174 kept one matcher per secrets publication for
+the API, the audit, the export and OpenTelemetry. A turn still built the
+matchers of the secrets it had revealed or used at every site that needed
+one: the literal matcher for each fetch, twice for a streamed one, and for
+each call, and the output matcher for each `send-now` frame, the turn's
+logs and its output. A fork turn built the literal one for each fetch and
+call. #1914 measured a build at 0.4 ms for one secret and 7 to 9 ms for a
+hundred.
+
+A turn now keeps both matchers in its effect state: each is built the first
+time the turn needs it and again only once the turn has revealed or used
+another secret, and its fetches, calls, frames, logs and output share it. A
+fork turn keeps its literal matcher the same way, and builds it again when
+the model simulator's secret snapshot is another publication. What a turn
+records, sends and logs is the same.
+
+### Results (2026-12-20)
+
+Debug builds of `kronik-sched`'s integration tests at `main` (`5a062d42`)
+and of the same commit with the change, on a development machine with
+eight vCPUs (AMD EPYC 9354P) that other builds shared. A throwaway test
+started a node on one thread with the secret `k1` set, ran each turn of the
+`counter` kind 61 times and each connection turn of the `room` kind 31
+times, and counted the builds with kronik-effects' `test-util` counters.
+Each time is the median of the turns, and the range is that of three
+alternating runs. The builds are the turn's own, without those of the
+turns it called or sent a message to.
+
+| | Before | After |
+| --- | ---: | ---: |
+| A turn that reveals `k1`, fetches with it, computes an HMAC and logs: literal, output matchers built | 1, 2 | 1, 1 |
+| The same turn: time | 34 to 39 ms | 31 to 34 ms |
+| A turn that fetches, reveals `k1`, then makes four fetches and two calls: literal, output matchers built | 7, 1 | 2, 1 |
+| The same turn and its two callee turns: time | 84 to 93 ms | 76 to 80 ms |
+| A connection turn that sends 100 `send-now` frames: literal, output matchers built | 0, 101 | 0, 1 |
+| The same turn: time | 554 to 582 ms | 482 to 530 ms |
+| A connection turn that reveals a secret and sends it with `send-now` and `send`: literal, output matchers built | 0, 2 | 0, 1 |
+| The same turn: time | 31 to 32 ms | 32 to 34 ms |
+
+The second turn builds its literal matcher twice: once for its first fetch,
+before the reveal, and once after it. A turn saves the builds it no longer
+makes: the turn of 100 frames about 0.5 ms a frame, close to #1914's build
+time. One build fewer, as in the last turn, is within the noise of the
+shared machine.
+
+`crates/kronik-sched/tests/effects.rs` and
+`crates/kronik-sched/tests/connections.rs` count the builds on a node that
+runs on the test's thread: five fetches and two calls build one literal
+matcher, two when the turn reveals a secret after its first fetch, and
+twenty `send-now` frames or the frame of a revealed value one output
+matcher with the turn's output.
+
 ## M32 benchmark and regression contract
 
 The M32 targets are unchanged:
