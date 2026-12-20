@@ -1096,35 +1096,111 @@ pub(crate) fn read_state(path: &Path) -> Result<kronik_store::StateDb, kronik_st
     kronik_store::StateDb::read_only(conn)
 }
 
-/// `branch`'s `state.db`, for the floors that limit which snapshot a fork
-/// starts from. `None` when the branch has no snapshot for them to limit: a
-/// member before its first start has no `state.db` yet.
+/// The state that `branch`'s floors come from, for the floors that limit
+/// which snapshot a fork starts from: its `state.db`, or on a member that
+/// has none, the newest snapshot's, with that snapshot's LSN. Only a
+/// shard's leader writes `state.db`, and a follower deletes the one its last
+/// leadership left at an erasure; a start there installs the newest
+/// snapshot and applies the log after it (#2123). `None` when the branch has
+/// no snapshot for the floors to limit: a member before its first start has
+/// no `state.db` yet. A `state.db` that cannot be read is an error, never
+/// "no erasure" or "no rebase" (#2063).
 fn branch_state(
     data: &Path,
     branch: &str,
-) -> Result<Option<kronik_store::StateDb>, kronik_store::StoreError> {
-    if list(data, branch).is_empty() {
+) -> Result<Option<(kronik_store::StateDb, Option<Lsn>)>, kronik_store::StoreError> {
+    let Some((dir, newest)) = list(data, branch).pop() else {
         return Ok(None);
+    };
+    let state = data.join("branches").join(branch).join("state.db");
+    if state.exists() {
+        return read_state(&state).map(|db| Some((db, None)));
     }
-    read_state(&data.join("branches").join(branch).join("state.db")).map(Some)
+    read_state(&dir.join("state.db")).map(|db| Some((db, Some(newest.lsn))))
+}
+
+/// Calls `f` with each record of `branch`'s log after `lsn`, through the
+/// last one on disk, also while a node appends to it.
+fn log_after(
+    data: &Path,
+    branch: &str,
+    lsn: Lsn,
+    mut f: impl FnMut(kronik_log::Committed),
+) -> Result<(), kronik_store::StoreError> {
+    let failed = |e: &dyn std::fmt::Display| {
+        kronik_store::StoreError::Corrupt(format!("reading the log after lsn {lsn}: {e}"))
+    };
+    let dir = data.join("branches").join(branch).join("log");
+    let starts = kronik_log::segment_starts(&dir).map_err(|e| failed(&e))?;
+    let mut next = None;
+    for (i, &start) in starts.iter().enumerate() {
+        if starts.get(i + 1).is_some_and(|&later| later <= lsn + 1) {
+            continue;
+        }
+        if next.is_some_and(|next| next != start) {
+            return Err(failed(&format!(
+                "segment {start} does not follow the one before it"
+            )));
+        }
+        let path = dir.join(kronik_log::segment_name(start));
+        let image = std::fs::read(path).map_err(|e| failed(&e))?;
+        let last = i + 1 == starts.len();
+        let scanned =
+            kronik_log::scan_segment_image(&image, branch, start, lsn + 1, Lsn::MAX, last, |c| {
+                f(c);
+                Ok::<_, kronik_log::LogError>(())
+            });
+        next = Some(scanned.map_err(|e| failed(&e))?);
+    }
+    Ok(())
 }
 
 /// The newest StateRebase switch of `branch` as its state database has it:
 /// (its LSN, its base LSN), or `None` when the branch has no snapshot for
-/// it to limit. Read-only, also while the node runs.
+/// it to limit. On a member without `state.db`, the newest snapshot's,
+/// unless the log after it holds a newer one. Read-only, also while the node
+/// runs.
 pub fn last_rebase_at(
     data: &Path,
     branch: &str,
 ) -> Result<Option<(Lsn, Lsn)>, kronik_store::StoreError> {
-    branch_state(data, branch)?.map_or(Ok(None), |db| db.last_rebase())
+    let Some((db, after)) = branch_state(data, branch)? else {
+        return Ok(None);
+    };
+    let mut rebase = db.last_rebase()?;
+    if let Some(after) = after {
+        log_after(data, branch, after, |c| {
+            if let Some((_, switch)) = c.record.rebase_switch() {
+                rebase = Some((c.lsn, switch.base_lsn));
+            }
+        })?;
+    }
+    Ok(rebase)
 }
 
 /// The LSN of `branch`'s earliest applied erasure, as its state database
 /// has it ([`kronik_store::StateDb::erasure_floor`]), or `None` when the
-/// branch has no snapshot for it to limit. Read-only, also while the node
-/// runs.
+/// branch has no snapshot for it to limit. On a member without `state.db`,
+/// the first erasure in the log after the newest snapshot, else that
+/// snapshot's floor: such an erasure is after every snapshot the member
+/// holds. A leader deletes the snapshots before an erasure once it has one
+/// after it; a follower keeps them until it has fetched that one (ADR
+/// 0203). Read-only, also while the node runs.
 pub fn erasure_floor(data: &Path, branch: &str) -> Result<Option<Lsn>, kronik_store::StoreError> {
-    branch_state(data, branch)?.map_or(Ok(None), |db| db.erasure_floor())
+    let Some((db, after)) = branch_state(data, branch)? else {
+        return Ok(None);
+    };
+    let floor = db.erasure_floor()?;
+    let Some(after) = after else {
+        return Ok(floor);
+    };
+    let mut first = None;
+    log_after(data, branch, after, |c| {
+        if first.is_none() && matches!(c.record, Record::Erasure(_)) {
+            first = Some(c.lsn);
+        }
+    })?;
+    Ok(first.or(floor))
 }
 
 impl Node {

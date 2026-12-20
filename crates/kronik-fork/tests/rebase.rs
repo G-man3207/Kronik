@@ -2085,7 +2085,10 @@ fn a_rebase_is_refused_below_the_disk_reserve() {
 /// from a snapshot taken between the rebase's base and R, which cannot
 /// rebuild the switch; it uses one at or before the base. Here the snapshot
 /// after the switch is missing (refused below the reserve, or a promote cut
-/// short), so the fork point R has no snapshot at or after the switch.
+/// short), so the fork point R has no snapshot at or after the switch. A
+/// member without `state.db`, as a shard's follower is, finds the switch in
+/// the log after its newest snapshot, the one inside the window (#2123).
+/// The node keeps its open database while the test moves the file away.
 #[test]
 fn a_fork_at_the_switch_skips_snapshots_inside_the_rebased_window() {
     let dir = tempdir();
@@ -2103,6 +2106,16 @@ fn a_fork_at_the_switch_skips_snapshots_inside_the_rebased_window() {
             std::fs::remove_dir_all(snap).unwrap();
         }
     }
+    let state = dir.path().join("branches/main/state.db");
+    let away = dir.path().join("state.db.away");
+    let base_lsn = r.rebase.as_ref().unwrap().base_lsn;
+    let switched = Some((switch_lsn, base_lsn));
+    std::fs::rename(&state, &away).unwrap();
+    let rebase = kronik_sched::snapshots::last_rebase_at(dir.path(), "main");
+    let base = kronik_fork::pick_base(dir.path(), "main", switch_lsn, false, switched);
+    std::fs::rename(&away, &state).unwrap();
+    assert_eq!(rebase.unwrap(), switched);
+    assert!(base.unwrap().is_some_and(|b| b.lsn <= base_lsn));
     new_fork(&s.p, &s.props, "after", switch_lsn, false, None);
     replay_fork(
         &s.p,

@@ -1408,15 +1408,18 @@ fn a_check_without_room_for_its_calls_could_not_run() {
     );
 }
 
-/// #2063: the branch's `state.db` has the erasure and rebase floors that keep
-/// the check off a snapshot that cannot start it. A check that cannot read
-/// that file stops with the read error; it does not take the floors as
+/// #2063, #2123: the erasure and rebase floors that keep the check off a
+/// snapshot that cannot start it come from the branch's `state.db`. A member
+/// that follows a shard holds its snapshots and its log but no `state.db`,
+/// which only the shard's leader writes: it reads the floors from its newest
+/// snapshot and the log after it, and its check starts from that snapshot
+/// and has the leader's verdict. A `state.db` that is there and cannot be
+/// read stops the check with the read error; it does not take the floors as
 /// absent and replay from the snapshot.
 #[test]
-fn a_check_that_cannot_read_the_state_db_stops_instead_of_using_a_snapshot() {
+fn a_check_without_state_db_reads_the_floors_of_the_newest_snapshot() {
     let dir = tempdir();
-    workload(dir.path());
-    let branch = dir.path().join("branches/main");
+    let head = workload(dir.path());
     let rt = rt();
     let check = || {
         rt.block_on(async {
@@ -1424,20 +1427,106 @@ fn a_check_that_cannot_read_the_state_db_stops_instead_of_using_a_snapshot() {
             kronik_fork::upgrade::check(&env, dir.path(), Duration::ZERO, 2, None).await
         })
     };
-    assert!(check().unwrap().report.passed);
-    for file in ["state.db", "state.db-wal", "state.db-shm"] {
-        let _ = std::fs::remove_file(branch.join(file));
+    let leader = check().unwrap().report;
+    assert!(leader.passed);
+    kronik_sched::snapshots::discard_state(dir.path(), "main").unwrap();
+    let state = dir.path().join("branches/main/state.db");
+    assert!(!state.exists());
+    let (_, snapshot) = kronik_sched::snapshots::list(dir.path(), "main")
+        .pop()
+        .unwrap();
+    let base = kronik_fork::pick_base(dir.path(), "main", head, false, None).unwrap();
+    assert_eq!(base.map(|b| b.lsn), Some(snapshot.lsn));
+    let follower = check().unwrap().report;
+    assert_eq!(
+        follower,
+        UpgradeReport {
+            checked_wall_ms: follower.checked_wall_ms,
+            ..leader
+        }
+    );
+    std::fs::write(&state, b"not a SQLite database").unwrap();
+    let error = check().err().expect("a check with a corrupt state.db");
+    assert!(
+        matches!(
+            error,
+            kronik_fork::upgrade::CheckError::Base(kronik_fork::BaseError::Store(_))
+        ),
+        "{error}"
+    );
+}
+
+/// #2123: a follower holds the snapshots from before an erasure until it has
+/// fetched the leader's snapshot after it. With the erasure in the log after
+/// its newest snapshot, its check does not start from one of them, which
+/// still hold the erased subject's rows, also when that snapshot's own state
+/// names an earlier erasure: it replays the log from its start instead. The
+/// snapshot the follower keeps is taken between the two erasures, and a turn
+/// after the second puts the window of the check after it.
+#[test]
+fn a_followers_check_does_not_start_before_an_erasure_after_its_snapshots() {
+    let dir = tempdir();
+    let aside = tempdir();
+    let rt = rt();
+    let node = start(&rt, dir.path()).unwrap();
+    let snapshots = kronik_sched::snapshots::snapshots_dir(dir.path(), "main");
+    let (kept, erased) = rt.block_on(async {
+        let owner = || owner(&node);
+        node.deploy(&guest("counter"), audit(), false, owner())
+            .await
+            .unwrap();
+        node.set_privacy_mode(pb::PrivacyState::On, audit(), false, owner())
+            .await
+            .unwrap();
+        let (mut kept, mut erased) = (0, 0);
+        for subject in ["user:1", "user:2"] {
+            for (actor, m) in [
+                ("counter/a", subject_msg("increment", "", subject)),
+                ("counter/b", msg("increment", "")),
+            ] {
+                let actor = ActorRef::parse(actor).unwrap();
+                let r = node.send(actor, m, audit(), false, owner()).await;
+                let r = r.unwrap().unwrap();
+                assert!(r.committed(), "{r:?}");
+                settle(&node, r.turn_id.lsn).await;
+            }
+            if subject == "user:2" {
+                kept = node.snapshot("manual", owner()).await.unwrap().lsn;
+                let copy = aside.path().join("kept");
+                std::fs::create_dir(&copy).unwrap();
+                let from = snapshots.join(format!("{kept:020}"));
+                kronik_store::snapshot::copy_tree(&from, &copy).unwrap();
+            }
+            let done = node
+                .erase_subject(subject, audit(), false, owner())
+                .await
+                .unwrap();
+            erased = done.lsn.unwrap();
+        }
+        let b = ActorRef::parse("counter/b").unwrap();
+        let r = node.send(b, msg("increment", ""), audit(), false, owner());
+        assert!(r.await.unwrap().unwrap().committed());
+        (kept, erased)
+    });
+    drop(node);
+
+    let held = kronik_sched::snapshots::list(dir.path(), "main");
+    assert!(held.iter().all(|(_, m)| m.lsn >= erased), "{held:?}");
+    for (snapshot, _) in held {
+        std::fs::remove_dir_all(snapshot).unwrap();
     }
-    let missing = check().err().expect("a check without state.db");
-    std::fs::write(branch.join("state.db"), b"not a SQLite database").unwrap();
-    let corrupt = check().err().expect("a check with a corrupt state.db");
-    for error in [missing, corrupt] {
-        assert!(
-            matches!(
-                error,
-                kronik_fork::upgrade::CheckError::Base(kronik_fork::BaseError::Store(_))
-            ),
-            "{error}"
-        );
-    }
+    let copy = aside.path().join("kept");
+    std::fs::rename(copy, snapshots.join(format!("{kept:020}"))).unwrap();
+    kronik_sched::snapshots::discard_state(dir.path(), "main").unwrap();
+    let floor = kronik_sched::snapshots::erasure_floor(dir.path(), "main").unwrap();
+    assert_eq!(floor, Some(erased));
+    let base = kronik_fork::pick_base(dir.path(), "main", erased, false, None).unwrap();
+    assert!(base.is_none(), "started from the snapshot at {kept}");
+    let checked = check_dir(&rt, dir.path(), Duration::ZERO);
+    assert!(checked.report.fork_lsn > erased);
+    assert!(
+        checked.report.passed,
+        "{}",
+        String::from_utf8_lossy(&checked.diff_bytes)
+    );
 }

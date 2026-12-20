@@ -3535,6 +3535,15 @@ actor of another shard sent is replayed from its recording, and counts
 among the root inputs. A call to an actor of another shard gets its
 recorded answer. The other shard's own check replays the turn it ran.
 
+A member checks the shards it follows as well as those it leads. Only a
+shard's leader keeps the shard's `state.db`, so on a member that follows
+the shard the check starts from the newest snapshot it holds of it. While
+the shard's log has an erasure newer than all of those snapshots, the check
+replays the log from its first record instead; once retention has deleted
+that record, the check of that shard fails as outside retention until the
+member has fetched the leader's snapshot after the erasure, which it does
+on its own.
+
 A report is local to the member that ran the check, and is of one shard
 and one log: it names the shard, and the record that it replayed through.
 It is not replicated. Do not copy it to another member or another shard:

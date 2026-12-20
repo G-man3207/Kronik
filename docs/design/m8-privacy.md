@@ -770,7 +770,11 @@ Where the code differs from the sections above:
   when the branch has a snapshot; a file it cannot read stops the fork,
   `kronik upgrade check` and a promote with that error (`INTERNAL` at
   the API, which leaves the proposal promotable), never as "no erasure"
-  (#2063). The shipper's next round deletes the matching remote
+  (#2063). A member without `state.db`, as a shard's follower is, reads
+  the floor from its newest snapshot's `state.db`, unless the log after
+  that snapshot holds an erasure: then that erasure is the floor, and it
+  rules out every snapshot the member holds (#2123, ADR 0203). The
+  shipper's next round deletes the matching remote
   snapshots, manifest first, because they are no longer local.
 - **Keystore backup shipping (§10).** `ship_loop` uploads
   `keystore/<name>.bin` (the `export_backup` bytes, not zstd; the name is

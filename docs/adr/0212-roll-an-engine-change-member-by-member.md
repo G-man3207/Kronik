@@ -158,9 +158,9 @@ A check's report is local to its member and is never copied (ADR 0203).
   where it wrote them: no step copies a report.
 - A roll that stopped leaves the members as its output says. The operations
   guide's manual steps are the way on, and so is the roll itself, run again.
-- The roll is only as good as each member's check. A member's check fails
-  for a shard that it has followed and never led (#2123), so on such a
-  cluster the roll stops at that member's check and rolls back.
+- The roll is only as good as each member's check. A member checks a shard
+  that it has followed and never led from its snapshots and the log after
+  them (#2123, ADR 0203).
 - Unit tests of `kronik::cluster::roll` cover the order, the refusals, the
   health checks, the check's verdict, and the steps of a roll, of each of
   its rollbacks and of a rollback that stops, with a stand-in cluster. A
