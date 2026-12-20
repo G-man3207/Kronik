@@ -1,5 +1,6 @@
 """What cluster-engine.py takes for a fault in a shard's log: turns of an
-engine that the shard had not switched to (#2001)."""
+engine that the shard had not switched to (#2001); and in the result of
+`kronik upgrade roll` (#2003)."""
 from pathlib import Path
 import runpy
 import sys
@@ -7,7 +8,10 @@ import unittest
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
-log_faults = runpy.run_path(str(SCRIPTS / "cluster-engine.py"))["log_faults"]
+ENGINE = runpy.run_path(str(SCRIPTS / "cluster-engine.py"))
+log_faults = ENGINE["log_faults"]
+roll_faults = ENGINE["roll_faults"]
+FORWARD = ENGINE["FORWARD"]
 
 
 class LogFaults(unittest.TestCase):
@@ -42,6 +46,51 @@ class LogFaults(unittest.TestCase):
     def test_a_shard_that_did_not_switch(self):
         self.assertEqual(log_faults(3, {"2": [["turns", "old", 3, 40]]}, "new"),
                          ["member 3, shard 2: the shard is still old's"])
+
+
+def step(member, action, ok=True, rollback=False):
+    return {"member_id": member, "action": action, "ok": ok, "rollback": rollback}
+
+
+def result(outcome, steps, engines, code=None):
+    return {"outcome": outcome, "steps": steps,
+            "members": [{"member_id": m, "engine": e, "drained": False}
+                        for m, e in engines.items()],
+            "error": {"error": {"code": code}} if code else None}
+
+
+class RollFaults(unittest.TestCase):
+    def test_every_member_in_turn(self):
+        steps = [step(m, a) for m in [2, 3, 1] for a in FORWARD]
+        done = result("completed", steps, {2: "new", 3: "new", 1: "new"})
+        self.assertEqual(roll_faults(done, [2, 3, 1], None, "old", "new"), [])
+
+    def test_a_member_out_of_turn(self):
+        steps = [step(m, a) for m in [3, 2, 1] for a in FORWARD]
+        done = result("completed", steps, {2: "new", 3: "new", 1: "new"})
+        self.assertEqual(len(roll_faults(done, [2, 3, 1], None, "old", "new")), 1)
+
+    def test_a_failed_check_stops_and_rolls_back(self):
+        steps = ([step(2, a) for a in FORWARD] + [step(3, "drain"), step(3, "check", False)]
+                 + [step(m, "check", rollback=True) for m in [3, 1]]
+                 + [step(3, "undrain", rollback=True)]
+                 + [step(2, a, rollback=True) for a in FORWARD])
+        done = result("rolled_back", steps, {2: "old", 3: "old", 1: "old"},
+                      "ENGINE_UPGRADE_DIVERGED")
+        self.assertEqual(roll_faults(done, [2, 3, 1], "check", "old", "new"), [])
+        self.assertEqual(roll_faults(done, [2, 3, 1], "health", "old", "new")[0][:21],
+                         "the roll's steps were")
+
+    def test_a_rollback_that_failed_or_left_a_member_behind(self):
+        steps = ([step(3, a) for a in FORWARD] + [step(2, a) for a in FORWARD[:3]]
+                 + [step(2, "health", False)]
+                 + [step(2, "drain", rollback=True), step(2, "check", False, True)])
+        done = result("stopped", steps, {3: "new", 2: "new", 1: "old"}, "UNAVAILABLE")
+        self.assertEqual(roll_faults(done, [3, 2, 1], "health", "old", "new"),
+                         [f"the rollback's steps were {steps[10:]}",
+                          "the roll's outcome is stopped, not rolled_back",
+                          "the roll leaves member 3 on new",
+                          "the roll leaves member 2 on new"])
 
 
 if __name__ == "__main__":

@@ -51,6 +51,20 @@ when
 
 The members stay on the new engine. The old binary is kept as
 /usr/local/bin/kronik.before-engine-test.
+
+With --roll one `kronik upgrade roll` on the member that leads shard 0
+changes the members in place of the steps above, without the control
+(#2003, ADR 0212). That member must reach every other member as root with
+`ssh` at the host the member advertises. The roll's result must show every
+member drained, checked, switched and healthy, its drain ended and healthy
+again, before the next member begins, in the order above. With --fault the
+second member in that order fails: `check` makes its `kronik upgrade check`
+report a behavior change, and `health` keeps its daemon from starting on the
+new binary. The roll must then stop at that step and roll back, and every
+member run the old engine again, with every shard's log as above. For the
+run, the fault replaces --binary on that member's host with a script that
+runs the binary otherwise. The old binary is kept as
+/usr/local/bin/kronik.before-roll.
 """
 
 import argparse
@@ -217,6 +231,59 @@ def behind(statuses):
             if g["leader_member_id"] == n and g["under_replicated"] is not False]
 
 
+def engines(statuses, engine):
+    """The members whose daemon does not run `engine`, as each one says."""
+    return [f"member {n} runs {m.get('engine_version')}" for n, s in statuses.items() if s
+            for m in s["members"] if m["member_id"] == n and m.get("engine_version") != engine]
+
+
+FORWARD = ["drain", "check", "switch", "health", "undrain", "health"]
+CODES = {"check": "ENGINE_UPGRADE_DIVERGED", "health": "UNAVAILABLE"}
+
+
+def roll_faults(result, order, fault, old, new):
+    """What is wrong with the result of `kronik upgrade roll` over the members
+    in `order`: without a fault, every step of each member in turn, passed;
+    with one, the second member's step `fault` failed and stopped the roll,
+    and its rollback brought every member back to `old`, none drained."""
+    out = []
+    expected = [(m, action, True) for m in order for action in FORWARD]
+    if fault:
+        expected = expected[:len(FORWARD) + FORWARD.index(fault) + 1]
+        expected[-1] = (order[1], fault, False)
+    done = [(s["member_id"], s["action"], s["ok"]) for s in result["steps"] if not s["rollback"]]
+    if done != expected:
+        out.append(f"the roll's steps were {done}, not {expected}")
+    back = [s for s in result["steps"] if s["rollback"]]
+    if bool(back) != bool(fault) or not all(s["ok"] for s in back):
+        out.append(f"the rollback's steps were {back}")
+    outcome = "rolled_back" if fault else "completed"
+    if result["outcome"] != outcome:
+        out.append(f"the roll's outcome is {result['outcome']}, not {outcome}")
+    code = (result.get("error") or {}).get("error", {}).get("code")
+    if code != CODES.get(fault):
+        out.append(f"the roll's error is {code}, not {CODES.get(fault)}")
+    engine = old if fault else new
+    for m in result["members"]:
+        if m["engine"] != engine or m["drained"]:
+            out.append(f"the roll leaves member {m['member_id']} on {m['engine']}"
+                       f"{', drained' if m['drained'] else ''}")
+    return out
+
+
+def fault_script(fault, real):
+    """A stand-in for the new binary on one member's host that runs `real`,
+    except that its `upgrade check` reports a behavior change (`check`), or
+    its daemon does not start (`health`)."""
+    if fault == "check":
+        case = (f'*" upgrade check "*) engine=$({real} --version | sed -n "s/^engine //p")\n'
+                '  printf \'{"to_engine":"%s","passed":false,"turns":0,'
+                '"code":"ENGINE_UPGRADE_DIVERGED"}\\n\' "$engine"; exit 1;;\n')
+    else:
+        case = '*" serve "*) echo "cluster-engine.py: a daemon that fails" >&2; exit 1;;\n'
+    return f'#!/bin/sh\ncase " $* " in\n{case}esac\nexec {real} "$@"\n'
+
+
 def log_faults(member, logs, new):
     """What is wrong with the engines in a member's copy of each shard's log:
     a shard runs one engine at a time, and changes it with a record."""
@@ -255,7 +322,13 @@ def main():
     ap.add_argument("--before", type=float, default=15.0, help="requests before the first member, s")
     ap.add_argument("--control", type=float, default=20.0, help="how long the first member is stopped, s")
     ap.add_argument("--wait", type=float, default=180.0, help="for a member or its shards to return, s")
+    ap.add_argument("--roll", action="store_true",
+                    help="change the members with one `kronik upgrade roll` on the leader of shard 0")
+    ap.add_argument("--fault", choices=sorted(CODES),
+                    help="with --roll: the second member's step that fails")
     a = ap.parse_args()
+    if a.fault and not a.roll:
+        ap.error("--fault needs --roll")
 
     ms = members(a.hosts)
     if len(ms) < 3:
@@ -274,6 +347,7 @@ def main():
         raise SystemExit(f"the members run {sorted(olds)} and have {sorted(news)} at {a.binary}: "
                          "the test needs one engine that runs and one other to change to")
     old, new = olds.pop(), news.pop()
+    final = old if a.fault else new
     order = sorted(ms, key=lambda n: (n == first_leader, n))
     gateways = [m["gateway"] for m in ms.values()]
     run = f"e{int(time.time()) % 1000000}"
@@ -410,11 +484,38 @@ def main():
             if i == 0 and a.control > 0:
                 control(node)
 
+    def rolled():
+        """One `kronik upgrade roll`, with the fault on the second member's
+        host for its run."""
+        time.sleep(a.before)
+        faulted = ms[order[1]]["host"] if a.fault else None
+        if faulted:
+            ssh(faulted, f"mv {a.binary} {a.binary}.real && cat > {a.binary} && "
+                f"chmod 755 {a.binary}", stdin=fault_script(a.fault, f"{a.binary}.real"))
+        try:
+            r = ssh(ms[first_leader]["host"], f"kronik --json upgrade roll --binary {a.binary} "
+                    "--reason 'cluster-engine.py'", check=False, timeout=7200)
+        finally:
+            if faulted:
+                ssh(faulted, f"mv {a.binary}.real {a.binary}")
+        try:
+            result = json.loads(r.stdout)
+        except ValueError:
+            raise SystemExit(f"upgrade roll: {(r.stdout + r.stderr).strip()[-2000:]}")
+        steps.append({"roll": result["outcome"], "error": result.get("error"), "steps": [
+            f"{s['member_id']} {s['action']}{' (rollback)' if s['rollback'] else ''}"
+            f"{'' if s['ok'] else ' failed'}" for s in result["steps"]]})
+        print(f"upgrade roll: {json.dumps(steps[-1])}", flush=True)
+        problems = roll_faults(result, order, a.fault, old, new)
+        if problems:
+            raise SystemExit(f"upgrade roll: {problems}")
+        until(f"every member on {final}", lambda seen: engines(seen, final) + behind(seen))
+
     with cf.ThreadPoolExecutor(a.workers) as pool:
         loader = threading.Thread(target=load, args=(pool,))
         loader.start()
         try:
-            roll()
+            rolled() if a.roll else roll()
         except (SystemExit, subprocess.TimeoutExpired, ValueError) as e:
             failures.append({"cluster": str(e)})
         finally:
@@ -471,8 +572,8 @@ def main():
                 failures.append({"logs": f"member {node}: {read.stderr.strip()[-500:]}"})
                 continue
             logs[node] = json.loads(read.stdout)
-            failures += [{"log": fault} for fault in log_faults(node, logs[node], new)]
-    switched = {shard: [e[3] for e in events if e[0] == "upgrade" and e[2] == new]
+            failures += [{"log": fault} for fault in log_faults(node, logs[node], final)]
+    switched = {shard: [e[1:4] for e in events if e[0] == "upgrade"]
                 for shard, events in
                 sorted(next(iter(logs.values()), {}).items(), key=lambda kv: int(kv[0]))}
 
@@ -480,10 +581,11 @@ def main():
         "run": run,
         "from_engine": old,
         "to_engine": new,
+        "fault": a.fault,
         "steps": steps,
         "requests": sum(sent.values()),
         "calls_timed_out": timed_out,
-        "engine_upgrade_lsn_by_shard": switched,
+        "engine_upgrades_by_shard": switched,
         "unanswered": unanswered[:10],
         "failures": failures[:20],
     }, indent=1))
