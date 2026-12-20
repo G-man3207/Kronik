@@ -3608,6 +3608,131 @@ fn a_table_without_a_primary_key_rebuilds_exactly() {
     );
 }
 
+/// #1282: the session records no row with a NULL in its primary key, and the
+/// end of the turn keeps only the changeset, so such a row was lost. A
+/// statement that leaves one, directly or through a trigger, fails with a
+/// constraint and changes nothing, and the turn goes on. A key that is the
+/// rowid, and a table without a key, take NULL as before. `DESC` makes an
+/// `INTEGER PRIMARY KEY` a column of its own. The secret is seen before the
+/// turn that writes NULL keys, so that turn scrubs only the rows it wrote.
+#[test]
+fn a_null_in_a_primary_key_fails_the_statement_that_writes_it() {
+    let schema = [
+        "CREATE TABLE notes (id TEXT PRIMARY KEY, body TEXT)",
+        "CREATE TABLE pairs (a TEXT, b TEXT, body TEXT, PRIMARY KEY (a, b))",
+        "CREATE TABLE ids (id INTEGER PRIMARY KEY DESC, body TEXT)",
+        "CREATE TABLE named (rowid TEXT, _rowid_ TEXT, oid TEXT, id TEXT PRIMARY KEY)",
+        "CREATE TABLE auto (id INTEGER PRIMARY KEY, body TEXT)",
+        "CREATE TABLE loose (body TEXT)",
+        "CREATE TRIGGER copy AFTER INSERT ON loose BEGIN \
+         INSERT INTO notes VALUES (NEW.body, 'copied'); END",
+        "CREATE TABLE parent (id TEXT PRIMARY KEY)",
+        "CREATE TABLE child (pid TEXT PRIMARY KEY REFERENCES parent(id) ON DELETE SET NULL)",
+    ];
+    let secret = "sk-live-0123456789";
+    let scrub = |a: &mut SqlActor| a.scrub(&[("api", secret.as_bytes())]).unwrap();
+    let mut a = actor("null-key");
+    let mut log = vec![commit_ok(&mut a, &opts(1, 1, true), &schema, 1)];
+    a.begin_turn(&opts(2, 2, false)).unwrap();
+    for sql in [
+        "INSERT INTO notes VALUES ('k', 'kept')",
+        "INSERT INTO parent VALUES ('p')",
+        "INSERT INTO child VALUES ('p')",
+    ] {
+        a.execute(sql, &[]).unwrap();
+    }
+    scrub(&mut a);
+    log.push(a.end_turn(true).unwrap());
+    a.apply(&log[1], 2, &BTreeSet::new()).unwrap();
+
+    a.begin_turn(&opts(3, 3, false)).unwrap();
+    let refused = [
+        (
+            format!("INSERT INTO notes VALUES (NULL, '{secret}')"),
+            "notes.id",
+        ),
+        (
+            format!("INSERT INTO notes VALUES ('ok', 'x'), (NULL, '{secret}')"),
+            "notes.id",
+        ),
+        (
+            format!("UPDATE notes SET id = NULL, body = '{secret}' WHERE id = 'k'"),
+            "notes.id",
+        ),
+        (
+            format!("INSERT INTO pairs VALUES ('a', NULL, '{secret}')"),
+            "pairs.b",
+        ),
+        (
+            format!("INSERT INTO ids(body) VALUES ('{secret}')"),
+            "ids.id",
+        ),
+        (
+            format!("INSERT INTO named(oid) VALUES ('{secret}')"),
+            "named.id",
+        ),
+        ("INSERT INTO loose VALUES (NULL)".to_string(), "notes.id"),
+        ("DELETE FROM parent WHERE id = 'p'".to_string(), "child.pid"),
+    ];
+    for (sql, column) in &refused {
+        match a.execute(sql, &[]) {
+            Err(SqlError::Constraint(m)) => assert!(
+                m.starts_with(&format!("NOT NULL constraint failed: {column} ")),
+                "{sql}: {m}"
+            ),
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+    for sql in [
+        "INSERT INTO auto VALUES (NULL, 'a')",
+        "INSERT INTO auto(body) VALUES ('b')",
+        "INSERT INTO pairs VALUES ('a', 'b', 'x')",
+        "INSERT INTO ids VALUES (7, 'x')",
+        "INSERT INTO named(id) VALUES ('n')",
+        "INSERT INTO loose VALUES ('c')",
+    ] {
+        assert_eq!(a.execute(sql, &[]), Ok(1), "{sql}");
+    }
+    scrub(&mut a);
+    let t = a.end_turn(true).unwrap();
+    assert!(
+        t.changesets
+            .iter()
+            .all(|(_, cs)| !holds(cs, secret.as_bytes()))
+    );
+    a.apply(&t, 3, &BTreeSet::new()).unwrap();
+    log.push(t);
+
+    a.begin_turn(&opts(4, 4, false)).unwrap();
+    let rows = |a: &mut SqlActor, sql: &str| a.query(sql, &[]).unwrap().values;
+    let text = |s: &str| Value::Text(s.into());
+    assert_eq!(
+        rows(&mut a, "SELECT id, body FROM notes ORDER BY id"),
+        [
+            vec![text("c"), text("copied")],
+            vec![text("k"), text("kept")]
+        ]
+    );
+    assert_eq!(
+        rows(
+            &mut a,
+            "SELECT (SELECT count(*) FROM auto), (SELECT count(*) FROM pairs), \
+             (SELECT count(*) FROM ids), (SELECT count(*) FROM named), \
+             (SELECT count(*) FROM child WHERE pid = 'p')"
+        ),
+        [[2, 1, 1, 1, 1].map(Value::Integer).to_vec()]
+    );
+    a.end_turn(false).unwrap();
+    let mut rebuilt = actor("null-key-rebuilt");
+    for (lsn, t) in (1..).zip(&log) {
+        rebuilt.apply(t, lsn, &BTreeSet::new()).unwrap();
+    }
+    assert_eq!(
+        rebuilt.canonical_hash().unwrap(),
+        a.canonical_hash().unwrap()
+    );
+}
+
 /// The actions that SQLite asks the authorizer about, for statements that
 /// raise every one of them. `authorize` decides by these: a statement that an
 /// upgrade gives another action, or a new one, needs its decision reviewed.

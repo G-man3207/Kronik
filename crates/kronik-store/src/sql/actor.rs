@@ -14,7 +14,7 @@ use chacha20::ChaCha20Rng;
 use chacha20::rand_core::{Rng, SeedableRng};
 use kronik_core::sync::lock;
 use rusqlite::functions::FunctionFlags;
-use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use rusqlite::hooks::{Action, AuthAction, AuthContext, Authorization};
 use rusqlite::limits::Limit;
 use rusqlite::types::{Value, ValueRef};
 use rusqlite::{Connection, OpenFlags, StatementStatus};
@@ -131,8 +131,104 @@ struct Shared {
     steps_in_progress: u64,
     budget: u64,
     rowid_max: bool,
+    /// Rowids the guest's statement inserted or updated, by table, in the
+    /// order the update hook named them ([`null_key_written`]).
+    written: BTreeMap<String, Vec<i64>>,
     /// The turn's current default subject, returned by `kronik_subject()`.
     subject: Option<String>,
+}
+
+/// A primary key that may hold NULL: one that is not the rowid, in a rowid
+/// table. SQLite allows NULL there, but the session records no change of a
+/// row with a NULL key part, so the end of the turn would drop the row
+/// (#1282). A `WITHOUT ROWID` key is NOT NULL.
+struct NullableKey {
+    columns: Vec<String>,
+    /// `SELECT "a" IS NULL, … FROM t WHERE _rowid_ = ?1`. When the table's
+    /// columns take every name of the rowid, the first row of the whole
+    /// table with a NULL key part: no guest statement leaves one.
+    check: String,
+    by_rowid: bool,
+}
+
+/// [`NullableKey`] of `table`, or `None` when its key is the rowid, it has
+/// none, or every key column is NOT NULL.
+fn nullable_key(conn: &Connection, table: &str) -> rusqlite::Result<Option<NullableKey>> {
+    let mut st = conn.prepare_cached(
+        "SELECT name, pk > 0 AND \"notnull\" = 0 FROM pragma_table_xinfo(?1) \
+         WHERE EXISTS (SELECT 1 FROM pragma_index_list(?1) WHERE origin = 'pk') \
+         ORDER BY pk",
+    )?;
+    let cols: Vec<(String, bool)> = st
+        .query_map([table], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let columns: Vec<String> = cols
+        .iter()
+        .filter(|(_, nullable)| *nullable)
+        .map(|(name, _)| name.clone())
+        .collect();
+    if columns.is_empty() {
+        return Ok(None);
+    }
+    let nulls: Vec<String> = columns
+        .iter()
+        .map(|c| format!("{} IS NULL", quote_ident(c)))
+        .collect();
+    let rowid = ["_rowid_", "rowid", "oid"].into_iter().find(|alias| {
+        !cols
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case(alias))
+    });
+    let filter = match rowid {
+        Some(alias) => format!("{alias} = ?1"),
+        None => format!("{} LIMIT 1", nulls.join(" OR ")),
+    };
+    Ok(Some(NullableKey {
+        check: format!(
+            "SELECT {} FROM {} WHERE {filter}",
+            nulls.join(", "),
+            quote_ident(table)
+        ),
+        columns,
+        by_rowid: rowid.is_some(),
+    }))
+}
+
+/// The constraint a guest statement broke when it left a NULL in a
+/// primary-key column of a row it wrote ([`NullableKey`]). `keys` caches
+/// [`nullable_key`] for the turn.
+fn null_key_written(
+    conn: &Connection,
+    keys: &mut BTreeMap<String, Option<NullableKey>>,
+    written: BTreeMap<String, Vec<i64>>,
+) -> rusqlite::Result<Option<String>> {
+    for (table, rowids) in &written {
+        if !keys.contains_key(table) {
+            keys.insert(table.clone(), nullable_key(conn, table)?);
+        }
+        let Some(Some(key)) = keys.get(table) else {
+            continue;
+        };
+        let mut st = conn.prepare_cached(&key.check)?;
+        let probes = if key.by_rowid {
+            &rowids[..]
+        } else {
+            &rowids[..1]
+        };
+        for &rowid in probes {
+            let mut rows = st.query(rusqlite::params_from_iter(key.by_rowid.then_some(rowid)))?;
+            let Some(row) = rows.next()? else { continue };
+            for (i, col) in key.columns.iter().enumerate() {
+                if row.get::<_, bool>(i)? {
+                    return Ok(Some(format!(
+                        "NOT NULL constraint failed: {table}.{col} (Kronik keeps no row \
+                         whose primary key holds NULL)"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Opens actor databases: files in production, memory in the simulator
@@ -603,6 +699,8 @@ pub struct SqlActor {
     steps: u64,
     default_subject: Option<String>,
     subject_cols: BTreeMap<String, Option<usize>>,
+    /// [`nullable_key`] of the tables the turn wrote, until its next DDL.
+    null_keys: BTreeMap<String, Option<NullableKey>>,
     /// SQLite rolled the whole transaction back (SQLITE_FULL, `OR ROLLBACK`,
     /// `RAISE(ROLLBACK)`): the turn's SQL is gone and the turn must fail.
     poisoned: bool,
@@ -718,6 +816,7 @@ impl SqlActor {
             steps_in_progress: 0,
             budget: u64::MAX,
             rowid_max: false,
+            written: BTreeMap::new(),
             subject: None,
         }));
 
@@ -785,9 +884,19 @@ impl SqlActor {
         // SQLite picks a *random* rowid once max(rowid) = i64::MAX; forbid
         // ever storing that rowid so the random path is unreachable.
         let s = shared.clone();
-        conn.update_hook(Some(move |_op, _db: &str, _tbl: &str, rowid: i64| {
+        conn.update_hook(Some(move |op, _db: &str, tbl: &str, rowid: i64| {
+            let mut g = lock(&s);
             if rowid == i64::MAX {
-                lock(&s).rowid_max = true;
+                g.rowid_max = true;
+            }
+            if g.host || op == Action::SQLITE_DELETE {
+                return;
+            }
+            match g.written.get_mut(tbl) {
+                Some(rowids) => rowids.push(rowid),
+                None => {
+                    g.written.insert(tbl.to_owned(), vec![rowid]);
+                }
             }
         }))?;
         // Interrupt runaway statements deterministically (VM step counts).
@@ -823,6 +932,7 @@ impl SqlActor {
             steps: 0,
             default_subject: None,
             subject_cols: BTreeMap::new(),
+            null_keys: BTreeMap::new(),
             poisoned: false,
             has_triggers: None,
             page_size: page_size.max(512) as u64,
@@ -895,6 +1005,7 @@ impl SqlActor {
             g.host = true;
         }
         self.ddl.clear();
+        self.null_keys.clear();
         self.steps = 0;
         self.default_subject = opts.default_subject.clone();
         self.poisoned = false;
@@ -936,6 +1047,7 @@ impl SqlActor {
             let mut g = lock(&self.shared);
             g.host = false;
             g.stmt = Stmt::default();
+            g.written.clear();
         }
         if self.poisoned {
             return Err(SqlError::Denied(
@@ -1028,6 +1140,7 @@ impl SqlActor {
         drop(stmt);
         let changed = self.conn.changes();
         let rowid_max = std::mem::take(&mut lock(&self.shared).rowid_max);
+        let written = std::mem::take(&mut lock(&self.shared).written);
         lock(&self.shared).host = true;
         let mut outcome = match result {
             Err(e) => Err(sql_err(e, &self.shared)),
@@ -1058,6 +1171,13 @@ impl SqlActor {
                 "the turn's SQL transaction was rolled back".into(),
             )));
         }
+        if outcome.is_ok() {
+            outcome = match null_key_written(&self.conn, &mut self.null_keys, written) {
+                Ok(None) => Ok(()),
+                Ok(Some(why)) => Err(SqlError::Constraint(why)),
+                Err(e) => Err(SqlError::Syntax(e.to_string())),
+            };
+        }
         let end = if outcome.is_err() {
             "ROLLBACK TO kronik_stmt; RELEASE kronik_stmt"
         } else {
@@ -1069,6 +1189,7 @@ impl SqlActor {
         outcome?;
         if kind.ddl {
             self.ddl.push(sql.to_string());
+            self.null_keys.clear();
         } else if kind.dml {
             lock(&self.shared).dml_seen = true;
         }
