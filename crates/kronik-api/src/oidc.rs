@@ -2120,6 +2120,189 @@ mod tests {
         );
     }
 
+    /// A test-only RSA-2048 key, PKCS#1 DER from `openssl genpkey -algorithm
+    /// RSA -pkeyopt rsa_keygen_bits:2048 -outform DER`. It signs the tokens of
+    /// [`verify_refuses_embedded_keys_extensions_and_unusable_jwks`] only.
+    const TEST_RS256_KEY: &[u8] = include_bytes!("../tests/fixtures/oidc-rs256-test-key.der");
+
+    /// An RS256 JWT over `header` and `claims`, signed with [`TEST_RS256_KEY`].
+    fn signed(header: &serde_json::Value, claims: &serde_json::Value) -> String {
+        let key = ring::signature::RsaKeyPair::from_der(TEST_RS256_KEY).unwrap();
+        let input = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(header.to_string()),
+            URL_SAFE_NO_PAD.encode(claims.to_string())
+        );
+        let mut signature = vec![0; key.public().modulus_len()];
+        key.sign(
+            &ring::signature::RSA_PKCS1_SHA256,
+            &ring::rand::SystemRandom::new(),
+            input.as_bytes(),
+            &mut signature,
+        )
+        .unwrap();
+        format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature))
+    }
+
+    /// The public JWK of [`TEST_RS256_KEY`] under `kid`.
+    fn public_jwk(kid: &str) -> serde_json::Value {
+        let key = ring::signature::RsaKeyPair::from_der(TEST_RS256_KEY).unwrap();
+        let public = ring::rsa::PublicKeyComponents::<Vec<u8>>::from(key.public());
+        serde_json::json!({
+            "kty": "RSA",
+            "kid": kid,
+            "n": URL_SAFE_NO_PAD.encode(public.n),
+            "e": URL_SAFE_NO_PAD.encode(public.e),
+        })
+    }
+
+    /// `object` with the members of `extra` added or replaced.
+    fn with(object: &serde_json::Value, extra: serde_json::Value) -> serde_json::Value {
+        let mut object = object.clone();
+        object
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        object
+    }
+
+    fn jwks(keys: &[serde_json::Value]) -> JwkSet {
+        serde_json::from_value(serde_json::json!({ "keys": keys })).unwrap()
+    }
+
+    /// Each case changes one JOSE header member or one property of the
+    /// published key of an otherwise valid token, and `verify` refuses it
+    /// before the callback can mint a session (#2068).
+    #[test]
+    fn verify_refuses_embedded_keys_extensions_and_unusable_jwks() {
+        use serde_json::json;
+
+        crate::oidc_crypto::install();
+        let config = pb::AuthConfig {
+            issuer: "https://issuer".into(),
+            client_id: "ui".into(),
+            ..Default::default()
+        };
+        let now = 1_800_000_000;
+        let claims = json!({
+            "iss": "https://issuer",
+            "sub": "reviewer",
+            "aud": "ui",
+            "exp": now + 600,
+            "iat": now,
+            "nonce": "nonce",
+        });
+        let header = json!({ "alg": "RS256", "typ": "JWT", "kid": "k1" });
+        let key = public_jwk("k1");
+        let published = jwks(std::slice::from_ref(&key));
+        let control = signed(&header, &claims);
+        let verified = verify(&config, &control, &published, "nonce", now * 1000).unwrap();
+        assert_eq!(
+            (verified.iss.as_str(), verified.sub.as_str()),
+            ("https://issuer", "reviewer")
+        );
+
+        let long = "k".repeat(256);
+        let mut without_kid = header.clone();
+        without_kid.as_object_mut().unwrap().remove("kid");
+        let headers = [
+            ("jwk", with(&header, json!({ "jwk": key })), &published),
+            (
+                "x5u",
+                with(&header, json!({ "x5u": "https://issuer/chain.pem" })),
+                &published,
+            ),
+            (
+                "x5c",
+                with(&header, json!({ "x5c": ["MIIBCgKCAQEA"] })),
+                &published,
+            ),
+            (
+                "crit",
+                with(&header, json!({ "crit": ["exp"] })),
+                &published,
+            ),
+            (
+                "enc",
+                with(&header, json!({ "enc": "A256GCM" })),
+                &published,
+            ),
+            ("zip", with(&header, json!({ "zip": "DEF" })), &published),
+            ("missing kid", without_kid, &published),
+            (
+                "empty kid",
+                with(&header, json!({ "kid": "" })),
+                &jwks(&[public_jwk("")]),
+            ),
+            (
+                "overlong kid",
+                with(&header, json!({ "kid": long })),
+                &jwks(&[public_jwk(&long)]),
+            ),
+            (
+                "nonmatching kid",
+                with(&header, json!({ "kid": "k2" })),
+                &published,
+            ),
+        ];
+        for (case, header, keys) in headers {
+            let token = signed(&header, &claims);
+            assert!(jsonwebtoken::decode_header(&token).is_ok(), "{case}");
+            let Err(error) = verify(&config, &token, keys, "nonce", now * 1000) else {
+                panic!("{case}: accepted");
+            };
+            assert_eq!(error.code, ErrorCode::Unauthenticated, "{case}");
+        }
+
+        let keys = [
+            ("duplicate kid", jwks(&[key.clone(), key.clone()])),
+            (
+                "encryption use",
+                jwks(&[with(&key, json!({ "use": "enc" }))]),
+            ),
+            (
+                "sign key_ops",
+                jwks(&[with(&key, json!({ "key_ops": ["sign"] }))]),
+            ),
+            (
+                "extra key_ops",
+                jwks(&[with(&key, json!({ "key_ops": ["verify", "sign"] }))]),
+            ),
+            ("RS384 alg", jwks(&[with(&key, json!({ "alg": "RS384" }))])),
+            (
+                "EC key",
+                jwks(&[json!({
+                    "kty": "EC",
+                    "crv": "P-256",
+                    "kid": "k1",
+                    "x": "f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU",
+                    "y": "x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0",
+                })]),
+            ),
+            (
+                "OKP key",
+                jwks(&[json!({
+                    "kty": "OKP",
+                    "crv": "Ed25519",
+                    "kid": "k1",
+                    "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+                })]),
+            ),
+            (
+                "oct key",
+                jwks(&[
+                    json!({ "kty": "oct", "kid": "k1", "k": URL_SAFE_NO_PAD.encode(b"shared") }),
+                ]),
+            ),
+        ];
+        for (case, keys) in keys {
+            let Err(error) = verify(&config, &control, &keys, "nonce", now * 1000) else {
+                panic!("{case}: accepted");
+            };
+            assert_eq!(error.code, ErrorCode::Unauthenticated, "{case}");
+        }
+    }
+
     fn identity_sealer() -> kronik_privacy::sealer::Sealer {
         let master = kronik_privacy::MasterKey::from_bytes([9; 32]).unwrap();
         let keys = kronik_privacy::keystore::Keystore::open_memory(&master).unwrap();
