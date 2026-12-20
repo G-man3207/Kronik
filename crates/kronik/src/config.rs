@@ -938,9 +938,26 @@ fn secret_settings<'de, D: Deserializer<'de>>(deserializer: D) -> Result<SecretS
     })
 }
 
-/// A size written with a binary unit: `512B`, `64KiB`, `64MiB`, `1GiB`.
+/// A size written with a binary unit: `512B`, `64KiB`, `64MiB`, `64Mi`,
+/// `1GiB`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Size(pub u64);
+
+impl Size {
+    /// The bytes in one binary `unit`: `B`, or `Ki`, `Mi`, `Gi` or `Ti`
+    /// with or without a trailing `B`. The CLI's sizes use it too.
+    pub fn unit(unit: &str) -> Option<u64> {
+        let shift = match unit {
+            "B" => 0,
+            "Ki" | "KiB" => 10,
+            "Mi" | "MiB" => 20,
+            "Gi" | "GiB" => 30,
+            "Ti" | "TiB" => 40,
+            _ => return None,
+        };
+        Some(1 << shift)
+    }
+}
 
 impl std::str::FromStr for Size {
     type Err = String;
@@ -950,19 +967,12 @@ impl std::str::FromStr for Size {
         let n: u64 = number.parse().map_err(|_| {
             format!("invalid size {s:?}: use a whole number and a unit, as in \"64MiB\"")
         })?;
-        let shift = match unit {
-            "B" => 0,
-            "KiB" => 10,
-            "MiB" => 20,
-            "GiB" => 30,
-            "TiB" => 40,
-            _ => {
-                return Err(format!(
-                    "invalid size {s:?}: the unit must be B, KiB, MiB, GiB or TiB"
-                ));
-            }
-        };
-        n.checked_mul(1u64 << shift)
+        let factor = Size::unit(unit).ok_or_else(|| {
+            format!(
+                "invalid size {s:?}: the unit must be B, KiB, MiB, GiB or TiB, or Ki, Mi, Gi or Ti"
+            )
+        })?;
+        n.checked_mul(factor)
             .map(Size)
             .ok_or_else(|| format!("size {s:?} is too large"))
     }
@@ -1820,6 +1830,8 @@ gc_interval = "1h"
         assert_eq!("7d".parse(), Ok(Dur::secs(604_800)));
         assert_eq!("64MiB".parse(), Ok(Size(64 << 20)));
         assert_eq!("1GiB".parse(), Ok(Size(1 << 30)));
+        assert_eq!("512Mi".parse(), Ok(Size(512 << 20)));
+        assert_eq!("0B".parse(), Ok(Size(0)));
         assert_eq!("10%".parse(), Ok(Percent(10.0)));
         for bad in ["30", "30 sec", "1.5h", "-1s", "s"] {
             assert!(bad.parse::<Dur>().is_err(), "{bad}");

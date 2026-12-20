@@ -1701,7 +1701,7 @@ fn m2_commands_against_a_daemon() {
         "set",
         "counter",
         "--memory",
-        "64Mi",
+        "64MiB",
         "--reason",
         "x",
         "--dry-run",
