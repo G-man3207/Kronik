@@ -11,8 +11,10 @@
 //!   answer also has `blob`: `{"hash": "b3:...", "size": N}`, next to the
 //!   body's bytes.
 //! - `{"op": "api", "method", "path", "query", "body": <JSON>}`: the daemon's
-//!   API (crates/kronik-api), as `kronik` uses it over the socket. Answer:
-//!   `status` and `body`.
+//!   API (crates/kronik-api), as `kronik` uses it over the socket. `path`
+//!   may carry a query after `?`, as for `http`; a `query` is appended to
+//!   it with `&`. Answer: `status` and `body`. Every SDK's testkit runs the
+//!   cases in sdk/testdata/testhost-api.json.
 //! - `{"op": "advance", "ms"}`: moves the clock and runs the timers that
 //!   came due. Answer: `now_ms`.
 //! - `{"op": "stub", "url", "method", "status", "headers", "body" |
@@ -163,6 +165,17 @@ fn websocket() -> String {
     "websocket".into()
 }
 
+/// An `api` request's route and query: the query after `?` in `path`, then
+/// `query`.
+fn api_target(path: &str, query: &str) -> (String, String) {
+    let (route, inline) = path.split_once('?').unwrap_or((path, ""));
+    let query = match (inline, query) {
+        ("", q) | (q, "") => q.to_string(),
+        (inline, query) => format!("{inline}&{query}"),
+    };
+    (route.to_string(), query)
+}
+
 /// A response as `http` and `open-connection` answer it: the status, the
 /// headers, the body and the turn's id.
 fn response_json(res: &HttpResponse) -> Result<Value, Error> {
@@ -283,6 +296,7 @@ impl TestHost {
                 body,
             } => {
                 let body = body.map(|b| b.to_string().into_bytes()).unwrap_or_default();
+                let (path, query) = api_target(&path, &query);
                 let res = self.api(&method, &path, &query, body).await;
                 if method != "GET" {
                     self.settle().await?;
@@ -395,6 +409,22 @@ mod tests {
             serde_json::from_str(r#"{"op": "frames-sent", "connection": "c-1"}"#).unwrap(),
             Request::FramesSent { clear: false, .. }
         ));
+    }
+
+    #[test]
+    fn an_api_query_rides_in_the_path_or_beside_it() {
+        let target = |path, query| {
+            let (route, query) = api_target(path, query);
+            format!("{route} {query}")
+        };
+        assert_eq!(target("/v1/audit?limit=10", ""), "/v1/audit limit=10");
+        assert_eq!(target("/v1/audit", "limit=10"), "/v1/audit limit=10");
+        assert_eq!(
+            target("/v1/audit?limit=10", "from=3"),
+            "/v1/audit limit=10&from=3"
+        );
+        assert_eq!(target("/v1/audit?", ""), "/v1/audit ");
+        assert_eq!(target("/v1/audit", ""), "/v1/audit ");
     }
 
     #[test]
