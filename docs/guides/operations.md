@@ -3517,7 +3517,11 @@ engine. Without the report:
 A shard that has switched can be led only by members on the new engine. A
 member on the old binary refuses it in the same way, and one that is
 elected to a switched shard 0 stops. So until every member runs the new
-binary, a switched shard has fewer members that can lead it.
+binary, a switched shard has fewer members that can lead it. A member that
+has refused a shard above 0 does not take it when its leader hands it over,
+so the shard stays with that leader. It takes such a shard again once a
+check run after the refusal has written its report, and an election still
+gives it the shard when no other member can lead it.
 
 A report allows one change of engines. Once a shard's log holds an engine
 change after the record that a report replayed through, the start refuses

@@ -403,6 +403,9 @@ pub struct Member {
     pub changed: tokio::sync::Notify,
     /// Signalled by a join that waits for the book to read further.
     asked: tokio::sync::Notify,
+    /// The shards that this member does not take over from a leader that
+    /// hands them over ([`Member::decline_transfers`]).
+    declined: Mutex<std::collections::BTreeSet<GroupId>>,
 }
 
 struct NetOutbox(Arc<dyn Network>);
@@ -492,6 +495,7 @@ impl Member {
             removal_confirmed: AtomicBool::new(false),
             changed: tokio::sync::Notify::new(),
             asked: tokio::sync::Notify::new(),
+            declined: Mutex::default(),
         });
         let ticking = Arc::downgrade(&member);
         let clock = env.clock.clone();
@@ -531,12 +535,36 @@ impl Member {
                 {
                     tracing::info!(shard = group, from, "drained: the shard stays there");
                 }
+                Some((group, env, _))
+                    if matches!(env.msg, raft::Msg::TimeoutNow { .. })
+                        && lock(&self.declined).contains(&group) =>
+                {
+                    tracing::debug!(
+                        shard = group,
+                        from,
+                        "this member would refuse the shard: it stays there"
+                    );
+                }
                 Some((group, env, entries)) => match self.group(group) {
                     Some(g) => g.deliver(env, entries),
                     None => tracing::debug!(group, from, "a message for a shard that is not here"),
                 },
                 None => tracing::debug!(from, "an unknown Raft message"),
             }
+        }
+    }
+
+    /// Whether this member declines to take `shard` over when its leader
+    /// hands it over, because it would refuse to run it on its engine (ADR
+    /// 0203, ADR 0212). The leader keeps the shard, and hands it to another
+    /// voter or asks again later. An election still makes this member the
+    /// shard's leader when no other can be.
+    pub fn decline_transfers(&self, shard: GroupId, declined: bool) {
+        let mut set = lock(&self.declined);
+        if declined {
+            set.insert(shard);
+        } else {
+            set.remove(&shard);
         }
     }
 
@@ -3433,6 +3461,44 @@ mod tests {
         for (id, member) in (1..).zip(&members) {
             settled(member, &dir.path().join(format!("{id}"))).await;
         }
+    }
+
+    /// #2003: a member that would refuse a shard's engine declines when its
+    /// leader hands it the shard, so the shard does not go back and forth
+    /// between that leader and a member that gives it up at once. Once the
+    /// member can run it, it takes the shard again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_member_declines_a_shard_it_would_refuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let (members, _) = three_connected(dir.path(), 4).await;
+        until_led(&members, "each leads its shards", balanced(4)).await;
+        let led = shards_led(&members);
+        let (from, shard) = (0..3)
+            .find_map(|m| led[m].iter().find(|s| **s != SHARD_0).map(|s| (m, *s)))
+            .unwrap();
+        let to = (from + 1) % 3;
+        let id = to as NodeId + 1;
+        members[to].decline_transfers(shard, true);
+        for _ in 0..50 {
+            members[from].group(shard).unwrap().transfer_leadership(id);
+            let clock = &members[0].env.clock;
+            clock.sleep(Duration::from_millis(20)).await;
+            let led = shards_led(&members);
+            assert!(!led[to].contains(&shard), "it took shard {shard}: {led:?}");
+        }
+        members[to].decline_transfers(shard, false);
+        until_led(&members, "it takes the shard again", |led| {
+            if !led[to].contains(&shard)
+                && let Some(leader) = (0..3).find(|m| led[*m].contains(&shard))
+            {
+                members[leader]
+                    .group(shard)
+                    .unwrap()
+                    .transfer_leadership(id);
+            }
+            led[to].contains(&shard)
+        })
+        .await;
     }
 
     /// #1999: a member leads no shard whose group has stopped, so shard 0
