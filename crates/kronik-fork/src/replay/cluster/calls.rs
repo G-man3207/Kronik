@@ -1,0 +1,275 @@
+use super::*;
+use tokio::sync::{mpsc, oneshot};
+
+pub(in crate::replay) struct Call {
+    pending: Pending,
+    reply: oneshot::Sender<ForkTurn>,
+}
+
+impl Call {
+    pub(in crate::replay) async fn execute(
+        dispatch: &ReplayDispatch,
+        pending: Pending,
+    ) -> Result<ForkTurn, ReplayError> {
+        let closed = || ReplayError::Unavailable("cluster call scheduler stopped".into());
+        let ReplayDispatch::Cluster(tx) = dispatch else {
+            return Err(ReplayError::Unavailable(
+                "missing cluster call scheduler".into(),
+            ));
+        };
+        let (reply, result) = oneshot::channel();
+        tx.send(Self { pending, reply }).map_err(|_| closed())?;
+        result.await.map_err(|_| closed())
+    }
+}
+
+impl ClusterReplay {
+    /// A timeout can straddle the cut. Inherit only a call the cut's caller
+    /// actually made, and only if the destination subsequently ran or closed it.
+    pub(super) fn inherited(&self, stores: &[Arc<Store>]) -> Result<Vec<Send>, ReplayError> {
+        let mut pending = self
+            .start
+            .pending
+            .iter()
+            .map(|(from, row)| Send::inherited(*from, row))
+            .collect::<Result<Vec<_>, _>>()?;
+        for (i, setup) in self.setups.iter().enumerate() {
+            for c in setup.index.records.iter() {
+                let Record::TurnRecord(t) = &c.record else {
+                    continue;
+                };
+                let Some(pb::input::Kind::Message(m)) =
+                    t.input.as_ref().and_then(|input| input.kind.as_ref())
+                else {
+                    continue;
+                };
+                let received = c.lsn <= setup.index.fork_lsn;
+                if m.source() != pb::MessageSource::Call
+                    && !(received && m.source() == pb::MessageSource::Compensation)
+                {
+                    continue;
+                }
+                let (Some(key), Some(sender), Some(actor)) = (&t.causal_key, &m.sender, &t.actor)
+                else {
+                    continue;
+                };
+                let from = self.routing.owner(&ActorRef::from_pb(sender));
+                if from as usize == i {
+                    continue;
+                }
+                let store = &stores[from as usize];
+                if m.source() == pb::MessageSource::Compensation {
+                    finish(store, t, m)?;
+                    continue;
+                }
+                let source = &self.setups[from as usize].index;
+                let mut parent = key.clone();
+                let Some(step) = parent.path.pop() else {
+                    continue;
+                };
+                let Some((lsn, caller)) = source.turn(&parent) else {
+                    continue;
+                };
+                if lsn > source.fork_lsn {
+                    continue;
+                }
+                let timeout = caller
+                    .effects
+                    .iter()
+                    .any(|e| e.ordinal == step.ordinal && e.timed_out_call());
+                if received {
+                    if timeout {
+                        finish(store, t, m)?;
+                        if let Some(send) = released(store, from, t, m)? {
+                            pending.push(send);
+                        }
+                    }
+                    continue;
+                }
+                if !timeout || m.message_id != causal::message_id(&parent, step.ordinal) {
+                    return Err(ReplayError::Unavailable(
+                        "unpaired call at cluster cut".into(),
+                    ));
+                }
+                let time = m.sent_logical_time_ms;
+                pending.push(Send {
+                    order: (time, from, lsn, step.ordinal),
+                    pending: Pending {
+                        actor: ActorRef::from_pb(actor),
+                        input: pb::Input {
+                            kind: Some(pb::input::Kind::Message(m.clone())),
+                        },
+                        key: key.clone(),
+                        time,
+                        subject: body_subject(m.msg.as_ref()),
+                        sql: false,
+                        personal: true,
+                        unverified: source.erased_turns.contains(&lsn),
+                    },
+                });
+            }
+        }
+        Ok(pending)
+    }
+}
+
+/// The guest remains suspended inside its gate, not on a worker or a live RPC.
+struct Step {
+    shard: usize,
+    at: Lsn,
+    run: BoxFuture<'static, Result<Option<ForkTurn>, ReplayError>>,
+}
+
+pub(super) struct Calls {
+    tx: mpsc::UnboundedSender<Call>,
+    rx: mpsc::UnboundedReceiver<Call>,
+    waiting: HashMap<String, (Step, oneshot::Sender<ForkTurn>)>,
+    sequence: u64,
+}
+
+impl Calls {
+    pub(super) fn new() -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
+        Self {
+            tx,
+            rx,
+            waiting: HashMap::new(),
+            sequence: 0,
+        }
+    }
+
+    pub(super) fn first(&self, shard: usize) -> Lsn {
+        self.waiting
+            .values()
+            .filter(|(step, _)| step.shard == shard)
+            .map(|(step, _)| step.at)
+            .min()
+            .unwrap_or(Lsn::MAX)
+    }
+
+    pub(super) fn is_callee(&self, queued: &Queued) -> bool {
+        matches!(queued, Queued::Turn(p)
+            if matches!(&p.input.kind, Some(pb::input::Kind::Message(m))
+                if self.waiting.contains_key(&m.message_id)))
+    }
+
+    pub(super) fn stalled(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+
+    pub(super) async fn step(
+        &mut self,
+        replay: &ClusterReplay,
+        shards: &mut [Shard],
+        i: usize,
+        (order, queued): (Vec<u64>, Queued),
+        sends: &mut Vec<Send>,
+    ) -> Result<(), ReplayError> {
+        let runner = shards[i].runner.clone();
+        let mut step = Step {
+            shard: i,
+            at: order[0],
+            run: Box::pin(runner.step(order, queued, ReplayDispatch::Cluster(self.tx.clone()))),
+        };
+        loop {
+            let i = step.shard;
+            let turn = tokio::select! {
+                biased;
+                result = &mut step.run => result?,
+                Some(call) = self.rx.recv() => {
+                    let p = call.pending;
+                    let Some(pb::input::Kind::Message(m)) = &p.input.kind else {
+                        return Err(ReplayError::Unavailable("missing call input".into()));
+                    };
+                    if self.waiting.insert(m.message_id.clone(), (step, call.reply)).is_some() {
+                        return Err(ReplayError::Unavailable("duplicate active cluster call".into()));
+                    }
+                    self.sequence += 1;
+                    return replay.enqueue(shards, i, p, [2, self.sequence]).await;
+                }
+            };
+            shards[i].last = shards[i].last.max(step.at);
+            sends.append(&mut lock(&shards[i].runner.outgoing));
+            let Some(turn) = turn else { return Ok(()) };
+            let Some(pb::input::Kind::Message(m)) = turn
+                .record
+                .input
+                .as_ref()
+                .and_then(|input| input.kind.as_ref())
+            else {
+                return Ok(());
+            };
+            let Some(sender) = &m.sender else {
+                return Ok(());
+            };
+            let from = replay.routing.owner(&ActorRef::from_pb(sender)) as usize;
+            if i == from {
+                return Ok(());
+            }
+            match m.source() {
+                pb::MessageSource::Call => {
+                    if let Some((caller, reply)) = self.waiting.remove(&m.message_id) {
+                        if let Some(pb::outcome::Output::Reply(msg)) =
+                            turn.record.outcome.as_ref().and_then(|o| o.output.as_ref())
+                        {
+                            for blob in &msg.blobs {
+                                replay.copy_blob(i, from, blob).await?;
+                            }
+                        }
+                        reply.send(turn).map_err(|_| {
+                            ReplayError::Unavailable("cluster caller stopped".into())
+                        })?;
+                        step = caller;
+                        continue;
+                    }
+                    let store = &shards[from].runner.store;
+                    finish(store, &turn.record, m)?;
+                    if let Some(mut send) = released(store, from as u32, &turn.record, m)? {
+                        send.pending.unverified = turn.erased;
+                        send.pending.sql = turn.sql;
+                        sends.push(send);
+                    }
+                }
+                pb::MessageSource::Actor | pb::MessageSource::Compensation => {
+                    shards[from].ack(i as u32, m.message_id.clone())?;
+                    if m.source() == pb::MessageSource::Compensation {
+                        finish(&shards[from].runner.store, &turn.record, m)?;
+                    }
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+    }
+}
+
+fn released(
+    store: &Store,
+    from: u32,
+    t: &pb::TurnRecord,
+    m: &pb::MessageInput,
+) -> Result<Option<Send>, ReplayError> {
+    let Some(row) = store
+        .db()
+        .released_compensation(&m.message_id, store.applied.get())?
+    else {
+        return Ok(None);
+    };
+    let mut send = Send::inherited(from, &row)?;
+    send.order.0 = t.logical_time_ms;
+    send.pending.time = t.logical_time_ms;
+    Ok(Some(send))
+}
+
+fn finish(store: &Store, t: &pb::TurnRecord, m: &pb::MessageInput) -> Result<(), ReplayError> {
+    let actor = t
+        .actor
+        .as_ref()
+        .ok_or_else(|| ReplayError::Unavailable("missing remote actor".into()))?;
+    let committed = t
+        .outcome
+        .as_ref()
+        .is_some_and(|o| o.kind() == pb::OutcomeKind::Committed);
+    store.db().finish_fork_call(m, actor, committed)?;
+    Ok(())
+}

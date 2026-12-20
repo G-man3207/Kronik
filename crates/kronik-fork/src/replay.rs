@@ -83,6 +83,7 @@ pub struct ForkKind {
 #[derive(Clone)]
 enum ReplayDispatch {
     RecordedOnly,
+    Cluster(tokio::sync::mpsc::UnboundedSender<cluster::Call>),
     Authorized(AuthLease),
 }
 
@@ -720,11 +721,12 @@ impl Runner {
         order: Vec<u64>,
         queued: Queued,
         dispatch: ReplayDispatch,
-    ) -> Result<(), ReplayError> {
+    ) -> Result<Option<ForkTurn>, ReplayError> {
         let mut p = match queued {
             Queued::Turn(p) => *p,
             Queued::Erasure(subject, key_version) => {
-                return self.erase(&subject, key_version, order.first().copied().unwrap_or(0));
+                self.erase(&subject, key_version, order.first().copied().unwrap_or(0))?;
+                return Ok(None);
             }
             Queued::Delivered(record) => {
                 self.flush_leaves()?;
@@ -736,7 +738,7 @@ impl Runner {
                     },
                     record: *record,
                 }])?;
-                return Ok(());
+                return Ok(None);
             }
         };
         self.flush_leaves()?;
@@ -763,16 +765,18 @@ impl Runner {
             _ => false,
         } || self.resend_not_needed(&p)
             || self.connection_not_held(&p)?;
-        if !skip {
-            self.clone().run(p, order, dispatch).await?;
-        }
+        let turn = if skip {
+            None
+        } else {
+            Some(self.clone().run(p, order, dispatch).await?)
+        };
         if root
             && !self.isolated
             && let Some(progress) = &self.setup.progress
         {
             progress.continuous_done.fetch_add(1, Ordering::Relaxed);
         }
-        Ok(())
+        Ok(turn)
     }
 
     /// Production's `Erasure` of `subject` at `at`, followed by the
@@ -1583,6 +1587,9 @@ impl Runner {
         if resolves_timed_out {
             self.release_compensation(&p.input, lsn)?;
         }
+        for (ordinal, pending) in gs.remote_timeouts {
+            self.push_message(&order, pending, ordinal);
+        }
         let flags = (real_rows, personal, erased);
         if committed {
             self.push_committed_followers(&p, &record, &order, &id, time, flags);
@@ -1667,17 +1674,7 @@ impl Runner {
                 personal,
                 unverified: erased,
             };
-            if let Some(view) = &self.setup.cluster
-                && !view.holds(&pending.actor)
-            {
-                lock(&self.outgoing).push(cluster::Send {
-                    order: (time, view.shard, self.store.applied.get(), m.ordinal),
-                    pending,
-                });
-            } else {
-                let child = self.child_order(order, &pending.key, &pending.actor, m.ordinal);
-                self.push(child, pending);
-            }
+            self.push_message(order, pending, m.ordinal);
         }
         for t in &record.timers {
             if t.kind == pb::TimerOpKind::Schedule as i32 {
@@ -1686,6 +1683,20 @@ impl Runner {
             } else {
                 self.cancel_timer(&p.actor, t.timer_id);
             }
+        }
+    }
+
+    fn push_message(&self, order: &[u64], pending: Pending, ordinal: u32) {
+        if let Some(view) = &self.setup.cluster
+            && !view.holds(&pending.actor)
+        {
+            lock(&self.outgoing).push(cluster::Send {
+                order: (pending.time, view.shard, self.store.applied.get(), ordinal),
+                pending,
+            });
+        } else {
+            let child = self.child_order(order, &pending.key, &pending.actor, ordinal);
+            self.push(child, pending);
         }
     }
 
@@ -1727,8 +1738,7 @@ impl Runner {
             {
                 continue;
             }
-            let order = self.child_order(order, &key, &to, m.ordinal);
-            self.push(
+            self.push_message(
                 order,
                 Pending {
                     actor: to,
@@ -1746,6 +1756,7 @@ impl Runner {
                     personal,
                     unverified: erased,
                 },
+                m.ordinal,
             );
         }
         Ok(())
@@ -1909,6 +1920,7 @@ fn every_crypto_or_reveal_record_is_a_secret_use() {
 #[derive(Default)]
 struct GateState {
     records: Vec<pb::EffectRecord>,
+    remote_timeouts: Vec<(u32, Pending)>,
     compensations: Vec<pb::OutboundMessage>,
     /// What the turn's record may still take, charged as in production
     /// (`kronik_sched::record_budget`).
@@ -2410,7 +2422,9 @@ impl ReplayGate {
     fn original(&self) -> Result<&AuthLease, GateError> {
         match &self.dispatch {
             ReplayDispatch::Authorized(original) => Ok(original),
-            ReplayDispatch::RecordedOnly => Err(GateError::Prerequisite(ErrorCode::Unavailable)),
+            ReplayDispatch::RecordedOnly | ReplayDispatch::Cluster(_) => {
+                Err(GateError::Prerequisite(ErrorCode::Unavailable))
+            }
         }
     }
 
@@ -3081,12 +3095,12 @@ impl ReplayGate {
                 };
                 let answer = match &self.dispatch {
                     // As `answer` refuses a saved answer to it (#1509).
-                    ReplayDispatch::RecordedOnly
+                    ReplayDispatch::RecordedOnly | ReplayDispatch::Cluster(_)
                         if crate::simulators::has_secret_header(&request) =>
                     {
                         None
                     }
-                    ReplayDispatch::RecordedOnly => model
+                    ReplayDispatch::RecordedOnly | ReplayDispatch::Cluster(_) => model
                         .cached_answer(&cap, &fp)
                         .map_err(model_error)?
                         .ok_or(GateError::Prerequisite(ErrorCode::Unavailable))?,
@@ -3554,17 +3568,6 @@ impl ReplayGate {
         msg: pb::Message,
         compensate: Option<pb::Message>,
     ) -> Result<CallOutcome, GateError> {
-        if self
-            .runner
-            .setup
-            .cluster
-            .as_ref()
-            .is_some_and(|view| !view.holds(&to))
-        {
-            let why = "cluster fork cannot replay a cross-shard call".to_owned();
-            lock(&self.state).callee_stopped = Some(ReplayError::Unavailable(why.clone()));
-            return Err(GateError::Host(why));
-        }
         let message_id = causal::message_id(&self.key, ordinal);
         let matcher = self.matcher()?;
         let mut request = pb::CallEffectRequest {
@@ -3694,7 +3697,6 @@ impl ReplayGate {
             let mut chain = self.call_chain.clone();
             chain.push(self.actor.clone());
             let key = causal::child(&self.key, &self.actor, ordinal);
-            let order = self.runner.child_order(&self.order, &key, &to, ordinal);
             let subject = msg.body.as_ref().and_then(|b| b.subject.clone());
             let input = pb::Input {
                 kind: Some(pb::input::Kind::Message(pb::MessageInput {
@@ -3717,23 +3719,39 @@ impl ReplayGate {
                 personal: self.saw_personal(),
                 unverified: self.unverified_so_far(),
             };
-            if let Some(recorded) = recorded_timeout {
-                return self.served_timeout(recorded, &message_id, callee, order, compensate);
-            }
-            let mut turn = self
+            let remote = self
                 .runner
-                .clone()
-                .run(callee, order, self.dispatch.clone())
-                .await
-                .map_err(|e| {
-                    // A callee that could not run: neither can its caller,
-                    // whose turn stops here (`Runner::run_turn`).
-                    let host = GateError::Host(e.to_string());
-                    if matches!(e, ReplayError::Unavailable(_) | ReplayError::BlobMissing(_)) {
-                        lock(&self.state).callee_stopped = Some(e);
-                    }
-                    host
-                })?;
+                .setup
+                .cluster
+                .as_ref()
+                .is_some_and(|view| !view.holds(&to));
+            let mut turn = if remote {
+                if let Some(recorded) = recorded_timeout {
+                    lock(&self.state).remote_timeouts.push((ordinal, callee));
+                    return self.timeout_result(recorded, &to, compensate);
+                }
+                cluster::Call::execute(&self.dispatch, callee).await
+            } else {
+                let order = self
+                    .runner
+                    .child_order(&self.order, &callee.key, &to, ordinal);
+                if let Some(recorded) = recorded_timeout {
+                    return self.served_timeout(recorded, &message_id, callee, order, compensate);
+                }
+                self.runner
+                    .clone()
+                    .run(callee, order, self.dispatch.clone())
+                    .await
+            }
+            .map_err(|e| {
+                // A callee that could not run: neither can its caller,
+                // whose turn stops here (`Runner::run_turn`).
+                let host = GateError::Host(e.to_string());
+                if matches!(e, ReplayError::Unavailable(_) | ReplayError::BlobMissing(_)) {
+                    lock(&self.state).callee_stopped = Some(e);
+                }
+                host
+            })?;
             let o =
                 turn.record.outcome.take().ok_or_else(|| {
                     GateError::Host("The committed callee outcome is missing".into())
@@ -3769,7 +3787,12 @@ impl ReplayGate {
         // production, instead of failing the whole replay as a missing
         // prerequisite.
         rec.callee_source = callee_lsn.map(|lsn| pb::ActorSource {
-            shard: None,
+            shard: self
+                .runner
+                .setup
+                .cluster
+                .as_ref()
+                .map(|view| view.owner(&to)),
             lsn,
             branch: self.runner.setup.fork.clone(),
         });
@@ -3849,7 +3872,7 @@ impl ReplayGate {
     /// once the callee's turn committed in the fork (#30, `Runner`).
     fn served_timeout(
         &self,
-        mut recorded: pb::EffectRecord,
+        recorded: pb::EffectRecord,
         message_id: &str,
         callee: Pending,
         order: Vec<u64>,
@@ -3883,8 +3906,17 @@ impl ReplayGate {
             lock(&self.runner.timed_out).insert(message_id.to_owned(), timed_out);
             self.runner.push(order, callee);
         }
+        self.timeout_result(recorded, &to, compensate)
+    }
+
+    fn timeout_result(
+        &self,
+        mut recorded: pb::EffectRecord,
+        to: &ActorRef,
+        compensate: Option<pb::Message>,
+    ) -> Result<CallOutcome, GateError> {
         if let Some(c) = compensate {
-            self.push_compensation(ordinal, &to, c);
+            self.push_compensation(recorded.ordinal, to, c);
         }
         recorded.grounding = pb::Grounding::Exact as i32;
         self.push(recorded)?;

@@ -1,5 +1,8 @@
 //! One member's cluster fork. Delivery and execution have different orders (ADR 0216).
 
+mod calls;
+
+pub(super) use calls::Call;
 use std::collections::{BTreeSet, VecDeque};
 
 use kronik_blob::{BlobMeta, BlobStore, Space};
@@ -116,7 +119,11 @@ impl Send {
         let ordinal = m
             .causal_key
             .path
-            .last()
+            .iter()
+            .rev()
+            .nth(usize::from(
+                input.source() == pb::MessageSource::Compensation,
+            ))
             .ok_or_else(|| ReplayError::Unavailable("missing sender ordinal".into()))?
             .ordinal;
         let time = input.sent_logical_time_ms;
@@ -213,7 +220,12 @@ impl ClusterReplay {
                 else {
                     return;
                 };
-                if m.source() != pb::MessageSource::Actor {
+                if !matches!(
+                    m.source(),
+                    pb::MessageSource::Actor
+                        | pb::MessageSource::Compensation
+                        | pb::MessageSource::Call
+                ) {
                     return;
                 }
                 let Some(sender) = m.sender.as_ref() else {
@@ -227,10 +239,25 @@ impl ClusterReplay {
                     return;
                 };
                 key.path.pop();
-                let parent = self.setups[sender]
-                    .index
-                    .turn(&key)
-                    .map_or(0, |(lsn, _)| lsn);
+                if m.source() == pb::MessageSource::Compensation {
+                    key.path.pop();
+                }
+                let mut sender = sender;
+                let parent = loop {
+                    let Some((lsn, caller)) = self.setups[sender].index.turn(&key) else {
+                        break 0;
+                    };
+                    if m.source() != pb::MessageSource::Call
+                        || !matches!(caller.input.as_ref().and_then(|input| input.kind.as_ref()),
+                            Some(pb::input::Kind::Message(msg)) if msg.source() == pb::MessageSource::Call)
+                    {
+                        break lsn;
+                    }
+                    let Some(actor) = key.path.pop().and_then(|s| s.actor) else {
+                        break lsn;
+                    };
+                    sender = self.routing.owner(&ActorRef::from_pb(&actor)) as usize;
+                };
                 receipts.push_back(Receipt {
                     lsn: c.lsn,
                     sender,
@@ -287,13 +314,7 @@ impl ClusterReplay {
                 }
             }
         }
-        let pending = self
-            .start
-            .pending
-            .iter()
-            .map(|(from, m)| Send::inherited(*from, m))
-            .collect::<Result<_, _>>()?;
-        self.run(&mut shards, pending).await?;
+        self.run(&mut shards, self.inherited(&stores)?).await?;
         Ok(shards
             .into_iter()
             .map(|s| ShardResult {
@@ -341,12 +362,12 @@ impl ClusterReplay {
                 }
             }
         }
-        for (from, m) in &self.start.pending {
+        for send in self.inherited(&stores)? {
             trees
-                .entry((0, m.causal_key.root.clone()))
+                .entry((0, send.pending.key.root.clone()))
                 .or_default()
                 .sends
-                .push(Send::inherited(*from, m)?);
+                .push(send);
         }
         let mut results = Vec::new();
         for ((time, root), tree) in trees {
@@ -393,6 +414,7 @@ impl ClusterReplay {
 
     async fn run(&self, shards: &mut [Shard], mut sends: Vec<Send>) -> Result<(), ReplayError> {
         let mut delivered = BTreeSet::new();
+        let mut calls = calls::Calls::new();
         let mut pending = BTreeMap::new();
         loop {
             for send in sends.drain(..) {
@@ -405,15 +427,24 @@ impl ClusterReplay {
                 let head = queue.first_key_value();
                 if let Some(r) = shard.receipts.front()
                     && head.is_none_or(|(k, _)| k.as_slice() > [r.lsn].as_slice())
+                    && !(r.sender == i && head.is_some_and(|(k, _)| k[0] == r.parent))
                 {
                     waiting = true;
-                    if pending.is_empty() && shards[r.sender].first() > r.parent {
+                    let first = if r.sender == i {
+                        head.map_or(Lsn::MAX, |(k, _)| k[0])
+                    } else {
+                        shards[r.sender].first()
+                    };
+                    if pending.is_empty() && first.min(calls.first(r.sender)) > r.parent {
                         ready = Some((None, false, std::cmp::Reverse(i)));
                         break;
                     }
                     continue;
                 }
                 if let Some((order, queued)) = head {
+                    if order[0] >= calls.first(i) && !calls.is_callee(queued) {
+                        continue;
+                    }
                     let time = match queued {
                         Queued::Turn(p) => Some(
                             shard
@@ -441,7 +472,7 @@ impl ClusterReplay {
                 continue;
             }
             let Some((_, _, std::cmp::Reverse(i))) = ready else {
-                return if waiting {
+                return if waiting || calls.stalled() {
                     Err(ReplayError::Unavailable(
                         "unresolved cluster receive order".into(),
                     ))
@@ -454,9 +485,9 @@ impl ClusterReplay {
             let next = {
                 let mut queue = lock(&runner.queue);
                 if let Some(r) = shard.receipts.front()
-                    && queue
-                        .first_key_value()
-                        .is_none_or(|(k, _)| k.as_slice() >= [r.lsn].as_slice())
+                    && queue.first_key_value().is_none_or(|(k, _)| {
+                        k.as_slice() >= [r.lsn].as_slice() && !(r.sender == i && k[0] == r.parent)
+                    })
                 {
                     let lsn = r.lsn;
                     shard.receipts.pop_front();
@@ -466,36 +497,10 @@ impl ClusterReplay {
                 }
                 queue.pop_first()
             };
-            let Some((order, queued)) = next else {
-                continue;
-            };
-            shard.last = shard.last.max(order[0]);
-            let ack = match &queued {
-                Queued::Turn(p) => self.remote_id(i, p),
-                _ => None,
-            };
-            runner
-                .clone()
-                .step(order, queued, ReplayDispatch::RecordedOnly)
-                .await?;
-            sends.append(&mut lock(&runner.outgoing));
-            if let Some((from, id)) = ack {
-                shards[from].ack(i as u32, id)?;
+            if let Some(next) = next {
+                calls.step(self, shards, i, next, &mut sends).await?;
             }
         }
-    }
-
-    fn remote_id(&self, i: usize, p: &Pending) -> Option<(usize, String)> {
-        let pb::input::Kind::Message(m) = p.input.kind.as_ref()? else {
-            return None;
-        };
-        let from = self.routing.owner(&ActorRef::from_pb(m.sender.as_ref()?)) as usize;
-        (from != i
-            && matches!(
-                m.source(),
-                pb::MessageSource::Actor | pb::MessageSource::Compensation
-            ))
-        .then(|| (from, m.message_id.clone()))
     }
 
     async fn deliver(
@@ -504,8 +509,8 @@ impl ClusterReplay {
         send: Send,
         delivered: &mut BTreeSet<String>,
     ) -> Result<(), ReplayError> {
-        let (time, from, ..) = send.order;
-        let p = send.pending;
+        let (_, from, ..) = send.order;
+        let mut p = send.pending;
         let i = self.routing.owner(&p.actor) as usize;
         let dest = &shards[i];
         let runner = &dest.runner;
@@ -521,6 +526,41 @@ impl ClusterReplay {
             }
             return Ok(());
         }
+        if m.source() == pb::MessageSource::Call {
+            let Some((_, recorded)) = runner.matched(&p.key, &p.actor) else {
+                shards[from as usize].runner.store.db().finish_fork_call(
+                    m,
+                    &p.actor.to_pb(),
+                    false,
+                )?;
+                return Ok(());
+            };
+            if recorded.random_seed.is_empty()
+                && let Some(outcome) = &recorded.outcome
+                && outcome.kind() != pb::OutcomeKind::Committed
+            {
+                p.time = recorded.logical_time_ms;
+                lock(&runner.unrun).insert(
+                    causal::encode(&p.key),
+                    (outcome.error_code.clone(), outcome.message.clone()),
+                );
+            }
+        }
+        self.enqueue(shards, from as usize, p, [1, delivered.len() as u64])
+            .await
+    }
+
+    async fn enqueue(
+        &self,
+        shards: &[Shard],
+        from: usize,
+        p: Pending,
+        [kind, sequence]: [u64; 2],
+    ) -> Result<(), ReplayError> {
+        let i = self.routing.owner(&p.actor) as usize;
+        let dest = &shards[i];
+        let runner = &dest.runner;
+        let time = p.time;
         let order = if let Some((at, recorded)) = runner.matched(&p.key, &p.actor) {
             if at <= dest.last || recorded.logical_time_ms < time {
                 return Err(ReplayError::Unavailable(
@@ -538,14 +578,14 @@ impl ClusterReplay {
                     "cluster send arrived past its position".into(),
                 ));
             }
-            let delivery = delivered.len() as u64;
-            vec![at, u64::MAX, time, 1, delivery]
+            vec![at, u64::MAX, time, kind, sequence]
         };
-        if i != from as usize
+        if i != from
+            && let Some(pb::input::Kind::Message(m)) = &p.input.kind
             && let Some(msg) = &m.msg
         {
             for blob in &msg.blobs {
-                self.copy_blob(from as usize, i, blob).await?;
+                self.copy_blob(from, i, blob).await?;
             }
         }
         runner.push(order, p);

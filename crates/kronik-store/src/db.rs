@@ -1525,6 +1525,33 @@ impl StateDb {
         row.map(mailbox_row).transpose()
     }
 
+    /// Apply the remote half of a fork call to the caller's overlay. Only
+    /// the destination records a delivery; the caller owns the hold and orphan.
+    pub fn finish_fork_call(
+        &mut self,
+        input: &pb::MessageInput,
+        actor: &pb::ActorRef,
+        committed: bool,
+    ) -> Result<(), StoreError> {
+        let lsn = i(self.applied_lsn()?);
+        let tx = self.conn.savepoint()?;
+        if input.source() == pb::MessageSource::Call {
+            resolve_timed_out_call(
+                &tx,
+                &input.message_id,
+                &actor.kind,
+                &actor.key,
+                lsn,
+                committed,
+                0,
+            )?;
+        } else {
+            finish_compensation(&tx, input, lsn, committed)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// The timed-out calls of failed callers still waiting for their
     /// callee's turn (#30), in the order of their callers' records: their
     /// compensations, if any, are held.
@@ -2854,12 +2881,7 @@ fn apply_turn_input(
                     )?;
                 }
             }
-            // A compensation that ran, committed or not, has been delivered:
-            // nothing of its timed-out call is left to wait for.
-            if source == pb::MessageSource::Compensation && !m.compensates.is_empty() {
-                tx.prepare_cached("DELETE FROM timed_out_calls WHERE call_message_id = ?1")?
-                    .execute([&m.compensates])?;
-            }
+            finish_compensation(tx, m, lsn, committed)?;
             if source == pb::MessageSource::DeadLetterResend
                 && let Some(of) = kronik_core::ids::TurnId::parse(&m.resend_of)
             {
@@ -2874,12 +2896,6 @@ fn apply_turn_input(
                     &i(of.lsn).to_string(),
                     lsn as Lsn,
                 )?;
-            }
-            if committed && !m.compensates.is_empty() {
-                tx.prepare_cached(
-                    "UPDATE orphans SET resolved_lsn = ?2 WHERE call_message_id = ?1 AND resolved_lsn IS NULL",
-                )?
-                .execute(params![m.compensates, lsn])?;
             }
             // The caller of a failed call got the error; it is no dead letter.
             if !committed && source != pb::MessageSource::Call {
@@ -3096,6 +3112,30 @@ fn timed_out_call_insert(
         compensation,
         released_lsn
     ])?;
+    Ok(())
+}
+
+fn finish_compensation(
+    tx: &Connection,
+    m: &pb::MessageInput,
+    lsn: i64,
+    committed: bool,
+) -> Result<(), StoreError> {
+    if m.compensates.is_empty() {
+        return Ok(());
+    }
+    // A compensation that ran, committed or not, has been delivered:
+    // nothing of its timed-out call is left to wait for.
+    if m.source() == pb::MessageSource::Compensation {
+        tx.prepare_cached("DELETE FROM timed_out_calls WHERE call_message_id = ?1")?
+            .execute([&m.compensates])?;
+    }
+    if committed {
+        tx.prepare_cached(
+            "UPDATE orphans SET resolved_lsn = ?2 WHERE call_message_id = ?1 AND resolved_lsn IS NULL",
+        )?
+        .execute(params![m.compensates, lsn])?;
+    }
     Ok(())
 }
 

@@ -4,7 +4,8 @@
   [#2199](https://github.com/G-man3207/Kronik/issues/2199) that the sender
   orders delivery into the fork's queue and the receiver orders execution
   of matched turns, and amended decision 3 with the position of a new send
-  at its destination. Implemented for sends on one member (#2201).
+  at its destination. Implemented on one member for sends (#2201) and
+  calls and compensations (#2202).
 - **Date:** 2026-12-20
 
 ## Context
@@ -101,5 +102,9 @@ finished or been omitted. Only the fork's committed message fills it. A
 tree inherited at the cut starts with its still-pending work, not the
 original root. In isolated mode all shards roll back together after each
 tree; in continuous mode the next root sees the fork's writes. The gate
-does not dispatch live effects. Until decision 4 is implemented, a
-cross-shard call stops this replay rather than borrowing a reply.
+does not dispatch live effects. A synchronous caller stays suspended
+while earlier work and its callee run on the destination. A nested call
+can return to a different actor on the caller's shard. A timeout instead
+leaves the callee queued only if it ran or was closed in the history.
+The destination resolves the caller's hold or orphan, not a second copy
+of it in the destination's store.
