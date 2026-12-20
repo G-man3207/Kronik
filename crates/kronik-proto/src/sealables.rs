@@ -103,6 +103,47 @@ pub fn input_mut(input: Option<&mut pb::Input>, f: Visit<'_>) {
     }
 }
 
+fn is_sealed(s: Option<&pb::Sealable>) -> bool {
+    matches!(
+        s.and_then(|s| s.value.as_ref()),
+        Some(pb::sealable::Value::Sealed(_))
+    )
+}
+
+fn message_sealed(m: Option<&pb::Message>) -> bool {
+    is_sealed(m.and_then(|m| m.body.as_ref()))
+}
+
+fn http_sealed(h: &pb::HttpInput) -> bool {
+    is_sealed(h.sealed_path.as_ref())
+        || is_sealed(h.sealed_query.as_ref())
+        || h.params.iter().any(|p| is_sealed(p.sealed_value.as_ref()))
+        || h.headers.iter().any(|h| is_sealed(h.value.as_ref()))
+        || matches!(
+            h.body.as_ref().and_then(|b| b.value.as_ref()),
+            Some(pb::body::Value::Inline(s)) if is_sealed(Some(s))
+        )
+}
+
+/// Whether a value [`input_mut`] visits is sealed, read in place: no copy
+/// and no allocation.
+pub fn input_sealed(input: &pb::Input) -> bool {
+    use pb::connection_input::Event;
+    use pb::input::Kind;
+    match &input.kind {
+        Some(Kind::Http(h)) => http_sealed(h),
+        Some(Kind::Message(m)) => message_sealed(m.msg.as_ref()),
+        Some(Kind::Timer(t)) => message_sealed(t.msg.as_ref()),
+        Some(Kind::Connection(c)) => match &c.event {
+            Some(Event::Open(o)) => o.request.as_ref().is_some_and(http_sealed),
+            Some(Event::Frame(f)) => is_sealed(f.frame.as_ref().and_then(|f| f.data.as_ref())),
+            Some(Event::Close(close)) => is_sealed(close.reason.as_ref()),
+            None => false,
+        },
+        Some(Kind::Migrate(_)) | None => false,
+    }
+}
+
 /// The reply or HTTP response of an outcome.
 pub fn outcome_mut(o: Option<&mut pb::Outcome>, f: Visit<'_>) {
     use pb::outcome::Output;
@@ -393,5 +434,88 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(visited(&mut close), ["client-reason"]);
+    }
+
+    /// [`input_sealed`] reads every value [`input_mut`] visits: sealing any
+    /// one of them alone makes the input sealed.
+    #[test]
+    fn input_sealed_reads_every_visited_value() {
+        use pb::connection_input::Event;
+        use pb::input::Kind;
+        let msg = |v: &[u8]| {
+            Some(pb::Message {
+                body: s("m", v),
+                ..Default::default()
+            })
+        };
+        let http = pb::HttpInput {
+            sealed_path: s("u", b"path"),
+            sealed_query: s("u", b"query"),
+            params: vec![pb::Param {
+                name: "key".into(),
+                value: String::new(),
+                sealed_value: s("u", b"param"),
+            }],
+            headers: vec![pb::Header {
+                name: "h".into(),
+                value: s("u", b"header"),
+            }],
+            body: Some(pb::Body {
+                value: Some(pb::body::Value::Inline(s("u", b"body").unwrap_or_default())),
+            }),
+            ..Default::default()
+        };
+        let inputs = [
+            Some(pb::Input {
+                kind: Some(Kind::Http(http.clone())),
+            }),
+            Some(pb::Input {
+                kind: Some(Kind::Message(pb::MessageInput {
+                    msg: msg(b"message"),
+                    ..Default::default()
+                })),
+            }),
+            Some(pb::Input {
+                kind: Some(Kind::Timer(pb::TimerInput {
+                    msg: msg(b"timer"),
+                    ..Default::default()
+                })),
+            }),
+            connection(Event::Open(pb::ConnectionOpen {
+                request: Some(http),
+            })),
+            connection(Event::Frame(pb::ConnectionFrame {
+                seq: 0,
+                frame: Some(pb::Frame {
+                    data: s("u", b"frame"),
+                    ..Default::default()
+                }),
+            })),
+            connection(Event::Close(pb::ConnectionClose {
+                reason: s("u", b"reason"),
+                ..Default::default()
+            })),
+        ];
+        for mut input in inputs {
+            let mut values = 0;
+            input_mut(input.as_mut(), &mut |_| values += 1);
+            assert!(values > 0, "{input:?}");
+            assert!(!input.as_ref().is_some_and(input_sealed), "{input:?}");
+            for k in 0..values {
+                let mut one = input.clone();
+                let mut i = 0;
+                input_mut(one.as_mut(), &mut |v| {
+                    if i == k {
+                        v.value = Some(pb::sealable::Value::Sealed(pb::Sealed::default()));
+                    }
+                    i += 1;
+                });
+                assert!(
+                    one.as_ref().is_some_and(input_sealed),
+                    "value {k} of {one:?}"
+                );
+            }
+        }
+        assert!(!input_sealed(&pb::Input::default()));
     }
 }
