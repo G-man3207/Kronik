@@ -495,10 +495,14 @@ them in place, show the code, hint and docs line, and move focus to that error.
 Such a failure clears only the sign-in its request was sent with: a 401 to a
 request started before a new bearer was connected is shown as that request's
 failure and leaves the new bearer signed in.
-Logout also clears the session. No credential is stored in localStorage,
-sessionStorage or offline caches.
+No credential is stored in localStorage, sessionStorage or offline caches.
+
+Enter in **Logout reason** moves focus to **Sign out** without ending the
+session or discarding a bearer token. Press Enter or Space on **Sign out**
+to submit. **Dry run** starts unchecked for logout; check it to stay signed in.
+
 Mutations retain reason/dry-run, proposal hashes, catch-up and required approvals.
-A mutation form starts as a dry run. Enter in the reason field does not
+Approve, promote and resend start as dry runs. Enter in the reason field does not
 submit it; it moves focus to the button, and the button submits. When a dry
 run's result is shown, focus is back on the button, so the next Enter acts
 on the form. A real approve, promote or resend that succeeds leaves its
