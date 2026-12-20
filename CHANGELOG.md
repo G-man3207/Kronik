@@ -6,6 +6,14 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **API: reads check a turn's input for a sealed value in place (#2149).**
+  To decide whether a caller without `pii:read` sees a sealed request's
+  route pattern instead of its path, a history page, a turn, a trace and a
+  fork's turn copied each turn's whole input, bodies, frames and headers
+  included, and walked the copy; a trace of 2,000 turns copied up to 2,000
+  inputs. The check now reads the input where it is and allocates nothing.
+  What a read shows is unchanged.
+
 - **A turn copies its input for its guest only (#2147).** Besides the copy
   its guest gets, every turn of a message, an HTTP request or a connection
   frame copied its whole input up to three more times: for a retry, should
