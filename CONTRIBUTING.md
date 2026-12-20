@@ -361,6 +361,11 @@ inline comment on a `mixed` line does not save a line when removed.
   skip in the change that drops the version.
 - **Formats are versioned.** A change to a format (the Protobuf log schema, the
   diff schema or CLI JSON) requires a version bump and a compatibility fixture.
+- **Helper tests in a child process.** A test that runs a helper test of its
+  own binary (`--exact <helper> --ignored`) requires a sign that the helper
+  ran, such as a line it prints after its last assertion, not only a zero
+  exit: libtest exits 0 when the filter matches nothing. The helper is
+  `#[ignore]`d and fails when the variable its parent sets is missing.
 - **Functional core, imperative shell.** tokio handles I/O in the shell. The
   core (scheduler, replay, matching, diff and policy) is synchronous and pure
   where possible, and all I/O sits behind traits with a real and a simulated

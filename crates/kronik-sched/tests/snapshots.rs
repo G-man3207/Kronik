@@ -1432,9 +1432,8 @@ fn a_failed_bulk_replay_keeps_its_marker() {
 #[test]
 #[ignore = "a helper process of the bulk replay crash test"]
 fn bulk_replay_child() {
-    let Ok(dir) = std::env::var("KRONIK_TEST_CRASH_DIR") else {
-        return;
-    };
+    let dir = std::env::var("KRONIK_TEST_CRASH_DIR")
+        .expect("run by a_crash_during_a_bulk_replay_rebuilds_on_the_next_start");
     let _p = start_with(Path::new(&dir), 2, None, SEGMENT, None);
     std::thread::sleep(std::time::Duration::from_secs(600));
 }

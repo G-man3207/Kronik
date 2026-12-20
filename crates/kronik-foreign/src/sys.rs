@@ -2854,13 +2854,12 @@ mod tests {
         );
     }
 
-    /// The helper process of the test above; it does nothing on its own.
+    /// The helper process of the test above; on its own it fails.
     #[test]
     #[ignore = "a helper process of the pin rehearsal"]
     fn pin_rehearsal_child() {
-        let Some(dir) = std::env::var_os(PIN_REHEARSAL_DIR) else {
-            return;
-        };
+        let dir = std::env::var_os(PIN_REHEARSAL_DIR)
+            .expect("run by a_pinned_namespace_denies_setgroups_inside_it_and_below");
         let pins = Path::new(&dir).join("pins");
         let (uid, gid) = (64_990, 64_990);
         let range = Range {
@@ -3566,9 +3565,10 @@ int main(void) {
     #[test]
     #[ignore = "a helper process of the io_uring filter test"]
     fn io_uring_filter_child() {
-        if std::env::var_os(URING_CHILD).is_none() {
-            return;
-        }
+        assert!(
+            std::env::var_os(URING_CHILD).is_some(),
+            "run by the_io_uring_calls_answer_eperm_after_the_filter_and_in_what_is_executed"
+        );
         // The positive control: without the filter the host answers io_uring.
         let (fd, errno) = io_uring(libc::SYS_io_uring_setup);
         let usable = fd >= 0;
@@ -3745,9 +3745,9 @@ int main(void) {
     #[test]
     #[ignore = "a helper process of the descriptor tests"]
     fn close_descriptors_child() {
-        let Ok(mode) = std::env::var(DESCRIPTOR_CHILD) else {
-            return;
-        };
+        let mode = std::env::var(DESCRIPTOR_CHILD).expect(
+            "run by descriptors_above_the_standard_three_are_closed_with_and_without_close_range",
+        );
         // Three descriptors above the harness's own, with room between them.
         let first = open_plain();
         // SAFETY: duplicates onto numbers at least as high as asked.
@@ -3772,6 +3772,7 @@ int main(void) {
         assert!(!is_open(first) && !is_open(third), "everything above 2");
         // Standard input, output and error are not touched.
         assert!(is_open(0) && is_open(1) && is_open(2));
+        println!("close descriptors ok: {mode}");
         std::process::exit(0);
     }
 
@@ -3792,17 +3793,19 @@ int main(void) {
                 .env(DESCRIPTOR_CHILD, mode)
                 .output()
                 .unwrap();
-            assert!(out.status.success(), "{mode}: {}", child_text(&out));
+            let text = child_text(&out);
+            assert!(
+                out.status.success() && text.contains(&format!("close descriptors ok: {mode}")),
+                "{mode}: {text}"
+            );
         }
     }
 
-    /// The helper process of the test above; it does nothing on its own.
+    /// The helper process of the jail rehearsals; on its own it fails.
     #[test]
     #[ignore = "a helper process of the jail rehearsal"]
     fn jail_rehearsal_child() {
-        let Some(dir) = std::env::var_os(REHEARSAL_DIR) else {
-            return;
-        };
+        let dir = std::env::var_os(REHEARSAL_DIR).expect("run by the jail rehearsals");
         let case = std::env::var(REHEARSAL_CASE).unwrap_or_default();
         match rehearse_jail(Path::new(&dir), &case) {
             Ok(()) => {
@@ -4277,7 +4280,7 @@ int main(void) {
     #[ignore = "a helper process of the PID namespace tests"]
     fn pid_namespace_child() {
         let (Some(dir), Ok(case)) = (std::env::var_os(PIDNS_DIR), std::env::var(PIDNS_CASE)) else {
-            return;
+            panic!("run by start_pid_namespace_helper");
         };
         let dir = PathBuf::from(dir);
         // SAFETY: unshare with one flag; this process has one thread.

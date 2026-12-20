@@ -120,6 +120,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, rusqlite::Error::SqliteFailure(code, _)
             if matches!(code.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)));
+        println!("sqlite lock probe ok");
     }
 
     fn probe(path: &std::path::Path) {
@@ -129,14 +130,22 @@ mod tests {
             .unwrap_or_else(|| panic!("the probe name carries its module::test form"));
         let exe = std::env::current_exe()
             .unwrap_or_else(|error| panic!("this test runs from an executable: {error}"));
-        let status = std::process::Command::new(exe)
-            .args(["--ignored", "--exact", test, "--test-threads=1"])
+        let output = std::process::Command::new(exe)
+            .args([
+                "--ignored",
+                "--exact",
+                test,
+                "--test-threads=1",
+                "--nocapture",
+            ])
             .env("KRONIK_TEST_BORROWED_SQLITE_LOCK", path)
-            .status()
+            .output()
             .unwrap_or_else(|error| panic!("the probe subprocess must start: {error}"));
+        let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
-            status.success(),
-            "a second process must still observe the real SQLite write lock"
+            output.status.success() && stdout.contains("sqlite lock probe ok"),
+            "a second process must still observe the real SQLite write lock: {stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 
