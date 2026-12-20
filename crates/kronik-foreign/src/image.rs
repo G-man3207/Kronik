@@ -114,31 +114,30 @@ pub(crate) fn is_lower_hex(b: u8) -> bool {
     b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
 }
 
+/// Splits what follows `oci-layout:` into its directory, ref name and
+/// digest, unchecked. A suffix `@sha256:…` is the digest and everything
+/// before it the directory, `:` included. Without one, the first `:` starts
+/// the ref name (which may contain `:` and `/`, as in `echo:dev`), as
+/// skopeo's `oci:` transport splits it, so a directory whose path has a `:`
+/// needs the digest form. Any other `@` is part of the path.
+pub fn split_layout(rest: &str) -> (&str, Option<&str>, Option<&str>) {
+    match rest.rsplit_once('@') {
+        Some((dir, digest)) if digest.starts_with("sha256:") => (dir, None, Some(digest)),
+        _ => match rest.split_once(':') {
+            Some((dir, reference)) => (dir, Some(reference), None),
+            None => (rest, None, None),
+        },
+    }
+}
+
 fn parse_layout(rest: &str) -> Result<ImageRef, ImageError> {
-    // A digest suffix is only split off when it looks like one, so a
-    // directory name containing `@` still works without a digest.
-    let (path, digest) = match rest.rsplit_once('@') {
-        Some((dir, digest)) if digest.starts_with("sha256:") => {
-            validate_digest(digest)?;
-            (dir, Some(digest.to_string()))
-        }
-        _ => (rest, None),
-    };
-    // `<dir>:<ref name>`: the first `:` starts the ref name (which may
-    // contain `:` and `/`, as in `echo:dev`), as skopeo's `oci:` transport
-    // splits it. A directory whose path has a `:` needs the digest form.
-    let (dir, reference) = match path.split_once(':') {
-        Some((_, "")) => {
-            return Err(ImageError::Invalid(format!(
-                "{LAYOUT_PREFIX}{rest}: empty ref name after `:`"
-            )));
-        }
-        Some((d, r)) => (d, Some(r.to_string())),
-        None => (path, None),
-    };
-    if digest.is_some() && reference.is_some() {
+    let (dir, reference, digest) = split_layout(rest);
+    if let Some(digest) = digest {
+        validate_digest(digest)?;
+    }
+    if reference == Some("") {
         return Err(ImageError::Invalid(format!(
-            "{LAYOUT_PREFIX}{rest}: give a ref name or a digest, not both"
+            "{LAYOUT_PREFIX}{rest}: empty ref name after `:`"
         )));
     }
     if dir.is_empty() {
@@ -154,8 +153,8 @@ fn parse_layout(rest: &str) -> Result<ImageRef, ImageError> {
     }
     Ok(ImageRef::Layout {
         dir,
-        digest,
-        reference,
+        digest: digest.map(str::to_owned),
+        reference: reference.map(str::to_owned),
     })
 }
 
@@ -343,8 +342,25 @@ mod tests {
                 reference: Some("ghcr.io/org/echo:dev".into())
             }
         );
+        assert_eq!(
+            ImageRef::parse(&format!("oci-layout:/srv/images:cache/echo@{D}")).unwrap(),
+            ImageRef::Layout {
+                dir: "/srv/images:cache/echo".into(),
+                digest: Some(D.into()),
+                reference: None
+            }
+        );
+        assert_eq!(
+            ImageRef::parse("oci-layout:/srv/a@b:echo@dev").unwrap(),
+            ImageRef::Layout {
+                dir: "/srv/a@b".into(),
+                digest: None,
+                reference: Some("echo@dev".into())
+            }
+        );
         assert!(ImageRef::parse("oci-layout:/srv/images/all:").is_err());
-        assert!(ImageRef::parse(&format!("oci-layout:/srv/x:echo:dev@{D}")).is_err());
+        assert!(ImageRef::parse(&format!("oci-layout:x:/y@{D}")).is_err());
+        assert!(ImageRef::parse(&format!("oci-layout:@{D}")).is_err());
         assert!(ImageRef::parse("oci-layout:relative/dir").is_err());
         assert!(ImageRef::parse("oci-layout:").is_err());
         assert!(ImageRef::parse("oci-layout:/x@sha256:short").is_err());

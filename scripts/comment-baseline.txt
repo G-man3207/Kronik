@@ -76,7 +76,7 @@
 5 875f7c3611aa2c86a717 crates/kronik-foreign/src/bridge.rs
 32 a9dea9efe6377e00d91e crates/kronik-foreign/src/checkpoint.rs
 19 eeca36dfdd828707f1e1 crates/kronik-foreign/src/fetch.rs
-9 8f872985994c0feb2e76 crates/kronik-foreign/src/image.rs
+4 148375d12f134045a1ee crates/kronik-foreign/src/image.rs
 8 3d257c78eb8d840b4074 crates/kronik-foreign/src/layout.rs
 2 354fb6c6b1253325d415 crates/kronik-foreign/src/logs.rs
 59 6d05cdfe99f2b2ee2828 crates/kronik-foreign/src/manager.rs
@@ -347,7 +347,7 @@
 16 1e7ed2351f227d1d320a crates/kronik/src/cli/audit.rs
 3 c9868719e970f6b30f49 crates/kronik/src/cli/blobs.rs
 19 f781aed76e672177d8a4 crates/kronik/src/cli/events.rs
-6 56edb6264c0a16778888 crates/kronik/src/cli/foreign.rs
+5 79380452502984f7d928 crates/kronik/src/cli/foreign.rs
 27 3f906f05b97984d85fac crates/kronik/src/cli/fork.rs
 48 11751194cd0c3ecbf9bf crates/kronik/src/cli/http.rs
 10 0ed31bdf435d2f29dd8d crates/kronik/src/cli/mod.rs

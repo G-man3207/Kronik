@@ -542,7 +542,9 @@ decimals (`0.5`). `--json` prints the response body unchanged.
 - Local images: `oci-layout:<absolute dir>`, `oci-layout:<dir>@sha256:<hex>`
   and `oci-layout:<dir>:<ref name>` (split at the first `:`, as skopeo's
   `oci:` transport does; a directory with `:` in its path needs the digest
-  form). The CLI makes the directory absolute; the record stores the digest.
+  form, where everything before `@sha256:` is the directory). The CLI and
+  the daemon split it alike (`image::split_layout`); the CLI makes the
+  directory absolute; the record stores the digest.
 - `crates/kronik/tests/foreign.rs` also adds a foreign actor from a local
   `registry:2` container by digest (`--test-insecure-registry`), skipped
   without Docker and skopeo.
