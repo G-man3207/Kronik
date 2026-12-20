@@ -200,3 +200,4 @@
 - [ADR 0204: Follow a shard whose node could not start](adr/0204-follow-after-a-failed-shard-start.md)
 - [ADR 0205: Bound a trace by the turns nearest it](adr/0205-bound-a-trace-by-the-turns-nearest-it.md)
 - [ADR 0206: Balance shard leadership by committed log records](adr/0206-balance-leadership-by-committed-records.md)
+- [ADR 0207: Redact plain diff values without pii:read](adr/0207-redact-plain-diff-values-without-pii-read.md)

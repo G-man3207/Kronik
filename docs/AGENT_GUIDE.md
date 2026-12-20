@@ -197,6 +197,10 @@ Call `get_diff` with `{"proposal": "<id>"}` for the whole diff
 - `options.no_pii`: `true` when the fork ran without personal data, as
   yours do unless your token has `pii:read`.
 
+Unless your token has `pii:read`, the diff you get shows `[redacted]` for
+body values, the keys of a JSON body's path, credential headers and the
+query of an effect's URL: you see where a body or URL changed, not to what.
+
 To try one input by hand, call `create_fork` with
 `{"at": "now", "reason": "..."}`. Then call `send_to_fork` with
 `{"fork": "<name>", "actor": "kind/key", "name": "<message>", "text": "...",

@@ -2599,7 +2599,7 @@ below it was is unknown, and `frames_written` is null.
       ]
     },
     "path": {
-      "description": "A JSON Pointer (`/a/0/b`); `\"\"` is the whole body.",
+      "description": "A JSON Pointer (`/a/0/b`); `\"\"` is the whole body. For a caller without `pii:read`, each of its keys and indexes is `[redacted]` (`/[redacted]/[redacted]/[redacted]`).",
       "type": "string"
     },
     "prod": {
@@ -2739,7 +2739,7 @@ below it was is unknown, and `frames_written` is null.
       ]
     },
     "fields": {
-      "description": "The parts that differ. Secret header values never appear, only their names and version hashes. When the request was recorded under a subject, its url, header and body values appear as `{redacted, subject, hash}` (see DiffValue), like state values.",
+      "description": "The parts that differ. Secret header values never appear, only their names and version hashes. When the request was recorded under a subject, its url, header and body values appear as `{redacted, subject, hash}` (see DiffValue), like state values. For a caller without `pii:read`, a url's user info, query and fragment each read `[redacted]` (`https://[redacted]@host/path?[redacted]`), and so do a body without a subject and a credential header's value.",
       "items": {
         "additionalProperties": false,
         "properties": {
@@ -4458,7 +4458,7 @@ below it was is unknown, and `frames_written` is null.
 
 ```json
 {
-  "description": "A value on one side: a state value, a header, a body or part of one, an SQL row; null when that side has none. A blob body (M25) is `{\"blob\": \"b3:…\", \"size\": N}`: its identity and size, never its bytes or its subject. A value with a subject is never shown, nor is the subject id: a state value, body or header value is `{\"redacted\": true, \"subject\": \"s:<12 hex>\", \"hash\": \"k:<16 hex>\"}`, a value in an SQL row `\"[redacted:s:<12 hex>:k:<16 hex>]\"`. `s:` is a keyed hash of the subject id (equal subjects give equal ones), `k:` a keyed hash of the subject and the value; both are `-` when the diff was built without the master key (`kronik upgrade check`). In a `--no-pii` fork, what a turn that used SQL produced is redacted under the subject `[sql]`, shown as is."
+  "description": "A value on one side: a state value, a header, a body or part of one, an SQL row; null when that side has none. A blob body (M25) is `{\"blob\": \"b3:…\", \"size\": N}`: its identity and size, never its bytes or its subject. A value with a subject is never shown, nor is the subject id: a state value, body or header value is `{\"redacted\": true, \"subject\": \"s:<12 hex>\", \"hash\": \"k:<16 hex>\"}`, a value in an SQL row `\"[redacted:s:<12 hex>:k:<16 hex>]\"`. `s:` is a keyed hash of the subject id (equal subjects give equal ones), `k:` a keyed hash of the subject and the value; both are `-` when the diff was built without the master key (`kronik upgrade check`). In a `--no-pii` fork, what a turn that used SQL produced is redacted under the subject `[sql]`, shown as is. For a caller without `pii:read`, a response's, frame's or effect's body value that is not one of those, and a credential header's value, is `\"[redacted]\"` (a header's list of values keeps its length)."
 }
 ```
 

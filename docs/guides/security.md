@@ -269,8 +269,13 @@ that a turn generated from `random-bytes`.
   evaluates such a caller's rules on that redacted diff: any header whose
   name contains `authorization`, `x-auth`, `cookie`, `api-key`, `apikey`,
   `api_key`, `access-key`, `session`, `jwt` or `password`, or ends in
-  `token` or `secret`. So a redacted diff does not hash to the proposal's
-  `diff_hash`, which is that of the stored diff.
+  `token` or `secret`. Bodies and URLs carry tokens and personal data too,
+  so such a caller's diff also shows `[redacted]` for every body value of a
+  response, a connection frame or an HTTP effect, other than a blob's
+  reference and a subject's redacted value, for each key of a JSON body's
+  path, and for the user info, query and fragment of an effect's URL
+  (#2057). So a redacted diff does not hash to the proposal's `diff_hash`,
+  which is that of the stored diff.
 - At every start `kronik serve` gives the data directory mode 0700 (0710
   when the API socket is inside it, so that the socket's group can reach
   it), `keys/` mode 0700, and the key stores in it (`master.key`,
