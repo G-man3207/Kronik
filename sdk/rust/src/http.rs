@@ -135,10 +135,20 @@ impl Request {
         self
     }
 
-    /// Sets `value` as a JSON body and the `content-type` header.
+    /// Sets `value` as a JSON body, and the `content-type` header to
+    /// `application/json` unless the request already has one (in any case).
     pub fn json<T: Serialize + ?Sized>(self, value: &T) -> Result<Self, Error> {
         let body = to_json(value, "the request body", "effect")?;
-        Ok(self.header("content-type", "application/json").body(body))
+        let typed = self
+            .headers
+            .iter()
+            .any(|h| h.name.eq_ignore_ascii_case("content-type"));
+        let req = if typed {
+            self
+        } else {
+            self.header("content-type", "application/json")
+        };
+        Ok(req.body(body))
     }
 }
 
@@ -219,6 +229,24 @@ mod tests {
             ]
         );
         assert_eq!(inline_bytes(&req.body), br#"{"amount":100}"#);
+    }
+
+    #[test]
+    fn json_keeps_an_explicit_content_type() {
+        let req = Request::post("https://api.example/v1/items")
+            .header("Content-Type", "application/vnd.api+json")
+            .json(&serde_json::json!({ "n": 1 }))
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            matches!(
+                req.headers.as_slice(),
+                [RequestHeader { name, value: HeaderValue::Text(v) }]
+                    if name == "Content-Type" && v == "application/vnd.api+json"
+            ),
+            "{:?}",
+            req.headers
+        );
+        assert_eq!(inline_bytes(&req.body), br#"{"n":1}"#);
     }
 
     /// M25: a blob body is never read as text by accident; `read_body`

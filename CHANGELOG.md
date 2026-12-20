@@ -6,6 +6,13 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Rust SDK: `Request::json` keeps a content type the request already has
+  (#2138).** `json` always added `content-type: application/json`, so a
+  request that set its own with `.header` sent two, and servers disagree on
+  which one counts. It now adds `application/json` only when the request has
+  no `content-type` header, compared without case, as the Go, TypeScript and
+  Python SDKs already did for a JSON body; their tests now pin it too.
+
 - **Python SDK: blobs and binary frames refuse an int (#2137).**
   `ctx.blobs.put`, a blob writer's `write` and `Frame.binary` converted
   their argument with `bytes()`, which makes an int into that many NUL

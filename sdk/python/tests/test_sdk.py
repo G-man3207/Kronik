@@ -641,6 +641,18 @@ class BlobTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             ctx.http.fetch({"url": "https://x.example/"}, method="POST")
 
+    def test_fetch_keeps_an_explicit_content_type(self):
+        sent = []
+
+        def fetch(req):
+            sent.append(req)
+            return SimpleNamespace(status=200, headers=[], body=types.HttpBody_Inline(b""))
+
+        ctx = Ctx(blob_host(FakeBlobs(), fetch))
+        ctx.http.fetch("https://api.example.com/items", method="POST", headers={"Content-Type": "application/vnd.api+json"}, body={"n": 1})
+        self.assertEqual([(h.name, h.value.value) for h in sent[0].headers], [("Content-Type", "application/vnd.api+json")])
+        self.assertEqual(sent[0].body, types.HttpBody_Inline(b'{"n":1}'))
+
     def test_a_blob_response(self):
         ctx = Ctx(blob_host(FakeBlobs()))
         out = ctx.blob(200, BlobRef("b3:" + "1" * 64, 3), "application/pdf")
