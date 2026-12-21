@@ -369,3 +369,50 @@ fn a_member_without_state_db_has_the_floors_of_its_snapshot_and_the_log() {
     .unwrap();
     assert_eq!(floors(), (None, None), "the state.db of a leader");
 }
+
+/// #2406: a shard's leader whose node does not run lists the window that
+/// its node would: from the base before the history window, which ends at
+/// the high-water mark of its newest snapshot's state, and from the erasure
+/// floor. Snapshots at 10, 20 and 30 of hours 1, 2 and 3, the high-water
+/// mark at hour 3 and a history of 30 minutes: 20 is the base. An erasure
+/// at 25 leaves 30 alone.
+#[test]
+fn a_window_at_rest_starts_at_the_base_and_the_erasure_floor() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    for (lsn, hour) in [(10, 1), (20, 2), (30, 3)] {
+        let path = bare_snapshot(data, lsn).join("manifest.json");
+        let mut manifest: Manifest =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        manifest.logical_time_ms = hour * HOUR;
+        std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    }
+    let state = snapshots_dir(data, "main")
+        .join(dir_name(30))
+        .join("state.db");
+    kronik_store::StateDb::open(rusqlite::Connection::open(&state).unwrap()).unwrap();
+    let sql = |q: &str| {
+        rusqlite::Connection::open(&state)
+            .unwrap()
+            .execute_batch(q)
+            .unwrap()
+    };
+    sql(&format!(
+        "INSERT OR REPLACE INTO meta (k, v) VALUES ('time_hwm', {})",
+        3 * HOUR
+    ));
+    let storage = StorageConfig {
+        history: Duration::from_secs(30 * 60),
+        ..StorageConfig::new(data.to_owned())
+    };
+    let window = || -> Vec<Lsn> {
+        window_at_rest(&storage, "main")
+            .unwrap()
+            .iter()
+            .map(|p| p.lsn)
+            .collect()
+    };
+    assert_eq!(window(), [20, 30]);
+    sql("INSERT INTO erasures (subject, key_version, lsn, epoch) VALUES ('user:0', 1, 25, 0)");
+    assert_eq!(window(), [30]);
+}

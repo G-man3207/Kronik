@@ -3495,6 +3495,7 @@ impl Handler for MemberHandler {
         let pacer = self.pacer.clone();
         let links = self.links.clone();
         let windows = self.windows.clone();
+        let ctx = self.replay.get().cloned();
         let (slot, boot) = (self.slot.clone(), self.boot);
         Box::pin(async move {
             let Some(member) = member else {
@@ -3517,9 +3518,11 @@ impl Handler for MemberHandler {
                 ("/tokens", Some(_)) => export_tokens(&data),
                 (p, Some(_)) if p.starts_with("/blob/") => blobs::serve(&data, &p[6..], &body),
                 (p, Some(_)) if p.starts_with("/snapshots/") => {
-                    snapshots::serve_list(&member, &running, &windows, &p[11..]).await
+                    let retention = ctx.as_ref().and_then(|c| c.template.storage.as_ref());
+                    snapshots::serve_list(&member, &running, &windows, &data, retention, &p[11..])
+                        .await
                 }
-                ("/snapshot", Some(_)) => snapshots::serve_file(&data, &running, body),
+                ("/snapshot", Some(_)) => snapshots::serve_file(&member, &data, &running, body),
                 (p, Some(from)) if p.starts_with("/run/") => {
                     let sender = links
                         .address(from)

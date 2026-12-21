@@ -17,6 +17,17 @@ until the v1.0 compatibility promise takes effect.
   deletion takes, and such a writer names no file: its finish answers
   `erased`, and an upload `SUBJECT_ERASED`.
 
+- **A shard gets a leader again when its leader fails while a member catches
+  up by snapshot (#2406).** A member that comes back after the shard's
+  leader trimmed its log past it copies a snapshot from that leader. When
+  the leader then failed, the member voted for the next one, whose first
+  entry could commit only with that member, and whose node, which served
+  the snapshots, starts only once that entry commits. Until another member
+  came back, the shard had no leader: requests for its actors failed with
+  `NOT_LEADER: shard N has no leader now`. A shard's leader now serves its
+  snapshots from its files before its node runs, so the member catches up
+  and the shard has a leader again within about 15 seconds.
+
 - **A cluster promote under steady traffic says why it cannot catch up
   (#2406).** Each catch-up round rebuilds the proposal's window on every
   member, so it ends about as far behind as it takes, often more than the
