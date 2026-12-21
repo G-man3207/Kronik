@@ -137,6 +137,13 @@ with the old code; that is not enough here.
   failed 17 of 132 runs, 16 of them on a request answered before the pause
   began. The corrected one passed all 66 runs of both cases under that load;
   the longest wait was 280 ms, the limit is 400 ms.
+- A pause can also give up before any request reaches it: the turns that
+  run when it closes outlive `max_pause` on a slow machine, so their callers
+  send nothing until it has reopened, and no wait is measured. The check
+  then promotes again, as the error's hint says, at most twice, and
+  holds every pause it closed to the bound. On 4 CPUs under busy loops and
+  synchronous writes the single promote failed so 1 run in 30: the six
+  short turns running at the close took 160 to 390 ms each (#2406).
 - Verified by `the_pause_holds_requests_at_most_max_pause`,
   `the_pause_is_bounded_over_many_short_turns`,
   `consequences_in_flight_at_the_pause_run_on_main_after_the_switch`,
