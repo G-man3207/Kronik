@@ -1891,10 +1891,19 @@ impl StateDb {
 
     /// The approvals (and approval requests) of a proposal, in log order.
     pub fn approvals(&self, proposal_id: &str) -> Result<Vec<(Lsn, pb::Approval)>, StoreError> {
+        self.approvals_after(proposal_id, 0)
+    }
+
+    /// Approvals and requests of this proposal strictly after `after`, in log order.
+    pub fn approvals_after(
+        &self,
+        proposal_id: &str,
+        after: Lsn,
+    ) -> Result<Vec<(Lsn, pb::Approval)>, StoreError> {
         let mut st = self.conn.prepare_cached(
-            "SELECT lsn, record FROM approvals WHERE proposal_id = ?1 ORDER BY lsn",
+            "SELECT lsn, record FROM approvals WHERE proposal_id = ?1 AND lsn > ?2 ORDER BY lsn",
         )?;
-        let rows = st.query_map([proposal_id], |r| {
+        let rows = st.query_map(params![proposal_id, i(after)], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
         })?;
         let mut out = Vec::new();

@@ -2636,6 +2636,9 @@ Approves a proposal's diff when the policy requires an approval. The
 approval holds for that diff: if catch-up at promote changes the diff to a
 stricter outcome, to new changed targets, or no longer replays every root
 input the approved diff sampled, promote asks for a new one.
+If the daemon stops after recording that new approval, you do not need
+to approve the same diff again on restart. A request for approval alone
+does not count.
 
 The approval is for the proposal's current diff, and the command prints that
 diff's hash in full, in a dry run too. To approve the diff you read rather
