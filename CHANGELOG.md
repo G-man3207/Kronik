@@ -176,6 +176,10 @@ until the v1.0 compatibility promise takes effect.
   response body, the caller can now read and retain it. Previously the
   caller received the reference without the bytes.
 
+- **Cluster replay keeps late calls across snapshots (#2369).** A snapshot
+  taken after a caller timed out no longer makes a proposal skip a remote
+  callee that ran during the replay window or the compensation it released.
+
 - **Replay reports changes to actor blob holds (#2218).** A missing
   `retain` or `release` now counts as a divergent turn even when the reply,
   keys and SQL rows match. Reviewers and policy can see the operations and

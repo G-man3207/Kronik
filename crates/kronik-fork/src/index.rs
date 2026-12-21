@@ -171,6 +171,23 @@ fn config_view(r: &Record) -> Option<Record> {
     }
 }
 
+pub(crate) fn read_erased(t: &mut pb::TurnRecord, privacy: &crate::privacy::ForkPrivacy) -> bool {
+    let mut read = t.outcome.as_ref().is_some_and(|o| {
+        // It ran across an erasure, on rows that the replay
+        // does not have at its place (ADR 0159).
+        o.error_code == ErrorCode::SubjectErased.as_str()
+    });
+    kronik_proto::sealables::input_mut(t.input.as_mut(), &mut |s| {
+        read |= privacy.opens_erased(s);
+    });
+    for e in &mut t.effects {
+        kronik_proto::sealables::effect_mut(e, &mut |s| {
+            read |= privacy.opens_erased(s);
+        });
+    }
+    read
+}
+
 /// Main's history for one replay.
 pub struct ProductionIndex {
     pub fork_lsn: Lsn,
@@ -443,19 +460,7 @@ impl ProductionIndex {
                     // so the turn is unverifiable (S-16, ADR 0109). Erased
                     // values only among its outputs leave the rest of the
                     // turn comparable (ADR 0109 point 9).
-                    let mut read = t.outcome.as_ref().is_some_and(|o| {
-                        // It ran across an erasure, on rows that the replay
-                        // does not have at its place (ADR 0159).
-                        o.error_code == ErrorCode::SubjectErased.as_str()
-                    });
-                    kronik_proto::sealables::input_mut(t.input.as_mut(), &mut |s| {
-                        read |= privacy.opens_erased(s);
-                    });
-                    for e in &mut t.effects {
-                        kronik_proto::sealables::effect_mut(e, &mut |s| {
-                            read |= privacy.opens_erased(s);
-                        });
-                    }
+                    let read = read_erased(t, privacy);
                     let mut outputs = BTreeSet::new();
                     kronik_proto::sealables::turn_mut(t, &mut |s| {
                         if let Some(subject) = &s.subject

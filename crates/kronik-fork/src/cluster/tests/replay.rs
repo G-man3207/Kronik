@@ -47,6 +47,28 @@ fn input(actor: &ActorRef, time: u64, op: &str, body: &str) -> pb::TurnRecord {
     t
 }
 
+fn publish_snapshot(snap: &Path, copy: kronik_store::snapshot::SnapshotCopy) {
+    let manifest = snapshots::Manifest {
+        format: 1,
+        id: format!("main-{:020}", copy.lsn),
+        branch: "main".into(),
+        lsn: copy.lsn,
+        engine_version: kronik_runtime::ENGINE_VERSION.into(),
+        created_wall_ms: copy.logical_time_ms,
+        logical_time_ms: copy.logical_time_ms,
+        segments: vec![kronik_log::segment_name(1)],
+        files: Vec::new(),
+        state_hash: copy.state_hash,
+        reason: "manual".into(),
+        blobs: Default::default(),
+    };
+    std::fs::write(
+        snap.join("manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+}
+
 fn response(t: &ForkTurn) -> String {
     let Some(pb::outcome::Output::Reply(m)) =
         t.record.outcome.as_ref().and_then(|o| o.output.as_ref())

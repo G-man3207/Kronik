@@ -164,7 +164,10 @@ the root id).
   committed first, else when the callee's turn is applied; a callee turn
   that failed drops it. In isolated replay that callee turn is always
   applied, not buffered as a leaf, because applying it decides the
-  compensation.
+  compensation. Across shards, a timeout before the fork point can leave
+  a callee to run inside the window. A snapshot of the caller after the
+  timeout does not remove that work: replay uses the retained call's
+  position and erasure status without running the caller again.
 - **Compensation subject.** The compensation turn's default subject is the
   subject tag on the compensation message body, the same tag live delivery
   uses, whether the failed record queues the compensation or the callee's
