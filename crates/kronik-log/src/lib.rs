@@ -529,14 +529,17 @@ pub fn footer_index(path: &Path) -> Result<Option<FooterIndex>, LogError> {
     Ok(Some(index))
 }
 
+fn encoded_header_len(image: &[u8]) -> Option<usize> {
+    24usize.checked_add(u32_at(image, 16)? as usize)
+}
+
 /// `None` for a missing, torn or foreign header.
 fn parse_header(image: &[u8]) -> Option<Header> {
     if image.get(..4)? != MAGIC || u32_at(image, 4)? != FORMAT_VERSION {
         return None;
     }
     let start_lsn = u64_at(image, 8)?;
-    let blen = u32_at(image, 16)? as usize;
-    let end = 20usize.checked_add(blen)?;
+    let end = encoded_header_len(image)? - 4;
     let branch = std::str::from_utf8(image.get(20..end)?).ok()?.to_owned();
     if u32_at(image, end)? != crc32c::crc32c(&image[..end]) {
         return None;
@@ -572,17 +575,21 @@ struct RawEntry<'a> {
     end: usize,
 }
 
+fn entry_end(image: &[u8], off: usize) -> Option<usize> {
+    off.checked_add(ENVELOPE_LEN)?
+        .checked_add(usize::try_from(u32_at(image, off)?).ok()?)
+}
+
 /// The entry at `off`, or `None` when it is incomplete (it runs past the end
 /// of `image`) or its CRC fails. A body larger than [`MAX_RECORD`] is
 /// accepted when it is complete and its CRC holds: a release before 0.5
 /// could append one. The length only selects a slice of `image`; it never
 /// sizes an allocation.
 fn parse_entry(image: &[u8], off: usize) -> Option<RawEntry<'_>> {
-    let len = u32_at(image, off)?;
+    #[cfg(test)]
+    PARSED_ENTRIES.set(PARSED_ENTRIES.get() + 1);
+    let end = entry_end(image, off)?;
     let crc = u32_at(image, off.checked_add(4)?)?;
-    let end = off
-        .checked_add(ENVELOPE_LEN)?
-        .checked_add(usize::try_from(len).ok()?)?;
     let body = image.get(off.checked_add(8)?..end)?;
     if crc32c::crc32c(body) != crc {
         return None;
@@ -931,6 +938,7 @@ fn sync_dir_of(path: &Path) -> std::io::Result<()> {
 thread_local! {
     /// Fails [`sync_dir_of`] and a follower trim's directory sync on this thread.
     static FAIL_DIR_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PARSED_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 async fn list_segments(env: &Env, dir: &Path) -> Result<Vec<Lsn>, LogError> {
