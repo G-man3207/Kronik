@@ -201,14 +201,14 @@ pub struct ProductionIndex {
     /// effects whose recorded request was erased. Such a request cannot be
     /// rebuilt from the revealed input, so replay serves the recording.
     pub erased_effects: BTreeMap<Lsn, BTreeSet<u32>>,
-    /// (lsn, actor, subject, untagged) of every SQL changeset whose subject
-    /// was erased. A store skips it when it applies the record, so the
-    /// actor's database lacks rows production had until the subject's
+    /// Per actor, (lsn, subject, untagged) in log order for SQL changesets
+    /// whose subjects were erased. The store skips them, so the actor's
+    /// database lacks rows production had until the subject's
     /// `Erasure` deleted them ([`ProductionIndex::sql_gap`]; ADR 0109).
     /// `untagged`: the engine that recorded it let a subject's turn write a
     /// table without `_subject` ([`crate::taint::subject_rows_may_be_untagged`]),
     /// whose rows the erasure does not delete.
-    pub erased_sql: Vec<(Lsn, String, String, bool)>,
+    pub erased_sql: BTreeMap<String, Vec<(Lsn, String, bool)>>,
     /// (lsn, subject, key version) of the `Erasure` records, in LSN order.
     pub erasures: Vec<(Lsn, String, u32)>,
     /// Opens production's sealed SQL changesets when a cursor applies them
@@ -394,7 +394,7 @@ impl ProductionIndex {
             erased_turns: BTreeSet::new(),
             erased_outputs: BTreeMap::new(),
             erased_effects: BTreeMap::new(),
-            erased_sql: Vec::new(),
+            erased_sql: BTreeMap::new(),
             erasures,
             sealer: std::sync::Arc::new(kronik_privacy::sealer::Sealer::plain()),
             no_pii: false,
@@ -461,19 +461,24 @@ impl ProductionIndex {
                     if !effects.is_empty() {
                         self.erased_effects.insert(c.lsn, effects);
                     }
-                    let actor = t
-                        .actor
-                        .as_ref()
-                        .map(|a| format!("{}/{}", a.kind, a.key))
-                        .unwrap_or_default();
-                    let untagged = crate::taint::subject_rows_may_be_untagged(&t.engine_version);
-                    for cs in t.sql_changes.iter().filter_map(|c| c.changeset.as_ref()) {
-                        if let Some(subject) = &cs.subject
-                            && privacy.opens_erased(cs)
-                        {
-                            self.erased_sql
-                                .push((c.lsn, actor.clone(), subject.clone(), untagged));
-                        }
+                    let mut erased = t
+                        .sql_changes
+                        .iter()
+                        .filter_map(|c| c.changeset.as_ref())
+                        .filter_map(|cs| cs.subject.as_ref().filter(|_| privacy.opens_erased(cs)))
+                        .peekable();
+                    if erased.peek().is_some() {
+                        let actor = t
+                            .actor
+                            .as_ref()
+                            .map(|a| format!("{}/{}", a.kind, a.key))
+                            .unwrap_or_default();
+                        let untagged =
+                            crate::taint::subject_rows_may_be_untagged(&t.engine_version);
+                        self.erased_sql
+                            .entry(actor)
+                            .or_default()
+                            .extend(erased.map(|subject| (c.lsn, subject.clone(), untagged)));
                     }
                     privacy.reveal_turn(t);
                 }
@@ -544,7 +549,13 @@ impl ProductionIndex {
         index.erased_effects = self.erased_effects.clone();
         index.erased_effects.extend(tail.erased_effects);
         index.erased_sql = self.erased_sql.clone();
-        index.erased_sql.extend(tail.erased_sql);
+        for (actor, changes) in tail.erased_sql {
+            if let Some(previous) = index.erased_sql.get_mut(&actor) {
+                previous.extend(changes);
+            } else {
+                index.erased_sql.insert(actor, changes);
+            }
+        }
         Ok(index)
     }
 
@@ -566,9 +577,15 @@ impl ProductionIndex {
     /// gap ends at the erasure, whatever tables the database has.
     pub fn sql_gap(&self, actor: &str, at: Lsn, untagged: bool) -> bool {
         self.erased_sql
-            .iter()
-            .filter(|(lsn, a, _, _)| a == actor && *lsn < at)
-            .any(|(lsn, _, subject, old_engine)| {
+            .get(actor)
+            .into_iter()
+            .flatten()
+            .take_while(|(lsn, _, _)| {
+                #[cfg(test)]
+                tests::VISITS.set(tests::VISITS.get() + 1);
+                *lsn < at
+            })
+            .any(|(lsn, subject, old_engine)| {
                 (untagged && *old_engine)
                     || self
                         .erasures
@@ -580,7 +597,7 @@ impl ProductionIndex {
 
     /// Whether an erased subject's changeset of `actor` was skipped at all.
     pub fn has_erased_sql(&self, actor: &str) -> bool {
-        self.erased_sql.iter().any(|(_, a, _, _)| a == actor)
+        self.erased_sql.contains_key(actor)
     }
 
     /// The production turns below `key` in its causal tree (messages,
@@ -714,5 +731,105 @@ impl ProductionIndex {
         }
         let pos = highs.partition_point(|&(time, _)| time < due);
         self.roots.get(highs[pos].1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::privacy::ForkPrivacy;
+    use kronik_core::env::Env;
+    use kronik_log::encode_entry;
+    use kronik_privacy::sealer::erased_value;
+    use kronik_runtime::ENGINE_VERSION;
+
+    thread_local! {
+        pub(super) static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn write(lsn: Lsn, actor: &str, subject: &str, engine: &str) -> Record {
+        Record::TurnRecord(pb::TurnRecord {
+            actor: Some(ActorRef::parse(actor).unwrap().to_pb()),
+            causal_key: Some(causal::root(lsn.to_string())),
+            engine_version: engine.into(),
+            input: Some(pb::Input {
+                kind: Some(pb::input::Kind::Message(pb::MessageInput {
+                    source: pb::MessageSource::Operator as i32,
+                    msg: Some(pb::Message {
+                        name: "add".into(),
+                        body: Some(pb::Sealable::new_plain(None, b"")),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })),
+            }),
+            outcome: Some(pb::Outcome {
+                kind: pb::OutcomeKind::Committed as i32,
+                ..Default::default()
+            }),
+            sql_changes: vec![pb::SqlChangeset {
+                changeset: Some(pb::Sealable {
+                    subject: Some(subject.into()),
+                    value: Some(pb::sealable::Value::Sealed(erased_value(1))),
+                }),
+            }],
+            ..Default::default()
+        })
+    }
+
+    fn erase(subject: &str) -> Record {
+        Record::Erasure(pb::Erasure {
+            epoch: 1,
+            subject: subject.into(),
+            key_version: 1,
+            ..Default::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn erased_sql_lookups_stay_with_the_actor_across_index_extensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bytes = kronik_log::segment_header("main", 1);
+        for lsn in 1..=10_000 {
+            encode_entry(
+                lsn,
+                &write(lsn, "notes/a", "u:1", ENGINE_VERSION),
+                &mut bytes,
+            );
+        }
+        encode_entry(10_001, &erase("u:1"), &mut bytes);
+        let old = write(10_002, "notes/a", "u:2", "kronik-0.4.1");
+        encode_entry(10_002, &old, &mut bytes);
+        let other = write(10_003, "notes/c", "u:2", ENGINE_VERSION);
+        encode_entry(10_003, &other, &mut bytes);
+        encode_entry(10_004, &erase("u:2"), &mut bytes);
+        std::fs::write(dir.path().join(kronik_log::segment_name(1)), bytes).unwrap();
+
+        let env = Env::real(tokio::runtime::Handle::current());
+        let reader = LogReader::new(env, dir.path().to_owned(), "main");
+        let privacy = ForkPrivacy::plain();
+        let mut first = ProductionIndex::load_from(&reader, None, 0, 10_001)
+            .await
+            .unwrap();
+        first.reveal(&privacy);
+        assert_eq!(first.erased_sql["notes/a"].len(), 10_000);
+        let extended = first.extended(&reader, 10_004, &privacy).await.unwrap();
+        for index in [&first, &extended] {
+            VISITS.set(0);
+            assert!(!index.has_erased_sql("notes/b"));
+            assert!(!index.sql_gap("notes/b", 10_000, false));
+            assert_eq!(VISITS.get(), 0);
+            assert!(index.has_erased_sql("notes/a"));
+            assert!(!index.sql_gap("notes/a", 1, false));
+            assert!(index.sql_gap("notes/a", 10_000, false));
+            assert!(!index.sql_gap("notes/a", 10_001, true));
+            assert!(VISITS.get() > 0);
+        }
+        assert!(!extended.sql_gap("notes/a", 10_002, false));
+        assert!(extended.sql_gap("notes/a", 10_003, false));
+        assert!(!extended.sql_gap("notes/a", 10_004, false));
+        assert!(extended.sql_gap("notes/a", 10_004, true));
+        assert!(extended.has_erased_sql("notes/c"));
+        assert!(!extended.sql_gap("notes/c", 10_004, true));
     }
 }
