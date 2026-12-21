@@ -781,6 +781,8 @@ class PromoteTest(ActionTest):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(self.subcommands(calls), ["--version"])
         self.assertIn("::notice::Kronik: nothing to promote", p.stdout)
+        self.assertEqual(self.outputs(), {"proposal-id": "", "outcome": "none", "status": "unchanged"})
+        self.assertIn("Nothing to promote", (self.tmp / "summary.md").read_text())
 
     def test_deny_fails(self):
         p, calls = self.promote(scenario("deny", "rejected"))
