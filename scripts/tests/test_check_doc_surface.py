@@ -226,6 +226,49 @@ class DocumentationSurfaceTest(unittest.TestCase):
 '''
         self.assertEqual(["--scratch-dir"], SURFACE["unknown_flags"](note, helps))
 
+    def test_recovery_checks_each_hint_and_explanation_command(self):
+        helps = {
+            ("preview", "create"): "Usage: kronik preview create [OPTIONS] <PROPOSAL>\n  --reason <REASON>",
+            ("preview", "delete"): "Usage: kronik preview delete [OPTIONS] <ID>\n  --reason <REASON>",
+            ("fork", "create"): "Usage: kronik fork create [OPTIONS] --at <LSN>\n  --at <LSN>\n  --reason <REASON>",
+            ("replay",): "Usage: kronik replay [OPTIONS] <FORK>\n  --reason <REASON>",
+        }
+        body = """Default hint: `kronik preview delete <id>` then `kronik preview create <proposal> --reason 'ok'`.
+
+    kronik preview create <proposal>
+    kronik fork create --reason "..." then kronik replay <fork> --reason "..."
+    kronik preview delete --reason "  "
+"""
+        errors = list(SURFACE["recovery_errors"](body, helps))
+        self.assertIn("kronik preview delete <id>: missing --reason", errors)
+        self.assertIn("kronik preview create <proposal>: missing --reason", errors)
+        self.assertIn('kronik fork create --reason "...": missing --at', errors)
+        self.assertIn('kronik preview delete --reason "  ": missing value for --reason', errors)
+        self.assertIn('kronik preview delete --reason "  ": missing <ID>', errors)
+
+    def test_recovery_accepts_complete_commands_and_prose_references(self):
+        helps = {
+            ("fork", "create"): "Usage: kronik fork create [OPTIONS] --at <LSN>\n  --at <LSN>\n  --reason <REASON>",
+            ("blobs", "gc"): "Usage: kronik blobs gc [OPTIONS]\n  --reason <REASON>",
+        }
+        body = """Default hint: Run `kronik blobs gc --dry-run`.
+The `kronik fork create` command starts a fork:
+
+    kronik fork create --at <lsn> --reason "replay inputs"
+"""
+        self.assertEqual(list(SURFACE["recovery_errors"](body, helps)), [])
+
+    def test_recovery_requires_one_limit_not_every_limit(self):
+        helps = {("limits", "set"): """Usage: kronik limits set [OPTIONS] <--fuel <N>|--memory <SIZE>> <KIND>
+  --fuel <N>
+  --memory <SIZE>
+  --reason <REASON>"""}
+        valid = '    kronik limits set billing --memory 64Mi --reason "larger reports"'
+        self.assertEqual(list(SURFACE["recovery_errors"](valid, helps)), [])
+        invalid = valid.replace(" --memory 64Mi", "")
+        self.assertEqual(list(SURFACE["recovery_errors"](invalid, helps)),
+                         [f"{invalid.strip()}: missing --fuel|--memory"])
+
     def test_cluster_security_guide_identifies_credentials_written_at_join(self):
         root = Path(__file__).resolve().parents[2]
         guide = SURFACE["sections"]((root / "docs/guides/security.md").read_text())
