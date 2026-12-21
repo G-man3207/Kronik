@@ -38,6 +38,10 @@ until the v1.0 compatibility promise takes effect.
   command invisible. Ctrl-C, `SIGTERM` and `SIGHUP` discard the unfinished
   line without sending it to the daemon.
 
+- **Admin UI: proposal review keeps 64-bit SQL integers exact (#2229).**
+  Distinct values and primary keys no longer round to the same number
+  in SQL row changes or the full diff JSON.
+
 - **Admin UI: switching dead letters retires a pending dry run (#2223).**
   Its answer can no longer replace a real resend confirmation with
   “Nothing changed” or move keyboard focus to an error for the old form.

@@ -68,6 +68,15 @@ const audit = { change: 'added', kind: 'http.fetch', method: 'GET', host: 'audit
 const counter = (n) => ({ actor: `counter/k${n}`, keys: [{ key: 'n', op: 'set', prod: String(n), fork: String(n + 1) }], sql: [] });
 // The rows of a table in primary key order, so their changes in either order.
 const notes = (name, ops) => ({ actor: `notes/${name}`, keys: [], sql: ops.map((op, n) => ({ table: 'notes', op, pk: [n], prod: null, fork: { id: n } })) });
+const balances = [
+  ['9223372036854775806', '9007199254740992', '9007199254740993'],
+  ['9223372036854775807', '-9007199254740992', '-9007199254740993'],
+  ['-9223372036854775808', '-9223372036854775808', '-9223372036854775807'],
+].map(([id, before, after]) => ({
+  table: 'balances', op: 'update', pk: [JSON.rawJSON(id)],
+  prod: { amount: JSON.rawJSON(before), label: before },
+  fork: { amount: JSON.rawJSON(after), label: before },
+}));
 // Twelve inputs whose chat frame moved its text to /messages/*/body, at
 // other positions, list indexes and orders, an open that is refused, an
 // input whose frames changed three ways and an SSE event whose fields
@@ -107,6 +116,7 @@ const diff = {
   // input changed: the first root input changed two.
   state: { isolated: Array.from({ length: 200 }, (_, n) => ({ root_lsn: 10 + Math.max(n, 1), ...counter(n % 6) })),
     continuous: [...Array.from({ length: 6 }, (_, n) => counter(n)), notes('a', ['insert', 'update']), notes('b', ['update', 'insert']),
+      { actor: 'ledger/a', keys: [], sql: balances },
       { actor: 'media/a', keys: [], sql: [], blobs: [{ op: 'held', hash: `b3s:${'a'.repeat(64)}`, size: 8192, prod: true, fork: false }] }] },
   cumulative: { actors_changed: 8, items: Array.from({ length: 6 }, (_, n) => counter(n)) },
   errors: { introduced: 0, fixed: 0, new_orphans: 0, outcome_unknown: 0, items: [] },
@@ -234,7 +244,18 @@ async function main() {
     ]);
     assert.deepEqual(shown.isolated, ['200 state changes: counter/* · set key n']);
     assert.equal(shown.isolatedFirst, 'First state changes: counter/k0 at root LSN 11; counter/k1 at root LSN 11; counter/k2 at root LSN 12');
-    assert.deepEqual(shown.continuous, ['6 actors: counter/* · set key n', '2 actors: notes/* · insert notes · update notes', '1 actor: media/* · blob held in production only']);
+    assert.deepEqual(shown.continuous, ['6 actors: counter/* · set key n', '2 actors: notes/* · insert notes · update notes', '1 actor: ledger/* · update balances', '1 actor: media/* · blob held in production only']);
+    const rows = await evaluate(`[...document.querySelectorAll('[aria-label="SQL row changes"] tbody tr')]
+      .filter((row) => row.cells[0].textContent.startsWith('update: balances'))
+      .map((row) => [...row.cells].map((cell) => cell.textContent))`);
+    assert.deepEqual(rows, balances.map((row) => [
+      `update: balances · primary key ${JSON.stringify(row.pk, null, 2)}`,
+      JSON.stringify(row.prod, null, 2), JSON.stringify(row.fork, null, 2),
+    ]));
+    const full = await evaluate(`document.querySelector('#view-content > details > pre').textContent`);
+    const parsed = JSON.parse(full, (_, value, context) =>
+      typeof value === 'number' && Math.abs(value) > Number.MAX_SAFE_INTEGER ? JSON.rawJSON(context.source) : value);
+    assert.deepEqual(parsed, diff, 'full JSON keeps every value, type and redaction');
     assert.deepEqual(shown.hold, [`held: b3s:${'a'.repeat(64)} (8192 bytes)`, 'true', 'false']);
     assert.deepEqual(shown.cumulative, ['6 actors: counter/* · set key n']);
     // 250 changed responses and 8 cumulative actors, more than listed; the

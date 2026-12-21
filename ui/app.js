@@ -29,9 +29,13 @@
     return node;
   }
 
+  function prettyJson(value) {
+    return JSON.stringify(value, (_, item) => typeof item === "bigint" ? JSON.rawJSON(item.toString()) : item, 2);
+  }
+
   function text(value) {
     if (value === null || value === undefined) return "—";
-    return typeof value === "object" ? JSON.stringify(value, null, 2) : String(value);
+    return typeof value === "object" ? prettyJson(value) : String(value);
   }
 
   function valueNode(value) {
@@ -117,7 +121,7 @@
 
   function raw(parent, label, value) {
     const detail = element("details");
-    detail.append(element("summary", label), element("pre", JSON.stringify(value, null, 2)));
+    detail.append(element("summary", label), element("pre", prettyJson(value)));
     parent.append(detail);
   }
 
@@ -235,7 +239,7 @@
     return status === 403 && (code === "SCOPE_MISSING" || code === "UNAUTHENTICATED");
   }
 
-  async function request(path, { method = "GET", body, signal = controller?.signal, bearer = token } = {}) {
+  async function request(path, { method = "GET", body, signal = controller?.signal, bearer = token, reviver = undefined } = {}) {
     // An auth failure clears only the sign-in this request was sent with (#1364).
     const version = authVersion;
     const headers = { Accept: "application/json" };
@@ -258,8 +262,11 @@
     }
     let data = null;
     if (response.status !== 204) {
-      try { data = await response.json(); } catch {
+      try {
+        data = response.ok && reviver ? JSON.parse(await response.text(), reviver) : await response.json();
+      } catch (cause) {
         if (signal?.aborted) throw new DOMException("Request cancelled", "AbortError");
+        if (cause.name === "NotSupportedError") throw cause;
         // No code to read: a 401 or 403 here is an auth failure.
         if ((response.status === 401 || response.status === 403) && version === authVersion) clearAuth();
         const error = new Error(`The API returned an invalid JSON response (HTTP ${response.status}).`);
@@ -730,6 +737,14 @@
     return frame.kind[side] && frame.send_now?.[side] ? `${frame.kind[side]} (send-now)` : frame.kind[side];
   }
 
+  function diffValue(_key, value, context) {
+    if (typeof value !== "number" || Math.abs(value) <= Number.MAX_SAFE_INTEGER) return value;
+    if (!context?.source || !JSON.rawJSON) {
+      throw new DOMException("This browser cannot display large integers exactly. Update your browser to review this diff.", "NotSupportedError");
+    }
+    return /^-?\d+$/.test(context.source) ? BigInt(context.source) : value;
+  }
+
   function renderDiff(parent, diff) {
     // A turn of a fork with personal data needs pii:read, and its refusal,
     // SCOPE_MISSING, clears the session: without the scope, the fork's turn
@@ -781,7 +796,8 @@
     }
     const effects = section(parent, "Effects", "diff-effects");
     effects.append(fields({ added: diff.effects.added, removed: diff.effects.removed, changed: diff.effects.changed }));
-    changeGroups(effects, diff.effects.items, diff.effects.added + diff.effects.removed + diff.effects.changed, {
+    const effectCount = BigInt(diff.effects.added) + BigInt(diff.effects.removed) + BigInt(diff.effects.changed);
+    changeGroups(effects, diff.effects.items, effectCount, {
       one: "effect", many: "effects", firstLabel: "First turns", first: (item) => turnArrow(item, link),
       // An added or removed effect lists every field it has, so only a
       // changed one's fields say what changed.
@@ -865,7 +881,7 @@
     }
     const closed = Object.hasOwn(finalProposalNotices, proposal.status);
     if (closed) notice(content, finalProposalNotices[proposal.status]);
-    const diff = await request(`/v1/proposals/${encodeURIComponent(id)}/diff`, { signal });
+    const diff = await request(`/v1/proposals/${encodeURIComponent(id)}/diff`, { signal, reviver: diffValue });
     renderDiff(content, diff);
     if (closed) return;
 
