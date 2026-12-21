@@ -2768,8 +2768,10 @@ Writes a new deployment with the code that was in force before the
 deployment with this epoch (`kronik deployments list` shows the epochs).
 When that deployment switched several kinds (a system proposal), the
 rollback restores all of them in one deployment, at one LSN, or none of
-them. A rollback that would lower a kind's schema version is refused with
-`ROLLBACK_SCHEMA_CHANGED`; an unknown epoch gives `DEPLOYMENT_NOT_FOUND`.
+them. A plain rollback, including a dry run, checks every kind against the
+version in force after any earlier switch finishes. If it would lower even
+one schema version, the whole rollback is refused with
+`ROLLBACK_SCHEMA_CHANGED`. An unknown epoch gives `DEPLOYMENT_NOT_FOUND`.
 
 A deployment cannot remove a kind, so rolling back a deployment that
 added one (a system proposal with a new actor kind) is refused with

@@ -5,10 +5,11 @@
 
 mod common;
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 
 use common::*;
+use kronik_core::env::test_fs::{FsCall, Then, hooked};
 use kronik_core::error::{ApiError, ErrorCode};
 use kronik_fork::proposal::{Proposal, Proposals, ProposeRequest};
 use kronik_policy::RuleSet;
@@ -582,6 +583,78 @@ fn rolling_back_a_set_restores_every_kind_at_one_lsn() {
         "no new tally"
     );
     assert!(!p.send("notes/tally", "tally", "x").committed());
+}
+
+#[test]
+fn a_queued_rollback_refuses_the_whole_set_when_a_promote_raises_one_schema() {
+    let dir = tempdir();
+    let next_sync = Arc::new(Mutex::new(None));
+    let p = Proc::start_env(dir.path(), NodeConfig::default(), |env| {
+        let next_sync = next_sync.clone();
+        env.fs = hooked(env.fs.clone(), move |call| match call {
+            FsCall::SyncData(path)
+                if path
+                    .parent()
+                    .is_some_and(|d| d.ends_with("branches/main/log")) =>
+            {
+                next_sync.lock().unwrap().take().unwrap_or(Then::Forward)
+            }
+            _ => Then::Forward,
+        });
+    });
+    p.deploy("notes");
+    p.http("a", "increment", "");
+    p.send("notes/n", "add", "first");
+    let props = Arc::new(Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap());
+    let set = try_propose(&p, &props, &["counter-step2", "notes-tally"]).unwrap();
+    let set =
+        p.rt.block_on(props.promote(&set.id, audit(), false, p.owner()))
+            .unwrap();
+    let notes = p.node.deployed("notes").unwrap();
+    let upgrade = try_propose(&p, &props, &["counter-schema1"]).unwrap();
+    let before = p.node.store().db().deployments().unwrap();
+
+    let (reached, parked) = tokio::sync::oneshot::channel();
+    let (resume, released) = tokio::sync::oneshot::channel();
+    *next_sync.lock().unwrap() = Some(Then::Wait(Box::pin(async move {
+        reached.send(()).unwrap();
+        released.await.unwrap();
+        Ok(())
+    })));
+    let promoted = p.rt.block_on(async {
+        let mut promote = std::pin::pin!(props.promote(&upgrade.id, audit(), false, p.owner()));
+        tokio::select! {
+            biased;
+            result = &mut promote => panic!("promote finished before its log sync: {result:?}"),
+            result = parked => result.unwrap(),
+        }
+        assert_eq!(p.node.deployed("counter").unwrap().schema_version, 0);
+        assert_eq!(props.rollback_plan(set.epoch).unwrap().len(), 2);
+
+        let (dry, rollback, promoted) = tokio::join!(
+            biased;
+            props.rollback(set.epoch, audit(), true, p.owner()),
+            props.rollback(set.epoch, audit(), false, p.owner()),
+            async {
+                resume.send(()).unwrap();
+                promote.await.unwrap()
+            },
+        );
+        for result in [dry, rollback] {
+            let err = result.unwrap_err();
+            assert_eq!(err.code, ErrorCode::RollbackSchemaChanged, "{err}");
+            assert!(err.message.contains("counter"), "{err}");
+        }
+        promoted
+    });
+
+    let mut after = p.node.store().db().deployments().unwrap();
+    assert_eq!(after.pop().unwrap().0, promoted.lsn);
+    assert_eq!(after, before);
+    let counter = p.node.deployed("counter").unwrap();
+    assert_eq!(counter.schema_version, 1);
+    assert_eq!(counter.code_hash, hash("counter-schema1"));
+    assert_eq!(p.node.deployed("notes").unwrap(), notes);
 }
 
 /// Rolling back a set that added a kind is refused as a whole: there is no

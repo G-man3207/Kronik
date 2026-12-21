@@ -246,6 +246,26 @@ impl Node {
         Ok(())
     }
 
+    /// A plain rollback cannot lower any deployed schema version. Watches
+    /// preview this check; the switch runs it under the deploy lock.
+    pub fn check_rollback_schemas(&self, targets: &[pb::KindVersion]) -> Result<(), ApiError> {
+        let deployed = lock(&self.kinds);
+        for target in targets {
+            if let Some(current) = deployed.get(&target.kind)
+                && target.schema_version < current.version.schema_version
+            {
+                return Err(ApiError::new(
+                    ErrorCode::RollbackSchemaChanged,
+                    format!(
+                        "kind {:?} would go from schema version {} back to {}",
+                        target.kind, current.version.schema_version, target.schema_version
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// `PROPOSAL_STALE` unless deployment `epoch` is still the last one of
     /// every pinned kind. A watch's rollback undoes the watched deployment
     /// only: a later deployment of its kinds, even of the same code, ends
@@ -520,6 +540,9 @@ impl Node {
             }
         };
         self.check_pins(&switch.pinned)?;
+        if switch.cause == pb::DeploymentCause::Rollback {
+            self.check_rollback_schemas(&switch.kinds)?;
+        }
         self.check_set_routes(&switch.kinds)?;
         let mut installs = Vec::with_capacity(switch.kinds.len());
         for v in &switch.kinds {
