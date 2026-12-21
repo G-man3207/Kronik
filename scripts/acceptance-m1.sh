@@ -32,6 +32,7 @@ guests="${M1_GUESTS:-test}"
 sock="$dir/api.sock"
 gw="http://127.0.0.1:$port"
 pid=""
+load=""
 
 case "$guests" in
     test)
@@ -64,20 +65,35 @@ start() {
     wait_healthy "$sock" "$dir/serve.log"
 }
 stop() { [ -n "$pid" ] && kill "$pid" 2>/dev/null && wait "$pid" 2>/dev/null; pid=""; }
-trap stop EXIT
+cleanup() {
+    if [ -n "$load" ]; then
+        kill "$load" 2>/dev/null || true
+        wait "$load" 2>/dev/null || true
+    fi
+    stop
+}
+trap cleanup EXIT
 deploy() {
     python3 -c "import base64,json,sys; print(json.dumps({'wasm_base64': base64.b64encode(open(sys.argv[1],'rb').read()).decode(), 'reason': 'm1 acceptance'}))" "$1" >"$dir/deploy.json"
     curl -s --unix-socket "$sock" -X POST -d @"$dir/deploy.json" http://kronik/v1/deployments >/dev/null
 }
 api() { curl -s --unix-socket "$sock" "$@"; }
-kill_after() { # kill_after <seconds>: kill -9 the daemon, then restart it
-    sleep "$1"
-    echo "kill -9 $pid"
-    kill -9 "$pid"
-    wait "$pid" 2>/dev/null || true
-    sleep 0.5
+crash_load() {
+    local report=$1 exited status=0
+    shift
+    python3 scripts/load-m1.py --kill "$pid" "$port" "$@" >"$report" &
+    load=$!
+    wait -n -p exited "$pid" "$load" 2>/dev/null || status=$?
+    if [ "${exited:-}" != "$pid" ] || [ "$status" != 137 ]; then
+        echo "FAIL: expected SIGKILL of daemon $pid under load, got exit $status from ${exited:-unknown}" >&2
+        exit 1
+    fi
+    echo "killed $pid under load"
     start
     echo "restarted as $pid"
+    wait "$load"
+    load=""
+    cat "$report"
 }
 # The counter's value in a response body: the decimal n from the test guest,
 # {"n": n} from the SDK examples.
@@ -163,22 +179,14 @@ echo "n = $got"
 [ "$got" = "$n" ] || { echo "FAIL: expected $n"; exit 1; }
 
 echo "== 2. kill -9 under load (counter/bob, 4000 requests)"
-python3 scripts/load-m1.py "$port" /counter/bob/increment 4000 16 bob >"$dir/bob.json" &
-load=$!
-kill_after 3
-wait "$load"
-cat "$dir/bob.json"
+crash_load "$dir/bob.json" /counter/bob/increment 4000 16 bob
 got=$(curl -s "$gw/counter/bob" | counter_value)
 acked=$(python3 -c "import json; print(json.load(open('$dir/bob.json'))['acked'])")
 echo "n = $got, acknowledged = $acked"
 [ "$got" = "$acked" ] || { echo "FAIL: n != acknowledged"; exit 1; }
 
 echo "== 3. kill -9 under load with SQL state (notes/alice, 3000 inserts)"
-python3 scripts/load-m1.py "$port" /notes/alice 3000 16 note "$note_body" >"$dir/notes.json" &
-load=$!
-kill_after 3
-wait "$load"
-cat "$dir/notes.json"
+crash_load "$dir/notes.json" /notes/alice 3000 16 note "$note_body"
 rows=$(api http://kronik/v1/actors/notes/alice | python3 -c "import json,sys; print(next(t['rows'] for t in json.load(sys.stdin)['sql']['tables'] if t['name'] == 'notes'))")
 acked=$(python3 -c "import json; print(json.load(open('$dir/notes.json'))['acked'])")
 echo "rows = $rows, acknowledged = $acked"
