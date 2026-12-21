@@ -24,6 +24,10 @@ until the v1.0 compatibility promise takes effect.
   suggest approval even under `ALLOW` until the current diff is approved.
   They also explain that promotion switches both state and code.
 
+- **Error recovery commands include required arguments (#2396).** API
+  hints and `kronik explain` now give reasons for preview changes and
+  show how to choose a fork point to replay unchanged code.
+
 - **GitHub Action approvals cover the verified diff (#2372).** Pass the
   `verify` job's `diff-hash` output to `promote` alongside `proposal`.
   If the diff changes while review is pending, verify again and review

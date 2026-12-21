@@ -14,6 +14,6 @@ Typical causes:
 - The restore ran with `--allow-missing-keys` (some keys) or `--without-keystore` (every key).
 - `keys/keystore.db` was deleted or replaced on this node.
 
-To fix it, let the source node ship again (or wait a minute while it runs) and restore again, or restore from another bucket that has a newer backup. If the source is gone, `kronik restore --allow-missing-keys` installs the newest backup anyway: the listed subjects' sealed values stay unreadable, every other subject's stay readable. `--without-keystore` is not the way out here: it installs no backup and drops every subject's key.
+To fix it, let the source node ship again (or wait a minute while it runs) and restore again, or restore from another bucket that has a newer backup. If the source is gone, `kronik restore --from <url> --allow-missing-keys` installs the newest backup anyway: the listed subjects' sealed values stay unreadable, every other subject's stay readable. `--without-keystore` is not the way out here: it installs no backup and drops every subject's key.
 
 See also: `MASTER_KEY_MISSING`, `SUBJECT_ERASED`.

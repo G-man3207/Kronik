@@ -152,7 +152,7 @@ codes! {
         "List the deployments and their epochs with `kronik deployments list`.";
     EffectBytesExceeded = "EFFECT_BYTES_EXCEEDED", 413, "M1",
         "The turn's effects would record more than its effect bytes allow",
-        "Raise the kind's limit with `kronik limits set <kind> --effect-bytes-per-turn <size>`, move large bodies to blobs (streaming), or split the work over several turns.";
+        "Raise the kind's limit with `kronik limits set <kind> --effect-bytes-per-turn <size> --reason '...'`, move large bodies to blobs (streaming), or split the work over several turns.";
     EffectOutcomeUnknown = "EFFECT_OUTCOME_UNKNOWN", 500, "M2",
         "An unsafe effect may or may not have happened",
         "Check the target system; resend the dead letter only if the effect did not happen.";
@@ -212,7 +212,7 @@ codes! {
         "This is a bug in Kronik; please report it with the daemon log.";
     KeystoreIncomplete = "KEYSTORE_INCOMPLETE", 409, "M8",
         "A sealed value's subject key is not in the keystore",
-        "Let the source ship its keystore again and restore again; if it is gone, `kronik restore --allow-missing-keys` keeps every other subject readable.";
+        "Let the source ship its keystore again and restore again; if it is gone, `kronik restore --from <url> --allow-missing-keys` keeps every other subject readable.";
     KeyHelperFailed = "KEY_HELPER_FAILED", 503, "M23",
         "The isolated PKCS#11 key helper did not complete successfully",
         "Check the helper, trusted module digest, private PIN credential and enrolled token/key; do not replace the key or create a fallback master.";
@@ -236,7 +236,7 @@ codes! {
         "Use one of the methods listed in the response's `Allow` header.";
     NothingToPropose = "NOTHING_TO_PROPOSE", 409, "M10",
         "Main already runs every component of the proposal",
-        "Nothing changed: main already runs this code. Change a component and build it again.";
+        "Change a component and build it again. To replay the running code, choose a point before the inputs and run `kronik fork create --at <lsn> --reason '...'`, then `kronik replay <fork> --reason '...'`.";
     NotImplemented = "NOT_IMPLEMENTED", 501, "M1",
         "Not available in this version",
         "Use what this version supports; `kronik --version` shows the version.";
@@ -251,13 +251,13 @@ codes! {
         "Read the diff with `kronik diff show <proposal>`, change the code and propose again.";
     PreviewFull = "PREVIEW_FULL", 409, "M11",
         "The preview took as many requests, or as many blob bytes, as it can hold",
-        "Delete it with `kronik preview delete <id>` and create a new one with `kronik preview create <proposal>`.";
+        "Delete it with `kronik preview delete <id> --reason '...'` and create a new one with `kronik preview create <proposal> --reason '...'`.";
     PreviewLimit = "PREVIEW_LIMIT", 409, "M11",
         "As many previews are live as there can be",
-        "Delete one with `kronik preview delete <id>` (see `kronik preview list`), or wait until one expires.";
+        "Delete one with `kronik preview delete <id> --reason '...'` (see `kronik preview list`), or wait until one expires.";
     PreviewNotFound = "PREVIEW_NOT_FOUND", 404, "M11",
         "No such preview, or it expired",
-        "List the previews with `kronik preview list`; create one with `kronik preview create <proposal>`.";
+        "List the previews with `kronik preview list`; create one with `kronik preview create <proposal> --reason '...'`.";
     ProposalNotFound = "PROPOSAL_NOT_FOUND", 404, "M3",
         "No such proposal",
         "List the proposals with `kronik proposals list`.";
@@ -284,7 +284,7 @@ codes! {
         "Change the method or pattern in the kind's describe, rebuild and deploy again.";
     RouteNotFound = "ROUTE_NOT_FOUND", 404, "M1",
         "No deployed route matches the request",
-        "Check the method and path against the routes that `kronik deploy` printed.";
+        "Check the method and path against the routes printed at deployment.";
     RuncMissing = "RUNC_MISSING", 503, "M7",
         "runc is not installed",
         "Install runc for `--isolation trusted`, or use the default `gvisor`.";
@@ -329,7 +329,7 @@ codes! {
         "List the tokens with `kronik token list`.";
     TurnFailed = "TURN_FAILED", 500, "M1",
         "The turn failed",
-        "Inspect the turn with `kronik history <kind/key>`; resend failed messages with `kronik dead-letters resend`.";
+        "Inspect the turn with `kronik history <kind/key>`; resend failed messages with `kronik dead-letters resend <id> --reason '...'`.";
     TurnNotFound = "TURN_NOT_FOUND", 404, "M1",
         "No turn with that id",
         "Check the full turn id, including the shard when present, with `kronik history <kind/key>`.";
@@ -347,7 +347,7 @@ codes! {
         "Send the body faster; an operator can lower `[gateway] upload_min_rate` (0 turns the check off).";
     VerifyRequired = "VERIFY_REQUIRED", 409, "M1",
         "The actor type has history; verify the change first",
-        "A kind with history changes through `kronik propose` and `kronik promote`.";
+        "A kind with history changes through `kronik propose <wasm> --reason '...'` and `kronik promote <proposal> --reason '...'`.";
     WatchNotFound = "WATCH_NOT_FOUND", 404, "M11",
         "No such watch",
         "List the watches with `kronik watches list`.";

@@ -183,9 +183,9 @@ pub(super) fn not_a_fork(id: &str) -> ApiError {
         format!("{id} is a preview: it runs its proposal's code at its URL until it expires"),
     )
     .with_hint(
-        "Send it requests at its URL (kronik preview list) and delete it with kronik preview \
-         delete <id>; to change code or replay, create a fork: kronik fork create --at now \
-         --reason \"...\"",
+        "Send it requests at its URL (`kronik preview list`) and delete it with `kronik preview \
+         delete <id> --reason '...'`; to change code or replay, create a fork: `kronik fork \
+         create --at now --reason '...'`.",
     )
 }
 
