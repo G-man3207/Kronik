@@ -67,6 +67,24 @@ fn schema<T: JsonSchema>(g: &mut SchemaGenerator) -> Schema {
     g.subschema_for::<T>()
 }
 
+/// Why the change is needed. Include at least one non-whitespace character.
+/// The limit is 4,096 UTF-8 bytes, not 4,096 multibyte characters.
+#[derive(JsonSchema)]
+#[schemars(
+    with = "String",
+    extend(
+        "maxLength" = crate::MAX_REASON_BYTES,
+        "pattern" = r"[^\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]"
+    )
+)]
+pub(crate) struct MutationReason;
+
+fn fork_send_request(g: &mut SchemaGenerator) -> Schema {
+    let mut schema = SendRequest::json_schema(g).to_value();
+    schema["properties"]["dry_run"]["const"] = json!(false);
+    define(g, "ForkSendRequest", schema)
+}
+
 /// JSON with no fixed type: this document.
 fn any_object(_: &mut SchemaGenerator) -> Schema {
     object(json!({"type": "object"}))
@@ -835,7 +853,7 @@ pub const OPERATIONS: &[Operation] = &[
         path: "/v1/forks/{name}/actors/{kind}/{key}/messages",
         summary: "Run one message in a local fork, not a multi-shard replay fork",
         query: &[],
-        request: Some(schema::<SendRequest>),
+        request: Some(fork_send_request),
         answer: Answer::Json(schema::<ForkTurnResponse>),
     },
     Operation {
@@ -1512,8 +1530,9 @@ pub fn document() -> Value {
             "description": "The daemon's API, versioned under /v1, on the Unix socket and, with a \
                 bearer token, over TCP (`--api-listen`). The admin listener serves the same \
                 operations to bearer callers or OIDC sessions and the admin-only /v1/auth \
-                transport operations. Product mutations require reason and take dry_run; \
-                errors use the stable error JSON. x-kronik-scope declares the required scope."
+                transport operations. Mutations require a nonblank reason. They support \
+                dry_run except for fork messages and fork replay. Errors use the stable \
+                error JSON. x-kronik-scope declares the required scope."
         },
         "paths": paths,
         "components": {

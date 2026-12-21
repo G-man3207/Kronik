@@ -19,6 +19,13 @@ curl --unix-socket /owned/fixture/api.sock http://kronik/v1/health
 Use only an owned fixture in a drill, and never put a real bearer in argv,
 history or committed documentation.
 
+Every mutation needs a `reason` containing at least one non-whitespace
+character, even for a dry run. The daemon counts UTF-8 bytes (at most
+4,096), not characters. Set `dry_run` to `true` to check a mutation
+without applying it, except for fork replay and messages sent into a
+fork. Neither supports dry runs. For fork messages, omit `dry_run` or
+set it to `false`; `true` returns `BAD_REQUEST`.
+
 ## GET /v1/health
 
 Observe this installation's actual engine, applied LSN and advertised gateway

@@ -104,6 +104,7 @@ pub enum ProfileInput {
 pub struct Change {
     pub config: ProfileInput,
     #[serde(default)]
+    #[schemars(!default, with = "crate::openapi::MutationReason")]
     pub reason: String,
     #[serde(default)]
     pub dry_run: bool,

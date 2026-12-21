@@ -242,10 +242,12 @@
             "type": "boolean"
           },
           "reason": {
-            "default": "",
-            "type": "string"
+            "$ref": "#/components/schemas/MutationReason"
           }
         },
+        "required": [
+          "reason"
+        ],
         "type": "object"
       },
       "ApproveResponse": {
@@ -483,7 +485,7 @@
             "type": "boolean"
           },
           "reason": {
-            "type": "string"
+            "$ref": "#/components/schemas/MutationReason"
           }
         },
         "required": [
@@ -874,12 +876,12 @@
             "type": "boolean"
           },
           "reason": {
-            "default": "",
-            "type": "string"
+            "$ref": "#/components/schemas/MutationReason"
           }
         },
         "required": [
-          "config"
+          "config",
+          "reason"
         ],
         "type": "object"
       },
@@ -1493,11 +1495,13 @@
             "type": "string"
           },
           "reason": {
-            "default": "",
-            "description": "Required: missing or blank answers REASON_REQUIRED. Recorded in the\nclose input's audit.",
-            "type": "string"
+            "$ref": "#/components/schemas/MutationReason",
+            "description": "Required: missing or blank answers REASON_REQUIRED. Recorded in the\nclose input's audit."
           }
         },
+        "required": [
+          "reason"
+        ],
         "type": "object"
       },
       "ConnectionCloseResponse": {
@@ -1831,16 +1835,16 @@
             "type": "boolean"
           },
           "reason": {
-            "default": "",
-            "description": "Required: missing or blank answers REASON_REQUIRED.",
-            "type": "string"
+            "$ref": "#/components/schemas/MutationReason",
+            "description": "Required: missing or blank answers REASON_REQUIRED."
           },
           "wasm_base64": {
             "type": "string"
           }
         },
         "required": [
-          "wasm_base64"
+          "wasm_base64",
+          "reason"
         ],
         "type": "object"
       },
@@ -4257,7 +4261,7 @@
             "type": "boolean"
           },
           "reason": {
-            "type": "string"
+            "$ref": "#/components/schemas/MutationReason"
           },
           "subject": {
             "type": "string"
@@ -4578,9 +4582,8 @@
             "type": "boolean"
           },
           "reason": {
-            "default": "",
-            "description": "Required: missing or blank answers REASON_REQUIRED.",
-            "type": "string"
+            "$ref": "#/components/schemas/MutationReason",
+            "description": "Required: missing or blank answers REASON_REQUIRED."
           },
           "to": {
             "description": "Resend the records after this LSN; at most the stream's cursor, and\nnot before the first retained record (`AUDIT_RANGE_GONE`).",
@@ -4590,7 +4593,8 @@
           }
         },
         "required": [
-          "to"
+          "to",
+          "reason"
         ],
         "type": "object"
       },
@@ -4719,7 +4723,7 @@
             "type": "boolean"
           },
           "reason": {
-            "type": "string"
+            "$ref": "#/components/schemas/MutationReason"
           },
           "token": {
             "type": [
@@ -4778,7 +4782,7 @@
             "type": "boolean"
           },
           "reason": {
-            "type": "string"
+            "$ref": "#/components/schemas/MutationReason"
           }
         },
         "required": [
@@ -4893,7 +4897,7 @@
             "type": "integer"
           },
           "reason": {
-            "type": "string"
+            "$ref": "#/components/schemas/MutationReason"
           },
           "secrets": {
             "default": [],
@@ -4984,7 +4988,7 @@
             "type": "boolean"
           },
           "reason": {
-            "type": "string"
+            "$ref": "#/components/schemas/MutationReason"
           }
         },
         "required": [
@@ -5208,13 +5212,13 @@
             "type": "boolean"
           },
           "reason": {
-            "default": "",
-            "description": "Required: missing or blank answers REASON_REQUIRED.",
-            "type": "string"
+            "$ref": "#/components/schemas/MutationReason",
+            "description": "Required: missing or blank answers REASON_REQUIRED."
           }
         },
         "required": [
-          "at"
+          "at",
+          "reason"
         ],
         "type": "object"
       },
@@ -5355,6 +5359,51 @@
         ],
         "description": "`at`: an LSN (shard 0 in a cluster), `\"now\"`, or an RFC 3339 logical time."
       },
+      "ForkSendRequest": {
+        "description": "Bytes as JSON: `text` when valid UTF-8 (responses), and always `base64`.\nRequests give either one.",
+        "properties": {
+          "base64": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "content_type": {
+            "default": "",
+            "type": "string"
+          },
+          "dry_run": {
+            "const": false,
+            "default": false,
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "reason": {
+            "$ref": "#/components/schemas/MutationReason",
+            "description": "Required: missing or blank answers REASON_REQUIRED."
+          },
+          "subject": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "reason"
+        ],
+        "type": "object"
+      },
       "ForkTurnResponse": {
         "description": "A turn run in a fork (`POST /v1/forks/{name}/actors/{kind}/{key}/messages`).",
         "properties": {
@@ -5459,14 +5508,14 @@
             ]
           },
           "reason": {
-            "default": "",
-            "description": "Required: missing or blank answers REASON_REQUIRED.",
-            "type": "string"
+            "$ref": "#/components/schemas/MutationReason",
+            "description": "Required: missing or blank answers REASON_REQUIRED."
           }
         },
         "required": [
           "kind",
-          "capability"
+          "capability",
+          "reason"
         ],
         "type": "object"
       },
@@ -5936,10 +5985,12 @@
             "type": "boolean"
           },
           "reason": {
-            "default": "",
-            "type": "string"
+            "$ref": "#/components/schemas/MutationReason"
           }
         },
+        "required": [
+          "reason"
+        ],
         "type": "object"
       },
       "KeystoreCounts": {
@@ -6113,9 +6164,8 @@
             ]
           },
           "reason": {
-            "default": "",
-            "description": "Required: missing or blank answers REASON_REQUIRED.",
-            "type": "string"
+            "$ref": "#/components/schemas/MutationReason",
+            "description": "Required: missing or blank answers REASON_REQUIRED."
           },
           "sql_bytes_per_actor": {
             "default": null,
@@ -6146,7 +6196,8 @@
           }
         },
         "required": [
-          "kind"
+          "kind",
+          "reason"
         ],
         "type": "object"
       },
@@ -6431,6 +6482,12 @@
           "configured"
         ],
         "type": "object"
+      },
+      "MutationReason": {
+        "description": "Why the change is needed. Include at least one non-whitespace character.\nThe limit is 4,096 UTF-8 bytes, not 4,096 multibyte characters.",
+        "maxLength": 4096,
+        "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
+        "type": "string"
       },
       "NativeAdoption": {
         "additionalProperties": false,
@@ -6736,16 +6793,16 @@
             "type": "boolean"
           },
           "reason": {
-            "default": "",
-            "description": "Required: missing or blank answers REASON_REQUIRED.",
-            "type": "string"
+            "$ref": "#/components/schemas/MutationReason",
+            "description": "Required: missing or blank answers REASON_REQUIRED."
           },
           "rules_toml": {
             "type": "string"
           }
         },
         "required": [
-          "rules_toml"
+          "rules_toml",
+          "reason"
         ],
         "type": "object"
       },
@@ -6828,9 +6885,8 @@
             "type": "string"
           },
           "reason": {
-            "default": "",
-            "description": "Required: missing or blank answers REASON_REQUIRED.",
-            "type": "string"
+            "$ref": "#/components/schemas/MutationReason",
+            "description": "Required: missing or blank answers REASON_REQUIRED."
           },
           "ttl_ms": {
             "default": null,
@@ -6844,7 +6900,8 @@
           }
         },
         "required": [
-          "proposal"
+          "proposal",
+          "reason"
         ],
         "type": "object"
       },
@@ -6950,7 +7007,7 @@
             "$ref": "#/components/schemas/PrivacyModeName"
           },
           "reason": {
-            "type": "string"
+            "$ref": "#/components/schemas/MutationReason"
           }
         },
         "required": [
@@ -7328,9 +7385,8 @@
             "type": "boolean"
           },
           "reason": {
-            "default": "",
-            "description": "Required: missing or blank answers REASON_REQUIRED.",
-            "type": "string"
+            "$ref": "#/components/schemas/MutationReason",
+            "description": "Required: missing or blank answers REASON_REQUIRED."
           },
           "sample": {
             "default": 1.0,
@@ -7384,7 +7440,8 @@
           }
         },
         "required": [
-          "wasm_base64"
+          "wasm_base64",
+          "reason"
         ],
         "type": "object"
       },
@@ -7419,9 +7476,8 @@
             ]
           },
           "reason": {
-            "default": "",
-            "description": "Required: missing or blank answers REASON_REQUIRED.",
-            "type": "string"
+            "$ref": "#/components/schemas/MutationReason",
+            "description": "Required: missing or blank answers REASON_REQUIRED."
           },
           "threads": {
             "default": null,
@@ -7434,6 +7490,9 @@
             ]
           }
         },
+        "required": [
+          "reason"
+        ],
         "type": "object"
       },
       "RebaseSwitchInfo": {
@@ -7535,9 +7594,8 @@
             "type": "boolean"
           },
           "reason": {
-            "default": "",
-            "description": "Required: missing or blank answers REASON_REQUIRED.",
-            "type": "string"
+            "$ref": "#/components/schemas/MutationReason",
+            "description": "Required: missing or blank answers REASON_REQUIRED."
           },
           "sample": {
             "default": 1.0,
@@ -7584,6 +7642,9 @@
             ]
           }
         },
+        "required": [
+          "reason"
+        ],
         "type": "object"
       },
       "ReplayRequest2": {
@@ -7597,7 +7658,7 @@
             "type": "boolean"
           },
           "reason": {
-            "type": "string"
+            "$ref": "#/components/schemas/MutationReason"
           }
         },
         "required": [
@@ -7743,7 +7804,7 @@
             "type": "boolean"
           },
           "reason": {
-            "type": "string"
+            "$ref": "#/components/schemas/MutationReason"
           }
         },
         "required": [
@@ -7842,11 +7903,13 @@
             "type": "boolean"
           },
           "reason": {
-            "default": "",
-            "description": "Required: missing or blank answers REASON_REQUIRED.",
-            "type": "string"
+            "$ref": "#/components/schemas/MutationReason",
+            "description": "Required: missing or blank answers REASON_REQUIRED."
           }
         },
+        "required": [
+          "reason"
+        ],
         "type": "object"
       },
       "ResumeCursor": {
@@ -8005,14 +8068,14 @@
             "type": "string"
           },
           "reason": {
-            "default": "",
-            "description": "Required: missing or blank answers REASON_REQUIRED.",
-            "type": "string"
+            "$ref": "#/components/schemas/MutationReason",
+            "description": "Required: missing or blank answers REASON_REQUIRED."
           }
         },
         "required": [
           "kind",
-          "capability"
+          "capability",
+          "reason"
         ],
         "type": "object"
       },
@@ -8168,11 +8231,13 @@
             "type": "boolean"
           },
           "reason": {
-            "default": "",
-            "description": "Required: missing or blank answers REASON_REQUIRED.",
-            "type": "string"
+            "$ref": "#/components/schemas/MutationReason",
+            "description": "Required: missing or blank answers REASON_REQUIRED."
           }
         },
+        "required": [
+          "reason"
+        ],
         "type": "object"
       },
       "SecretDeleteResponse": {
@@ -8235,8 +8300,7 @@
             "type": "boolean"
           },
           "reason": {
-            "default": "",
-            "type": "string"
+            "$ref": "#/components/schemas/MutationReason"
           },
           "ref": {
             "type": "string"
@@ -8244,7 +8308,8 @@
         },
         "required": [
           "backend",
-          "ref"
+          "ref",
+          "reason"
         ],
         "type": "object"
       },
@@ -8318,10 +8383,12 @@
             "type": "boolean"
           },
           "reason": {
-            "default": "",
-            "type": "string"
+            "$ref": "#/components/schemas/MutationReason"
           }
         },
+        "required": [
+          "reason"
+        ],
         "type": "object"
       },
       "SecretResponse": {
@@ -8361,9 +8428,8 @@
             "type": "boolean"
           },
           "reason": {
-            "default": "",
-            "description": "Required: missing or blank answers REASON_REQUIRED.",
-            "type": "string"
+            "$ref": "#/components/schemas/MutationReason",
+            "description": "Required: missing or blank answers REASON_REQUIRED."
           },
           "text": {
             "type": [
@@ -8379,7 +8445,8 @@
           }
         },
         "required": [
-          "version"
+          "version",
+          "reason"
         ],
         "type": "object"
       },
@@ -8418,9 +8485,8 @@
             "type": "boolean"
           },
           "reason": {
-            "default": "",
-            "description": "Required: missing or blank answers REASON_REQUIRED.",
-            "type": "string"
+            "$ref": "#/components/schemas/MutationReason",
+            "description": "Required: missing or blank answers REASON_REQUIRED."
           },
           "text": {
             "type": [
@@ -8429,6 +8495,9 @@
             ]
           }
         },
+        "required": [
+          "reason"
+        ],
         "type": "object"
       },
       "SecretVersionPhase": {
@@ -8584,9 +8653,8 @@
             "type": "string"
           },
           "reason": {
-            "default": "",
-            "description": "Required: missing or blank answers REASON_REQUIRED.",
-            "type": "string"
+            "$ref": "#/components/schemas/MutationReason",
+            "description": "Required: missing or blank answers REASON_REQUIRED."
           },
           "subject": {
             "default": null,
@@ -8603,7 +8671,8 @@
           }
         },
         "required": [
-          "name"
+          "name",
+          "reason"
         ],
         "type": "object"
       },
@@ -8761,9 +8830,8 @@
             "type": "boolean"
           },
           "reason": {
-            "default": "",
-            "description": "Required: missing or blank answers REASON_REQUIRED.",
-            "type": "string"
+            "$ref": "#/components/schemas/MutationReason",
+            "description": "Required: missing or blank answers REASON_REQUIRED."
           },
           "stubs": {
             "default": [],
@@ -8775,6 +8843,9 @@
             "type": "array"
           }
         },
+        "required": [
+          "reason"
+        ],
         "type": "object"
       },
       "SimulatorsSetResponse": {
@@ -8812,11 +8883,13 @@
             "type": "boolean"
           },
           "reason": {
-            "default": "",
-            "description": "Required: missing or blank answers REASON_REQUIRED.",
-            "type": "string"
+            "$ref": "#/components/schemas/MutationReason",
+            "description": "Required: missing or blank answers REASON_REQUIRED."
           }
         },
+        "required": [
+          "reason"
+        ],
         "type": "object"
       },
       "SnapshotCreateResponse": {
@@ -9228,9 +9301,8 @@
             "type": "string"
           },
           "reason": {
-            "default": "",
-            "description": "Required: missing or blank answers REASON_REQUIRED.",
-            "type": "string"
+            "$ref": "#/components/schemas/MutationReason",
+            "description": "Required: missing or blank answers REASON_REQUIRED."
           },
           "scopes": {
             "default": null,
@@ -9245,7 +9317,8 @@
           }
         },
         "required": [
-          "name"
+          "name",
+          "reason"
         ],
         "type": "object"
       },
@@ -9278,11 +9351,13 @@
             "type": "boolean"
           },
           "reason": {
-            "default": "",
-            "description": "Required: missing or blank answers REASON_REQUIRED.",
-            "type": "string"
+            "$ref": "#/components/schemas/MutationReason",
+            "description": "Required: missing or blank answers REASON_REQUIRED."
           }
         },
+        "required": [
+          "reason"
+        ],
         "type": "object"
       },
       "TokenRevokeResponse": {
@@ -11087,13 +11162,13 @@
             "type": "integer"
           },
           "reason": {
-            "default": "",
-            "description": "Required: missing or blank answers REASON_REQUIRED.",
-            "type": "string"
+            "$ref": "#/components/schemas/MutationReason",
+            "description": "Required: missing or blank answers REASON_REQUIRED."
           }
         },
         "required": [
-          "for_ms"
+          "for_ms",
+          "reason"
         ],
         "type": "object"
       },
@@ -11276,7 +11351,7 @@
     }
   },
   "info": {
-    "description": "The daemon's API, versioned under /v1, on the Unix socket and, with a bearer token, over TCP (`--api-listen`). The admin listener serves the same operations to bearer callers or OIDC sessions and the admin-only /v1/auth transport operations. Product mutations require reason and take dry_run; errors use the stable error JSON. x-kronik-scope declares the required scope.",
+    "description": "The daemon's API, versioned under /v1, on the Unix socket and, with a bearer token, over TCP (`--api-listen`). The admin listener serves the same operations to bearer callers or OIDC sessions and the admin-only /v1/auth transport operations. Mutations require a nonblank reason. They support dry_run except for fork messages and fork replay. Errors use the stable error JSON. x-kronik-scope declares the required scope.",
     "title": "Kronik JSON API",
     "version": "0.7.0-dev"
   },
@@ -14620,7 +14695,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/SendRequest"
+                "$ref": "#/components/schemas/ForkSendRequest"
               }
             }
           },

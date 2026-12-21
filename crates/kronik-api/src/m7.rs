@@ -34,6 +34,7 @@ pub struct ForeignAddRequest {
     /// microvm).
     #[serde(default)]
     pub fork_mode: Option<String>,
+    #[schemars(with = "crate::openapi::MutationReason")]
     pub reason: String,
     #[serde(default)]
     pub dry_run: bool,
@@ -125,6 +126,7 @@ pub struct ForeignLogsResponse {
 /// `DELETE /v1/foreign/{name}`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct ForeignRemoveRequest {
+    #[schemars(with = "crate::openapi::MutationReason")]
     pub reason: String,
     #[serde(default)]
     pub dry_run: bool,

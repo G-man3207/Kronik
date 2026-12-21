@@ -556,6 +556,53 @@ async fn applied(api: &Api) -> u64 {
     body["applied_lsn"].as_u64().unwrap()
 }
 
+#[test]
+fn mutation_schemas_require_a_reason_and_distinguish_fork_sends() {
+    let mut doc = kronik_api::openapi::document();
+    let paths = doc["paths"].take();
+    let url = "file:///kronik/docs/reference/openapi.json";
+    let mut compiler = boon::Compiler::new();
+    compiler.set_default_draft(boon::Draft::V2020_12);
+    compiler.add_resource(url, doc).unwrap();
+    let mut schemas = boon::Schemas::new();
+
+    let requests = cases()
+        .into_iter()
+        .map(|case| (case.method, case.path, case.extra))
+        .chain(
+            NO_DRY_RUN
+                .iter()
+                .map(|&(method, path)| (method, path, json!({}))),
+        );
+    for (method, path, mut body) in requests {
+        let request = &paths[path][method.to_ascii_lowercase()]["requestBody"];
+        let reference = request["content"]["application/json"]["schema"]["$ref"]
+            .as_str()
+            .unwrap();
+        let index = compiler
+            .compile(&format!("{url}{reference}"), &mut schemas)
+            .unwrap();
+        let valid = |body: &Value| schemas.validate(body, index).is_ok();
+        assert!(!valid(&body), "{method} {path} accepts a missing reason");
+        for blank in ["", " \t\n", "\u{85}\u{a0}\u{2003}"] {
+            body["reason"] = json!(blank);
+            assert!(!valid(&body), "{method} {path} accepts {blank:?}");
+        }
+        body["reason"] = json!(" review \n");
+        assert!(valid(&body), "{method} {path} rejects a valid reason");
+        if !NO_DRY_RUN.contains(&(method, path)) {
+            body["dry_run"] = json!(false);
+            assert!(valid(&body), "{method} {path} rejects dry_run: false");
+            body["dry_run"] = json!(true);
+            assert_eq!(
+                valid(&body),
+                path != "/v1/forks/{name}/actors/{kind}/{key}/messages",
+                "{method} {path} dry_run: true"
+            );
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_mutation_requires_a_reason_and_a_dry_run_writes_nothing() {
     let writes: Vec<(&str, &str)> = OPERATIONS

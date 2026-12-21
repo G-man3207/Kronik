@@ -15,6 +15,10 @@ until the v1.0 compatibility promise takes effect.
   `approved` when promotion requires another review. Earlier approvals
   remain in the history.
 
+- **OpenAPI now requires a nonblank reason for mutations (#2395).**
+  The limit is 4,096 UTF-8 bytes. The schema for messages sent into a
+  fork now rejects `dry_run: true`. Messages to main still support it.
+
 - **The CLI shows the approval step for rollbacks by replay (#2390).**
   `kronik proposal status`, `proposals show` and `proposal wait` now
   suggest approval even under `ALLOW` until the current diff is approved.
