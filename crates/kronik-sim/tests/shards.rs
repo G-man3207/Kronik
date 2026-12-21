@@ -141,19 +141,14 @@ fn secret_settings(s: u32) -> Settings {
 }
 
 /// A turn in a log, from its `TurnBegin` (a turn with effects) or its
-/// `TurnRecord`: its epoch, actor key, logical time and causal root.
-fn turn(record: &Record) -> Option<(u64, String, u64, String)> {
-    let (epoch, actor, time, key) = match record {
-        Record::TurnBegin(b) => (b.config_epoch, &b.actor, b.logical_time_ms, &b.causal_key),
-        Record::TurnRecord(t) => (t.config_epoch, &t.actor, t.logical_time_ms, &t.causal_key),
+/// `TurnRecord`: its epoch, actor key and logical time.
+fn turn(record: &Record) -> Option<(u64, &str, u64)> {
+    let (epoch, actor, time) = match record {
+        Record::TurnBegin(b) => (b.config_epoch, &b.actor, b.logical_time_ms),
+        Record::TurnRecord(t) => (t.config_epoch, &t.actor, t.logical_time_ms),
         _ => return None,
     };
-    Some((
-        epoch,
-        actor.as_ref().map(|a| a.key.clone()).unwrap_or_default(),
-        time,
-        key.as_ref().map(|k| k.root.clone()).unwrap_or_default(),
-    ))
+    Some((epoch, actor.as_ref().map_or("", |a| &a.key), time))
 }
 
 /// One shard: its disk and wall clock survive its processes.
@@ -184,8 +179,8 @@ struct World {
     configs_read: AtomicU64,
     /// Per shard, the epochs its log holds, with their LSNs.
     reports: Mutex<BTreeMap<u32, BTreeMap<u64, Lsn>>>,
-    /// Acknowledged forwards: (source key, target key).
-    acked: Mutex<Vec<(String, String)>>,
+    /// Acknowledged forwards by ingress key: (source key, target key).
+    acked: Mutex<BTreeMap<String, (String, String)>>,
     /// Shard 0's data directory, for its secret store and its keystore.
     vault: tempfile::TempDir,
     bao: Arc<SimBao>,
@@ -671,7 +666,7 @@ async fn client(w: Arc<World>, c: u64) {
                 .await
             {
                 Some((200, _)) => {
-                    w.acked.lock().unwrap().push((src.clone(), dst.clone()));
+                    w.acked.lock().unwrap().insert(idem, (src, dst));
                     break;
                 }
                 Some((status, body)) if status < 500 && status != 409 && status != 429 => {
@@ -1137,7 +1132,7 @@ async fn chaos(w: Arc<World>) {
     // Every target holds its forwards once the outboxes drain.
     let mut want: BTreeMap<String, u64> = BTreeMap::new();
     let mut sources: BTreeMap<String, u64> = BTreeMap::new();
-    for (src, dst) in w.acked.lock().unwrap().iter() {
+    for (src, dst) in w.acked.lock().unwrap().values() {
         *want.entry(dst.clone()).or_default() += 1;
         *sources.entry(src.clone()).or_default() += 1;
     }
@@ -1447,6 +1442,152 @@ fn check_privacy(
     (erasures.count(), sealed)
 }
 
+fn check_forwards<'a>(
+    mut acked: BTreeMap<String, (String, String)>,
+    turns: impl Iterator<Item = (u32, &'a pb::TurnRecord)>,
+    breaches: &mut Vec<String>,
+) {
+    use pb::input::Kind;
+
+    let mut sent = BTreeMap::new();
+    let mut received = Vec::new();
+    for (shard, t) in turns {
+        let Some(actor) = &t.actor else { continue };
+        let committed = t.outcome.as_ref().map(|o| o.kind()) == Some(pb::OutcomeKind::Committed);
+        match t.input.as_ref().and_then(|i| i.kind.as_ref()) {
+            Some(Kind::Http(h)) if actor.key.starts_with('s') && h.method == "POST" => {
+                let key = &h.idempotency_key;
+                let Some((src, dst)) = acked.remove(key) else {
+                    breaches.push(format!("unexpected or repeated forward {key}"));
+                    continue;
+                };
+                let [message] = t.messages.as_slice() else {
+                    breaches.push(format!("forward {key} sent {} messages", t.messages.len()));
+                    continue;
+                };
+                if !committed
+                    || actor.kind != "counter"
+                    || actor.key != src
+                    || !message
+                        .to
+                        .as_ref()
+                        .is_some_and(|a| a.kind == "counter" && a.key == dst)
+                {
+                    breaches.push(format!(
+                        "expected committed forward {key} from {src} to {dst}"
+                    ));
+                }
+                let id = &message.message_id;
+                if id.is_empty() || sent.insert(id, (shard, t, message)).is_some() {
+                    breaches.push(format!(
+                        "forward {key} has empty or repeated message id {id}"
+                    ));
+                }
+            }
+            Some(Kind::Message(m))
+                if actor.key.starts_with('t')
+                    || m.sender.as_ref().is_some_and(|a| a.key.starts_with('s')) =>
+            {
+                if !committed || m.source() != pb::MessageSource::Actor {
+                    breaches.push(format!("{} is not a committed actor message", m.message_id));
+                }
+                received.push((shard, t, m));
+            }
+            _ => {}
+        }
+    }
+    let mut crossed = false;
+    for (shard, t, m) in received {
+        let id = &m.message_id;
+        let Some((from, sender, message)) = sent.remove(id) else {
+            breaches.push(format!("unexpected or repeated delivery {id}"));
+            continue;
+        };
+        crossed |= from != shard;
+        let root = sender.causal_key.as_ref().map(|k| &k.root);
+        if t.actor != message.to
+            || m.sender != sender.actor
+            || root.is_none_or(String::is_empty)
+            || t.causal_key.as_ref().map(|k| &k.root) != root
+        {
+            breaches.push(format!(
+                "delivery {id} has the wrong sender, target or root"
+            ));
+        }
+        if t.logical_time_ms < sender.logical_time_ms {
+            breaches.push(format!(
+                "delivery {id} ran at {}, before its sender at {}",
+                t.logical_time_ms, sender.logical_time_ms
+            ));
+        }
+    }
+    for key in acked.keys() {
+        breaches.push(format!("acknowledged forward {key} missing"));
+    }
+    for id in sent.keys() {
+        breaches.push(format!("delivery {id} missing"));
+    }
+    if !crossed {
+        breaches.push("no forward crossed shards".into());
+    }
+}
+
+#[test]
+fn planted_lost_and_repeated_deliveries_with_unchanged_counters() {
+    let src = ActorRef::parse("counter/s0").unwrap().to_pb();
+    let dst = ActorRef::parse("counter/t0").unwrap().to_pb();
+    let acked = ["a", "b"].map(|id| (id.to_owned(), (src.key.clone(), dst.key.clone())));
+    let [(a, first), (b, second)] = ["a", "b"].map(|id| {
+        let message = pb::OutboundMessage {
+            message_id: id.into(),
+            to: Some(dst.clone()),
+            ..Default::default()
+        };
+        let received = pb::TurnRecord {
+            actor: Some(dst.clone()),
+            input: Some(kronik_store::db::message_input(
+                pb::MessageSource::Actor,
+                &src,
+                &message,
+                0,
+                "",
+            )),
+            causal_key: Some(kronik_core::causal::root(id.into())),
+            outcome: Some(pb::Outcome {
+                kind: pb::OutcomeKind::Committed as i32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let sent = pb::TurnRecord {
+            actor: Some(src.clone()),
+            input: Some(pb::Input {
+                kind: Some(pb::input::Kind::Http(pb::HttpInput {
+                    method: "POST".into(),
+                    idempotency_key: id.into(),
+                    ..Default::default()
+                })),
+            }),
+            messages: vec![message],
+            ..received.clone()
+        };
+        (sent, received)
+    });
+    let check = |last: &pb::TurnRecord| {
+        let mut breaches = Vec::new();
+        check_forwards(
+            BTreeMap::from(acked.clone()),
+            [(1, &first), (1, last), (0, &a), (0, &b)].into_iter(),
+            &mut breaches,
+        );
+        breaches
+    };
+    assert!(check(&second).is_empty());
+    let breaches = check(&first);
+    assert!(breaches.iter().any(|b| b.contains("repeated delivery a")));
+    assert!(breaches.iter().any(|b| b.contains("delivery b missing")));
+}
+
 /// Returns how many HMACs the shards above 0 made with the first secret, and
 /// how many scrubbed messages the run had.
 fn run_seed(seed: u64) -> (usize, usize) {
@@ -1485,7 +1626,7 @@ fn run_seed(seed: u64) -> (usize, usize) {
         configs: Mutex::new(BTreeMap::new()),
         configs_read: AtomicU64::new(0),
         reports: Mutex::new(BTreeMap::new()),
-        acked: Mutex::new(Vec::new()),
+        acked: Mutex::new(BTreeMap::new()),
         vault: tempfile::tempdir().unwrap(),
         bao: SimBao::new(clock, SimRng::new(seed, b"bao")),
         values: Mutex::new(Vec::new()),
@@ -1547,16 +1688,21 @@ fn run_seed(seed: u64) -> (usize, usize) {
     let mut breaches = w.breaches.lock().unwrap().clone();
     // A turn's epoch is one its shard's log holds; an actor's logical time
     // never goes back; a message's receiver runs no earlier than its sender.
-    let mut sent_at: BTreeMap<String, u64> = BTreeMap::new();
-    let mut received: Vec<(String, u64, String)> = Vec::new();
+    let acked = std::mem::take(&mut *w.acked.lock().unwrap());
+    let count = acked.len();
+    let turns = logs.iter().flat_map(|(&s, log)| {
+        log.iter()
+            .filter_map(move |(_, r)| r.turn().map(|t| (s, t)))
+    });
+    check_forwards(acked, turns, &mut breaches);
     for (s, log) in &logs {
         let mut held = 0;
-        let mut last: BTreeMap<String, u64> = BTreeMap::new();
+        let mut last = BTreeMap::new();
         for (lsn, record) in log {
             if let Some(e) = kronik_sched::copied_epoch(record) {
                 held = held.max(e);
             }
-            let Some((epoch, actor, t, root)) = turn(record) else {
+            let Some((epoch, actor, t)) = turn(record) else {
                 continue;
             };
             if epoch > held {
@@ -1564,25 +1710,13 @@ fn run_seed(seed: u64) -> (usize, usize) {
                     "shard {s} lsn {lsn}: {actor}'s turn under epoch {epoch}, the log holds {held}"
                 ));
             }
-            if let Some(before) = last.insert(actor.clone(), t)
+            if let Some(before) = last.insert(actor, t)
                 && t < before
             {
                 breaches.push(format!(
                     "shard {s} lsn {lsn}: {actor}'s logical time went back from {before} to {t}"
                 ));
             }
-            if actor.starts_with('s') {
-                sent_at.insert(root, t);
-            } else if actor.starts_with('t') {
-                received.push((root, t, format!("shard {s} lsn {lsn} ({actor})")));
-            }
-        }
-    }
-    for (root, t, at) in &received {
-        if let Some(sent) = sent_at.get(root)
-            && t < sent
-        {
-            breaches.push(format!("{at}: ran at {t}, before its sender at {sent}"));
         }
     }
     let (used, linked, scrubbed) = check_secrets(&w, &logs, &mut breaches);
@@ -1603,16 +1737,15 @@ fn run_seed(seed: u64) -> (usize, usize) {
         "seed {seed}: {erasures} erasures, {sealed} sealed values above shard 0, {noted} notes\n{}",
         story()
     );
-    let acked = w.acked.lock().unwrap().len();
     let barrier = w.barrier.load(Ordering::Acquire);
     assert!(
-        acked > 50,
-        "seed {seed}: only {acked} forwards acknowledged\n{}",
+        count > 50,
+        "seed {seed}: only {count} forwards acknowledged\n{}",
         story()
     );
     let deaths = story().matches("dies").count();
     println!(
-        "seed {seed}: {acked} forwards, {used} and {linked} HMACs above shard 0, {scrubbed} scrubbed messages, \
+        "seed {seed}: {count} forwards, {used} and {linked} HMACs above shard 0, {scrubbed} scrubbed messages, \
          {erasures} erasures, {sealed} sealed values above shard 0 of {noted} notes, barrier at epoch {barrier}, log entries {:?}, {deaths} deaths in the last events",
         logs.values().map(Vec::len).collect::<Vec<_>>()
     );
