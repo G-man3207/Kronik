@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 use serde_json::Value;
 
-use crate::diff::{ActorState, Diff, FieldDiff, KeyDiff, SqlDiff};
+use crate::diff::{ActorState, BlobDiff, Diff, FieldDiff, KeyDiff, SqlDiff};
 
 /// What a fork did with a `fork_mode = "sandbox"` foreign actor (M14).
 pub fn foreign_line(f: &crate::diff::ForeignFork) -> String {
@@ -76,7 +76,7 @@ fn field_lines(out: &mut String, fields: &[FieldDiff]) {
     }
 }
 
-fn key_lines(out: &mut String, keys: &[KeyDiff], sql: &[SqlDiff]) {
+fn state_lines(out: &mut String, keys: &[KeyDiff], sql: &[SqlDiff], blobs: &[BlobDiff]) {
     for k in keys {
         let _ = writeln!(
             out,
@@ -98,12 +98,19 @@ fn key_lines(out: &mut String, keys: &[KeyDiff], sql: &[SqlDiff]) {
             val(&s.fork)
         );
     }
+    for b in blobs {
+        let _ = writeln!(
+            out,
+            "  - blob `{}` ({} bytes), {}: production {} → fork {}",
+            b.hash, b.size, b.op, b.prod, b.fork
+        );
+    }
 }
 
 fn actor_states(out: &mut String, items: &[ActorState]) {
     for a in items {
         let _ = writeln!(out, "- `{}`", a.actor);
-        key_lines(out, &a.keys, &a.sql);
+        state_lines(out, &a.keys, &a.sql, &a.blobs);
     }
 }
 
@@ -703,7 +710,7 @@ fn render_details(o: &mut String, d: &Diff) {
                 st.actor,
                 root_position(st.root_shard, st.root_lsn)
             );
-            key_lines(o, &st.keys, &st.sql);
+            state_lines(o, &st.keys, &st.sql, &st.blobs);
         }
         if !d.state.continuous.is_empty() {
             let _ = writeln!(o, "\nFinal state (continuous replay):\n");

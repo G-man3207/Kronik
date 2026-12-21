@@ -1,0 +1,113 @@
+{
+  "schema": "kronik.diff/v1",
+  "fork": "p-000000000026",
+  "proposal_id": "p-000000000026",
+  "base": {
+    "branch": "main",
+    "fork_lsn": 1200,
+    "from_lsn": 1201,
+    "to_lsn": 1201
+  },
+  "code": {
+    "before": [{"kind": "media", "code_hash": "b3:aaaaaaaaaaaa", "schema_version": 0}],
+    "after": [{"kind": "media", "code_hash": "b3:bbbbbbbbbbbb", "schema_version": 0}]
+  },
+  "options": {
+    "mode": "both",
+    "sample": 1.0,
+    "ignore_headers": [],
+    "ignore_json_paths": [],
+    "fuel_threshold": 0.02,
+    "stubs": [],
+    "live_allowlist": [],
+    "no_pii": false
+  },
+  "summary": {
+    "root_inputs": 1,
+    "replayed": 1,
+    "sample": 1.0,
+    "turns_prod": 1,
+    "turns_fork": 1,
+    "divergent_turns": 1,
+    "origins": 1,
+    "consequences": 0,
+    "exact": 0,
+    "approximate": 0,
+    "synthetic": 0,
+    "live": 0,
+    "confidence": 1.0,
+    "verified_through_lsn": 1201,
+    "changed": true
+  },
+  "causes": [
+    {
+      "kind": "media",
+      "input": "POST /media/{key}/{op}",
+      "origins": 1,
+      "consequences": 0,
+      "root_inputs": 1,
+      "samples": ["p-000000000026:r1201.0"]
+    }
+  ],
+  "grounding": [],
+  "responses": {"unchanged": 1, "changed": 0, "items": []},
+  "effects": {"added": 0, "removed": 0, "changed": 0, "items": []},
+  "state": {
+    "isolated": [
+      {
+        "root_lsn": 1201,
+        "actor": "media/a",
+        "keys": [],
+        "sql": [],
+        "blobs": [
+          {
+            "op": "retain",
+            "hash": "b3s:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "size": 8192,
+            "prod": true,
+            "fork": false
+          }
+        ]
+      }
+    ],
+    "continuous": [
+      {
+        "actor": "media/a",
+        "keys": [],
+        "sql": [],
+        "blobs": [
+          {
+            "op": "held",
+            "hash": "b3s:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "size": 8192,
+            "prod": true,
+            "fork": false
+          }
+        ]
+      }
+    ]
+  },
+  "cumulative": {"actors_changed": 0, "items": []},
+  "errors": {"introduced": 0, "fixed": 0, "new_orphans": 0, "outcome_unknown": 0, "items": []},
+  "resources": {
+    "fuel": {
+      "prod": {"p50": 40000, "p95": 40000, "p99": 40000},
+      "fork": {"p50": 40000, "p95": 40000, "p99": 40000}
+    },
+    "memory": {
+      "prod": {"p50": 65536, "p95": 65536, "p99": 65536},
+      "fork": {"p50": 65536, "p95": 65536, "p99": 65536}
+    },
+    "fuel_p99_change": 0.0,
+    "memory_p99_change": 0.0
+  },
+  "samples": {
+    "origins": ["p-000000000026:r1201.0"],
+    "consequences": [],
+    "responses_changed": [],
+    "effects_changed": [],
+    "errors_introduced": [],
+    "synthetic": []
+  },
+  "expected_policy": {"outcome": "allow", "fired": []}
+}

@@ -1597,6 +1597,19 @@
                 "items": {
                   "$ref": "#/$defs/DiffSqlChange"
                 }
+              },
+              "blobs": {
+                "description": "Committed net hold operations that differ, by turn in this root input's tree.",
+                "type": "array",
+                "maxItems": 200,
+                "items": {
+                  "$ref": "#/$defs/DiffBlobChange",
+                  "properties": {
+                    "op": {
+                      "enum": ["retain", "release"]
+                    }
+                  }
+                }
               }
             }
           }
@@ -1636,6 +1649,45 @@
           "items": {
             "$ref": "#/$defs/DiffSqlChange"
           }
+        },
+        "blobs": {
+          "description": "Blob identities held on only one side at the end of replay.",
+          "type": "array",
+          "maxItems": 200,
+          "items": {
+            "$ref": "#/$defs/DiffBlobChange",
+            "properties": {
+              "op": {
+                "const": "held"
+              }
+            }
+          }
+        }
+      }
+    },
+    "DiffBlobChange": {
+      "type": "object",
+      "required": ["op", "hash", "size", "prod", "fork"],
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "type": "string",
+          "enum": ["retain", "release", "held"]
+        },
+        "hash": {
+          "type": "string",
+          "pattern": "^b3s?:[0-9a-f]{64}$"
+        },
+        "size": {
+          "$ref": "#/$defs/DiffCount"
+        },
+        "prod": {
+          "description": "Production performed the operation or holds the blob.",
+          "type": "boolean"
+        },
+        "fork": {
+          "description": "The fork performed the operation or holds the blob.",
+          "type": "boolean"
         }
       }
     },

@@ -84,6 +84,7 @@ fn every_fixture_gives_its_expected_policy_under_the_default_rules() {
         names,
         [
             "diff-approximate-payments.json",
+            "diff-blob-holds.json",
             "diff-cluster.json",
             "diff-connections.json",
             "diff-counter-plus-2.json",
@@ -253,6 +254,21 @@ fn a_rule_can_judge_one_kind_of_a_system_diff() {
     let evaluation = rules.evaluate(&old);
     assert_eq!(evaluation.outcome, Action::RequireApproval);
     assert_eq!(evaluation.errors.len(), 1);
+}
+
+#[test]
+fn a_rule_can_require_review_for_lost_blob_holds() {
+    let rules = rule_set(&[(
+        "lost-hold",
+        "diff.state.continuous.exists(a, has(a.blobs) && a.blobs.exists(b, b.op == 'held' && b.prod && !b.fork))",
+        "require_approval",
+    )]);
+    let evaluation = rules.evaluate(&fixture_named("diff-blob-holds.json"));
+    assert_eq!(evaluation.errors, []);
+    assert_eq!(fired(&evaluation), [("lost-hold", Action::RequireApproval)]);
+    let old = rules.evaluate(&fixture_named("diff-counter-plus-2.json"));
+    assert_eq!(old.errors, []);
+    assert_eq!(old.outcome, Action::Allow);
 }
 
 /// M14: a rule can single out answers from a copy of a foreign actor

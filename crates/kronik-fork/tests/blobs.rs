@@ -20,6 +20,7 @@ use kronik_fork::proposal::{Proposals, ProposeRequest};
 use kronik_proto::log::v1 as pb;
 use kronik_sched::snapshots::StorageConfig;
 use kronik_sched::{BlobsConfig, NodeConfig, TurnResult};
+use serde_json::json;
 
 fn pattern(i: u64) -> u8 {
     ((i.wrapping_mul(31) + 7) % 251) as u8
@@ -327,6 +328,77 @@ fn replay(
         None,
     ))
     .unwrap()
+}
+
+#[test]
+fn skipped_hold_operations_diverge_before_any_later_read() {
+    let dir = tempdir();
+    let p = blob_node(dir.path());
+    let props = Arc::new(Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap());
+    let blob = subject_upload(&p, dir.path(), "user:private", b"private upload");
+    let start = p.settle();
+    for (op, reply) in [("retain", "retained"), ("release", "released")] {
+        let at = p.settle();
+        let turn = ingress(&p, http(op, "", pb::body::Value::Blob(blob.clone())));
+        assert_eq!(answer(&turn), reply);
+        p.settle();
+
+        let same = replay(&p, &props, &format!("same-{op}"), at, false);
+        assert_eq!(same["summary"]["changed"], false, "{same:#}");
+        assert_eq!(same["summary"]["divergent_turns"], 0);
+        assert_eq!(same["state"], json!({"isolated": [], "continuous": []}));
+
+        new_fork(&p, &props, op, at, false, Some("media-alt"));
+        let bytes = replay_fork(&p, &props, op, opts(Mode::Both), None);
+        let diff: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        check_schema(op, &diff);
+        assert_eq!(diff["summary"]["changed"], true);
+        assert_eq!(diff["summary"]["divergent_turns"], 1, "{diff:#}");
+        assert_eq!(diff["summary"]["origins"], 1);
+        let media = diff["kinds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|kind| kind["kind"] == "media")
+            .unwrap();
+        assert_eq!(media["actors_changed"], 1);
+        assert_eq!(media["divergent_turns"], 1);
+        assert_eq!(
+            diff["responses"],
+            json!({"unchanged": 1, "changed": 0, "items": []})
+        );
+        let retained = op == "retain";
+        assert_eq!(
+            diff["state"],
+            json!({
+                "isolated": [{
+                    "actor": "media/a", "root_lsn": turn.turn_id.lsn, "keys": [], "sql": [],
+                    "blobs": [{"op": op, "hash": blob.hash, "size": blob.size, "prod": true, "fork": false}]
+                }],
+                "continuous": [{
+                    "actor": "media/a", "keys": [], "sql": [],
+                    "blobs": [{"op": "held", "hash": blob.hash, "size": blob.size, "prod": retained, "fork": !retained}]
+                }]
+            })
+        );
+        let md = String::from_utf8(p.rt.block_on(props.diff(op, true, true)).unwrap()).unwrap();
+        assert!(md.contains(&format!(
+            "`{}` ({} bytes), {op}: production true → fork false",
+            blob.hash, blob.size
+        )));
+        assert!(md.contains(&format!("held: production {retained} → fork {}", !retained)));
+        for report in [String::from_utf8(bytes).unwrap(), md] {
+            assert!(!report.contains("user:private"));
+            assert!(!report.contains("private upload"));
+        }
+    }
+
+    new_fork(&p, &props, "both-ops", start, false, Some("media-alt"));
+    let bytes = replay_fork(&p, &props, "both-ops", opts(Mode::Both), None);
+    let diff: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(diff["summary"]["divergent_turns"], 2);
+    assert_eq!(diff["state"]["isolated"].as_array().unwrap().len(), 2);
+    assert_eq!(diff["state"]["continuous"], json!([]));
 }
 
 /// M25 §9: a `--no-pii` fork reads a subject's blob as its pseudonym, never

@@ -487,6 +487,27 @@ pub struct SqlDiff {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlobDiff {
+    pub op: Cow<'static, str>,
+    pub hash: String,
+    pub size: u64,
+    pub prod: bool,
+    pub fork: bool,
+}
+
+impl BlobDiff {
+    fn new(op: &'static str, hash: &str, size: u64, prod: bool) -> Self {
+        Self {
+            op: op.into(),
+            hash: hash.into(),
+            size,
+            prod,
+            fork: !prod,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IsolatedState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_shard: Option<u32>,
@@ -494,6 +515,8 @@ pub struct IsolatedState {
     pub actor: String,
     pub keys: Vec<KeyDiff>,
     pub sql: Vec<SqlDiff>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blobs: Vec<BlobDiff>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -501,6 +524,8 @@ pub struct ActorState {
     pub actor: String,
     pub keys: Vec<KeyDiff>,
     pub sql: Vec<SqlDiff>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blobs: Vec<BlobDiff>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1369,6 +1394,19 @@ fn blob_json(blob: &pb::BlobRef) -> Value {
 
 fn same_blob(a: &pb::BlobRef, b: &pb::BlobRef) -> bool {
     a.hash == b.hash && a.size == b.size
+}
+
+fn blob_ops(t: &pb::TurnRecord) -> impl Iterator<Item = (&str, u64, &'static str)> {
+    let ops = if committed(t) { &t.blob_refs[..] } else { &[] };
+    ops.iter().filter_map(|op| {
+        let blob = op.blob.as_ref()?;
+        let kind = match op.kind() {
+            pb::blob_ref_op::Kind::Retain => "retain",
+            pb::blob_ref_op::Kind::Release => "release",
+            _ => return None,
+        };
+        Some((blob.hash.as_str(), blob.size, kind))
+    })
 }
 
 /// The body operations of two HTTP responses: a blob body is compared by
@@ -2749,6 +2787,7 @@ impl Acc {
                     let redirected = self.routing.is_some() && p.1.actor != f.record.actor;
                     if redirected
                         || view(p.1, &self.norm) != view(&f.record, &self.norm)
+                        || blob_ops(p.1).ne(blob_ops(&f.record))
                         || (self.routing.is_some() && p.1.compensations != f.record.compensations)
                     {
                         let same_input = !redirected && input_bytes(p.1) == input_bytes(&f.record);
@@ -3130,12 +3169,14 @@ impl Acc {
     fn tree_state(&mut self, root_lsn: Position, prod: &[ProdTurn<'_>], fork: &[ForkTurn]) {
         type Writes = BTreeMap<String, BTreeMap<String, (i32, Option<pb::Sealable>)>>;
         type Rows = BTreeMap<String, Vec<RowChange>>;
+        type Ops<'t> = BTreeSet<(&'t str, u64, &'static str, Arc<[u8]>)>;
         fn collect<'t>(
             turns: impl Iterator<Item = &'t pb::TurnRecord>,
             sealer: &Sealer,
-        ) -> (Writes, Rows) {
+        ) -> (Writes, Rows, BTreeMap<String, Ops<'t>>) {
             let mut w: Writes = BTreeMap::new();
             let mut r: Rows = BTreeMap::new();
+            let mut blobs = BTreeMap::<String, Ops<'t>>::new();
             for t in turns.filter(|t| committed(t)) {
                 let actor = t
                     .actor
@@ -3163,8 +3204,20 @@ impl Acc {
                         r.entry(actor.clone()).or_default().extend(rows);
                     }
                 }
+                if !t.blob_refs.is_empty() {
+                    let key: Arc<[u8]> = t
+                        .causal_key
+                        .as_ref()
+                        .map(causal::encode)
+                        .unwrap_or_default()
+                        .into();
+                    blobs
+                        .entry(actor)
+                        .or_default()
+                        .extend(blob_ops(t).map(|(hash, size, op)| (hash, size, op, key.clone())));
+                }
             }
-            (w, r)
+            (w, r, blobs)
         }
         let sealer = self.norm.sealer.clone();
         // The state a turn the replay could not run on the recorded data
@@ -3172,7 +3225,7 @@ impl Acc {
         // its production counterpart contributes, and a production turn
         // missing below one does not either (S-16, ADR 0109 points 3-4).
         let skip = unverified_state_keys(prod, fork);
-        let (pw, pr) = collect(
+        let (pw, pr, pb) = collect(
             prod.iter().map(|(_, t)| *t).filter(|t| {
                 t.causal_key
                     .as_ref()
@@ -3180,7 +3233,7 @@ impl Acc {
             }),
             &sealer,
         );
-        let (fw, fr) = collect(
+        let (fw, fr, fb) = collect(
             fork.iter()
                 .filter(|f| !unverified_input(f))
                 .map(|f| &f.record),
@@ -3191,6 +3244,8 @@ impl Acc {
             .chain(fw.keys())
             .chain(pr.keys())
             .chain(fr.keys())
+            .chain(pb.keys())
+            .chain(fb.keys())
             .collect();
         for a in actors {
             let empty = BTreeMap::new();
@@ -3226,7 +3281,14 @@ impl Acc {
             }
             let none = Vec::new();
             let sql = row_change_diff(pr.get(a).unwrap_or(&none), fr.get(a).unwrap_or(&none));
-            if kd.is_empty() && sql.is_empty() {
+            let empty = Ops::new();
+            let (p, f) = (pb.get(a).unwrap_or(&empty), fb.get(a).unwrap_or(&empty));
+            let blobs: Vec<_> = p
+                .symmetric_difference(f)
+                .take(MAX_ITEMS)
+                .map(|item @ (hash, size, op, _)| BlobDiff::new(op, hash, *size, p.contains(item)))
+                .collect();
+            if kd.is_empty() && sql.is_empty() && blobs.is_empty() {
                 continue;
             }
             self.isolated_actor_roots
@@ -3242,6 +3304,7 @@ impl Acc {
                     actor: a.clone(),
                     keys: kd,
                     sql,
+                    blobs,
                 },
             );
         }
@@ -3409,7 +3472,7 @@ fn all_actors(store: &Store) -> Result<Vec<(ActorRef, bool)>, ReplayError> {
 }
 
 /// The state a turn the replay could not run on the recorded data wrote
-/// ([`unverified_input`]): keys and SQL rows that are not evidence of a
+/// ([`unverified_input`]): keys, SQL rows and holds that are not evidence of a
 /// behavior change, so the continuous state comparison skips them (S-16,
 /// ADR 0109 points 3-4; ADR 0031).
 #[derive(Default)]
@@ -3418,6 +3481,7 @@ struct StateTouches {
     keys: BTreeSet<(String, String)>,
     /// (actor, table, primary key as JSON)
     rows: BTreeSet<(String, String, String)>,
+    blobs: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl StateTouches {
@@ -3429,6 +3493,12 @@ impl StateTouches {
             .unwrap_or_default();
         for w in &t.writes {
             self.keys.insert((actor.clone(), w.key.clone()));
+        }
+        if !t.blob_refs.is_empty() {
+            self.blobs
+                .entry(actor.clone())
+                .or_default()
+                .extend(blob_ops(t).map(|(hash, _, _)| hash.to_owned()));
         }
         for c in &t.sql_changes {
             let Some(b) = c.changeset.as_ref().and_then(pb::Sealable::plain) else {
@@ -3446,8 +3516,50 @@ impl StateTouches {
     }
 }
 
+fn held_diff(
+    prod: &Store,
+    fork: &Store,
+    actor: &ActorRef,
+    excluded: Option<&BTreeSet<String>>,
+) -> Result<Vec<BlobDiff>, ReplayError> {
+    fn identities<'a>(
+        page: &'a [(pb::BlobRef, Lsn)],
+        end: Option<&String>,
+        excluded: Option<&BTreeSet<String>>,
+    ) -> BTreeSet<(&'a str, u64)> {
+        page.iter()
+            .take_while(|(b, _)| end.is_none_or(|last| &b.hash <= last))
+            .filter(|(b, _)| !excluded.is_some_and(|skip| skip.contains(&b.hash)))
+            .map(|(b, _)| (b.hash.as_str(), b.size))
+            .collect()
+    }
+    let mut changes = Vec::new();
+    let mut after = String::new();
+    loop {
+        let page = |store: &Store| store.db().holds(&actor.kind, &actor.key, &after, MAX_ITEMS);
+        let p = page(prod)?;
+        let f = page(fork)?;
+        let end = [&p, &f]
+            .into_iter()
+            .filter(|page| page.len() == MAX_ITEMS)
+            .filter_map(|page| page.last().map(|(b, _)| &b.hash))
+            .min();
+        let p = identities(&p, end, excluded);
+        let f = identities(&f, end, excluded);
+        for id in p.symmetric_difference(&f) {
+            changes.push(BlobDiff::new("held", id.0, id.1, p.contains(id)));
+            if changes.len() == MAX_ITEMS {
+                return Ok(changes);
+            }
+        }
+        let Some(last) = end else { break };
+        after.clone_from(last);
+    }
+    Ok(changes)
+}
+
 /// Each actor's final state in the fork store against production's.
-/// `excluded` holds the keys and rows written by turns the replay could not
+/// `excluded` lists keys, rows and holds written by turns the replay could not
 /// run on the recorded data; they are skipped, so they cannot set `changed`.
 fn continuous_state(
     fork: &Store,
@@ -3539,11 +3651,13 @@ fn continuous_state(
                 );
             }
         }
-        if !keys.is_empty() || !sql.is_empty() {
+        let blobs = held_diff(prod, fork, &a, excluded.blobs.get(&name))?;
+        if !keys.is_empty() || !sql.is_empty() || !blobs.is_empty() {
             out.push(ActorState {
                 actor: name,
                 keys,
                 sql,
+                blobs,
             });
         }
     }
@@ -4276,6 +4390,59 @@ action = "deny"
         let mixed = compare(&a, &inline);
         assert_eq!(mixed[0].fork, json!("text"));
         assert!(compare(&inline, &inline).is_empty());
+    }
+
+    #[test]
+    fn held_diff_pages_past_shared_holds_and_skips_unverified_changes() {
+        let actor = ActorRef::parse("media/a").unwrap();
+        let hash = |i: usize| format!("b3:{i:064x}");
+        let store = |range: std::ops::Range<usize>| {
+            let store = Store::memory().unwrap();
+            let turn = pb::TurnRecord {
+                actor: Some(actor.to_pb()),
+                causal_key: Some(causal::root("upload".into())),
+                input: Some(pb::Input {
+                    kind: Some(pb::input::Kind::Http(pb::HttpInput::default())),
+                }),
+                outcome: Some(pb::Outcome {
+                    kind: pb::OutcomeKind::Committed as i32,
+                    ..Default::default()
+                }),
+                blob_refs: range
+                    .map(|i| pb::BlobRefOp {
+                        kind: pb::blob_ref_op::Kind::Retain as i32,
+                        blob: Some(pb::BlobRef {
+                            hash: hash(i),
+                            size: 1,
+                            ..Default::default()
+                        }),
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            store
+                .apply(&[kronik_log::Committed {
+                    lsn: 1,
+                    pos: kronik_log::Position {
+                        segment: 1,
+                        offset: 0,
+                    },
+                    record: Record::TurnRecord(turn),
+                }])
+                .unwrap();
+            store
+        };
+        let prod = store(0..MAX_ITEMS + 1);
+        let fork = store(1..MAX_ITEMS + 2);
+        let excluded = BTreeSet::from([hash(0)]);
+        let changes = held_diff(&prod, &fork, &actor, Some(&excluded)).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].hash, hash(MAX_ITEMS + 1));
+        assert!(changes[0].fork && !changes[0].prod);
+        let empty = Store::memory().unwrap();
+        let capped = held_diff(&prod, &empty, &actor, None).unwrap();
+        assert_eq!(capped.len(), MAX_ITEMS);
+        assert_eq!(capped[MAX_ITEMS - 1].hash, hash(MAX_ITEMS - 1));
     }
 
     /// The diff's orphans are the store's (#30): a failed turn's call whose

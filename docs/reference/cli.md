@@ -2341,6 +2341,9 @@ body keys and effect URLs' user info and queries as `[redacted]`
   called the target ([ADR 0147](../adr/0147-effect-matching-by-operation-ordinal.md)).
 - **State**: the actors whose state changed, and those whose state drifts
   only over the window, in continuous replay.
+  JSON and Markdown include blob holds by hash and size: `retain` and
+  `release` in isolated replay, `held` at the end of continuous replay.
+  `prod` and `fork` say which side performed the operation or holds the blob.
 - **Errors**: errors introduced and fixed, and new orphaned calls.
 - **Resources**: the change in fuel and memory at p99.
 - **Grounding** counts exact and approximate recordings, synthetic answers,
