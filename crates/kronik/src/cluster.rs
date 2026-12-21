@@ -4088,7 +4088,10 @@ struct LeaveGroup {
     leader_member_id: Option<NodeId>,
     voters: Vec<NodeId>,
     learners: Vec<NodeId>,
-    configuration_index: u64,
+    /// `None` from a version before #1540, which cannot confirm a removal;
+    /// a drain or a roll reads such a member's status to refuse it.
+    #[serde(default)]
+    configuration_index: Option<u64>,
     commit_index: u64,
     persisted_index: u64,
 }
@@ -4114,7 +4117,9 @@ impl LeaveShard {
             self.confirmed = local.voters.contains(&peer)
                 && !local.voters.contains(&me)
                 && !local.learners.contains(&me)
-                && local.configuration_index <= local.commit_index;
+                && local
+                    .configuration_index
+                    .is_some_and(|index| index <= local.commit_index);
         }
     }
 }
@@ -4141,7 +4146,11 @@ async fn unconfirmed_shards(member: &Member, me: NodeId, links: &Links) -> usize
                 return None;
             };
             let status = serde_json::from_slice::<LeaveStatus>(&body).ok()?;
-            (status.local_member_id == m.node).then_some(status)
+            let current = status
+                .shards
+                .iter()
+                .all(|s| s.local.configuration_index.is_some());
+            (current && status.local_member_id == m.node).then_some(status)
         });
     }
     while let Some(answer) = calls.join_next().await {
@@ -8258,7 +8267,12 @@ mod tests {
         assert!(!observe(&mut shard, &group));
         let mut old = group_json(&leave_group(2, &[2], 12));
         old.as_object_mut().unwrap().remove("configuration_index");
-        assert!(serde_json::from_value::<LeaveGroup>(old).is_err());
+        let mut shard = LeaveShard {
+            term: 0,
+            confirmed: false,
+        };
+        shard.observe(&serde_json::from_value(old).unwrap(), 2, 1);
+        assert!(!shard.confirmed);
     }
 
     /// Counts the requests it is asked; answers none.

@@ -4121,6 +4121,76 @@ v0.3.0 or older](#upgrading-from-v030-or-older)). A restore from a bucket that
 an older binary shipped also needs the check before the restored directory's
 first start.
 
+### Upgrading from v0.6.5
+
+v0.7.0 changes the engine from `kronik-0.6.5+wasmtime-50.0.3` to
+`kronik-0.7.0+wasmtime-50.0.5`: Wasmtime moves to 50.0.5 for its security
+fixes. So the data of v0.6.5 needs the procedure above: `kronik upgrade
+check` with the new binary, then the restart. It was drilled with a release
+build of `0.7.0-dev` on a node in a scratch directory whose data the
+published v0.6.5 binary had written with privacy mode on: turns of each
+kind, a key-backed effect, a message between actors, SQL actors, blobs,
+WebSocket and SSE connections, a snapshot, two subjects, idempotency keys,
+pending timers, a fork with a replay and an evaluated proposal. A start
+before the check stopped with `ENGINE_VERSION_MISMATCH`. The check passed
+with 49 root inputs and 54 turns, none of them unverifiable. The first start
+appended one `engine.upgrade` and the second none; the log's hash through
+v0.6.5's last record and the state hash were unchanged; isolated and
+continuous replays of the 49 root inputs showed no change; retried
+idempotency keys got their saved responses; and a timer that v0.6.5 had
+scheduled fired.
+
+- **The service stays as it is.** An upgrade replaces the binary and does
+  not run `serve --init`, so a root service that v0.6.5 or older installed
+  keeps running as root. From 0.7.0, `serve --init` installs the [nonroot
+  service](#the-nonroot-service). Rerun or repair a root installation with
+  `kronik serve --init --root`: a plain `--init` refuses it with
+  `ROOTLESS_UNAVAILABLE` before it changes anything. [Moving between the two
+  installations](#moving-between-the-two-installations) says how to move.
+- **The configuration.** A `kronik.toml` of v0.6.5 stays valid, but a start
+  now refuses, and names, a zero `[blobs] lease_ttl`, a zero `[log]
+  segment_max_mb` or `segment_max_age_s`, and a `[tls]` key that is not the
+  certificate's. It also refuses a data directory or `keys/` that belongs to
+  another user than the daemon's, and a `keys/tokens.db` that is a link,
+  another user's, or readable by the group or others: `chmod 600` one that
+  a copy gave a wider mode ([who owns the data
+  directory](security.md#who-owns-the-data-directory)).
+- **Subject requests' idempotency keys.** v0.6.5 also logged a subject
+  request's `Idempotency-Key` in the clear; 0.7.0 keeps only the sealed copy
+  ([#1658](https://github.com/G-man3207/Kronik/issues/1658)). Until `kronik
+  privacy reseal` has run once after the upgrade, an erasure of a subject
+  that sent such a key stays pending: `kronik privacy status` counts the
+  plain copy. In the drill the reseal removed it.
+- **The components.** The actor WIT stays `kronik:actor@0.1.1`, so
+  components run unchanged.
+- **Going back.** v0.6.5 takes a single node's data back through its own
+  `kronik upgrade check`. In the drill, after an erasure on the new release,
+  its check passed with 64 root inputs and 71 turns, 19 of them
+  unverifiable (those that met the erased subject's data), and v0.6.5 served
+  the data. v0.6.5 drops fields that it does not know from what it hashes,
+  so `GET /v1/integrity?through=` agrees between the two releases only for
+  records that v0.6.5 wrote.
+- **A cluster.** Members of v0.6.5 know neither drains nor a check of each
+  shard, so neither `kronik upgrade roll` nor the roll by hand above applies:
+  both refuse a member of v0.6.5 as one "seen by a version of kronik that
+  does not know drains". Change every member at once, with the cluster
+  stopped: stop the service on every member, run the new binary's `kronik
+  upgrade check` on each (it checks every shard that the member holds), put
+  the new binary in place on each, and start them all. Run every check
+  before the first start: a member started without its check refuses each
+  shard whose copy it has not seen switched, and one elected to shard 0
+  stops with `ENGINE_VERSION_MISMATCH`. This was drilled with three members
+  of the published v0.6.5 binary on one machine and 16 shards, with traffic
+  on every shard, messages and calls between shards and two subjects: each
+  member's check covered all 16 shards with about 450 root inputs and none
+  unverifiable, and after the start every shard had a leader, each member's
+  copy of each shard held one `EngineUpgrade`, retries of v0.6.5's requests
+  got their saved responses, and every counter was kept. A cluster cannot go
+  back to v0.6.5: a call between shards writes a record that v0.6.5 does not
+  know, and a cluster's backup ships shard 0 only
+  ([#2000](https://github.com/G-man3207/Kronik/issues/2000)). Try the
+  upgrade on a copy of the members first.
+
 ### Upgrading from v0.5.0
 
 v0.6.0 changes the engine from `kronik-0.5.0+wasmtime-50.0.1` to
