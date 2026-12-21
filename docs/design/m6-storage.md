@@ -213,9 +213,13 @@ and checks the snapshot's `blobs.idx` and the restored records' blobs
 before anything moves into place.
 
 - **The shipper** (a task of `kronik serve`, real environment only): every
-  10 s it uploads closed segments, snapshots (files first, manifest last)
-  and components not uploaded yet, and records what is uploaded in
-  `ship.json` next to the data, once the upload has returned. A `file://`
+  10 s it lists `code/` and uploads new components before segments and
+  snapshots (files first, manifest last). Each component must be recorded
+  in `ship.json` after its upload and before its first reference ships.
+  A deploy can race the listing, so the round also checks each segment's
+  deployment records (including rebase switches) and each new snapshot's
+  deployments against `ship.json`, uploading any missing code first.
+  A listing, read or upload error stops the round (#2257). A `file://`
   target syncs each object and its directory before the upload returns,
   as an S3 put is durable when it returns (#1373). It reads a closed
   segment only when `ship.json` does not list it, or a reseal mark names it, and the active

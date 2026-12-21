@@ -50,6 +50,11 @@ until the v1.0 compatibility promise takes effect.
   maintenance page or a 204 response no longer replaces an existing file
   or reaches standard output as a successful download.
 
+- **Shipping uploads code before the log and snapshots that need it
+  (#2257).** An interrupted deployment backup no longer leaves `kronik
+  restore` looking for a component that never reached the bucket. A failed
+  listing of `code/` now fails the round instead of reporting it caught up.
+
 - **Shipping keeps the log needed for restore (#2256).** A failed snapshot
   upload no longer leaves the bucket's previous snapshot without the log
   segments needed to recover from it.
