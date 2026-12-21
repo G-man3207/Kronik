@@ -224,7 +224,12 @@ before anything moves into place.
   as an S3 put is durable when it returns (#1373). It reads a closed
   segment only when `ship.json` does not list it, or a reseal mark names it, and the active
   segment only when its length differs from the size last uploaded
-  ([ADR 0122](../adr/0122-shipping-and-restoring-blobs.md) §3). The read,
+  ([ADR 0122](../adr/0122-shipping-and-restoring-blobs.md) §3). On a cluster,
+  the round reads the majority commit index after listing the snapshots.
+  It ships only the prefix through that index. A segment that has rolled
+  locally but still has uncommitted records stays active in `ship.json`;
+  the saved length counts only uploaded bytes. The next round therefore
+  sees a newly committed suffix even without another append. The read,
   the record scan and the zstd compression run on the blocking pool, so a
   round does not hold a runtime worker across the retained log. A snapshot
   file is compressed as it is read, in zstd's 128 KiB input chunks, and goes

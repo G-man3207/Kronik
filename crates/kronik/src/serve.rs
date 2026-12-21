@@ -703,7 +703,7 @@ fn start_shipping(
     config: &Config,
     env: &Env,
     data_dir: &Path,
-    node: &kronik_sched::Node,
+    node: &Arc<kronik_sched::Node>,
 ) -> anyhow::Result<()> {
     if config.ship.enabled {
         let url = config
@@ -743,7 +743,7 @@ fn start_shipping(
                         .keystore()
                         .cloned()
                         .context("the node has no keystore")?,
-                    node.ship_hold().clone(),
+                    Arc::downgrade(node),
                 ),
             ),
         );
