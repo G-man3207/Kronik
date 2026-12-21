@@ -6,7 +6,7 @@
 - **Date:** 2026-12-02, amended 2026-12-09 (webhooks, #1392), 2026-12-15
   (the native source's page, #1908), 2026-12-18 (webhooks after a transfer
   of shard 0, #1996), 2026-12-20 (a page holds the segments of its records,
-  #2064)
+  #2064), 2026-12-21 (event page offsets, #2375)
 
 ## Context
 
@@ -255,3 +255,21 @@ the follower's next batch reports the gap. Verified by
 (`crates/kronik-sched/src/node/records/export_reads.rs`): over more than
 200 segments, every capture opens only the head's segment and every page
 only those of its records.
+
+## Amendment (2026-12-21): resume event pages within a segment (#2375)
+
+A stream asks for 64 events at a time. Starting each page at the segment
+header checked the same prefix again, even though the previous scan had
+already verified the record at the cursor.
+
+Keep the offsets of the last 16 event scans on the node that owns each
+log. A scan reads up to 256 records. The projection can stop partway
+through any one of them, sometimes on a different node, so keeping just
+the end of the scan would miss the next page. Keep positions, not records
+or open files. The cursor and the request to another shard still name
+only logical positions.
+
+The fresh read point still decides retention gaps. A reseal invalidates
+earlier scans, and the reader checks the LSN at the offset in the held
+segment in case a rewrite raced the read. A moved record, eviction or
+restart costs a scan from the segment header, not a change of cursor.

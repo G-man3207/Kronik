@@ -17,7 +17,7 @@ pub const MAX_STREAMS: usize = kronik_proto::MAX_SHARD_COUNT as usize + 2;
 pub const MAX_CURSOR_BYTES: usize = MAX_STREAMS * 128 + 1024;
 pub const MAX_EVENTS: usize = 256;
 pub const MAX_PAGE_BYTES: usize = 1 << 20;
-pub const MAX_SCAN_RECORDS: u64 = 256;
+pub const MAX_SCAN_RECORDS: u64 = ShardReader::MAX_EVENT_SCAN_RECORDS as u64;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -377,7 +377,7 @@ impl Records for ShardReader {
     }
 
     fn scan(&self, after: u64) -> impl Future<Output = Result<ShardRecordPage, ApiError>> + Send {
-        self.local_export_page(after, MAX_SCAN_RECORDS as usize, MAX_PAGE_BYTES)
+        self.event_page(after, MAX_PAGE_BYTES)
     }
 }
 
