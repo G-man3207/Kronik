@@ -32,6 +32,7 @@ pub struct FleetConfig {
 pub struct FleetEnrollRequest {
     pub url: String,
     pub token: Option<String>,
+    #[schemars(with = "crate::openapi::MutationReason")]
     pub reason: String,
     #[serde(default)]
     pub dry_run: bool,
@@ -40,6 +41,7 @@ pub struct FleetEnrollRequest {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FleetRevokeRequest {
+    #[schemars(with = "crate::openapi::MutationReason")]
     pub reason: String,
     #[serde(default)]
     pub dry_run: bool,

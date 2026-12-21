@@ -42,6 +42,7 @@ pub struct DeployRequest {
     pub wasm_base64: String,
     /// Required: missing or blank answers REASON_REQUIRED.
     #[serde(default)]
+    #[schemars(!default, with = "crate::openapi::MutationReason")]
     pub reason: String,
     #[serde(default)]
     pub dry_run: bool,
@@ -110,6 +111,7 @@ pub struct SendRequest {
     pub subject: Option<String>,
     /// Required: missing or blank answers REASON_REQUIRED.
     #[serde(default)]
+    #[schemars(!default, with = "crate::openapi::MutationReason")]
     pub reason: String,
     #[serde(default)]
     pub dry_run: bool,
@@ -260,6 +262,7 @@ pub struct TurnResponse {
 pub struct ResendRequest {
     /// Required: missing or blank answers REASON_REQUIRED.
     #[serde(default)]
+    #[schemars(!default, with = "crate::openapi::MutationReason")]
     pub reason: String,
     #[serde(default)]
     pub dry_run: bool,
@@ -270,6 +273,7 @@ pub struct ResendRequest {
 #[serde(deny_unknown_fields)]
 pub struct ApproveRequest {
     #[serde(default)]
+    #[schemars(!default, with = "crate::openapi::MutationReason")]
     pub reason: String,
     #[serde(default)]
     pub dry_run: bool,
@@ -561,6 +565,7 @@ pub struct GrantRequest {
     pub in_forks: Option<String>,
     /// Required: missing or blank answers REASON_REQUIRED.
     #[serde(default)]
+    #[schemars(!default, with = "crate::openapi::MutationReason")]
     pub reason: String,
     #[serde(default)]
     pub dry_run: bool,
@@ -600,6 +605,7 @@ pub struct RevokeRequest {
     pub capability: String,
     /// Required: missing or blank answers REASON_REQUIRED.
     #[serde(default)]
+    #[schemars(!default, with = "crate::openapi::MutationReason")]
     pub reason: String,
     #[serde(default)]
     pub dry_run: bool,
@@ -664,6 +670,7 @@ pub struct LimitsRequest {
     pub effect_bytes_per_turn: Option<u64>,
     /// Required: missing or blank answers REASON_REQUIRED.
     #[serde(default)]
+    #[schemars(!default, with = "crate::openapi::MutationReason")]
     pub reason: String,
     #[serde(default)]
     pub dry_run: bool,
@@ -715,6 +722,7 @@ pub struct SecretSetRequest {
     pub value: Payload,
     /// Required: missing or blank answers REASON_REQUIRED.
     #[serde(default)]
+    #[schemars(!default, with = "crate::openapi::MutationReason")]
     pub reason: String,
     #[serde(default)]
     pub dry_run: bool,
@@ -748,6 +756,7 @@ pub struct SecretsResponse {
 pub struct SecretDeleteRequest {
     /// Required: missing or blank answers REASON_REQUIRED.
     #[serde(default)]
+    #[schemars(!default, with = "crate::openapi::MutationReason")]
     pub reason: String,
     #[serde(default)]
     pub dry_run: bool,
@@ -770,6 +779,7 @@ pub struct SecretLinkRequest {
     pub backend: String,
     pub r#ref: String,
     #[serde(default)]
+    #[schemars(!default, with = "crate::openapi::MutationReason")]
     pub reason: String,
     #[serde(default)]
     pub dry_run: bool,
@@ -788,6 +798,7 @@ pub struct SecretRestoreRequest {
     pub value: Payload,
     /// Required: missing or blank answers REASON_REQUIRED.
     #[serde(default)]
+    #[schemars(!default, with = "crate::openapi::MutationReason")]
     pub reason: String,
     /// Checks that the version qualifies, not the value, which may be
     /// omitted, and writes nothing.
@@ -810,6 +821,7 @@ pub struct SecretRestoreResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SecretRefreshRequest {
     #[serde(default)]
+    #[schemars(!default, with = "crate::openapi::MutationReason")]
     pub reason: String,
     #[serde(default)]
     pub dry_run: bool,
@@ -901,6 +913,7 @@ pub struct SecretBackendsResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct KeysRewrapRequest {
     #[serde(default)]
+    #[schemars(!default, with = "crate::openapi::MutationReason")]
     pub reason: String,
     #[serde(default)]
     pub dry_run: bool,
@@ -1067,6 +1080,7 @@ pub struct ForkCreateRequest {
     pub no_pii: bool,
     /// Required: missing or blank answers REASON_REQUIRED.
     #[serde(default)]
+    #[schemars(!default, with = "crate::openapi::MutationReason")]
     pub reason: String,
     #[serde(default)]
     pub dry_run: bool,
@@ -1130,6 +1144,7 @@ pub struct PreviewCreateRequest {
     pub no_pii: bool,
     /// Required: missing or blank answers REASON_REQUIRED.
     #[serde(default)]
+    #[schemars(!default, with = "crate::openapi::MutationReason")]
     pub reason: String,
     #[serde(default)]
     pub dry_run: bool,
@@ -1184,6 +1199,7 @@ pub struct ReplayRequest {
     pub options: ReplayOptions,
     /// Required: missing or blank answers REASON_REQUIRED.
     #[serde(default)]
+    #[schemars(!default, with = "crate::openapi::MutationReason")]
     pub reason: String,
 }
 
@@ -1216,6 +1232,7 @@ pub struct ProposeRequest {
     pub options: ReplayOptions,
     /// Required: missing or blank answers REASON_REQUIRED.
     #[serde(default)]
+    #[schemars(!default, with = "crate::openapi::MutationReason")]
     pub reason: String,
     #[serde(default)]
     pub dry_run: bool,
@@ -1306,6 +1323,7 @@ pub struct RebaseRequest {
     pub threads: Option<usize>,
     /// Required: missing or blank answers REASON_REQUIRED.
     #[serde(default)]
+    #[schemars(!default, with = "crate::openapi::MutationReason")]
     pub reason: String,
     #[serde(default)]
     pub dry_run: bool,
@@ -1422,6 +1440,7 @@ pub struct WatchRequest {
     pub for_ms: u64,
     /// Required: missing or blank answers REASON_REQUIRED.
     #[serde(default)]
+    #[schemars(!default, with = "crate::openapi::MutationReason")]
     pub reason: String,
     #[serde(default)]
     pub dry_run: bool,
@@ -1552,6 +1571,7 @@ pub struct PolicySetRequest {
     pub rules_toml: String,
     /// Required: missing or blank answers REASON_REQUIRED.
     #[serde(default)]
+    #[schemars(!default, with = "crate::openapi::MutationReason")]
     pub reason: String,
     #[serde(default)]
     pub dry_run: bool,
@@ -1677,6 +1697,7 @@ pub struct TokenCreateRequest {
     pub scopes: Option<Vec<String>>,
     /// Required: missing or blank answers REASON_REQUIRED.
     #[serde(default)]
+    #[schemars(!default, with = "crate::openapi::MutationReason")]
     pub reason: String,
     #[serde(default)]
     pub dry_run: bool,
@@ -1716,6 +1737,7 @@ pub struct TokensResponse {
 pub struct TokenRevokeRequest {
     /// Required: missing or blank answers REASON_REQUIRED.
     #[serde(default)]
+    #[schemars(!default, with = "crate::openapi::MutationReason")]
     pub reason: String,
     #[serde(default)]
     pub dry_run: bool,
@@ -1731,6 +1753,7 @@ pub struct TokenRevokeResponse {
 pub struct SnapshotCreateRequest {
     /// Required: missing or blank answers REASON_REQUIRED.
     #[serde(default)]
+    #[schemars(!default, with = "crate::openapi::MutationReason")]
     pub reason: String,
     #[serde(default)]
     pub dry_run: bool,
@@ -1937,6 +1960,7 @@ pub struct ExportRewindRequest {
     pub to: u64,
     /// Required: missing or blank answers REASON_REQUIRED.
     #[serde(default)]
+    #[schemars(!default, with = "crate::openapi::MutationReason")]
     pub reason: String,
     #[serde(default)]
     pub dry_run: bool,
@@ -2040,6 +2064,7 @@ pub struct ConnectionCloseRequest {
     /// Required: missing or blank answers REASON_REQUIRED. Recorded in the
     /// close input's audit.
     #[serde(default)]
+    #[schemars(!default, with = "crate::openapi::MutationReason")]
     pub reason: String,
     #[serde(default)]
     pub dry_run: bool,
@@ -2210,6 +2235,7 @@ pub struct BlobPinDriftEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BlobGcRequest {
+    #[schemars(with = "crate::openapi::MutationReason")]
     pub reason: String,
     #[serde(default)]
     pub dry_run: bool,

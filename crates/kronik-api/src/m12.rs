@@ -28,6 +28,7 @@ pub struct SimulatorsSetRequest {
     pub model: bool,
     /// Required: missing or blank answers REASON_REQUIRED.
     #[serde(default)]
+    #[schemars(!default, with = "crate::openapi::MutationReason")]
     pub reason: String,
     #[serde(default)]
     pub dry_run: bool,

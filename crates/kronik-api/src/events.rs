@@ -201,6 +201,7 @@ impl PreparedEventPage {
 #[serde(deny_unknown_fields)]
 pub struct ReplayRequest {
     pub cursor: ResumeCursor,
+    #[schemars(with = "crate::openapi::MutationReason")]
     pub reason: String,
     #[serde(default)]
     pub dry_run: bool,

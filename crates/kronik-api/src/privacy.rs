@@ -38,6 +38,7 @@ impl From<PrivacyModeName> for pb::PrivacyState {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct PrivacyModeRequest {
     pub mode: PrivacyModeName,
+    #[schemars(with = "crate::openapi::MutationReason")]
     pub reason: String,
     #[serde(default)]
     pub dry_run: bool,
@@ -113,6 +114,7 @@ pub struct ResealStatus {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ErasureRequest {
     pub subject: String,
+    #[schemars(with = "crate::openapi::MutationReason")]
     pub reason: String,
     #[serde(default)]
     pub dry_run: bool,
@@ -152,6 +154,7 @@ pub struct ErasureResponse {
 /// `POST /v1/privacy/reseal` (§8).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ResealRequest {
+    #[schemars(with = "crate::openapi::MutationReason")]
     pub reason: String,
     #[serde(default)]
     pub dry_run: bool,
