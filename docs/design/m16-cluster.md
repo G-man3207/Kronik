@@ -560,9 +560,14 @@ ADR 0171 records the decisions; this is how they run.
    its barrier has committed (at most 10 s later, while a shard has no
    leader), so the change is in force everywhere when the command returns.
 6. **Messages between shards.** A message to an actor on another shard
-   stays in the sender's mailbox. The sender's node keeps an ordered outbox
-   per destination shard and delivers batches (at most 256) to that shard's
-   leader (`/run/<s>`), which deduplicates on the message id (`deliveries`,
+   stays in the sender's mailbox. Each destination shard has one outbox.
+   A send wakes it without waiting for space: one pending wakeup covers
+   any number of commits. The outbox reads the mailbox in release order,
+   one batch (at most 256 messages) at a time, and waits for the answer
+   before reading the next. No message bodies queue behind that batch,
+   even on restart: startup reads only the destinations of remote messages
+   and wakes their outboxes (#2262). The destination's leader (`/run/<s>`)
+   deduplicates on the message id (`deliveries`,
    as within a node), takes the actor's messages in order and answers once
    the turn that took each one has committed. The sender then writes
    `OutboxDelivered`, which removes the rows and their pins. The sender's

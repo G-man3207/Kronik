@@ -75,6 +75,10 @@ CREATE INDEX IF NOT EXISTS orphans_resolved ON orphans (resolved_lsn);
 CREATE TABLE IF NOT EXISTS timed_out_calls (
   call_message_id TEXT PRIMARY KEY, caller_kind TEXT NOT NULL, caller_key TEXT NOT NULL,
   caller_lsn INTEGER NOT NULL, compensation_id TEXT, released_lsn INTEGER) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS held_compensations ON timed_out_calls (compensation_id)
+  WHERE released_lsn IS NOT caller_lsn;
+CREATE INDEX IF NOT EXISTS late_compensations ON timed_out_calls (released_lsn)
+  WHERE released_lsn > caller_lsn;
 CREATE TABLE IF NOT EXISTS kinds (
   kind TEXT PRIMARY KEY, code_hash BLOB NOT NULL, schema_version INTEGER NOT NULL,
   epoch INTEGER NOT NULL, lsn INTEGER NOT NULL, version BLOB NOT NULL);
@@ -208,6 +212,14 @@ pub struct WaitingCall {
     pub caller: kronik_core::ids::ActorRef,
     /// The caller's failed record.
     pub caller_lsn: Lsn,
+}
+
+/// The last release visited in the mailbox. A late compensation sorts
+/// after all u32 send ordinals without re-sorting the mailbox index.
+#[derive(Default)]
+pub struct MailboxCursor {
+    lsn: i64,
+    ordinal: i64,
 }
 
 /// A committed message not yet consumed by its receiver.
@@ -1492,28 +1504,72 @@ impl StateDb {
     /// A compensation held for a timed-out call waits until the callee
     /// commits (#30), then follows that turn's own messages (#1745).
     pub fn mailbox(&self) -> Result<Vec<MailboxRow>, StoreError> {
-        // Keep the mailbox_order scan for messages released by their own
-        // record, including a caller's immediate compensations. Merge in
-        // later releases with a NULL ordinal so they follow the callee's
-        // sends. Erasure still needs the original m.lsn (ADR 0123).
-        let mut st = self.conn.prepare_cached(
-            "SELECT message_id, to_kind, to_key, input, causal, lsn, released_ms, \
-                    lsn AS release_lsn, ordinal AS release_ordinal FROM mailbox \
-             WHERE message_id NOT IN (SELECT compensation_id FROM timed_out_calls \
-                 WHERE compensation_id IS NOT NULL AND released_lsn IS NOT caller_lsn) \
-             UNION ALL \
-             SELECT m.message_id, m.to_kind, m.to_key, m.input, m.causal, m.lsn, m.released_ms, \
-                    t.released_lsn, NULL \
-             FROM timed_out_calls t JOIN mailbox m ON m.message_id = t.compensation_id \
-             WHERE t.released_lsn > t.caller_lsn \
-             ORDER BY release_lsn, release_ordinal NULLS LAST",
-        )?;
-        let rows = st.query_map([], mailbox_columns)?;
+        self.mailbox_where(|_| true)
+    }
+
+    /// The pending messages for selected actors, in release order. Reads
+    /// only the headers of the others, even at startup.
+    pub fn mailbox_where(
+        &self,
+        include: impl FnMut(&kronik_core::ids::ActorRef) -> bool,
+    ) -> Result<Vec<MailboxRow>, StoreError> {
         let mut out = Vec::new();
-        for row in rows {
-            out.push(mailbox_row(row?)?);
-        }
+        self.scan_mailbox(&mut MailboxCursor::default(), usize::MAX, include, |row| {
+            out.push(row);
+            true
+        })?;
         Ok(out)
+    }
+
+    /// Visits up to `limit` headers after `cursor`, loading only selected
+    /// messages. A row `take` declines starts the next page. Returns true
+    /// at the end of the mailbox as it stands now.
+    pub fn scan_mailbox(
+        &self,
+        cursor: &mut MailboxCursor,
+        limit: usize,
+        mut include: impl FnMut(&kronik_core::ids::ActorRef) -> bool,
+        mut take: impl FnMut(MailboxRow) -> bool,
+    ) -> Result<bool, StoreError> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT message_id, to_kind, to_key, lsn AS release_lsn, ordinal AS release_ordinal \
+             FROM mailbox WHERE (lsn, ordinal) > (?1, ?2) AND NOT EXISTS ( \
+                 SELECT 1 FROM timed_out_calls WHERE compensation_id = mailbox.message_id \
+                 AND released_lsn IS NOT caller_lsn) \
+             UNION ALL \
+             SELECT m.message_id, m.to_kind, m.to_key, t.released_lsn, ?3 \
+             FROM timed_out_calls t JOIN mailbox m ON m.message_id = t.compensation_id \
+             WHERE t.released_lsn > t.caller_lsn AND t.released_lsn >= ?1 + (?2 = ?3) \
+             ORDER BY release_lsn, release_ordinal",
+        )?;
+        let mut rows = st.query(params![cursor.lsn, cursor.ordinal, i64::MAX])?;
+        for _ in 0..limit {
+            let Some(r) = rows.next()? else {
+                return Ok(true);
+            };
+            let to = kronik_core::ids::ActorRef {
+                kind: r.get(1)?,
+                key: r.get(2)?,
+            };
+            if include(&to) && !take(self.mailbox_message(&r.get::<_, String>(0)?)?) {
+                return Ok(false);
+            }
+            cursor.lsn = r.get(3)?;
+            cursor.ordinal = r.get(4)?;
+        }
+        Ok(false)
+    }
+
+    /// Loads a pending message by id, including for a delivery retry.
+    pub fn mailbox_message(&self, id: &str) -> Result<MailboxRow, StoreError> {
+        let row = self
+            .conn
+            .prepare_cached(
+                "SELECT message_id, to_kind, to_key, input, causal, lsn, released_ms \
+                 FROM mailbox WHERE message_id = ?1",
+            )?
+            .query_row([id], mailbox_columns)?;
+        mailbox_row(row)
     }
 
     /// The compensation of the timed-out call `call_message_id` that the
@@ -4119,6 +4175,91 @@ mod tests {
         };
         let callee = callee_turn(root.ends_with("ok"));
         (caller, call_id, callee)
+    }
+
+    /// One page does not sort the sending turn's entire fanout or
+    /// decode the bodies for other shards.
+    #[test]
+    fn a_mailbox_page_reads_only_its_share_of_a_large_turn() {
+        let mut db = StateDb::open(Connection::open_in_memory().unwrap()).unwrap();
+        db.conn
+            .execute_batch(
+                "WITH RECURSIVE sends(n) AS (VALUES(0) UNION ALL \
+                 SELECT n + 1 FROM sends WHERE n < 4095) \
+                 INSERT INTO mailbox (message_id, to_kind, to_key, lsn, ordinal, input, causal) \
+                 SELECT 'm' || n, 'counter', CASE WHEN n = 17 THEN 'sink' ELSE 'other' END, \
+                 1, n, CASE WHEN n = 17 THEN x'' ELSE x'ff' END, x'' FROM sends",
+            )
+            .unwrap();
+        db.conn.progress_handler(10_000, Some(|| true)).unwrap();
+        let mut cursor = MailboxCursor::default();
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            db.scan_mailbox(
+                &mut cursor,
+                16,
+                |to| to.key == "sink",
+                |row| {
+                    ids.push(row.message_id);
+                    true
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(ids, ["m17"]);
+    }
+
+    #[test]
+    fn mailbox_pages_follow_release_order_across_a_held_compensation() {
+        let mut db = StateDb::open(Connection::open_in_memory().unwrap()).unwrap();
+        let (caller, call_id, mut callee) = timed_out_caller("after-ok", true);
+        let Record::TurnRecord(t) = &mut callee else {
+            unreachable!()
+        };
+        for ordinal in [0, 1, u32::MAX] {
+            t.messages.push(pb::OutboundMessage {
+                message_id: format!("m{ordinal}"),
+                to: t.actor.clone(),
+                msg: Some(pb::Message::default()),
+                ordinal,
+            });
+        }
+        db.apply(&[committed(1, caller)]).unwrap();
+        let mut cursor = MailboxCursor::default();
+        assert!(
+            db.scan_mailbox(&mut cursor, 1, |_| true, |_| panic!("still held"))
+                .unwrap()
+        );
+        db.apply(&[committed(2, callee)]).unwrap();
+        let compensation = db.released_compensation(&call_id, 2).unwrap().unwrap();
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            assert!(
+                !db.scan_mailbox(
+                    &mut cursor,
+                    1,
+                    |_| true,
+                    |row| {
+                        seen.push((row.message_id, row.lsn));
+                        true
+                    },
+                )
+                .unwrap()
+            );
+        }
+        assert_eq!(
+            seen,
+            [
+                ("m0".into(), 2),
+                ("m1".into(), 2),
+                (format!("m{}", u32::MAX), 2),
+                (compensation.message_id, 1),
+            ]
+        );
+        assert!(
+            db.scan_mailbox(&mut cursor, 1, |_| true, |_| panic!("duplicate"))
+                .unwrap()
+        );
     }
 
     /// #30: a call that timed out is an orphan, and its compensation is

@@ -25,6 +25,7 @@ use crate::connections::remote::{Edge, GatewayAnswer, GatewayCall};
 use crate::privacy::shard::{PrivacyAnswer, PrivacyQuery};
 use kronik_core::authority::Principal;
 use kronik_core::env::BoxFuture;
+use kronik_store::db::{MailboxCursor, MailboxRow};
 
 #[cfg(test)]
 mod tests;
@@ -318,7 +319,7 @@ struct ConnectionQueue {
 /// connection whose owner is on another shard.
 #[derive(Default)]
 pub(crate) struct Outboxes {
-    to: std::sync::Mutex<HashMap<u32, mpsc::UnboundedSender<(RemoteJob, String)>>>,
+    to: std::sync::Mutex<HashMap<u32, mpsc::Sender<()>>>,
     connections: std::sync::Mutex<HashMap<String, ConnectionQueue>>,
 }
 
@@ -607,9 +608,8 @@ impl Node {
         marks.epoch()
     }
 
-    /// Hands a job for an actor of `shard` to that shard: a message to its
-    /// outbox, a connection's input to its connection's, anything else with
-    /// a reply (a root input, a call) to the shard at once.
+    /// Queues a connection's input on its connection and sends a root
+    /// input or a call to the shard at once.
     pub(super) fn send_remote(
         &self,
         link: Arc<dyn ClusterLink>,
@@ -619,7 +619,6 @@ impl Node {
     ) {
         let mut job = job;
         let erasures = self.leaves_shard(&mut job.input, job.born);
-        let message = mailbox_message(&job.input);
         let operator = matches!(
             &job.input.kind,
             Some(pb::input::Kind::Message(m)) if m.source == pb::MessageSource::Operator as i32
@@ -663,18 +662,6 @@ impl Node {
                 let outbox = me.connection_outbox(link, shard, id);
                 drop(self.env.spawn("connection-outbox", outbox));
             }
-            return;
-        }
-        if let (Some(id), None) = (message, &job.reply) {
-            let mut outboxes = lock(&self.outboxes.to);
-            let tx = outboxes.entry(shard).or_insert_with(|| {
-                let (tx, rx) = mpsc::unbounded_channel();
-                if let Some(me) = self.me() {
-                    drop(self.env.spawn("outbox", me.outbox(link, shard, rx)));
-                }
-                tx
-            });
-            let _ = tx.send((remote, id));
             return;
         }
         let Some(mut reply) = job.reply else { return };
@@ -750,38 +737,91 @@ impl Node {
         }));
     }
 
-    /// Takes the messages for `shard` there in order, in batches the
-    /// cluster port takes, and records each delivered batch.
-    async fn outbox(
-        self: Arc<Self>,
-        link: Arc<dyn ClusterLink>,
-        shard: u32,
-        mut rx: mpsc::UnboundedReceiver<(RemoteJob, String)>,
-    ) {
-        let mut wait = Duration::from_millis(20);
-        let mut batch: Vec<(RemoteJob, String)> = Vec::new();
-        // The message that would have taken the batch before it past
-        // BATCH_BYTES: the next batch starts with it.
-        let mut held = None;
-        loop {
-            if batch.is_empty() && held.is_none() {
-                let Some(first) = rx.recv().await else { return };
-                held = Some(first);
-            }
-            let mut bytes: usize = batch.iter().map(|(j, _)| j.encoded_len()).sum();
-            while batch.len() < BATCH
-                && let Some(next) = held.take().or_else(|| rx.try_recv().ok())
-            {
-                bytes += next.0.encoded_len();
-                if bytes > BATCH_BYTES && !batch.is_empty() {
-                    held = Some(next);
-                    break;
+    /// One wakeup covers all sends committed before the next mailbox scan.
+    pub(super) fn wake_outbox(&self, link: Arc<dyn ClusterLink>, shard: u32) {
+        let mut outboxes = lock(&self.outboxes.to);
+        let tx = outboxes.entry(shard).or_insert_with(|| {
+            let (tx, mut rx) = mpsc::channel(1);
+            let weak = self.me.clone();
+            self.env.spawn("outbox", async move {
+                let mut cursor = MailboxCursor::default();
+                while rx.recv().await.is_some() {
+                    let Some(node) = weak.upgrade() else { return };
+                    tokio::select! {
+                        biased;
+                        _ = node.fatal.wait() => return,
+                        result = node.outbox(&*link, shard, &mut cursor) => {
+                            if let Err(e) = result {
+                                node.stop(format!("reading the outbox for shard {shard}: {e}"));
+                                return;
+                            }
+                        }
+                    }
                 }
-                batch.push(next);
+            });
+            tx
+        });
+        let _ = tx.try_send(());
+    }
+
+    fn outbox_job(&self, mut row: MailboxRow) -> (String, RemoteJob) {
+        let (parent_time, subject) = Self::mailbox_metadata(&row.input);
+        let erasures = self.leaves_shard(&mut row.input, Born::Lsn(row.lsn));
+        let job = RemoteJob {
+            to: Some(row.to.to_pb()),
+            input: Some(row.input),
+            causal_key: Some(row.causal_key),
+            parent_time,
+            subject,
+            erasures,
+            ..RemoteJob::default()
+        };
+        (row.message_id, job)
+    }
+
+    /// Drains the durable mailbox for `shard` in release order. Only the
+    /// current batch's ids survive the handoff to the cluster port.
+    async fn outbox(
+        &self,
+        link: &dyn ClusterLink,
+        shard: u32,
+        cursor: &mut MailboxCursor,
+    ) -> Result<(), StoreError> {
+        let mut wait = Duration::from_millis(20);
+        let mut ids = Vec::new();
+        loop {
+            let mut jobs = Vec::new();
+            if ids.is_empty() {
+                let mut bytes = 0;
+                let end = self.store.db().scan_mailbox(
+                    cursor,
+                    BATCH,
+                    |to| link.shard_of(to) == shard,
+                    |row| {
+                        let (id, job) = self.outbox_job(row);
+                        bytes += job.encoded_len();
+                        if bytes > BATCH_BYTES && !jobs.is_empty() {
+                            return false;
+                        }
+                        ids.push(id);
+                        jobs.push(job);
+                        true
+                    },
+                )?;
+                if jobs.is_empty() {
+                    if end {
+                        return Ok(());
+                    }
+                    continue;
+                }
+            } else {
+                let db = self.store.db();
+                for id in &ids {
+                    jobs.push(self.outbox_job(db.mailbox_message(id)?).1);
+                }
             }
-            let jobs = batch.iter().map(|(j, _)| j.clone()).collect();
             let answers = match link.run(shard, jobs).await {
-                Ok(a) if a.len() == batch.len() => a,
+                Ok(a) if a.len() == ids.len() => a,
                 Ok(_) => {
                     tracing::warn!(
                         shard,
@@ -793,7 +833,7 @@ impl Node {
                 // Asking again gets the same answer, as for a message the
                 // cluster port does not take (#1646): each message of the
                 // batch is refused below, and the ones behind it go.
-                Err(e) if !transient(&e) => vec![RemoteDone::failed(&e); batch.len()],
+                Err(e) if !transient(&e) => vec![RemoteDone::failed(&e); ids.len()],
                 Err(e) => {
                     tracing::debug!(shard, error = %e.message, "delivery to a shard failed; retrying");
                     self.env.clock.sleep(wait).await;
@@ -804,10 +844,10 @@ impl Node {
             wait = Duration::from_millis(20);
             let mut delivered = Vec::new();
             let mut again = Vec::new();
-            for ((job, id), done) in batch.drain(..).zip(answers) {
+            for (id, done) in ids.drain(..).zip(answers) {
                 match done.error() {
                     None => delivered.push(id),
-                    Some(e) if transient(&e) => again.push((job, id)),
+                    Some(e) if transient(&e) => again.push(id),
                     Some(e) => {
                         // It cannot run there (no such kind, say): the row
                         // stays, as an undeliverable local message would.
@@ -824,13 +864,13 @@ impl Node {
                     // The rows stay: the next start sends them again, and
                     // the receiver answers them as delivered.
                     tracing::warn!(shard, error = %e.message, "recording a delivery to another shard failed");
-                    return;
+                    return Ok(());
                 }
             }
             if !again.is_empty() {
                 self.env.clock.sleep(wait).await;
             }
-            batch = again;
+            ids = again;
         }
     }
 
