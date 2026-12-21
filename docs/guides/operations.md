@@ -590,6 +590,12 @@ daemon logs the cause class (`no_binding`, `expired_or_reused`,
 `provider_error` or `unavailable`) and not the code, state, cookie or subject.
 Responses are no-store/no-referrer. Logout clears the UI.
 
+If the admin UI cannot check your session when it opens, choose **Retry
+session check** under the view heading. You can change views first without
+reloading the page. A successful retry loads the selected view and moves
+focus to its heading unless you moved focus elsewhere while waiting.
+You can also sign in with OIDC if available or use a bearer token.
+
 Activity does not extend an OIDC session. Five minutes before expiry (or
 immediately for a shorter session), the UI announces the deadline and offers
 **Sign in again**. From a proposal, that link and **Sign in with OIDC** in

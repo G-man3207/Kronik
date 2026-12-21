@@ -115,6 +115,8 @@ const cases = [
   { name: 'startup-session-500', recipe: 'keep-session', session: (n) => n === 1 ? unavailable() : okSession(), actors: () => okActors() },
   { name: 'startup-session-invalid-json', recipe: 'keep-session', session: (n) => n === 1 ? invalid(200) : okSession(), actors: () => okActors() },
   { name: 'startup-session-network', recipe: 'keep-session', network: 'session', session: () => okSession(), actors: () => okActors() },
+  { name: 'startup-session-navigate', recipe: 'keep-session', session: (n) => n === 1 ? unavailable() : oidcSession() },
+  { name: 'startup-session-moved', recipe: 'keep-session', session: (n) => n === 1 ? unavailable() : okSession(), actors: okActors },
   { name: 'startup-actors-401', recipe: 'clear-load', session: () => okSession(), actors: () => invalid(401) },
   { name: 'startup-actors-403', recipe: 'clear-load', session: () => okSession(), actors: () => forbidden() },
   { name: 'bearer-session-500', recipe: 'keep-connect', session: (n) => n === 1 ? anonSession() : n === 2 ? unavailable() : okSession(), actors: () => okActors() },
@@ -273,12 +275,35 @@ async function run() {
     assert(field().value === KEPT, 'retry changed password field');
   } else if (recipe === 'keep-session') {
     await shownError();
-    assert(!signedOut(), 'session check showed Not signed in');
+    const login = document.getElementById('login-link');
+    const heading = document.getElementById('view-title');
+    const navigate = CASE === 'startup-session-navigate';
+    const moved = CASE === 'startup-session-moved';
+    const elsewhere = document.getElementById('nav-history');
+    if (navigate) {
+      document.getElementById('nav-turn').click();
+      await waitFor(() => heading.textContent === 'Turn & causal tree' && document.activeElement === heading, 'turn navigation');
+      assert(login.getAttribute('href') === '/v1/auth/login?view=turn', 'sign-in lost the selected view');
+      await accessible();
+    }
+    assert(status().includes('Session check failed') && !signedOut() && !login.hidden, 'missing session recovery');
     assert(field().value === KEPT, 'password field changed');
-    assert(refresh(), 'retry missing');
-    await release();
-    refresh().click();
-    await loaded();
+    const retry = document.getElementById('session-retry');
+    retry.focus();
+    assert(document.activeElement === retry, 'retry unreachable');
+    if (!moved) await release();
+    const pressed = await fetch('/press-enter?submit', { method: 'POST' });
+    assert(pressed.ok, 'press-enter failed');
+    if (moved) {
+      await held('auth');
+      assert(retry.disabled && document.activeElement !== document.body, 'lost focus during retry');
+      elsewhere.focus();
+      await release();
+    }
+    if (navigate) await waitFor(() => document.getElementById('status').textContent === 'Turn & causal tree loaded.', 'selected view loaded');
+    else await loaded();
+    assert(document.activeElement === (moved ? elsewhere : heading), 'wrong focus after session retry');
+    assert(retry.form.hidden && errorBox().hidden && login.hidden === !navigate, 'stale recovery controls');
     assert(status().includes('OIDC: ' + PRINCIPAL) && field().value === KEPT, 'retry did not keep the session');
   } else if (recipe === 'clear-load') {
     await waitFor(() => signedOut(), 'still signed in');
@@ -662,7 +687,7 @@ function expects(item, seen) {
   if (item.recipe === 'clear-oidc') return seen.actors === 1 && !seen.actorAuth[0] && seen.session === 2 && bearer(seen.authorization[2]);
   if (item.network === 'session-after-1') return bearer(seen.servedAuth.session.at(-1)) && bearer(seen.servedAuth.actors[0]);
   if (item.recipe === 'keep-load') return none && seen.actors === 2 && seen.session >= 1;
-  if (item.recipe === 'keep-session') return none && seen.session === 2 && seen.actors === 1;
+  if (item.recipe === 'keep-session') return none && seen.session === 2 && seen.actors === (item.name === 'startup-session-navigate' ? 0 : 1);
   if (item.recipe === 'clear-load') return none && seen.actors === 1 && seen.pages === 1;
   if (item.recipe === 'keep-connect') return seen.session === 3 && bearer(seen.authorization[1]) && bearer(seen.authorization[2]) && seen.actors === 1 && bearer(seen.actorAuth[0]);
   if (item.recipe === 'keep-bearer-load') return seen.actors === 2 && bearer(seen.actorAuth[0]) && bearer(seen.actorAuth[1]);
@@ -902,7 +927,8 @@ async function main() {
       seen.served[route] += 1;
       seen.servedAuth[route].push(authorization);
     }
-    if (current.recipe === 'held-auth' && (route === 'logout' || (route === 'session' && authorization))) {
+    if ((current.recipe === 'held-auth' && (route === 'logout' || (route === 'session' && authorization)))
+        || (current.name === 'startup-session-moved' && route === 'session' && seen.session === 2)) {
       heldAuth = { res, reply };
       req.resume();
       return;

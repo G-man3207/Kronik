@@ -306,6 +306,11 @@ until the v1.0 compatibility promise takes effect.
   client gets the bytes it got before. See
   [performance](docs/perf.md#a-copy-of-a-broadcast-per-connection-issue-2151).
 
+- **The admin UI keeps session recovery available across views (#2391).**
+  If the initial session check fails, **Retry session check** works even
+  after navigation. A successful retry focuses the selected view's heading
+  unless you moved focus elsewhere.
+
 - **The admin UI keeps your session while it checks a bearer token
   (#2158).** A server error, a dropped connection or an unreadable answer
   no longer clears your view. Retry **Use token** without reloading the

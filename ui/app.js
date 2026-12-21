@@ -3,9 +3,11 @@
 
   const $ = (id) => document.getElementById(id);
   const content = $("view-content");
+  const sessionRetryHint = "Retry the session check to load this view.";
   const titles = { history: "History", turn: "Turn & causal tree", proposals: "Proposals", deadletters: "Dead letters", deployments: "Deployments", cluster: "Cluster" };
   let token = "";
   let session = null;
+  let sessionCheckFailed = false;
   let controller = null;
   let navGen = 0;
   let navRunning = 0;
@@ -324,10 +326,13 @@
   function updateAuth() {
     updateSessionWarning();
     const authenticated = Boolean(session?.authenticated);
-    $("login-link").hidden = !oidcEnabled;
+    $("login-link").hidden = !oidcEnabled && !sessionCheckFailed;
+    $("session-retry-form").hidden = !sessionCheckFailed;
     $("logout-form").hidden = !authenticated;
     const oidcStatus = oidcEnabled ? "" : ` ${oidcReasons[session?.oidc_reason] || "OIDC is unavailable."}`;
-    if (!authenticated) {
+    if (sessionCheckFailed) {
+      $("session-status").textContent = "Session check failed. Retry below or sign in if OIDC is available.";
+    } else if (!authenticated) {
       $("session-status").textContent = `Not signed in. ${oidcEnabled ? "Use OIDC or a bearer token" : "Use a bearer token"} to read data.${oidcStatus}`;
     } else {
       $("session-status").textContent = `${token ? "Bearer token" : session.principal ? `OIDC: ${session.principal}` : "Authenticated session"}. Scopes: ${session.scopes.join(", ") || "none"}.${session.expires_at_ms ? ` Expires: ${new Date(session.expires_at_ms).toLocaleString()}.` : ""}${oidcStatus}`;
@@ -349,6 +354,7 @@
       $("logout-reason").value = "";
     }
     session = data;
+    sessionCheckFailed = false;
     oidcEnabled = data.oidc_enabled;
     updateAuth();
     return true;
@@ -1130,6 +1136,11 @@
     if (focus) $("view-title").focus();
     content.setAttribute("aria-busy", "true");
     try {
+      if (sessionCheckFailed) {
+        const checking = $("session-retry-form").getAttribute("aria-busy") === "true";
+        $("status").textContent = checking ? "Checking session…" : sessionRetryHint;
+        return;
+      }
       const id = encoded ? decodeURIComponent(encoded) : null;
       if (id && view !== "deadletters") setTitle(view, id);
       if (!has("read")) {
@@ -1248,19 +1259,31 @@
     box.focus();
   }
 
-  async function boot() {
+  async function boot(retry = false) {
     const version = authVersion;
+    const finish = retry ? beginAuth($("session-retry"), "Checking session…") : null;
+    if (retry) $("session-status").textContent = "Checking session…";
+    let target;
     try {
       if (!await checkSession()) return;
       await navigate(false);
       announceSignInRefusal();
+      target = $("view-title");
     } catch (error) {
-      if (version === authVersion && !$("refresh-button")) {
-        content.setAttribute("aria-busy", "false");
-        content.append(button("Refresh view", boot, { id: "refresh-button" }));
+      if (version === authVersion && !session) {
+        sessionCheckFailed = true;
+        updateAuth();
+        await navigate(false);
       }
-      throw error;
+      report(error, sessionCheckFailed ? sessionRetryHint : undefined, !retry);
+      target = $("error");
+    } finally {
+      finish?.(target);
     }
   }
-  perform(boot);
+  $("session-retry-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    boot(true);
+  });
+  boot();
 })();
