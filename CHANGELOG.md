@@ -141,6 +141,10 @@ until the v1.0 compatibility promise takes effect.
   command invisible. Ctrl-C, `SIGTERM` and `SIGHUP` discard the unfinished
   line without sending it to the daemon.
 
+- **Admin UI: proposal comparisons show JSON types and spaces (#2285).**
+  The Production and Fork columns now distinguish `false` from `"false"`,
+  `null` from an empty string, and strings that differ only in spacing.
+
 - **Admin UI: proposal review keeps 64-bit SQL integers exact (#2229).**
   Distinct values and primary keys no longer round to the same number
   in SQL row changes or the full diff JSON.

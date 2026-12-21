@@ -282,7 +282,7 @@ async function main() {
     assert.deepEqual(frameView.card, {
       heading: 'connection frame WEBSOCKET /chat/{key}/ws · root 1600',
       operations: [['0', 'changed', 'text (send-now)', 'binary', '1', 'c-9'], ['1', 'changed', 'close', 'close', '1', 'c-9'], ['2', 'added', '—', 'text (send-now)', '1', 'c-9']],
-      contents: [['operation 0: replace (whole data)', 'hi', 'aGk='], ['operation 1: close code', '1000', '1011'], ['operation 2: add (whole data)', '—', 'bye']],
+      contents: [['operation 0: replace (whole data)', '"hi"', '"aGk="'], ['operation 1: close code', '1000', '1011'], ['operation 2: add (whole data)', '—', '"bye"']],
     });
     assert.deepEqual(frameView.open, ['accept', 'refuse 403']);
 

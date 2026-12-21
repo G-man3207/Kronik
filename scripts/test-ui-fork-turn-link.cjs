@@ -27,15 +27,27 @@ const proposal = (fork) => ({
   id: fork, status: 'evaluated', fork, fork_lsn: 9, verified_through_lsn: 20, diff_hash: 'b3:00', kinds: [], unchanged: [],
   policy: { outcome: 'allow', fired: [], errors: [] }, approvals: [], approval_requests: [],
 });
+const body = [
+  { op: 'replace', path: '/enabled', prod: false, fork: 'false' },
+  { op: 'replace', path: '/count', prod: 0, fork: '0' },
+  { op: 'replace', path: '/name', prod: null, fork: '' },
+  { op: 'replace', path: '/blank', prod: '', fork: '  ' },
+  { op: 'replace', path: '/label', prod: 'a b', fork: 'a  b ' },
+  { op: 'add', path: '/new', prod: null, fork: null },
+  { op: 'remove', path: '/old', prod: null, fork: null },
+];
+const redacted = body.map(({ op, prod, fork }) => ({
+  op, path: '/[redacted]', prod: prod === null ? null : '[redacted]', fork: fork === null ? null : '[redacted]',
+}));
 // A fork turn in every section of the diff that links one: responses,
 // frames, effects, errors, causes and samples.
-const diff = (fork, noPii) => {
+const diff = (fork, noPii, scopes) => {
   const pair = { turn_prod: 'main:10', turn_fork: `${fork}:r10.0` };
   return {
     schema: 'kronik.diff/v1', fork, proposal_id: fork, summary: { root_inputs: 1, changed: true }, base: null, code: null,
     options: { no_pii: noPii }, kinds: [], grounding: [],
     causes: [{ kind: 'orders', input: 'POST /orders/{id}', origins: 1, consequences: 0, root_inputs: 1, samples: [`${fork}:r10.0`] }],
-    responses: { changed: 1, unchanged: 0, items: [{ root_lsn: 10, route: 'POST /orders/{id}', ...pair, status: { prod: 200, fork: 500 }, headers: [], body: [] }] },
+    responses: { changed: 1, unchanged: 0, items: [{ root_lsn: 10, route: 'POST /orders/{id}', ...pair, status: { prod: 200, fork: 500 }, headers: [], body: scopes.includes('pii:read') ? body : redacted }] },
     frames: {
       inputs: { open: 1, frame: 0, close: 0 }, unchanged: 0, changed: 1, skipped: 0, sent: { prod: 1, fork: 1 }, send_now: { recorded: 0, modeled: 0 },
       items: [{ root_lsn: 10, input: 'connection open WEBSOCKET /chat/{key}/ws', ...pair, open: { prod: 'accept', fork: 'refuse 403' }, frames: [] }],
@@ -76,7 +88,7 @@ async function main() {
     if (url.pathname === '/v1/auth/session') {
       return reply(200, { authenticated: true, oidc_enabled: false, scopes, principal: 'fixture-reviewer', csrf_token: null, expires_at_ms: null });
     }
-    if (proposalId in forks) return reply(200, rest ? diff(proposalId, forks[proposalId]) : proposal(proposalId));
+    if (proposalId in forks) return reply(200, rest ? diff(proposalId, forks[proposalId], scopes) : proposal(proposalId));
     if (turnId) {
       const id = decodeURIComponent(turnId);
       if (!trace) turnRequests.push(id);
@@ -110,6 +122,11 @@ async function main() {
     throw new Error(`timeout waiting for ${expected}: ${await evaluate(`document.getElementById('status')?.textContent + ' | ' + document.getElementById('error')?.textContent + ' | ' + document.getElementById('session-status')?.textContent`)}`);
   }
   const titled = async (title) => assert.equal(await evaluate('document.title'), title);
+  const responseCells = () => evaluate(`(() => {
+    document.querySelector('#diff-responses summary').click();
+    return [...document.querySelectorAll('#diff-responses [aria-label="Response body operations"] tbody tr')]
+      .map((row) => [...row.cells].map((cell) => cell.innerText));
+  })()`);
   const openTurn = async (id) => {
     await evaluate(`document.querySelector('#view-content a[href="#turn/${encodeURIComponent(id)}"]').click()`);
     await loaded('Turn & causal tree loaded.', `Turn ${id}`);
@@ -125,6 +142,16 @@ async function main() {
     // production turns links.
     await loaded('Proposals loaded.', 'Proposal p-1');
     await titled('Kronik · Proposals · p-1');
+    const hidden = '"[redacted]"';
+    assert.deepEqual(await responseCells(), [
+      ['replace /[redacted]', hidden, hidden],
+      ['replace /[redacted]', hidden, hidden],
+      ['replace /[redacted]', 'null', hidden],
+      ['replace /[redacted]', hidden, hidden],
+      ['replace /[redacted]', hidden, hidden],
+      ['add /[redacted]', '—', 'null'],
+      ['remove /[redacted]', 'null', '—'],
+    ]);
     const closed = await evaluate(READ_TURNS);
     for (const id of SECTIONS) {
       assert.deepEqual(closed[id], { links: id === 'diff-causes' ? [] : ['main:10'], text: ['p-1:r10.0'] }, id);
@@ -147,6 +174,15 @@ async function main() {
     await loaded('Turn & causal tree loaded.', 'Turn p-2:r10.0');
     assert.ok(await evaluate(`document.getElementById('session-status').textContent.startsWith('Bearer token. Scopes: read, pii:read.')`), 'signed in with the pii bearer');
     await openProposal('p-1');
+    assert.deepEqual(await responseCells(), [
+      ['replace /enabled', 'false', '"false"'],
+      ['replace /count', '0', '"0"'],
+      ['replace /name', 'null', '""'],
+      ['replace /blank', '""', '"  "'],
+      ['replace /label', '"a b"', '"a  b "'],
+      ['add /new', '—', 'null'],
+      ['remove /old', 'null', '—'],
+    ]);
     const open = await evaluate(READ_TURNS);
     for (const id of SECTIONS) {
       assert.deepEqual(open[id], { links: id === 'diff-causes' ? ['p-1:r10.0'] : ['main:10', 'p-1:r10.0'], text: [] }, id);

@@ -793,6 +793,12 @@ groups count only the listed items. The isolated replay's state changes
 have no count, and their section says so when they reach the 200 a diff
 lists at most.
 
+Open a group's card to compare **Production** and **Fork** as JSON. Strings
+keep their quotes and spaces, so `false` differs from `"false"` and `null`
+from `""` or `"  "`. In a body operation, a dash (`—`) marks the missing
+side of an addition or removal. Without `pii:read`, the server redacts
+body paths and values before the UI displays them.
+
 In **SQL row changes** and **Full diff JSON**, the UI shows all digits of
 64-bit integers, including primary keys. For example, `9007199254740993`
 is a number and `"9007199254740993"` is text. If your browser cannot

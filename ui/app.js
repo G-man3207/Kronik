@@ -664,7 +664,12 @@
   }
 
   function comparisons(parent, title, items, name) {
-    table(parent, title, [["Change", name], ["Production", (row) => row.prod], ["Fork", (row) => row.fork]], items);
+    const cell = (value, nullIsValue) => value === null && !nullIsValue ? null : element("pre", prettyJson(value));
+    table(parent, title, [
+      ["Change", name],
+      ["Production", (row) => cell(row.prod, row.op === "replace" || row.op === "remove")],
+      ["Fork", (row) => cell(row.fork, row.op === "replace" || row.op === "add")],
+    ], items);
   }
 
   // Grouped by actor kind and the keys and tables that changed, as the
