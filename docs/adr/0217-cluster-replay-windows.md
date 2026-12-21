@@ -62,6 +62,11 @@ requirements between **positions**, not timestamps:
   available. Thus a cut after the callee commits but before the caller
   finishes rewinds before **both**, including the begin. A timeout alone
   does not prove a callee committed.
+- After a remote call times out, the failed caller holds its compensation.
+  The send position is the caller's `Committed` [call receipt](0225-cross-shard-call-receipts.md),
+  not the failed turn or the callee's commit. If the caller's sampled head
+  precedes that receipt, rewind the receiver before the compensation.
+  A failed or unrun call never releases it.
 
 Whenever a prerequisite is outside a candidate, move the dependent shard
 back to just before the dependent record. An open turn or a missing producer

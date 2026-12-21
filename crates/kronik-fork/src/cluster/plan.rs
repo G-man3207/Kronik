@@ -55,9 +55,11 @@ struct Transit {
     ack: Option<Lsn>,
     reply: Option<Lsn>,
     call: bool,
+    held: bool,
 }
 
 type Messages = HashMap<(usize, usize, String), Transit>;
+type HeldCompensations = HashMap<(usize, String), String>;
 
 pub(super) struct Plan {
     lines: Vec<Timeline>,
@@ -123,6 +125,7 @@ impl Plan {
             } else {
                 None
             });
+            let mut held = HeldCompensations::new();
             let mut last = line.base;
             reader
                 .read_buffered_while(&starts, last + 1, None, line.head, |c| {
@@ -148,7 +151,7 @@ impl Plan {
                             if let Some(begin) = open.remove(&t.execution_id) {
                                 line.requires(last, i, begin);
                             }
-                            turn(history, &mut messages, i, last, &t)?;
+                            turn(history, &mut messages, &mut held, i, last, t)?;
                         }
                         Record::CallReceipt(r) => {
                             let fence = r.state() == pb::call_receipt::State::Fence;
@@ -160,8 +163,14 @@ impl Plan {
                             {
                                 return Err(LogError::Corrupt("wrong call receipt shard".into()));
                             }
+                            let to = r.shard as usize;
                             if !fence {
-                                receipts.push((r.shard as usize, r.lsn, i, last));
+                                receipts.push((to, r.lsn, i, last));
+                            }
+                            if r.state() == pb::call_receipt::State::Committed
+                                && let Some(id) = held.remove(&(to, r.call_message_id))
+                            {
+                                messages.entry((i, to, id)).or_default().sent = Some(last);
                             }
                         }
                         Record::OutboxDelivered(ack) => {
@@ -212,6 +221,9 @@ impl Plan {
                     line.head
                 )));
             }
+            for ((to, _), id) in held {
+                messages.entry((i, to, id)).or_default().held = true;
+            }
             if let Some(begin) = open.into_values().min() {
                 line.requires(Lsn::MAX, i, begin);
             }
@@ -248,7 +260,7 @@ impl Plan {
                 }
             }
             if let Some(lsn) = received {
-                if message.sent.is_none() && lines[from].base > 0 {
+                if message.sent.is_none() && !message.held && lines[from].base > 0 {
                     return Err(unavailable(format!(
                         "shard {from}: missing retained sender history"
                     )));
@@ -454,9 +466,10 @@ fn ordered(start: &Boundary, end: &Boundary) -> Result<(), ApiError> {
 fn turn(
     history: &ClusterHistory<'_>,
     messages: &mut Messages,
+    held: &mut HeldCompensations,
     i: usize,
     lsn: Lsn,
-    t: &pb::TurnRecord,
+    t: pb::TurnRecord,
 ) -> Result<(), LogError> {
     let owner = |actor: &pb::ActorRef| history.owner(&ActorRef::from_pb(actor)) as usize;
     if t.actor.as_ref().is_none_or(|actor| owner(actor) != i) {
@@ -484,22 +497,31 @@ fn turn(
                 .get_or_insert(lsn);
         }
     }
+    let key = t
+        .causal_key
+        .as_ref()
+        .ok_or_else(|| LogError::Corrupt("missing turn causal key".into()))?;
     let committed = t
         .outcome
         .as_ref()
         .is_some_and(|o| o.kind() == pb::OutcomeKind::Committed);
     for m in if committed {
-        &t.messages
+        t.messages
     } else {
-        &t.compensations
+        t.compensations
     } {
         if let Some(to) = m.to.as_ref().map(owner)
             && to != i
         {
-            messages
-                .entry((i, to, m.message_id.clone()))
-                .or_default()
-                .sent = Some(lsn);
+            if !committed
+                && t.effects
+                    .iter()
+                    .any(|e| e.ordinal == m.ordinal && e.timed_out_call())
+            {
+                held.insert((to, causal::message_id(key, m.ordinal)), m.message_id);
+            } else {
+                messages.entry((i, to, m.message_id)).or_default().sent = Some(lsn);
+            }
         }
     }
     for e in t.effects.iter().filter(|e| e.kind == "actor.call") {
@@ -514,7 +536,6 @@ fn turn(
         if to == i {
             continue;
         }
-        let Some(key) = &t.causal_key else { continue };
         let id = causal::message_id(key, e.ordinal);
         let call = messages.entry((i, to, id)).or_default();
         call.sent = Some(lsn);

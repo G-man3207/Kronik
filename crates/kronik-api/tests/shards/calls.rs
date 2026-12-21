@@ -2,7 +2,7 @@
 
 use super::*;
 use kronik_core::ids::shard_of;
-use kronik_fork::cluster::{ClusterHistory, Point, Start};
+use kronik_fork::cluster::{ClusterHistory, Cut, Point, Start};
 use kronik_fork::privacy::ForkPrivacy;
 use kronik_proto::Record;
 use pb::call_receipt::State;
@@ -81,8 +81,7 @@ async fn fail(two: &Two, caller: &str, callee: &str, action: &str) -> Value {
     v
 }
 
-async fn window(dir: &Path, two: &Two) {
-    let heads = [two.zero.applied_lsn(), two.one.applied_lsn()];
+async fn cut(dir: &Path, two: &Two, heads: [u64; 2]) -> Cut {
     let history = ClusterHistory {
         env: two.zero.env(),
         data: dir,
@@ -93,12 +92,18 @@ async fn window(dir: &Path, two: &Two) {
         privacy: &ForkPrivacy::plain(),
         committed: &|s| heads.get(s as usize).copied(),
     };
-    let selected = history
+    history
         .capture(Start::Window(60_000), Point::Head)
         .await
-        .unwrap();
-    assert_eq!(selected.end.positions, heads);
-    assert!(!selected.end.shortened);
+        .unwrap()
+        .end
+}
+
+async fn window(dir: &Path, two: &Two) {
+    let heads = [two.zero.applied_lsn(), two.one.applied_lsn()];
+    let end = cut(dir, two, heads).await;
+    assert_eq!(end.positions, heads);
+    assert!(!end.shortened);
 }
 
 async fn receipts(node: &Node) -> Vec<pb::CallReceipt> {
@@ -162,6 +167,7 @@ async fn lost_reply_recovers_the_actual_callee_turn_and_compensates_once() {
         .remove(0)
         .call_message_id;
     let turn = two.one.store().db().delivery(&id).unwrap().unwrap();
+    let before_release = two.zero.applied_lsn();
     assert!(two.zero.store().db().orphans(true).unwrap().is_empty());
     let two = restart(dir.path(), two).await;
     resolved(&two.zero).await;
@@ -173,6 +179,11 @@ async fn lost_reply_recovers_the_actual_callee_turn_and_compensates_once() {
     assert_eq!(all[0]["compensation"]["state"], "done");
     let comp = all[0]["compensation"]["message_id"].as_str().unwrap();
     let lsn = two.one.store().db().delivery(comp).unwrap().unwrap();
+    let early = cut(dir.path(), &two, [before_release, lsn]).await;
+    assert!(early.shortened);
+    assert_eq!(early.positions, [before_release, turn]);
+    assert!(early.pending.is_empty());
+    assert!(early.unacknowledged.is_empty());
     assert_eq!(all[0]["resolved_turn_id"], two.one.turn_id(lsn).to_string());
     assert_eq!(report(&two, false).await, json!([]));
     assert_eq!(
