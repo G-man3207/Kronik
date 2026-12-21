@@ -211,6 +211,50 @@ fn rewrite_the_fetch_records(
     rewritten
 }
 
+#[test]
+fn a_fork_matches_each_headers_own_template_for_the_same_secret() {
+    use kronik_effects::http::{fingerprint_v2, prepared_target};
+
+    let (addr, hits) = server();
+    let dir = tempdir();
+    let p = Proc::start(dir.path());
+    p.rt.block_on(
+        p.node
+            .secret_set("k1", SECRET.as_bytes().to_vec(), &audit(), false, p.owner()),
+    )
+    .unwrap();
+    p.grant("secret:k1");
+    p.grant("http:127.0.0.1");
+    let fork_lsn = p.settle();
+    let spec = format!("POST http://{addr}/x\nS x-first k1 Bearer {{}}\nS x-second k1 Key {{}}");
+    assert_eq!(http_body(&p.http("a", "fetch", &spec)), "200 charged 1");
+
+    let same = replay(&p, None, fork_lsn, &opts(Mode::Both), 1).diff;
+    assert!(!same.summary.changed);
+    assert_eq!(same.summary.exact, 1);
+    drop(p);
+
+    let rewritten = rewrite_the_fetch_records(dir.path(), |effect, request| {
+        let Some(pb::http_effect_header::Value::Secret(second)) = &mut request.headers[1].value
+        else {
+            panic!("expected a second secret header");
+        };
+        assert_eq!(second.template, "Key {}");
+        second.template = "Bearer {}".into();
+        effect.fingerprint = fingerprint_v2(request, &prepared_target(request).unwrap()).unwrap();
+        true
+    });
+    assert!(rewritten >= 2);
+
+    let p = Proc::reopen(dir.path());
+    let changed = replay(&p, None, fork_lsn, &opts(Mode::Both), 1).diff;
+    assert_eq!((changed.summary.exact, changed.summary.approximate), (0, 1));
+    assert_eq!(changed.effects.changed, 1);
+    assert_eq!(changed.effects.items[0].grounding, "approximate");
+    assert_eq!(changed.responses.changed, 0);
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "a fork sent a request");
+}
+
 /// Damages every `http.fetch` record in the log of a node that is stopped: the
 /// effect becomes a timeout (no response, an error text) and its secret
 /// reference loses its version and hash, the name and the template staying.

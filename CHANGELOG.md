@@ -32,6 +32,11 @@ until the v1.0 compatibility promise takes effect.
   unfinished watches fail at restart. Shard 0 alone could miss failures
   elsewhere or trigger an unwarranted rollback.
 
+- **Replay uses each secret header's own template (#2267).** Changing
+  only the template of a fingerprinted header now shows a changed request
+  with approximate grounding. Two headers using the same secret with
+  different templates replay exactly when neither changed.
+
 - **`kronik upgrade check` replays dead letters sent to undeployed kinds
   (#2225).** The check no longer reports `STORAGE_CORRUPT` for a delivery
   that failed with `ACTOR_NOT_FOUND` before any code ran. It compares the

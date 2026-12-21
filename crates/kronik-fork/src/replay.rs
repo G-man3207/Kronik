@@ -3213,7 +3213,7 @@ impl ReplayGate {
         Ok(None)
     }
 
-    /// The request's headers with production's recorded secret references.
+    /// The fork's header templates with production's recorded secret versions.
     /// `Ok(Err(outcome))` is a denial already pushed.
     fn fork_fetch_headers(
         &self,
@@ -3254,8 +3254,7 @@ impl ReplayGate {
                             )
                         })
                         .transpose()?
-                        .flatten()
-                        .cloned();
+                        .flatten();
                     // An unresolved reference is how production records an effect
                     // that never got its secret (not found, or unavailable): the
                     // recorded error is replayed below, with the fingerprint of
@@ -3263,7 +3262,7 @@ impl ReplayGate {
                     // as is a reference that claims a version and does not name
                     // one.
                     let never_got_it = prod.is_some_and(|p| may_lack_its_secret(p.status));
-                    if let Some(reference) = &recorded
+                    if let Some(reference) = recorded
                         && !(reference.is_unresolved() && never_got_it)
                         && let Err(error) = reference.resolved_version()
                     {
@@ -3271,13 +3270,15 @@ impl ReplayGate {
                         self.push(self.denied(ordinal, kind, scap, error.clone()))?;
                         return Err(GateError::Prerequisite(ErrorCode::SecretUnavailable));
                     }
-                    pb::http_effect_header::Value::Secret(recorded.unwrap_or(pb::SecretRef {
-                        name: secret.clone(),
-                        template: template.clone(),
-                        version: 0,
-                        version_hash: Vec::new(),
-                        wide_version: 0,
-                    }))
+                    let reference = match recorded {
+                        Some(r) => kronik_sched::effects::header_reference(r, template),
+                        None => pb::SecretRef {
+                            name: secret.clone(),
+                            template: template.clone(),
+                            ..Default::default()
+                        },
+                    };
+                    pb::http_effect_header::Value::Secret(reference)
                 }
             };
             headers.push(pb::HttpEffectHeader {
