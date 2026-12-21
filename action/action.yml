@@ -26,6 +26,10 @@ inputs:
     description: "promote: the proposal to promote, the verify job's proposal-id output. Empty: nothing to promote."
     required: false
     default: ""
+  diff-hash:
+    description: "promote: the verify job's full diff-hash output. Required whenever proposal is set."
+    required: false
+    default: ""
   environment:
     description: "promote: the job's GitHub environment, whose approval of this run (by a required reviewer) the action requires before it approves a proposal that needs an approval."
     required: false
@@ -59,6 +63,9 @@ outputs:
   proposal-id:
     description: "The proposal's id (p-...), empty when there was nothing to propose or promote."
     value: ${{ steps.kronik.outputs.proposal-id }}
+  diff-hash:
+    description: "The full verified diff hash (b3:...), empty when no diff was verified."
+    value: ${{ steps.kronik.outputs.diff-hash }}
   outcome:
     description: "The policy outcome: allow, require_approval or deny; none when there was nothing to propose or promote; error when the proposal or its promotion failed."
     value: ${{ steps.kronik.outputs.outcome }}
@@ -78,6 +85,7 @@ runs:
         INPUT_VERSION: ${{ inputs.version }}
         INPUT_COMPONENTS: ${{ inputs.components }}
         INPUT_PROPOSAL: ${{ inputs.proposal }}
+        INPUT_DIFF_HASH: ${{ inputs.diff-hash }}
         INPUT_ENVIRONMENT: ${{ inputs.environment }}
         INPUT_REASON: ${{ inputs.reason }}
         INPUT_WINDOW: ${{ inputs.window }}

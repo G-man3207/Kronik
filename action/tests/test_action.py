@@ -32,9 +32,11 @@ ROOT = ACTION.parent
 SCRIPT = ACTION / "kronik_action.py"
 FAKE = Path(__file__).resolve().parent / "fake_kronik.py"
 WORKFLOW = ROOT / "docs" / "examples" / "kronik-ci.yml"
+SOURCE_WORKFLOW = WORKFLOW.with_name("kronik-ci-source.yml")
 REPO = "owner/actors"
 HEAD_SHA = "a" * 40
 MERGE_SHA = "b" * 40
+DIFF_HASH = "b3:" + "ab" * 32
 KRONIK_TOKEN = "kronik-secret-token-1234"
 GITHUB_TOKEN = "ghs_secret-github-token-5678"
 RUN_URL = f"https://github.example/{REPO}/actions/runs/42"
@@ -42,9 +44,22 @@ BOT = "github-actions[bot]"
 KRONIK_URL = "https://kronik.example:8443"
 
 
+class GitHubServer(ThreadingHTTPServer):
+    requests: list[dict]
+    check_runs: list[dict]
+    comments: list[dict]
+    approvals: list[dict] | dict | int
+    runs: list[dict] | int
+    head: str
+    main_head: str
+    deny: bool
+
+
 class FakeGitHub(BaseHTTPRequestHandler):
     """Comments, check runs, the head and the run's approvals of one pull
     request (#7), kept in the server."""
+
+    server: GitHubServer
 
     def log_message(self, *args):
         pass
@@ -56,6 +71,7 @@ class FakeGitHub(BaseHTTPRequestHandler):
         url = urllib.parse.urlsplit(self.path)
         query = urllib.parse.parse_qs(url.query)
         s.requests.append({"method": self.command, "path": url.path, "auth": self.headers.get("Authorization"), "body": body})
+        out: dict | list
         status, out = 404, {"message": "Not Found"}
         if s.deny:
             status, out = 403, {"message": "Resource not accessible by integration"}
@@ -81,6 +97,7 @@ class FakeGitHub(BaseHTTPRequestHandler):
                 if c["id"] == cid:
                     c["body"], status, out = body["body"], 200, c
         elif self.command == "POST" and url.path == f"/repos/{REPO}/check-runs":
+            assert isinstance(body, dict)
             s.check_runs.append(body)
             status, out = 201, {"id": len(s.check_runs)}
         data = json.dumps(out).encode()
@@ -116,6 +133,7 @@ def scenario(outcome="allow", status="evaluated", wait_error=None, promote_error
     info = {
         "id": "p-1",
         "fork": "p-1",
+        "diff_hash": DIFF_HASH,
         "status": status,
         "policy": {"outcome": outcome, "fired": [{"name": "any-change", "action": outcome}], "errors": []},
         "summary": {},
@@ -126,7 +144,7 @@ def scenario(outcome="allow", status="evaluated", wait_error=None, promote_error
         "propose": error(propose_error) if propose_error else {"stdout": {"dry_run": False, "proposal": {"id": "p-1", "status": "running"}}},
         "wait": error(wait_error) if wait_error else {"stdout": info},
         "diff": text_error(diff_error) if diff_error else {"stdout": "**counter**: 3 origins changed, 0 effects changed\n"},
-        "approve": {"stdout": {"dry_run": False, "proposal": dict(info, status="approved")}},
+        "approve": {"stdout": {"dry_run": False, "approval": {"proposal_id": "p-1", "diff_hash": DIFF_HASH, "lsn": 6}}},
         "promote": error(promote_error) if promote_error else {"stdout": {"dry_run": False, "deployment": {"epoch": 3, "lsn": 7}, "policy": info["policy"]}},
     }
 
@@ -144,7 +162,7 @@ class ActionTest(unittest.TestCase):
         (self.work / "dist" / "a.wasm").write_bytes(b"\0asm")
         (self.work / "dist" / "sub" / "b.wasm").write_bytes(b"\0asm")
         (self.work / "dist" / "notes.txt").write_text("not a component")
-        self.gh = ThreadingHTTPServer(("127.0.0.1", 0), FakeGitHub)
+        self.gh = GitHubServer(("127.0.0.1", 0), FakeGitHub)
         self.gh.requests, self.gh.comments, self.gh.check_runs, self.gh.deny = [], [], [], False
         self.gh.head, self.gh.approvals, self.gh.main_head, self.gh.runs = HEAD_SHA, [], MERGE_SHA, []
         threading.Thread(target=self.gh.serve_forever, daemon=True).start()
@@ -371,9 +389,21 @@ class ProposeTest(ActionTest):
                 self.assertEqual(check["conclusion"], conclusion)
                 self.assertEqual(check["status"], "completed")
                 self.assertEqual(check["head_sha"], HEAD_SHA, "the PR's head, not the merge commit")
-                self.assertEqual(self.outputs(), {"proposal-id": "p-1", "outcome": outcome, "status": status})
+                self.assertEqual(self.outputs(), {"proposal-id": "p-1", "diff-hash": "" if outcome == "error" else DIFF_HASH,
+                                                  "outcome": outcome, "status": status})
         self.assertIn("PROPOSAL_RUNNING", self.gh.check_runs[-1]["output"]["summary"])
         self.assertIn("::error::", p.stdout)
+
+    def test_verification_requires_a_full_diff_hash(self):
+        for value in (None, 42, "b3:abcd", DIFF_HASH + "\nstatus=approved"):
+            with self.subTest(value=value):
+                scen = scenario()
+                scen["wait"]["stdout"]["diff_hash"] = value
+                p, _ = self.run_action("propose", scen)
+                self.assertEqual(p.returncode, 1, p.stdout)
+                self.assertEqual(self.gh.check_runs[-1]["conclusion"], "failure")
+                self.assertEqual(self.outputs()["diff-hash"], "")
+                self.assertEqual(self.outputs()["status"], "failed")
 
     def test_comment_created_then_updated(self):
         self.run_action("propose", scenario("allow"))
@@ -434,7 +464,7 @@ class ProposeTest(ActionTest):
         self.assertIn("::notice::Kronik: nothing to propose", p.stdout)
         self.assertEqual(self.gh.check_runs[-1]["conclusion"], "neutral")
         self.assertIn("Nothing changed", self.gh.comments[0]["body"])
-        self.assertEqual(self.outputs(), {"proposal-id": "", "outcome": "none", "status": "unchanged"})
+        self.assertEqual(self.outputs(), {"proposal-id": "", "diff-hash": "", "outcome": "none", "status": "unchanged"})
 
     def test_daemon_address_not_posted(self):
         scen = scenario(
@@ -481,7 +511,7 @@ class ProposeTest(ActionTest):
                 p, calls = self.run_action("propose", scenario(outcome, status, diff_error="UNAVAILABLE"))
                 self.assertEqual(p.returncode, code, p.stdout + p.stderr)
                 self.assertEqual(self.subcommands(calls), ["--version", "propose", "proposal", "diff"])
-                self.assertEqual(self.outputs(), {"proposal-id": "p-1", "outcome": outcome, "status": status})
+                self.assertEqual(self.outputs(), {"proposal-id": "p-1", "diff-hash": DIFF_HASH, "outcome": outcome, "status": status})
                 check = self.gh.check_runs[-1]
                 self.assertEqual(check["conclusion"], conclusion)
                 notice = "::notice::Kronik: the summary of proposal p-1 could not be read: UNAVAILABLE: UNAVAILABLE happened"
@@ -617,11 +647,58 @@ class PromoteTest(ActionTest):
     APPROVALS = f"/repos/{REPO}/actions/runs/42/approvals"
     REF = f"/repos/{REPO}/git/ref/heads/main"
 
-    def promote(self, scen, proposal="p-1", **inputs):
-        return self.run_action("promote", scen, event={"ref": "refs/heads/main"}, event_name="push", proposal=proposal, **inputs)
+    def promote(self, scen, proposal="p-1", diff_hash=DIFF_HASH, **inputs):
+        return self.run_action("promote", scen, event={"ref": "refs/heads/main"}, event_name="push",
+                               proposal=proposal, diff_hash=diff_hash, **inputs)
 
     def approval(self, login, state="approved", environment="kronik-production", comment=""):
         return {"state": state, "comment": comment, "user": {"login": login}, "environments": [{"name": environment}]}
+
+    def test_changed_diff_requires_new_verification_and_review(self):
+        p, _ = self.run_action("propose", scenario("require_approval"), event={}, event_name="push")
+        self.assertEqual(p.returncode, 0, p.stdout)
+        verified = self.outputs()
+        self.assertEqual(verified["diff-hash"], DIFF_HASH)
+        self.assertIn(DIFF_HASH, (self.tmp / "summary.md").read_text())
+        self.gh.approvals = [self.approval("bob")]
+        for outcome, status in (("require_approval", "evaluated"), ("require_approval", "approved"), ("allow", "evaluated")):
+            with self.subTest(outcome=outcome, status=status):
+                changed = scenario(outcome, status)
+                changed["wait"]["stdout"]["diff_hash"] = "b3:" + "cd" * 32
+                p, calls = self.promote(changed, verified["proposal-id"], verified["diff-hash"])
+                self.assertEqual(p.returncode, 1, p.stdout)
+                self.assertIn("APPROVAL_DIFF_MISMATCH", p.stdout)
+                self.assertIn("review the new diff", p.stdout)
+                self.assertNotIn("approve", self.subcommands(calls))
+                self.assertNotIn("promote", self.subcommands(calls))
+                self.assertEqual(self.outputs()["diff-hash"], "")
+                self.assertEqual(self.outputs()["status"], "failed")
+
+    def test_promote_requires_the_verified_hash(self):
+        for value in ("", "b3:1234"):
+            with self.subTest(value=value):
+                p, calls = self.promote(scenario(), diff_hash=value)
+                self.assertEqual(p.returncode, 1, p.stdout)
+                self.assertIn("diff-hash", p.stdout)
+                self.assertNotIn("promote", self.subcommands(calls))
+
+    def test_diff_change_during_approval_stops_promotion(self):
+        self.gh.approvals = [self.approval("bob")]
+        scen = scenario("require_approval")
+        scen["approve"] = {"exit": 1, "stdout": {"error": {"code": "APPROVAL_DIFF_MISMATCH", "message": "changed"}}}
+        p, calls = self.promote(scen)
+        self.assertEqual(p.returncode, 1, p.stdout)
+        self.assertIn("review the new diff", p.stdout)
+        self.assertEqual(self.subcommands(calls)[-1], "approve")
+
+    def test_approval_receipt_must_confirm_the_verified_diff(self):
+        self.gh.approvals = [self.approval("bob")]
+        scen = scenario("require_approval")
+        scen["approve"]["stdout"]["approval"]["diff_hash"] = "b3:" + "cd" * 32
+        p, calls = self.promote(scen)
+        self.assertEqual(p.returncode, 1, p.stdout)
+        self.assertIn("approval receipt", p.stdout)
+        self.assertNotIn("promote", self.subcommands(calls))
 
     def test_require_approval_needs_a_reviewer(self):
         cases = [
@@ -635,7 +712,7 @@ class PromoteTest(ActionTest):
                 p, calls = self.promote(scenario("require_approval"))
                 self.assertEqual(p.returncode, 1)
                 self.assertEqual(self.subcommands(calls), ["--version", "proposal", "diff"], "no approve, no promote")
-                command = f"kronik approve p-1 --reason 'reviewed proposal p-1 of {REPO}: {RUN_URL}'"
+                command = f"kronik approve p-1 --diff-hash {DIFF_HASH} --reason 'reviewed proposal p-1 of {REPO}: {RUN_URL}'"
                 self.assertIn(command, p.stdout)
                 self.assertIn("no reviewer of the GitHub environment kronik-production approved this run", p.stdout)
                 self.assertEqual(self.gh.requests[-1]["path"], self.APPROVALS)
@@ -647,12 +724,12 @@ class PromoteTest(ActionTest):
         self.assertEqual(self.subcommands(calls), ["--version", "proposal", "diff", "approve", "promote"])
         self.assertEqual(calls[1]["argv"], ["--json", "proposal", "wait", "p-1", "--timeout", "45m"])
         approve = calls[3]["argv"]
-        self.assertEqual(approve[:4], ["--json", "approve", "p-1", "--reason"])
-        self.assertIn("bob (diff looks right)", approve[4])
-        self.assertNotIn("mallory", approve[4])
-        self.assertIn(RUN_URL, approve[4])
+        self.assertEqual(approve[:-1], ["--json", "approve", "p-1", "--diff-hash", DIFF_HASH, "--reason"])
+        self.assertIn("bob (diff looks right)", approve[-1])
+        self.assertNotIn("mallory", approve[-1])
+        self.assertIn(RUN_URL, approve[-1])
         self.assertEqual(calls[4]["argv"][:4], ["--json", "promote", "p-1", "--reason"])
-        self.assertEqual(self.outputs(), {"proposal-id": "p-1", "outcome": "require_approval", "status": "promoted"})
+        self.assertEqual(self.outputs(), {"proposal-id": "p-1", "diff-hash": DIFF_HASH, "outcome": "require_approval", "status": "promoted"})
         self.assertIn("epoch 3, lsn 7", (self.tmp / "summary.md").read_text())
         self.assertEqual([r["path"] for r in self.gh.requests], [self.REF, self.APPROVALS])
 
@@ -671,7 +748,7 @@ class PromoteTest(ActionTest):
         p, calls = self.promote(scenario("require_approval"), extra_env=rerun)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(self.subcommands(calls), ["--version", "proposal", "diff", "approve", "promote"])
-        self.assertIn("bob (p-1 looks right)", calls[3]["argv"][4])
+        self.assertIn("bob (p-1 looks right)", calls[3]["argv"][-1])
 
     def test_approvals_api_errors_fail(self):
         # A3: no approval is read from an error or an answer that is not a list.
@@ -712,7 +789,7 @@ class PromoteTest(ActionTest):
                     (self.tmp / name).unlink(missing_ok=True)
                 p, calls = self.promote(scenario(outcome))
                 self.assertEqual(p.returncode, 1, p.stdout)
-                self.assertEqual(self.outputs(), {"proposal-id": "p-1", "outcome": "error", "status": "failed"})
+                self.assertEqual(self.outputs(), {"proposal-id": "p-1", "diff-hash": DIFF_HASH, "outcome": "error", "status": "failed"})
                 summary = (self.tmp / "summary.md").read_text()
                 self.assertTrue(summary.startswith("### Kronik proposal `p-1`: FAILED\n"), summary)
                 self.assertIn(f"Not promoted: refs/heads/main moved from {MERGE_SHA[:12]} to cccccccccccc, and no newer run", summary)
@@ -771,17 +848,22 @@ class PromoteTest(ActionTest):
         self.assertEqual([r["path"] for r in self.gh.requests], [self.REF])
 
     def test_already_promoted_passes(self):
-        p, calls = self.promote(scenario("allow", "promoted"))
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertEqual(self.subcommands(calls), ["--version", "proposal", "diff"])
-        self.assertIn("is already promoted", p.stdout)
+        for current in (DIFF_HASH, "b3:" + "cd" * 32):
+            with self.subTest(current=current):
+                scen = scenario("allow", "promoted")
+                scen["wait"]["stdout"]["diff_hash"] = current
+                p, calls = self.promote(scen)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertNotIn("approve", self.subcommands(calls))
+                self.assertNotIn("promote", self.subcommands(calls))
+                self.assertIn("is already promoted", p.stdout)
 
     def test_nothing_to_promote_passes(self):
-        p, calls = self.promote(scenario(), proposal="")
+        p, calls = self.promote(scenario(), proposal="", diff_hash="")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(self.subcommands(calls), ["--version"])
         self.assertIn("::notice::Kronik: nothing to promote", p.stdout)
-        self.assertEqual(self.outputs(), {"proposal-id": "", "outcome": "none", "status": "unchanged"})
+        self.assertEqual(self.outputs(), {"proposal-id": "", "diff-hash": "", "outcome": "none", "status": "unchanged"})
         self.assertIn("Nothing to promote", (self.tmp / "summary.md").read_text())
 
     def test_deny_fails(self):
@@ -799,7 +881,7 @@ class PromoteTest(ActionTest):
                 p, calls = self.promote(scenario(outcome, diff_error="UNAVAILABLE"))
                 self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
                 self.assertEqual(self.subcommands(calls), ["--version", "proposal", "diff", *approve, "promote"])
-                self.assertEqual(self.outputs(), {"proposal-id": "p-1", "outcome": outcome, "status": "promoted"})
+                self.assertEqual(self.outputs(), {"proposal-id": "p-1", "diff-hash": DIFF_HASH, "outcome": outcome, "status": "promoted"})
                 self.assertIn("::notice::Kronik: the summary of proposal p-1 could not be read", p.stdout)
                 summary = (self.tmp / "summary.md").read_text()
                 self.assertIn("The summary of proposal `p-1` could not be read: `UNAVAILABLE`: UNAVAILABLE happened", summary)
@@ -824,7 +906,7 @@ class PromoteTest(ActionTest):
                 p, calls = self.promote(scen)
                 self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
                 self.assertEqual(self.subcommands(calls).count("promote"), 1)
-                self.assertEqual(self.outputs(), {"proposal-id": "p-1", "outcome": "error", "status": "failed"})
+                self.assertEqual(self.outputs(), {"proposal-id": "p-1", "diff-hash": DIFF_HASH, "outcome": "error", "status": "failed"})
                 self.assertIn("UNAVAILABLE", p.stdout)
                 self.assertNotIn("Promoted:", p.stdout)
                 self.assertNotIn("maintenance", p.stdout)
@@ -833,7 +915,7 @@ class PromoteTest(ActionTest):
         p, _ = self.promote(scenario("allow", promote_error="PROPOSAL_STALE"))
         self.assertEqual(p.returncode, 1)
         self.assertIn("PROPOSAL_STALE", p.stdout)
-        self.assertEqual(self.outputs(), {"proposal-id": "p-1", "outcome": "error", "status": "failed"})
+        self.assertEqual(self.outputs(), {"proposal-id": "p-1", "diff-hash": DIFF_HASH, "outcome": "error", "status": "failed"})
 
     def test_refused_on_pull_request(self):
         p, calls = self.run_action("promote")
@@ -903,8 +985,9 @@ class LintTest(unittest.TestCase):
         # checks action.yml and the inputs the workflow gives it too.
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / ".github" / "workflows").mkdir(parents=True)
-            text = re.sub(r"G-man3207/Kronik/action@[0-9a-f]{40}", "./action", WORKFLOW.read_text())
-            (Path(tmp) / ".github" / "workflows" / "kronik.yml").write_text(text)
+            for workflow in (WORKFLOW, SOURCE_WORKFLOW):
+                text = re.sub(r"G-man3207/Kronik/action@[0-9a-f]{40}", "./action", workflow.read_text())
+                (Path(tmp) / ".github" / "workflows" / workflow.name).write_text(text)
             shutil.copytree(ACTION, Path(tmp) / "action")
             # actionlint looks for the project (and ./action) from a Git root.
             subprocess.run(["git", "init", "-q", tmp], check=True)
@@ -912,7 +995,7 @@ class LintTest(unittest.TestCase):
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
 
     def test_workflow_pins_every_action(self):
-        text = WORKFLOW.read_text()
+        text = WORKFLOW.read_text() + "\n" + SOURCE_WORKFLOW.read_text()
         uses = re.findall(r"^\s*(?:- )?uses:\s*(\S+)", text, re.M)
         self.assertGreater(len(uses), 0)
         for ref in uses:
@@ -944,7 +1027,7 @@ class LintTest(unittest.TestCase):
         action = load(ACTION / "action.yml")
         self.assertEqual(action["runs"]["using"], "composite")
         inputs = action["inputs"]
-        for name in ("command", "base-url", "components", "proposal", "environment", "reason", "window", "timeout", "allow-forks", "github-token", "comment"):
+        for name in ("command", "base-url", "components", "proposal", "diff-hash", "environment", "reason", "window", "timeout", "allow-forks", "github-token", "comment"):
             self.assertIn("description", inputs[name])
         self.assertEqual(inputs["allow-forks"]["default"], "false")
         self.assertEqual(inputs["comment"]["default"], "true")
@@ -955,9 +1038,32 @@ class LintTest(unittest.TestCase):
         self.assertEqual(step["shell"], "bash")
         for name in inputs:
             self.assertEqual(step["env"]["INPUT_" + name.upper().replace("-", "_")], "${{ inputs.%s }}" % name)
-        for name in ("proposal-id", "outcome", "status"):
+        for name in ("proposal-id", "diff-hash", "outcome", "status"):
             self.assertEqual(action["outputs"][name]["value"], "${{ steps.kronik.outputs.%s }}" % name)
         self.assertNotIn("KRONIK_TOKEN", json.dumps(action))
+
+    def test_source_promotion_uses_both_verified_outputs(self):
+        if yaml is None:
+            self.skipTest("PyYAML is not installed; skipping the YAML structure checks")
+        jobs = load(SOURCE_WORKFLOW)["jobs"]
+        verify, promote = jobs["verify"], jobs["promote"]
+        self.assertNotIn("environment", verify)
+        self.assertEqual(promote["needs"], "verify")
+        self.assertEqual(promote["environment"], "kronik-production")
+        (propose,) = [step for step in verify["steps"] if step.get("id") == "propose"]
+        (deploy,) = promote["steps"]
+        self.assertEqual(propose["with"]["command"], "propose")
+        self.assertEqual(deploy["with"]["command"], "promote")
+        self.assertEqual(deploy["uses"], propose["uses"])
+        self.assertRegex(deploy["uses"], r"^G-man3207/Kronik/action@[0-9a-f]{40}$")
+        pin = deploy["uses"].split("@")[1]
+        subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", pin, "HEAD"], check=True)
+        metadata = yaml.safe_load(subprocess.check_output(["git", "-C", str(ROOT), "show", f"{pin}:action/action.yml"]))
+        for output, name in (("proposal-id", "proposal"), ("diff-hash", "diff-hash")):
+            self.assertIn(output, metadata["outputs"])
+            self.assertIn(name, metadata["inputs"])
+            self.assertEqual(verify["outputs"][output], "${{ steps.propose.outputs." + output + " }}")
+            self.assertEqual(deploy["with"][name], "${{ needs.verify.outputs." + output + " }}")
 
     @unittest.skipIf(yaml is None, "PyYAML is not installed; skipping the YAML structure checks")
     def test_workflow(self):
@@ -998,7 +1104,8 @@ class LintTest(unittest.TestCase):
     @unittest.skipIf(shutil.which("shellcheck") is None, "shellcheck is not installed; skipping it")
     def test_shellcheck_run_blocks(self):
         steps = load(ACTION / "action.yml")["runs"]["steps"]
-        steps += [s for job in load(WORKFLOW)["jobs"].values() for s in job["steps"]]
+        for workflow in (WORKFLOW, SOURCE_WORKFLOW):
+            steps += [s for job in load(workflow)["jobs"].values() for s in job["steps"]]
         for step in steps:
             if "run" in step:
                 script = re.sub(r"\$\{\{.*?\}\}", "x", step["run"])

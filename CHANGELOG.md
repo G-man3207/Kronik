@@ -6,6 +6,12 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **GitHub Action approvals cover the verified diff (#2372).** Pass the
+  `verify` job's `diff-hash` output to `promote` alongside `proposal`.
+  If the diff changes while review is pending, verify again and review
+  the new diff. Both automatic and manual approvals use `--diff-hash`.
+  This requires an Action, CLI and daemon newer than `v0.6.5`.
+
 - **TypeScript projects use patched build dependencies.** New projects
   from `kronik init --lang ts` use `minimatch` 11.0.20. To update an
   existing project, run `npm pkg set overrides.minimatch=11.0.20` and

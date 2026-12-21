@@ -8,7 +8,7 @@ Installs kronik from a release after verifying its GitHub OIDC attestation, then
   verify job after a merge), waits for the proposal, creates a check run
   whose conclusion follows the policy outcome and, on a pull request,
   comments its summary (one comment, updated);
-- promote: promotes the proposal the verify job made (input proposal),
+- promote: checks the verify job's proposal and diff-hash before promoting,
   approving it first when the policy requires an approval and a reviewer
   of the job's GitHub environment approved this run; skipped when the
   branch moved on and a newer push run of this workflow for the new head is
@@ -52,6 +52,7 @@ PASSING = ("allow", "require_approval", "none")
 # The statuses of a workflow run that has not finished, so can still promote.
 LIVE_RUN = ("requested", "queued", "pending", "waiting", "in_progress")
 SUMMARY_LIMIT = 65000  # the Checks API takes at most 65535 characters
+DIFF_HASH = re.compile(r"b3:[0-9a-f]{64}")
 # Events whose pull request code is_fork cannot judge: refused unless
 # allow-forks (they can run a fork's code with the secrets).
 UNSAFE_EVENTS = ("pull_request_target", "workflow_run", "issue_comment")
@@ -337,15 +338,25 @@ def components():
 
 
 def blank(pid=""):
-    return {"id": pid, "sha": "", "status": "failed", "outcome": "error", "fired": [], "summary": "", "error": None, "extra": ""}
+    return {"id": pid, "sha": "", "diff_hash": "", "status": "failed", "outcome": "error",
+            "fired": [], "summary": "", "error": None, "extra": ""}
 
 
-def fetch(r):
+def fetch(r, expected_hash=None):
     """Waits for proposal r["id"] and fills in its outcome and summary."""
     info = kronik("proposal", "wait", r["id"], "--timeout", inp("timeout", "45m"))
+    diff_hash = info.get("diff_hash")
+    if info.get("id") != r["id"] or not isinstance(diff_hash, str) or not DIFF_HASH.fullmatch(diff_hash):
+        raise KronikError("UNAVAILABLE", f"No valid proposal and diff hash returned for {r['id']}")
     policy = info.get("policy") or {}
     r["status"], r["outcome"] = info.get("status", ""), policy.get("outcome", "error")
     r["fired"] = policy.get("fired") or []
+    if expected_hash is not None and diff_hash != expected_hash:
+        if r["status"] == "promoted":
+            r["summary"] = "Already promoted. The current diff differs from the verified diff."
+            return
+        raise KronikError("APPROVAL_DIFF_MISMATCH", f"The diff of proposal {r['id']} changed since verification")
+    r["diff_hash"] = diff_hash
     try:
         r["summary"] = kronik("diff", "show", r["id"], "--summary", as_json=False)
     except KronikError as e:
@@ -411,6 +422,8 @@ def render(r):
     lines = [f"### Kronik proposal `{r['id']}`: {title}" if r["id"] else f"### Kronik proposal: {title}", ""]
     if r["sha"]:
         lines += [f"Commit `{r['sha']}`", ""]
+    if r["diff_hash"]:
+        lines += [f"Diff hash `{r['diff_hash']}`", ""]
     if r["error"] is not None:
         e = r["error"]
         lines.append(f"`{e.code}`: {redact(e.message)}")
@@ -430,7 +443,7 @@ def report(r, body):
     """The step's outputs and job summary."""
     if env("GITHUB_OUTPUT"):
         with open(env("GITHUB_OUTPUT"), "a") as f:
-            f.write(f"proposal-id={r['id']}\noutcome={r['outcome']}\nstatus={r['status']}\n")
+            f.write(f"proposal-id={r['id']}\ndiff-hash={r['diff_hash']}\noutcome={r['outcome']}\nstatus={r['status']}\n")
     if env("GITHUB_STEP_SUMMARY"):
         with open(env("GITHUB_STEP_SUMMARY"), "a") as f:
             f.write(body)
@@ -585,7 +598,10 @@ def promote(event):
     sha = env("GITHUB_SHA")
     reason = inp("reason", f"GitHub {env('GITHUB_EVENT_NAME')} of {sha[:12]} to {env('GITHUB_REF')} by {env('GITHUB_ACTOR')}: {run_url()}")
     try:
-        fetch(r)
+        diff_hash = inp("diff-hash")
+        if not DIFF_HASH.fullmatch(diff_hash):
+            raise KronikError("BAD_REQUEST", "promote requires the verify job's full diff-hash output")
+        fetch(r, diff_hash)
         if r["status"] == "promoted":
             annotate("notice", f"Kronik: proposal {pid} is already promoted")
         elif passed(r) and (head := head_of_ref()) != sha:
@@ -608,8 +624,9 @@ def promote(event):
             if r["outcome"] == "require_approval" and r["status"] != "approved":
                 name = inp("environment", "kronik-production")
                 approval = environment_approval(name, pid)
+                approve = ["approve", pid, "--diff-hash", diff_hash, "--reason"]
                 if approval is None:
-                    cmd = shlex.join(["kronik", "approve", pid, "--reason", f"reviewed proposal {pid} of {env('GITHUB_REPOSITORY')}: {run_url()}"])
+                    cmd = shlex.join(["kronik", *approve, f"reviewed proposal {pid} of {env('GITHUB_REPOSITORY')}: {run_url()}"])
                     why = f"no reviewer of the GitHub environment {name} approved this run"
                     retry = ""
                     attempt = env("GITHUB_RUN_ATTEMPT", "?")
@@ -626,7 +643,11 @@ def promote(event):
                     )
                     report(r, render(r)[1])
                     raise Failure(f"Kronik proposal {pid} needs an approval, and {why}.{retry} Or run: {cmd}")
-                kronik("approve", pid, "--reason", approval)
+                result = kronik(*approve, approval)
+                recorded = result.get("approval")
+                if (result.get("dry_run") is not False or not isinstance(recorded, dict)
+                        or recorded.get("proposal_id") != pid or recorded.get("diff_hash") != diff_hash):
+                    raise KronikError("UNAVAILABLE", "The approval receipt does not confirm the verified proposal and diff")
             receipt = kronik("promote", pid, "--reason", reason)
             deployment = receipt.get("deployment")
             if (
@@ -642,6 +663,8 @@ def promote(event):
             r["status"] = "promoted"
             r["extra"] = f"Promoted: epoch {deployment['epoch']}, lsn {deployment['lsn']}"
     except KronikError as e:
+        if e.code == "APPROVAL_DIFF_MISMATCH":
+            e.hint = "Re-run verification and review the new diff before promoting."
         r.update(status="failed", outcome="error", error=e)
     report(r, render(r)[1])
     return r

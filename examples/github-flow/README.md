@@ -21,6 +21,29 @@ The files are kept in step with Kronik itself:
 - `vendor/kronik-sdk` (the SDK and the WIT) is not here. `kronik init`
   writes it from the binary (step 2).
 
+## Bind approval to the reviewed diff (source builds)
+
+The signed `v0.6.5` example passes only the proposal ID. It cannot bind an
+approval to a particular diff. For that guarantee, use the
+[verified promotion workflow](../../docs/examples/kronik-ci-source.yml)
+**instead of** the release workflow for pushes to `main`.
+
+Copy it to `.github/workflows/kronik.yml`. Use the tokens, secrets and
+protected `kronik-production` environment below, but omit `KRONIK_BASE_URL`.
+Restrict the `kronik` runner group to the trusted workflow on `main`. Give
+each job a fresh, isolated Linux runner with Python 3 and `kronik` on
+`PATH`, and the verify runner the actor build tools. Build the CLI and
+daemon from the same commit pinned by both `uses: G-man3207/Kronik/action@`
+steps. The promote job does not check out or build actor code.
+
+Review the proposal ID, full `b3:` diff hash and summary in `verify` before
+approving the environment. The workflow passes `proposal-id` and `diff-hash`
+from that job to `promote` as `proposal` and `diff-hash`. Do not look up a
+fresh hash in the promote job. If the hash changed, **rerun verification
+and review the new diff**, not just the failed job. On a rerun, name the
+new proposal ID in the review comment. The Action and the manual command it
+prints both pass `--diff-hash` to `kronik approve`.
+
 ## This repository's bounded proof
 
 The root [proof workflow](../../.github/workflows/kronik.yml) uses
