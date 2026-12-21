@@ -95,7 +95,7 @@ directory, move it aside or remove it after saving any results you need.
 | `e2e-github-flow.py` | The GitHub Action's propose, verify and promote jobs |
 | `e2e-ui-oidc.py`, `e2e-ui-oidc-sandbox.sh`, `requirements-oidc-tests.txt` | M27: the admin UI's browser acceptance with OIDC |
 | `test-ui-*.cjs` | Admin UI browser tests (`ci.sh ui`) |
-| `identity-examples.sh`, `identity-examples.py` | Identity replay of every example app |
+| `identity-examples.sh`, `identity-examples.py` | Identity replay of every example app. Isolated and continuous replay must both cover the distinct root turns acknowledged during traffic through the same final LSN, with no changes, masked or unverifiable turns, or non-exact effects. |
 | `kronikd.py` | Starts a real `kronik serve` for the Python scripts |
 
 ## Isolation
