@@ -46,8 +46,12 @@ a reviewer signs in with OIDC to read a diff and approve it.
    before anything is answered, with each turn's time and random seed.
 2. **Replay.** A proposed change forks the history and runs recorded
    traffic through the new code: the last hour by default, or a day with
-   `--window 24h`. Outside calls get their recorded answers, so nothing is
-   sent twice.
+   `--window 24h`. By default, replay answers outside HTTP calls from
+   recordings and denies calls with no match. On a single shard, you can
+   set [`[fork] live_allowlist`](docs/guides/operations.md#fork) to let
+   unrecorded, replay-safe GETs without secret headers reach listed hosts.
+   In the default `both` mode, the same GET can go out twice: once in
+   isolated replay and once in continuous replay.
 3. **Decide.** The behavior diff shows what would answer, call or store
    differently. Your policy decides whether the change may go live, needs a
    person's approval, or is denied.
