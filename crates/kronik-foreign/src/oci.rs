@@ -651,6 +651,46 @@ fn remove_any(path: &Path) -> Result<bool, ImageError> {
         .map_err(|e| io_error(format!("remove {}", path.display()), e))
 }
 
+fn apply_opaque_whiteout(
+    root: &Path,
+    dir: PathBuf,
+    created: &HashSet<PathBuf>,
+    directories: &mut HashMap<PathBuf, DirectoryMetadata>,
+) -> io::Result<()> {
+    let mut pending = vec![(dir, false)];
+    while let Some((dir, prune)) = pending.pop() {
+        let path = root.join(&dir);
+        if prune {
+            directories.remove(&dir);
+            match fs::remove_dir(&path) {
+                Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => {
+                    fs::set_permissions(path, Permissions::from_mode(0o755))?;
+                }
+                result => result?,
+            }
+            continue;
+        }
+        let children = match fs::read_dir(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            result => result?,
+        };
+        for child in children {
+            let child = child?;
+            let rel = dir.join(child.file_name());
+            let keep = created.contains(&rel);
+            if child.file_type()?.is_dir() {
+                if !keep {
+                    pending.push((rel.clone(), true));
+                }
+                pending.push((rel, false));
+            } else if !keep {
+                fs::remove_file(child.path())?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Charges `budget` the blocks that `path`, a directory or symlink the
 /// unpack has just created, takes on the rootfs's file system (#1698). The
 /// layer holds only its header, but an empty directory, or a symlink whose
@@ -823,19 +863,8 @@ fn apply_layer_inner(
 
         if name_bytes == OPAQUE {
             let dir = resolve(root, &parent_rel, None, &mut created)?;
-            match fs::read_dir(root.join(&dir)) {
-                Ok(children) => {
-                    for child in children {
-                        let child = child.map_err(|e| io_error("read dir", e))?;
-                        let child_rel = dir.join(child.file_name());
-                        if !created.contains(&child_rel) && remove_any(&root.join(&child_rel))? {
-                            directories.retain(|path, _| !path.starts_with(&child_rel));
-                        }
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(io_error(format!("read {}", dir.display()), e)),
-            }
+            apply_opaque_whiteout(root, dir, &created, directories)
+                .map_err(|e| io_error(format!("apply opaque whiteout {}", raw.display()), e))?;
             stats.opaque_dirs += 1;
             continue;
         }
@@ -1731,6 +1760,46 @@ mod tests {
         )
         .unwrap();
         assert_eq!(names(&root.join("srv/old")), ["c", "d"]);
+    }
+
+    #[test]
+    fn opaque_whiteouts_keep_only_this_layers_nested_entries_in_either_order() {
+        for explicit in [false, true] {
+            for marker_first in [false, true] {
+                let tmp = temp_dir();
+                let store = new_store(&tmp);
+                let lower = layer(&[
+                    E::DirMode("app/conf", 0o700),
+                    E::File("app/conf/old", "old"),
+                    E::Link("app/conf/link", "../../other"),
+                    E::File("other/keep", "keep"),
+                ]);
+                let mut upper = vec![E::File("app/.wh..wh..opq", "")];
+                if explicit {
+                    upper.push(E::DirMode("app/conf", 0o750));
+                }
+                upper.push(E::File("app/conf/new", "new"));
+                upper.push(E::Dir("app/conf/empty"));
+                if !marker_first {
+                    upper.rotate_left(1);
+                }
+                let layers = [lower, layer(&upper)].map(|tar| TestLayer {
+                    media_type: MEDIA_LAYER_TAR,
+                    tar,
+                });
+                let digest = store_image(&store, &layers, None);
+                let image = Image::open(&store, &digest).unwrap();
+                let root = tmp.path().join("rootfs");
+                unpack(&store, &image, &root, &no_owners()).unwrap();
+
+                let conf = root.join("app/conf");
+                assert_eq!(names(&conf), ["empty", "new"]);
+                assert_eq!(fs::read(conf.join("new")).unwrap(), b"new");
+                assert_eq!(fs::read(root.join("other/keep")).unwrap(), b"keep");
+                let mode = fs::metadata(conf).unwrap().mode() & 0o777;
+                assert_eq!(mode, if explicit { 0o750 } else { 0o755 });
+            }
+        }
     }
 
     #[test]

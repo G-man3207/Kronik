@@ -21,9 +21,8 @@ use crate::manager::Isolation;
 use crate::oci;
 use crate::runtime::{Runtime, container_id, run_quick};
 
-/// Bump when the layout or unpacking rules change. Format 1 could apply
-/// a whiteout to the wrong file for a non-UTF-8 name (#1788).
-const BUNDLE_FORMAT: u32 = 2;
+/// Bump when the layout or unpacking rules change.
+const BUNDLE_FORMAT: u32 = 3;
 /// The pids limit of every sandbox (not in the record in v0.1).
 pub(crate) const PIDS_LIMIT: i64 = 1024;
 /// Short runtime commands (kill, delete, list).
@@ -1681,34 +1680,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_bundle_from_before_bytewise_whiteouts_is_stale_even_for_the_same_image() {
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = Paths {
-            data: tmp.path().join("foreign"),
-            run: tmp.path().join("run"),
-        };
-        let bundle = paths.bundle("echo");
-        std::fs::create_dir_all(&bundle).unwrap();
-        let marker = bundle.join(".kronik-bundle");
-        let digest = crate::blobs::sha256_digest(b"manifest");
-        std::fs::write(&marker, format!("format 1\nimage {digest}\n")).unwrap();
-        assert!(!bundle_current(&paths, "echo", &digest));
-        std::fs::write(&marker, bundle_marker(&digest)).unwrap();
-        assert!(bundle_current(&paths, "echo", &digest));
-    }
-
-    /// A layer that changed on disk and kept its size: a start that is going
-    /// to unpack the image removes it and fetches it again from the recorded
-    /// source, or fails without keeping it when the source is gone. A start
-    /// that keeps its bundle does not read the layers (#1341).
-    #[tokio::test]
-    async fn a_start_that_unpacks_fetches_a_corrupt_layer_again() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("src");
+    fn packed_image(dir: &Path) -> (PathBuf, String, pb::ForeignActor) {
+        let src = dir.join("src");
         std::fs::create_dir(&src).unwrap();
         std::fs::write(src.join("file"), "content").unwrap();
-        let layout = tmp.path().join("layout");
+        let layout = dir.join("layout");
         let digest = oci::pack(
             &layout,
             &[oci::LayerSource {
@@ -1718,14 +1694,44 @@ mod tests {
             &oci::ImageSpec::default(),
         )
         .unwrap();
-        let env = Env::real(tokio::runtime::Handle::current());
-        let f = crate::manager::Foreign::new(env, crate::test_support::config(tmp.path()));
-        let ctx = &f.ctx;
         let decl = pb::ForeignActor {
             name: "echo".into(),
             image: format!("oci-layout:{}@{digest}", layout.display()),
             ..pb::ForeignActor::default()
         };
+        (layout, digest, decl)
+    }
+
+    #[tokio::test]
+    async fn old_bundle_formats_are_unpacked_again_even_for_the_same_image() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, digest, decl) = packed_image(tmp.path());
+        let env = Env::real(tokio::runtime::Handle::current());
+        let f = crate::manager::Foreign::new(env, crate::test_support::config(tmp.path()));
+        let bundle = f.ctx.paths.bundle("echo");
+        let file = bundle.join("rootfs/file");
+        let marker = bundle.join(".kronik-bundle");
+        std::fs::create_dir_all(bundle.join("rootfs")).unwrap();
+        for version in [1, 2] {
+            std::fs::write(&file, "stale").unwrap();
+            std::fs::write(&marker, format!("format {version}\nimage {digest}\n")).unwrap();
+            ensure_image(&f.ctx, &decl).await.unwrap();
+            assert_eq!(std::fs::read(&file).unwrap(), b"content");
+            assert!(bundle_current(&f.ctx.paths, "echo", &digest));
+        }
+    }
+
+    /// A layer that changed on disk and kept its size: a start that is going
+    /// to unpack the image removes it and fetches it again from the recorded
+    /// source, or fails without keeping it when the source is gone. A start
+    /// that keeps its bundle does not read the layers (#1341).
+    #[tokio::test]
+    async fn a_start_that_unpacks_fetches_a_corrupt_layer_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (layout, digest, decl) = packed_image(tmp.path());
+        let env = Env::real(tokio::runtime::Handle::current());
+        let f = crate::manager::Foreign::new(env, crate::test_support::config(tmp.path()));
+        let ctx = &f.ctx;
         ensure_image(ctx, &decl).await.unwrap();
         let image = oci::Image::open(&ctx.blobs, &digest).unwrap();
         let layer = &image.layers[0];

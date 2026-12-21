@@ -169,9 +169,11 @@ systemd and stays.
   `tar+gzip`, and OCI `tar+zstd` (pure-Rust decoder). `.wh.<name>` removes
   the lower-layer entry whose name matches `<name>` byte for byte, even
   when the name is not valid UTF-8. An empty name, `.` or `..` is an error.
-  `.wh..wh..opq` hides every lower-layer entry of its directory. Neither
-  kind of whiteout hides entries from its own layer, whatever their order
-  in the stream. Kronik skips other UTF-8 names beginning with `.wh..wh.`
+  `.wh..wh..opq` hides every lower-layer entry under its directory,
+  including files inside subdirectories reused by the new layer. The new
+  layer keeps its own files even if it omits their directory headers.
+  Neither kind of whiteout depends on its position in the stream.
+  Kronik skips other UTF-8 names beginning with `.wh..wh.`
   as AUFS metadata. Non-UTF-8 names with that prefix are ordinary entries.
   Paths resolve as in `chroot(rootfs)`: absolute symlinks restart at the
   rootfs, `..` never leaves it, entries containing `..` are rejected, files
@@ -213,8 +215,9 @@ systemd and stays.
   limit) and pids limit; `linux.cgroupsPath` (§3); the network namespace path
   (§6). The data directory is chowned to the image user.
 - The bundle is rebuilt only when its marker (`bundle/.kronik-bundle`, the
-  manifest digest and the bundle format version) differs. Format 2
-  replaces bundles unpacked with lossy whiteout names (#1788). `config.json` is
+  manifest digest and the bundle format version) differs. Format 3
+  replaces bundles that could mishandle nested opaque whiteouts (#2275)
+  or non-UTF-8 whiteout names (#1788). `config.json` is
   written at every start and deleted as soon as the sandbox is running (the
   runtime has read it), so secret values do not stay on disk.
 - A start that rebuilds the bundle first reads every layer through SHA-256.
