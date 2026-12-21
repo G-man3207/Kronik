@@ -11,6 +11,11 @@ until the v1.0 compatibility promise takes effect.
   report a switch's target as running without a passing health check.
   See [Cluster members](docs/guides/operations.md#cluster-members).
 
+- **The CLI reminds you which socket to use for follow-up commands
+  (#2278).** If you pass `--socket`, add the flag shown under `Next` to
+  the command you run. Without it, `$KRONIK_URL` can send the real change
+  to a different daemon than the dry run.
+
 - **`kronik fleet enroll` identifies local client key failures (#2243).**
   If a dry run succeeds but enrollment cannot read or create the key, check
   for symbolic links in the data directory path. The [operations guide](docs/guides/operations.md#fleet)

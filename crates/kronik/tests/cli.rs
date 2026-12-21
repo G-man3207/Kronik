@@ -120,6 +120,13 @@ impl Daemon {
         kronik(&self.socket(), args, Some(&self.http))
     }
 
+    fn socket_reminder(&self) -> String {
+        format!(
+            "         (each with --socket {})\n",
+            self.socket().display()
+        )
+    }
+
     fn run_with_input(&self, args: &[&str], input: &str) -> Out {
         kronik_with(
             &self.socket(),
@@ -152,6 +159,7 @@ fn explain_needs_no_daemon() {
 
     let o = kronik(&none, &["explain", "--list"], None);
     assert_eq!(o.code, 0, "{o:?}");
+    assert!(!o.stdout.contains("--socket"), "{o:?}");
     for want in [
         "Concepts\n",
         "\nError codes\n",
@@ -549,6 +557,7 @@ fn build_checks_node_before_the_typescript_toolchain() {
 fn every_command_against_a_daemon() {
     let dir = tempfile::tempdir().unwrap();
     let d = Daemon::start(dir.path());
+    let reminder = d.socket_reminder();
 
     let o = d.run(&["actors", "list"]);
     assert_eq!(o.code, 0, "{o:?}");
@@ -654,8 +663,10 @@ fn every_command_against_a_daemon() {
     assert_eq!(o.code, 0, "{o:?}");
     assert_eq!(
         o.stdout,
-        "Dry run: the message is valid; nothing was sent\n\
-         Next     kronik send counter/a increment --reason test\n"
+        format!(
+            "Dry run: the message is valid; nothing was sent\n\
+             Next     kronik send counter/a increment --reason test\n{reminder}"
+        )
     );
 
     // A failing message is a failed turn and a dead letter.
@@ -720,9 +731,9 @@ fn every_command_against_a_daemon() {
     );
     assert!(o.stdout.contains("\nState    n = 2  (lsn "), "{o:?}");
     assert!(
-        o.stdout.ends_with(
-            "Next     kronik history counter/a\n         kronik actors timers counter/a\n"
-        ),
+        o.stdout.ends_with(&format!(
+            "Next     kronik history counter/a\n         kronik actors timers counter/a\n{reminder}"
+        )),
         "{o:?}"
     );
     let o = d.run(&["actors", "inspect", "notes/n"]);
@@ -754,7 +765,8 @@ fn every_command_against_a_daemon() {
     }
     let o = d.run(&["history", "counter/a", "--limit", "1"]);
     let lines: Vec<&str> = o.stdout.lines().collect();
-    assert_eq!(lines.len(), 4, "{o:?}");
+    assert_eq!(lines.len(), 5, "{o:?}");
+    assert_eq!(lines[4], reminder.trim_end());
     let before = lines[2]
         .strip_prefix("Next     kronik history counter/a --before ")
         .and_then(|rest| rest.strip_suffix(" --limit 1"))
@@ -809,7 +821,7 @@ fn every_command_against_a_daemon() {
         o.stdout,
         format!(
             "Dry run: the dead letter can be resent; nothing was sent\n\
-             Next     kronik dead-letters resend {failed} --reason retry\n"
+             Next     kronik dead-letters resend {failed} --reason retry\n{reminder}"
         )
     );
     // The input runs again as a new turn; `fail` fails every time.
@@ -1090,7 +1102,8 @@ fn m3_commands_against_a_daemon() {
     assert!(
         o.stdout.contains("  promote  counter b3:")
             && o.stdout.ends_with(&format!(
-                "Next     kronik rollback {epoch} --reason \"...\"\n"
+                "Next     kronik rollback {epoch} --reason \"...\"\n{}",
+                d.socket_reminder()
             )),
         "{o:?}"
     );

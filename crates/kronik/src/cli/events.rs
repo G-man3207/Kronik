@@ -869,7 +869,7 @@ mod tests {
                     endpoint: Ok(http::Endpoint::Unix(path)),
                     json: true,
                     token: Ok(Some("api-bearer".into())),
-                    url_flag: None,
+                    explicit_endpoint: false,
                 };
                 let url = if streaming {
                     target("/v1/events/stream", Some(selected), None)
@@ -1143,7 +1143,7 @@ mod tests {
             endpoint: Ok(http::Endpoint::Unix(dir.path().join("absent.sock"))),
             json: true,
             token: Ok(None),
-            url_flag: None,
+            explicit_endpoint: false,
         };
         for command in [
             EventsCommand::List {
@@ -1552,7 +1552,7 @@ mod tests {
             endpoint: Ok(http::Endpoint::Unix(socket)),
             json: true,
             token: Ok(Some("ordinary-api-fixture".into())),
-            url_flag: None,
+            explicit_endpoint: false,
         };
         let command = EventsCommand::Webhooks(WebhooksCommand::Replay {
             name: "proof:actor-native".into(),

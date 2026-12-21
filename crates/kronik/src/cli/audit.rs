@@ -675,7 +675,7 @@ mod tests {
                         endpoint: Ok(http::Endpoint::Unix(socket)),
                         json,
                         token: Ok(None),
-                        url_flag: None,
+                        explicit_endpoint: false,
                     };
                     let result = audit(
                         &ctx,

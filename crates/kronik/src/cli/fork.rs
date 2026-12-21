@@ -2803,7 +2803,7 @@ mod tests {
             endpoint: Ok(endpoint),
             json: false,
             token: Ok(None),
-            url_flag: None,
+            explicit_endpoint: false,
         }
     }
 

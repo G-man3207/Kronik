@@ -649,13 +649,15 @@ pub fn run(command: Command, global: &Global) -> ExitCode {
     {
         return exit;
     }
-    let endpoint = client_endpoint(global);
+    let remind_socket = global.socket.is_some()
+        && offline.is_none()
+        && !matches!(
+            command,
+            Command::Explain(_) | Command::Audit(audit::AuditCommand::Verify(_))
+        );
     let ctx = Ctx {
-        url_flag: global
-            .url
-            .as_ref()
-            .and_then(|_| endpoint.as_ref().ok().map(http::Endpoint::shown)),
-        endpoint,
+        explicit_endpoint: global.url.is_some() || remind_socket,
+        endpoint: client_endpoint(global),
         json: global.json,
         token: client_token_from(global.token.as_deref()),
     };
@@ -795,9 +797,8 @@ struct Ctx {
     /// `--token` or `$KRONIK_TOKEN`, sent as `Authorization: Bearer`, or why
     /// it is not a token.
     token: Result<Option<String>, ApiError>,
-    /// The endpoint as shown when it came from `--url`, for the reminder
-    /// under the next commands.
-    url_flag: Option<String>,
+    /// Whether to remind the operator of an explicit API target under `Next`.
+    explicit_endpoint: bool,
 }
 
 /// The API to talk to: `--url`, else `--socket`, else `$KRONIK_URL`, else
@@ -991,18 +992,29 @@ impl Ctx {
         let _ = out.flush();
     }
 
-    /// Prints human output; when the command was given `--url`, its `Next`
-    /// commands get a reminder that they need it too.
+    /// Prints human output, including the API target for the next commands.
     fn print(&self, text: &str) {
         let mut out = io::stdout().lock();
         let _ = out.write_all(text.as_bytes());
-        if let Some(url) = &self.url_flag
+        if self.explicit_endpoint
+            && let Ok(endpoint) = &self.endpoint
             && text.lines().any(|l| l.starts_with("Next "))
         {
-            let _ = writeln!(
-                out,
-                "         (each with --url {url}, or export KRONIK_URL={url})"
-            );
+            let _ = match endpoint {
+                http::Endpoint::Unix(path) => match path.to_str() {
+                    Some(path) => {
+                        writeln!(out, "         (each with --socket {})", shell_quote(path))
+                    }
+                    None => writeln!(out, "         (each with the same --socket path)"),
+                },
+                http::Endpoint::Tcp { .. } => {
+                    let url = endpoint.shown();
+                    writeln!(
+                        out,
+                        "         (each with --url {url}, or export KRONIK_URL={url})"
+                    )
+                }
+            };
         }
         let _ = out.flush();
     }
@@ -1042,11 +1054,13 @@ impl Ctx {
             return;
         }
         let mut text = error_text(e);
-        if let Some(url) = &self.url_flag
+        if self.explicit_endpoint
+            && let Ok(endpoint @ http::Endpoint::Tcp { .. }) = &self.endpoint
             && text
                 .lines()
                 .any(|l| l.starts_with("hint:") && l.contains("kronik "))
         {
+            let url = endpoint.shown();
             text.push_str(&format!(
                 "       (the hint's command with --url {url}, or export KRONIK_URL={url})\n"
             ));
