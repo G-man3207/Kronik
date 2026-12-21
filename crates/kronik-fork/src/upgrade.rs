@@ -230,11 +230,7 @@ async fn run_check(
     let fork_lsn = match found.roots.last() {
         Some(newest) => {
             let since = newest.logical_time_ms.saturating_sub(window_ms);
-            found
-                .roots
-                .iter()
-                .find(|r| r.logical_time_ms >= since)
-                .map_or(head, |r| r.start_lsn - 1)
+            found.first_start(since).map_or(head, |lsn| lsn - 1)
         }
         None => head,
     };

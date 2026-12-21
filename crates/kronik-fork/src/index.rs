@@ -184,6 +184,8 @@ pub struct ProductionIndex {
     turns: BTreeMap<Vec<u8>, Lsn>,
     /// Turn LSNs by root id, in LSN order.
     trees: BTreeMap<String, Vec<Lsn>>,
+    /// Caller commit LSN to the first synchronous callee commit in its call chain.
+    pub(crate) call_starts: BTreeMap<Lsn, Lsn>,
     pub roots: Vec<RootInput>,
     root_time_highs: std::sync::OnceLock<Vec<(u64, usize)>>,
     /// Turn LSNs whose guest read a value whose subject was erased: in its
@@ -313,6 +315,7 @@ impl ProductionIndex {
     ) -> ProductionIndex {
         let mut turns = BTreeMap::new();
         let mut trees: BTreeMap<String, Vec<Lsn>> = BTreeMap::new();
+        let mut call_starts = BTreeMap::new();
         let mut roots = Vec::new();
         let mut arrived = BTreeSet::new();
         let mut begins: BTreeMap<Vec<u8>, Lsn> = BTreeMap::new();
@@ -333,6 +336,23 @@ impl ProductionIndex {
             let Some(key) = &t.causal_key else { continue };
             turns.insert(causal::encode(key), c.lsn);
             trees.entry(key.root.clone()).or_default().push(c.lsn);
+            if c.lsn > fork_lsn
+                && let Some(actor) = &t.actor
+            {
+                for effect in &t.effects {
+                    if effect.kind != "actor.call" || effect.timed_out_call() {
+                        continue;
+                    }
+                    let child = causal::child(key, &ActorRef::from_pb(actor), effect.ordinal);
+                    if let Some(&callee) = turns.get(&causal::encode(&child))
+                        && callee > fork_lsn
+                    {
+                        let first = call_starts.get(&callee).copied().unwrap_or(callee);
+                        call_starts.insert(c.lsn, first);
+                        break;
+                    }
+                }
+            }
             if c.lsn <= fork_lsn || !starts_replay(t, shard.as_ref()) {
                 continue;
             }
@@ -389,6 +409,7 @@ impl ProductionIndex {
             records,
             turns,
             trees,
+            call_starts,
             roots,
             root_time_highs: std::sync::OnceLock::new(),
             erased_turns: BTreeSet::new(),
@@ -622,6 +643,10 @@ impl ProductionIndex {
     pub fn record(&self, lsn: Lsn) -> Option<&Committed> {
         lsn.checked_sub(self.first_lsn())
             .and_then(|i| self.records.get(i as usize))
+    }
+
+    pub(crate) fn call_start(&self, lsn: Lsn) -> Lsn {
+        self.call_starts.get(&lsn).copied().unwrap_or(lsn)
     }
 
     /// The production turn with this causal key.

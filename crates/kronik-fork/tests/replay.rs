@@ -1446,6 +1446,134 @@ fn identity_replay_over_turns_past_their_effect_bytes_is_empty() {
     assert_eq!(hits.load(Ordering::SeqCst), 3);
 }
 
+#[test]
+fn an_independent_input_after_a_synchronous_call_sees_its_write() {
+    replay_overlapping_call(false);
+}
+
+#[test]
+fn a_synchronous_call_sees_an_independent_input_that_committed_after_the_caller_began() {
+    replay_overlapping_call(true);
+}
+
+fn replay_overlapping_call(independent_first: bool) {
+    use kronik_core::ids::ActorRef;
+    use kronik_sched::{NodeConfig, SwitchHold};
+
+    let dir = tempdir();
+    let hold = Arc::new(SwitchHold::default());
+    hold.release.add_permits(1);
+    let p = Proc::start_with(
+        dir.path(),
+        NodeConfig {
+            concurrency: 8,
+            test_hold_switch: Some(hold.clone()),
+            ..NodeConfig::default()
+        },
+    );
+    let fork_lsn = p.node.applied_lsn();
+    let send = |actor: &str, name: &str, body: &str| {
+        let actor = ActorRef::parse(actor).unwrap();
+        let message = msg(name, body);
+        let node = p.node.clone();
+        let owner = p.owner();
+        p.rt.spawn(async move {
+            node.send(actor, message, audit(), false, owner)
+                .await
+                .unwrap()
+                .unwrap()
+        })
+    };
+    let parked = |n| {
+        wait_until("the turn to park before commit", || {
+            hold.turn_commit_parked.load(Ordering::SeqCst) == n
+        });
+    };
+    hold.park_turn_commit.store(true, Ordering::SeqCst);
+    let (caller, expected) = if independent_first {
+        let allow = send("counter/b", "allow", "");
+        parked(1);
+        let caller = send("counter/a", "call", "counter/b flaky");
+        wait_until("A to begin while B is busy", || {
+            !p.node.store().db().open_turns().unwrap().is_empty()
+        });
+        hold.park_turn_commit.store(false, Ordering::SeqCst);
+        hold.turn_commit_release.add_permits(1);
+        assert_eq!(reply(&p.rt.block_on(allow).unwrap().outcome), "allowed");
+        (caller, "reply 1")
+    } else {
+        let caller = send("counter/a", "call", "counter/b allow");
+        parked(1);
+        hold.turn_commit_release.add_permits(1);
+        parked(2);
+        hold.park_turn_commit.store(false, Ordering::SeqCst);
+        assert_eq!(reply(&p.send("counter/b", "flaky", "").outcome), "1");
+        hold.turn_commit_release.add_permits(1);
+        (caller, "reply allowed")
+    };
+    assert_eq!(reply(&p.rt.block_on(caller).unwrap().outcome), expected);
+
+    let index =
+        p.rt.block_on(ProductionIndex::load_from(
+            p.node.reader(),
+            None,
+            fork_lsn,
+            p.node.applied_lsn(),
+        ))
+        .unwrap();
+    let [independent, caller] = index.roots.as_slice() else {
+        panic!("expected two roots");
+    };
+    let callee = index.tree(caller)[0].0;
+    let first = independent.lsn.min(callee);
+    let second = independent.lsn.max(callee);
+    assert!(caller.start_lsn < first && second < caller.lsn);
+    assert_eq!(independent.lsn < callee, independent_first);
+
+    for mode in [Mode::Continuous, Mode::Both] {
+        let out = replay(&p, None, fork_lsn, &opts(mode), 2);
+        assert!(!out.diff.summary.changed, "{mode:?}: {}", json(&out));
+        let fork = out.continuous.unwrap();
+        let turns = fork.turns();
+        assert_eq!(
+            turns.iter().map(|t| t.prod_lsn).collect::<Vec<_>>(),
+            [Some(first), Some(second), Some(caller.lsn)]
+        );
+        assert_eq!(fork_reply(&turns[0]), "allowed");
+        assert_eq!(fork_reply(&turns[1]), "1");
+        assert_eq!(fork_reply(&turns[2]), expected);
+        assert_eq!(
+            fork.store
+                .db()
+                .kv_get("counter", "b", "n")
+                .unwrap()
+                .as_deref(),
+            Some(b"1".as_slice())
+        );
+    }
+
+    let checked =
+        p.rt.block_on(kronik_fork::upgrade::check(
+            p.node.env(),
+            dir.path(),
+            Duration::from_secs(3600),
+            2,
+            None,
+        ))
+        .unwrap();
+    let report = checked.report;
+    assert!(
+        report.passed,
+        "{}",
+        String::from_utf8_lossy(&checked.diff_bytes)
+    );
+    assert_eq!(report.fork_lsn, caller.start_lsn - 1);
+    assert_eq!(
+        (report.root_inputs, report.turns, report.unverifiable),
+        (2, 3, 0)
+    );
+}
+
 /// F5: a fork replay with one worker over calls (one to another actor, and
 /// counter/a calling counter/b, whose `call` calls counter/x) on a daemon
 /// that runs one turn at a time. Its instance pool was sized by

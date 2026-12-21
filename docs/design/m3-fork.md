@@ -82,8 +82,8 @@ the root id).
 - Timers set inside an isolated tree fire only where production fired the
   same timer in the window: the fork's timer turn gets the production timer
   turn's causal key exactly when the fork set the same timer, and it runs
-  at that turn's place. Before that turn (and any other matched consequence
-  committed after the root), the overlay applies the production records in
+  at that turn's place. Before any matched consequence, including a call
+  that commits before the root, the overlay applies the production records in
   between that are not part of this tree, so the turn reads the state
   production had there. A later root's write of the same key is not a
   difference of this tree. Other timers do not fire (continuous replay shows
@@ -124,8 +124,13 @@ the root id).
   serialized in that order. So matched turns run in production order and
   new turns run right after their causal parent.
 - **Calls** run the callee's turn in the fork (re-executed, not taken from
-  the recording); its result is internal. The call's record names that
-  fork turn as its callee source (`callee_source`: the fork's name and the
+  the recording); its result is internal. On a single node, continuous
+  replay starts a matched caller at the first synchronous callee's commit
+  position, not at the caller's begin or commit. Later calls and the caller's
+  own commit wait for their recorded positions. An independent input to the
+  callee thus sees the call's writes only if it followed the call in production.
+  The call's record names that fork turn as its callee source
+  (`callee_source`: the fork's name and the
   turn's LSN in the fork's store), as production names the callee's turn
   in its log, so a reply over what the caller may take is withheld and
   recorded as `HOST_REDACTION_FAILURE` with the callee's status, as in

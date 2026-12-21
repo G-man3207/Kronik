@@ -879,11 +879,7 @@ impl Proposals {
             return Ok((head, None));
         };
         let start = newest.logical_time_ms.saturating_sub(window_ms);
-        let mut fork_lsn = found
-            .roots
-            .iter()
-            .find(|r| r.logical_time_ms >= start)
-            .map_or(head, |r| r.start_lsn - 1);
+        let mut fork_lsn = found.first_start(start).map_or(head, |lsn| lsn - 1);
         // Turns before the base, inside the window, cannot be replayed.
         let mut cut = base_time.filter(|t| *t >= start).map(|_| diff::WindowCut {
             window_ms,
@@ -895,11 +891,11 @@ impl Proposals {
         // oldest point a fork may take.
         if let Some(cutoff) = self.node.retention_cutoff()?
             && start < cutoff
-            && let Some(first) = found.roots.iter().find(|r| r.logical_time_ms >= cutoff)
+            && let Some(first) = found.first_start(cutoff)
         {
-            let before = first.start_lsn - 1;
+            let before = first - 1;
             let at = match self.node.logical_time_at(before).await? {
-                Some(t) if t < cutoff => first.start_lsn,
+                Some(t) if t < cutoff => first,
                 _ => before,
             };
             if at > fork_lsn {

@@ -32,6 +32,17 @@ pub struct WindowFound {
     pub engine: Option<String>,
 }
 
+impl WindowFound {
+    /// Overlapping roots need not finish in the order they started.
+    pub(crate) fn first_start(&self, since: u64) -> Option<Lsn> {
+        self.roots
+            .iter()
+            .filter(|r| r.logical_time_ms >= since)
+            .map(|r| r.start_lsn)
+            .min()
+    }
+}
+
 /// Applied segment marks from a branch `state.db`, oldest first.
 pub fn read_segments(state_db: &Path) -> Result<Vec<(Lsn, Lsn, u64)>, String> {
     let conn =
