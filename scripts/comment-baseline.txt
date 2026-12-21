@@ -506,7 +506,7 @@
 6 649ee1e46251427fa2e4 scripts/cluster-leave.py
 2 8cae5a9824c70679f608 scripts/cluster-lists.py
 2 e19650b023ec8efb3bd9 scripts/cluster-partition.py
-4 398cc2eb68b579b3cc15 scripts/cluster-privacy.py
+3 e21cdd8eeefa0b425e7f scripts/cluster-privacy.py
 3 1f56fd4f973c6b2d8336 scripts/cluster-retention.py
 1 0b8e8202a91d4db311bc scripts/cluster-secrets.py
 19 67ddc8590069b3ed007f scripts/cluster-sim.sh
