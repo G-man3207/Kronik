@@ -157,6 +157,20 @@ impl Drop for FetchGuard<'_> {
 }
 
 impl Ctx {
+    pub async fn remove_config(&self, name: &str, mut bundle: PathBuf, operation: &str) {
+        bundle.push("config.json");
+        if let Err(error) = self.env.fs.remove_file(bundle).await
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                foreign = name,
+                operation,
+                error = ?error.kind(),
+                "removing temporary config.json failed"
+            );
+        }
+    }
+
     /// With a reserve, check and write one image or fork copy at a time.
     /// An owned guard can follow a blocking copy even if its caller goes away.
     pub async fn admit_image(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
@@ -751,15 +765,15 @@ async fn cleanup(ctx: &Ctx, a: &Actor, child: Option<Arc<dyn Process>>) -> bool 
         tracing::warn!(foreign = %name, error = %e, "deleting the microVM jail failed; the next start retries");
     }
     a.pool.clear();
+    ctx.remove_config(&name, ctx.paths.bundle(&name), "teardown")
+        .await;
     let netns = ctx.paths.netns(&name);
-    let config = ctx.paths.bundle(&name).join("config.json");
     let _ = ctx
         .env
         .blocking("foreign-cleanup", move || {
             if let Err(e) = crate::sys::delete_netns(&netns) {
                 tracing::warn!(path = %netns.display(), error = %e, "deleting the network namespace failed");
             }
-            let _ = std::fs::remove_file(config);
         })
         .await;
     oom
@@ -929,9 +943,7 @@ async fn start(ctx: &Arc<Ctx>, a: &Arc<Actor>) -> Result<Arc<dyn Process>, Strin
         Ok(child) => child,
         Err(e) => {
             // No runtime read config.json: its secret values go now.
-            let config = ctx.paths.bundle(&name).join("config.json");
-            let _ = env
-                .blocking("foreign-config", move || std::fs::remove_file(config))
+            ctx.remove_config(&name, ctx.paths.bundle(&name), "failed_launch")
                 .await;
             return Err(format!("starting {}: {e}", a.runtime.program.display()));
         }
@@ -944,9 +956,7 @@ async fn start(ctx: &Arc<Ctx>, a: &Arc<Actor>) -> Result<Arc<dyn Process>, Strin
             // The runtime read config.json when it created the container;
             // the copy with the secret values goes now, not at the stop
             // (runsc keeps its own in its state file under run_dir, §9).
-            let config = ctx.paths.bundle(&name).join("config.json");
-            let _ = env
-                .blocking("foreign-config", move || std::fs::remove_file(config))
+            ctx.remove_config(&name, ctx.paths.bundle(&name), "readiness")
                 .await;
             Ok(child)
         }

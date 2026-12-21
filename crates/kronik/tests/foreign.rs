@@ -715,6 +715,7 @@ fn foreign_actors_end_to_end() {
     // part of the path.
     let cgroup = actor_cgroup(&d, &runsc_root, "echo");
     assert!(cgroup.exists(), "no cgroup for echo: {cgroup:?}");
+    std::fs::create_dir(dir.join("data/foreign/actors/echo/bundle/config.json")).unwrap();
     d.ok(
         "DELETE",
         "/v1/foreign/echo",
@@ -763,8 +764,15 @@ fn foreign_actors_end_to_end() {
     d.term();
     let leaks = files_containing(&dir.join("data"), SECRET.as_bytes());
     assert!(leaks.is_empty(), "the secret is in {leaks:?}");
-    let serve_log = std::fs::read_to_string(dir.join("serve.log")).unwrap();
+    let serve_log = d.serve_log();
     assert!(!serve_log.contains(SECRET));
+    let mut warnings = serve_log
+        .lines()
+        .filter(|line| line.contains("removing temporary config.json failed"));
+    let warning = warnings.next().expect("failed removal was not logged");
+    assert!(warning.contains("WARN") && warning.contains("echo"));
+    assert!(warning.contains("teardown") && warning.contains("IsADirectory"));
+    assert_eq!(warnings.next(), None, "an absent config is harmless");
 }
 
 /// #1932: the export and mutation matrices (`audit.rs`, `mutations.rs`)

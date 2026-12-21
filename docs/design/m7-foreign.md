@@ -217,9 +217,9 @@ systemd and stays.
 - The bundle is rebuilt only when its marker (`bundle/.kronik-bundle`, the
   manifest digest and the bundle format version) differs. Format 3
   replaces bundles that could mishandle nested opaque whiteouts (#2275)
-  or non-UTF-8 whiteout names (#1788). `config.json` is
-  written at every start and deleted as soon as the sandbox is running (the
-  runtime has read it), so secret values do not stay on disk.
+  or non-UTF-8 whiteout names (#1788). The supervisor writes `config.json`
+  at every start and tries to delete it as soon as the sandbox is running
+  (the runtime has read it), to keep secret values off disk after startup.
 - A start that rebuilds the bundle first reads every layer through SHA-256.
   A layer whose bytes no longer match its digest, even at the right size,
   is deleted and fetched again from the record's source before the unpack;
@@ -254,8 +254,8 @@ prints what it could not remove. Against a nonroot installation it works as
 the data directory's owner, in the pinned user namespace when a runtime
 directory exists; a runtime directory that is gone is not recreated. Without systemd, run it after a crash.
 runsc's own state file (`<run>/runsc/<id>_sandbox:<id>.state`, mode 0640,
-which holds the spec) goes with `runsc delete`. A `config.json` also goes
-when the runtime cannot be spawned.
+which holds the spec) goes with `runsc delete`. The supervisor also tries
+to remove `config.json` when the runtime cannot be spawned and at teardown.
 
 **Start** (per actor, one supervisor task): build the bundle if needed,
 create the network namespace (§6), write `config.json`, then spawn through
@@ -412,10 +412,11 @@ unmask what the old value printed. A version deleted from the store has its
 ciphertext wiped and cannot be scrubbed after a daemon restart. The
 program in the sandbox sees the values, which is the same trust as
 `secret-reveal:<name>` (I8): it can leak them over the boundary.
-`config.json` holds the values only until the sandbox is running (§4); it
-is written with mode 0600 in a 0700 directory. A secret deleted from the
-store makes the next start fail (status `backoff`, error
-`SECRET_NOT_FOUND: <name>`).
+`config.json` holds the values during startup (§4) and is written with
+mode 0600 in a 0700 directory. If removal fails, the daemon warns with the
+actor, operation and error kind, never the values. A missing file is harmless.
+A secret deleted from the store makes the next start fail (status `backoff`,
+error `SECRET_NOT_FOUND: <name>`).
 
 The values come from the node's secret resolver, as the effects of turns get
 theirs (docs/design/m23-secret-backends.md §6): the built-in store for a name

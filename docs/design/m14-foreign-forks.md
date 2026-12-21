@@ -101,10 +101,11 @@ values the program was given (m7-foreign §9): directories are 0700, files
 0600. The copied data keeps modes and owners but, as unpacked images
 (m7-foreign), never setuid or setgid bits. A rotated or deleted secret's old value stays in the checkpoints kept
 (`checkpoints_kept`) until they age out; remove and add the actor again to
-drop them at once. A copy deletes its bundle's `config.json` once it runs,
-as production's sandbox does, and `kronik foreign cleanup` removes copy
-bundles' `config.json` and partial (`.tmp-`) checkpoints a stopped daemon
-left. A checkpoint is not written while the disk is below `[log]
+drop them at once. Once a copy runs, the daemon tries to delete its bundle's
+`config.json` and warns on failure, as for production's sandbox.
+`kronik foreign cleanup` removes copy bundles' `config.json` and partial
+(`.tmp-`) checkpoints a stopped daemon left. A checkpoint is not written
+while the disk is below `[log]
 disk_reserve` or when its data would not fit above it, and a fork gets no
 copy that would not fit (the actor is `recorded`, with the reason). The
 data and the sandbox's memory limit are compared with the room before the

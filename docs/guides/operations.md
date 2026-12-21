@@ -4435,6 +4435,12 @@ shows `stopping` and the result of the attempt to kill it. If `runsc` is
 unavailable, restore it at `[foreign] runsc_path`. The supervisor retries
 forced removal with backoff and starts a replacement only after the old
 sandbox exits. Calls return `FOREIGN_UNAVAILABLE` while it is stopping.
+If the daemon warns `removing temporary config.json failed`, the private
+bundle file may still contain injected secrets. The warning names the actor
+(`foreign`), the operation (`readiness`, `failed_launch`, `teardown` or
+`copy_start`) and the kind of file system error, never the contents. Check
+the file system and permissions without printing the file. The supervisor
+tries again at teardown if the actor is running.
 
 What each started actor costs is in [`/metrics`](#metrics-and-healthz):
 `kronik_foreign_cpu_seconds`, `kronik_foreign_memory_bytes` and
