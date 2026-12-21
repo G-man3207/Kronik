@@ -444,16 +444,14 @@ async fn a_failed_caller_keeps_one_orphan_until_its_remote_compensation_commits(
     }
 }
 
-#[tokio::test]
-async fn a_lost_answer_does_not_rerun_the_callee_or_release_compensation_for_an_unrun_call() {
-    let code = code();
+async fn timeout(code: &CodeStore, op: &str) -> [Vec<pb::TurnRecord>; 3] {
     let b = actor(2);
     let mut logs = recording(
-        &code,
+        code,
         vec![input(
             &caller(),
             10,
-            "call-fail",
+            op,
             &format!("{b} increment increment"),
         )],
     )
@@ -463,7 +461,86 @@ async fn a_lost_answer_does_not_rerun_the_callee_or_release_compensation_for_an_
     effect.response = None;
     effect.callee_source = None;
     logs[2][0].logical_time_ms = 20;
-    logs[2][1].logical_time_ms = 30;
+    if let Some(compensation) = logs[2].get_mut(1) {
+        compensation.logical_time_ms = 30;
+    }
+    logs
+}
+
+fn with_receipt(mut logs: [Vec<pb::TurnRecord>; 3], ran: bool) -> History {
+    let failed = logs[0].pop().unwrap();
+    let receipt = pb::CallReceipt {
+        call_message_id: causal::message_id(
+            failed.causal_key.as_ref().unwrap(),
+            failed.effects[0].ordinal,
+        ),
+        callee: Some(actor(2).to_pb()),
+        shard: 2,
+        lsn: 1,
+        state: if ran {
+            pb::call_receipt::State::Committed
+        } else {
+            pb::call_receipt::State::Failed
+        } as i32,
+    };
+    let mut h = history_of(logs);
+    log(
+        h.data.path(),
+        0,
+        &[Record::TurnRecord(failed), Record::CallReceipt(receipt)],
+    );
+    h.heads[0] = 2;
+    h
+}
+
+#[tokio::test]
+async fn a_caller_snapshot_preserves_late_calls_and_their_compensations() {
+    let code = code();
+    let b = actor(2);
+    for (op, expected) in [("call-fail", b"4"), ("call", b"2")] {
+        let logs = timeout(&code, op).await;
+        let h = if op == "call-fail" {
+            with_receipt(logs, true)
+        } else {
+            history_of(logs)
+        };
+        let before = fork(&h, &code, "counter-step2", Point::Time(10)).await;
+        let shards = before.continuous().await.unwrap();
+        let trees = before.isolated().await.unwrap();
+        assert_eq!(
+            shards[2].store.db().kv_get("counter", &b.key, "n").unwrap(),
+            Some(expected.to_vec())
+        );
+        let source = &before.setups[0].index;
+        let store = cursor(source).unwrap();
+        advance(&store, source, source.fork_lsn).unwrap();
+        let snap = snapshots::snapshots_dir(h.data.path(), "main")
+            .join(format!("{:020}", source.fork_lsn));
+        publish_snapshot(&snap, store.snapshot_to(&snap).unwrap());
+
+        let after = fork(&h, &code, "counter-step2", Point::Time(10)).await;
+        assert_eq!(after.setups[0].index.base.as_ref().unwrap().lsn, 1);
+        let replayed = after.continuous().await.unwrap();
+        let isolated = after.isolated().await.unwrap();
+        distributed::continuous(&replayed, &shards);
+        distributed::isolated(&isolated, &trees);
+        distributed::assert_both(&h, &code, &before, &shards, &trees).await;
+        let rules = RuleSet::defaults();
+        let a = before
+            .compare(Default::default(), &rules, trees, shards)
+            .unwrap();
+        let b = after
+            .compare(Default::default(), &rules, isolated, replayed)
+            .unwrap();
+        assert_eq!(a.bytes, b.bytes);
+    }
+}
+
+#[tokio::test]
+async fn a_lost_answer_does_not_rerun_the_callee_or_release_compensation_for_an_unrun_call() {
+    let code = code();
+    let b = actor(2);
+    let mut logs = timeout(&code, "call-fail").await;
     for ran in [true, false] {
         if !ran {
             logs[2].truncate(1);
@@ -478,36 +555,12 @@ async fn a_lost_answer_does_not_rerun_the_callee_or_release_compensation_for_an_
             });
         }
         let turns = logs[2].len();
-        let mut h = history_of(logs.clone());
-        let failed = &logs[0][0];
-        let receipt = pb::CallReceipt {
-            call_message_id: causal::message_id(
-                failed.causal_key.as_ref().unwrap(),
-                failed.effects[0].ordinal,
-            ),
-            callee: Some(b.to_pb()),
-            shard: 2,
-            lsn: 1,
-            state: if ran {
-                pb::call_receipt::State::Committed
-            } else {
-                pb::call_receipt::State::Failed
-            } as i32,
-        };
-        log(
-            h.data.path(),
-            0,
-            &[
-                Record::TurnRecord(failed.clone()),
-                Record::CallReceipt(receipt),
-            ],
-        );
-        h.heads[0] = 2;
+        let h = with_receipt(logs.clone(), ran);
         let window = h.capture(Start::At(Point::Time(20)), Point::Head).await;
         assert_eq!(window.start.positions, [2, 0, 1]);
         assert_eq!(window.end.positions, h.heads);
         if ran {
-            let id = &failed.compensations[0].message_id;
+            let id = &logs[0][0].compensations[0].message_id;
             assert_eq!(&window.start.pending[0].1.message_id, id);
             assert_eq!(window.end.unacknowledged, [(0, id.clone())]);
         } else {

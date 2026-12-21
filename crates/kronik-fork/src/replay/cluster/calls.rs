@@ -67,16 +67,20 @@ impl ClusterReplay {
                 let Some(step) = parent.path.pop() else {
                     continue;
                 };
-                let Some((lsn, caller)) = source.turn(&parent) else {
+                let (lsn, timeout, unverified) = if let Some((lsn, caller)) = source.turn(&parent) {
+                    if lsn > source.fork_lsn {
+                        continue;
+                    }
+                    let timeout = caller
+                        .effects
+                        .iter()
+                        .any(|e| e.ordinal == step.ordinal && e.timed_out_call());
+                    (lsn, timeout, source.erased_turns.contains(&lsn))
+                } else if let Some(call) = self.snapshot_timeouts.get(&(i, c.lsn)) {
+                    (call.caller_lsn, true, call.erased)
+                } else {
                     continue;
                 };
-                if lsn > source.fork_lsn {
-                    continue;
-                }
-                let timeout = caller
-                    .effects
-                    .iter()
-                    .any(|e| e.ordinal == step.ordinal && e.timed_out_call());
                 if received {
                     if timeout {
                         finish(store, t, m)?;
@@ -104,7 +108,7 @@ impl ClusterReplay {
                         subject: body_subject(m.msg.as_ref()),
                         sql: false,
                         personal: true,
-                        unverified: source.erased_turns.contains(&lsn),
+                        unverified,
                     },
                 });
             }

@@ -91,7 +91,7 @@ async fn execute(
     .await
 }
 
-fn continuous(actual: &[ShardResult], expected: &[ShardResult]) {
+pub(super) fn continuous(actual: &[ShardResult], expected: &[ShardResult]) {
     assert_eq!(actual.len(), expected.len());
     for (a, b) in actual.iter().zip(expected) {
         assert_eq!(a.shard, b.shard);
@@ -104,7 +104,7 @@ fn continuous(actual: &[ShardResult], expected: &[ShardResult]) {
     }
 }
 
-fn isolated(actual: &[ClusterTree], expected: &[ClusterTree]) {
+pub(super) fn isolated(actual: &[ClusterTree], expected: &[ClusterTree]) {
     assert_eq!(actual.len(), expected.len());
     for (a, b) in actual.iter().zip(expected) {
         assert_eq!(a.root, b.root);
@@ -228,25 +228,7 @@ async fn a_snapshot_expiring_ingress_changes_neither_the_window_nor_the_worker_r
             .unwrap()
             .is_some()
     );
-    let manifest = snapshots::Manifest {
-        format: 1,
-        id: format!("main-{:020}", copy.lsn),
-        branch: "main".into(),
-        lsn: copy.lsn,
-        engine_version: kronik_runtime::ENGINE_VERSION.into(),
-        created_wall_ms: 20,
-        logical_time_ms: copy.logical_time_ms,
-        segments: vec![kronik_log::segment_name(1)],
-        files: Vec::new(),
-        state_hash: copy.state_hash,
-        reason: "manual".into(),
-        blobs: Default::default(),
-    };
-    std::fs::write(
-        snap.join("manifest.json"),
-        serde_json::to_vec(&manifest).unwrap(),
-    )
-    .unwrap();
+    publish_snapshot(&snap, copy);
 
     let after = source.reopen(dir.path()).await.unwrap();
     assert_eq!(after.shards[1].base.as_ref().unwrap().lsn, 2);

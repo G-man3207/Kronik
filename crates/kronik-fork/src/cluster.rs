@@ -83,6 +83,15 @@ pub struct Cut {
     pub unacknowledged: Vec<(u32, String)>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Timeout {
+    pub from: usize,
+    pub caller_lsn: Lsn,
+    pub erased: bool,
+}
+
+pub(crate) type Timeouts = std::collections::HashMap<(usize, Lsn), Timeout>;
+
 /// Each index covers `(start, end]` on its own shard, in shard number order.
 /// Cross-shard arrivals are not replay roots.
 pub struct ClusterWindow {
@@ -90,6 +99,7 @@ pub struct ClusterWindow {
     pub start: Cut,
     pub end: Cut,
     pub(crate) pinned: Arc<BTreeSet<ActorRef>>,
+    pub(crate) snapshot_timeouts: Timeouts,
     pub(crate) saved: Saved,
     pub(crate) privacy_stamp: blake3::Hash,
 }
@@ -342,6 +352,7 @@ impl ClusterHistory<'_> {
         }
         let end = self.cut(&stores, &saved.end, plan)?;
         Ok(ClusterWindow {
+            snapshot_timeouts: plan.snapshot_timeouts(&shards),
             shards,
             start,
             end,

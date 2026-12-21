@@ -56,6 +56,7 @@ struct Transit {
     reply: Option<Lsn>,
     call: bool,
     held: bool,
+    timeout_erased: Option<bool>,
 }
 
 type Messages = HashMap<(usize, usize, String), Transit>;
@@ -63,6 +64,7 @@ type HeldCompensations = HashMap<(usize, String), String>;
 
 pub(super) struct Plan {
     lines: Vec<Timeline>,
+    timeouts: Vec<((usize, Lsn), super::Timeout)>,
 }
 
 impl Plan {
@@ -247,6 +249,7 @@ impl Plan {
                 lines[i].requires(pos, 0, lsn);
             }
         }
+        let mut timeouts = Vec::new();
         for ((from, to, id), message) in messages {
             let mut received = message.received;
             if received.is_none()
@@ -268,6 +271,17 @@ impl Plan {
                 lines[from].requires(message.sent.unwrap_or(Lsn::MAX), to, lsn);
                 if !message.call {
                     lines[from].receipts.insert(id, (to, lsn));
+                } else if let (Some(erased), Some(caller_lsn)) =
+                    (message.timeout_erased, message.sent)
+                {
+                    timeouts.push((
+                        (to, lsn),
+                        super::Timeout {
+                            from,
+                            caller_lsn,
+                            erased,
+                        },
+                    ));
                 }
             }
             if let Some(ack) = message.ack {
@@ -285,7 +299,18 @@ impl Plan {
         for line in &mut lines {
             line.dependents.sort_unstable();
         }
-        Ok(Self { lines })
+        Ok(Self { lines, timeouts })
+    }
+
+    pub(super) fn snapshot_timeouts(&self, shards: &[super::ProductionIndex]) -> super::Timeouts {
+        self.timeouts
+            .iter()
+            .copied()
+            .filter(|&((to, lsn), call)| {
+                call.caller_lsn < shards[call.from].first_lsn()
+                    && (shards[to].first_lsn()..=shards[to].to_lsn).contains(&lsn)
+            })
+            .collect()
     }
 
     pub(super) fn consumed(&self, sender: usize, id: &str, cut: &Boundary) -> bool {
@@ -469,7 +494,7 @@ fn turn(
     held: &mut HeldCompensations,
     i: usize,
     lsn: Lsn,
-    t: pb::TurnRecord,
+    mut t: pb::TurnRecord,
 ) -> Result<(), LogError> {
     let owner = |actor: &pb::ActorRef| history.owner(&ActorRef::from_pb(actor)) as usize;
     if t.actor.as_ref().is_none_or(|actor| owner(actor) != i) {
@@ -497,6 +522,8 @@ fn turn(
                 .get_or_insert(lsn);
         }
     }
+    let erased = t.effects.iter().any(pb::EffectRecord::timed_out_call)
+        && crate::index::read_erased(&mut t, history.privacy);
     let key = t
         .causal_key
         .as_ref()
@@ -540,6 +567,7 @@ fn turn(
         let call = messages.entry((i, to, id)).or_default();
         call.sent = Some(lsn);
         call.call = true;
+        call.timeout_erased = e.timed_out_call().then_some(erased);
         if let Some(source) = &e.callee_source {
             if source.shard.is_some_and(|shard| shard as usize != to) || source.branch != "main" {
                 return Err(LogError::Corrupt("wrong callee history".into()));
