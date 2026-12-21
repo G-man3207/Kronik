@@ -1389,18 +1389,32 @@ fn proposal_status_suggests_approval_for_the_current_diff() {
     let made = run(&["--json", "propose", STEP2, "--reason", "step by 2"]).json();
     let id = made["proposal"]["id"].as_str().unwrap();
     let approve = || run(&["approve", id, "--reason", "reviewed"]);
+    let info = || run(&["--json", "proposal", "wait", id]).json();
     approve();
     traffic();
+    assert_error(
+        &d.run(&["promote", id, "--reason", "ship", "--dry-run"]),
+        "APPROVAL_REQUIRED",
+    );
+    let original = info();
+    assert_eq!(original["status"], "approved");
+    assert_eq!(original["diff_hash"], made["proposal"]["diff_hash"]);
     assert_error(
         &d.run(&["promote", id, "--reason", "ship"]),
         "APPROVAL_REQUIRED",
     );
+    let caught = info();
+    assert_eq!(caught["status"], "evaluated", "{caught}");
+    assert_eq!(caught["policy"]["outcome"], "require_approval");
+    assert_ne!(caught["diff_hash"], original["diff_hash"]);
+    assert_eq!(caught["approvals"][0]["diff_hash"], original["diff_hash"]);
     let status = || run(&["proposal", "status", id]).stdout;
     let hint = format!("kronik approve {id} --reason");
     let before = status();
     assert!(before.contains("APPROVAL REQUIRED"), "{before}");
     assert!(before.contains(&hint), "{before}");
     approve();
+    assert_eq!(info()["status"], "approved");
     let after = status();
     assert!(!after.contains(&hint), "{after}");
     assert!(after.contains(&format!("kronik promote {id}")), "{after}");

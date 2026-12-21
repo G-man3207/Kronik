@@ -2697,6 +2697,9 @@ Approves a proposal's diff when the policy requires an approval. The
 approval holds for that diff: if catch-up at promote changes the diff to a
 stricter outcome, to new changed targets, or no longer replays every root
 input the approved diff sampled, promote asks for a new one.
+When `promote` returns `APPROVAL_REQUIRED`, the proposal goes back to
+`evaluated`. Its `approvals` history still shows earlier reviews. A dry
+run leaves the saved status and diff unchanged.
 If the daemon stops after recording that new approval, you do not need
 to approve the same diff again on restart. A request for approval alone
 does not count.
