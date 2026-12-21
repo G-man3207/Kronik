@@ -576,12 +576,9 @@ impl Foreign {
         }
         // runsc read the spec when it restored the container; the copy with
         // the secret values goes now, as production's does once it runs.
-        {
-            let config = bundle.join("config.json");
-            let _ = env
-                .blocking("foreign-copy-config", move || std::fs::remove_file(config))
-                .await;
-        }
+        self.ctx
+            .remove_config(&spec.name, bundle, "copy_start")
+            .await;
         let started = env.clock.monotonic();
         loop {
             match crate::bridge::dial(&env, &copy.pool, &copy.dialer).await {
