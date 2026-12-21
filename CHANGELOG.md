@@ -16,6 +16,11 @@ until the v1.0 compatibility promise takes effect.
   the command you run. Without it, `$KRONIK_URL` can send the real change
   to a different daemon than the dry run.
 
+- **The GitHub Action reports an empty `promote` as unchanged (#2284).**
+  With an empty `proposal` input, the step succeeds without promoting
+  anything and sets `proposal-id` to an empty string, `outcome` to `none`
+  and `status` to `unchanged`.
+
 - **The CLI rejects invalid success responses (#2279).** `--json` reports
   `UNAVAILABLE` instead of printing a proxy page or an incomplete receipt.
   If a send or resend has an unknown outcome, check the actor's history

@@ -576,12 +576,14 @@ def newer_push_run(head):
 
 def promote(event):
     pid = inp("proposal")
+    r = blank(pid)
     if not pid:
         annotate("notice", "Kronik: nothing to promote: the input proposal is empty (the verify job proposed nothing)")
-        return dict(blank(), status="unchanged", outcome="none")
+        r.update(status="unchanged", outcome="none", summary="Nothing to promote: the proposal input is empty.")
+        report(r, render(r)[1])
+        return r
     sha = env("GITHUB_SHA")
     reason = inp("reason", f"GitHub {env('GITHUB_EVENT_NAME')} of {sha[:12]} to {env('GITHUB_REF')} by {env('GITHUB_ACTOR')}: {run_url()}")
-    r = blank(pid)
     try:
         fetch(r)
         if r["status"] == "promoted":
