@@ -67,9 +67,9 @@ pub struct ForkCreateArgs {
     /// The fork's name [default: generated].
     #[arg(long)]
     name: Option<String>,
-    /// A fork without access to personal data; always so for a token
-    /// without pii:read. Until privacy mode (M8) nothing is sealed, so the
-    /// flag is recorded and the fork sees the same values.
+    /// The fork's actors read subject-tagged values as pseudonyms, even
+    /// when privacy mode is off. Masking is automatic for tokens without
+    /// pii:read.
     #[arg(long)]
     no_pii: bool,
     #[command(flatten)]
