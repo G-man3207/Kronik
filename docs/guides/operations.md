@@ -4183,24 +4183,26 @@ scheduled fired.
   records that v0.6.5 wrote.
 - **A cluster.** Members of v0.6.5 know neither drains nor a check of each
   shard, so neither `kronik upgrade roll` nor the roll by hand above applies:
-  both refuse a member of v0.6.5 as one "seen by a version of kronik that
-  does not know drains". Change every member at once, with the cluster
-  stopped: stop the service on every member, run the new binary's `kronik
-  upgrade check` on each (it checks every shard that the member holds), put
-  the new binary in place on each, and start them all. Run every check
-  before the first start: a member started without its check refuses each
-  shard whose copy it has not seen switched, and one elected to shard 0
-  stops with `ENGINE_VERSION_MISMATCH`. This was drilled with three members
-  of the published v0.6.5 binary on one machine and 16 shards, with traffic
-  on every shard, messages and calls between shards and two subjects: each
-  member's check covered all 16 shards with about 450 root inputs and none
-  unverifiable, and after the start every shard had a leader, each member's
-  copy of each shard held one `EngineUpgrade`, retries of v0.6.5's requests
-  got their saved responses, and every counter was kept. A cluster cannot go
-  back to v0.6.5: a call between shards writes a record that v0.6.5 does not
-  know, and a cluster's backup ships shard 0 only
-  ([#2000](https://github.com/G-man3207/Kronik/issues/2000)). Try the
-  upgrade on a copy of the members first.
+  the roll refuses a member of v0.6.5 as one "seen by a version of kronik
+  that does not know drains", and `kronik node drain`, which the roll by
+  hand uses, as one that "runs a version of kronik that does not know
+  drains"; neither changes anything. Change every member at once, with the
+  cluster stopped: stop the service on every member, run the new binary's
+  `kronik upgrade check` on each (it checks every shard that the member
+  holds), put the new binary in place on each, and start them all. Run
+  every check before the first start: a member started without its check
+  refuses each shard whose copy it has not seen switched, and one elected
+  to shard 0 stops with `ENGINE_VERSION_MISMATCH`. This was drilled with
+  three members of the published v0.6.5 binary on one machine and 16
+  shards, with traffic on every shard, messages and calls between shards
+  and two subjects: each member's check covered all 16 shards with about
+  450 root inputs and none unverifiable, and after the start every shard
+  had a leader, each member's copy of each shard held one `EngineUpgrade`,
+  retries of v0.6.5's requests got their saved responses, and every counter
+  was kept. A cluster cannot go back to v0.6.5: a call between shards
+  writes a record that v0.6.5 does not know, and a cluster's backup ships
+  shard 0 only ([#2000](https://github.com/G-man3207/Kronik/issues/2000)).
+  Try the upgrade on a copy of the members first.
 
 ### Upgrading from v0.5.0
 

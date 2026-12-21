@@ -47,11 +47,13 @@ until the v1.0 compatibility promise takes effect.
   as a version without drains (#2406).** Against a cluster of v0.6.5 both
   stopped with `BAD_REQUEST: this member's status: missing field
   configuration_index`, and a member of v0.6.5 among newer ones looked as if
-  it did not answer. They now say that the member "is seen by a version of
-  kronik that does not know drains" and that its binary is changed by hand:
-  [Upgrading from v0.6.5](docs/guides/operations.md#upgrading-from-v065)
-  says how. `kronik cluster leave` still takes no such member's status as
-  confirming its removal.
+  it did not answer. Now the roll refuses with `BAD_REQUEST`: the member "is
+  seen by a version of kronik that does not know drains", and the drain with
+  `UNAVAILABLE`: the member "runs a version of kronik that does not know
+  drains". Neither changes anything; [Upgrading from
+  v0.6.5](docs/guides/operations.md#upgrading-from-v065) says how to change
+  the binaries by hand. `kronik cluster leave` still takes no such member's
+  status as confirming its removal.
 
 - **A start that loses a shard's leadership no longer reports a storage
   failure (#2406).** When a cluster member's start lost a shard's leadership
