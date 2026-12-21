@@ -40,8 +40,9 @@ moment, restarts it on the same data directory and checks:
   rebuilt from the log alone.
 
 At the end, a fork right after the setup (the deploys and grants) replays
-all of main's root inputs with the same code, and the behavior diff must be
-empty (identity replay).
+all of main's root inputs with the same code. There must be at least one
+root input and at least as many as acknowledged requests. Every root must
+be replayed and the behavior diff must be empty (identity replay).
 
 After that, a short privacy phase (--privacy-cycles): with the privacy mode on,
 a subject's turns make sealed HTTP requests, the subject is erased and the
@@ -287,6 +288,29 @@ def verify_dead_letters(daemon: Daemon, expected: dict[str, tuple[str, str]], cy
         missing = next(turn_id for turn_id in expected if turn_id not in seen)
         raise Violation(f"cycle {cycle}: missing dead letter {missing} for {expected[missing][0]}")
     return len(seen)
+
+
+def verify_identity_replay(daemon: Daemon, setup_lsn: int, report: dict, *, skip: bool) -> None:
+    if skip:
+        report["identity_replay"] = {"skipped": True}
+        return
+
+    daemon.cli("fork", "create", "--at", str(setup_lsn), "--name", "chaos-identity", "--reason", "chaos")
+    replay = daemon.cli("replay", "chaos-identity", "--reason", "chaos identity replay")
+    summary = replay.get("summary") if isinstance(replay, dict) else None
+    if not isinstance(summary, dict):
+        raise Violation("identity replay: missing or malformed summary")
+    report["identity_replay"] = {k: summary.get(k) for k in
+                                 ("root_inputs", "replayed", "changed", "divergent_turns", "confidence")}
+    roots, replayed = summary.get("root_inputs"), summary.get("replayed")
+    acknowledged = report["acknowledged"]
+    if (type(roots) is not int or roots <= 0 or roots < acknowledged
+            or type(replayed) is not int or replayed != roots):
+        raise Violation(f"incomplete identity replay: root_inputs={roots!r}, replayed={replayed!r}, "
+                        f"acknowledged={acknowledged}")
+    divergent = summary.get("divergent_turns")
+    if summary.get("changed") is not False or type(divergent) is not int or divergent != 0:
+        raise Violation(f"the identity replay is not empty: {json.dumps(replay)[:2000]}")
 
 
 def digest(data):
@@ -653,14 +677,7 @@ def main():
 
         # Identity replay: all of main's root inputs since the setup, through
         # the same code, must give an empty behavior diff.
-        if not args.skip_identity_replay:
-            daemon.cli("fork", "create", "--at", str(setup_lsn), "--name", "chaos-identity", "--reason", "chaos")
-            replay = daemon.cli("replay", "chaos-identity", "--reason", "chaos identity replay")
-            summary = replay.get("summary", {})
-            report["identity_replay"] = {k: summary.get(k) for k in
-                                         ("root_inputs", "replayed", "changed", "divergent_turns", "confidence")}
-            if summary.get("changed") is not False or summary.get("divergent_turns"):
-                raise Violation(f"the identity replay is not empty: {json.dumps(replay)[:2000]}")
+        verify_identity_replay(daemon, setup_lsn, report, skip=args.skip_identity_replay)
 
         if args.privacy_cycles:
             privacy_phase(daemon, data, target, args.privacy_cycles)

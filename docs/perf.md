@@ -982,8 +982,12 @@ acceptance scripts at the end of the list with the commands below. It does not r
     - keyed retries carry the same key and body.
   - Every 50 cycles and at the end, the recovered state (`state.db` and every
     SQL database) must equal the state rebuilt from the log alone.
-  - At the end, an identity replay of everything since the setup must give
-    an empty diff.
+  - At the end, the identity replay since setup must give an empty diff
+    with no divergent turns. `root_inputs` must be positive and at least
+    `acknowledged`: probes and effect messages can add roots beyond the
+    acknowledged HTTP requests. `replayed` must equal `root_inputs`.
+    With `--skip-identity-replay`, the JSON report shows
+    `"identity_replay": {"skipped": true}` instead of replay counts.
   - After that, a privacy phase (`--privacy-cycles`, 2 by default): with the
     privacy mode on, a subject's turns make sealed requests, every other
     subject is erased and the daemon is killed. Every history must answer
