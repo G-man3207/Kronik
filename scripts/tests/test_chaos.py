@@ -6,7 +6,7 @@ from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from chaos import Daemon, Violation, verify_dead_letters
+from chaos import Daemon, Violation, verify_dead_letters, verify_identity_replay
 
 UNKNOWN = "EFFECT_OUTCOME_UNKNOWN"
 
@@ -17,6 +17,48 @@ def letter(n):
 
 def failures(count):
     return {f"main:{n}": (f"counter/u{n}", UNKNOWN) for n in range(1, count + 1)}
+
+
+class CrashIdentityReplay(unittest.TestCase):
+    def setUp(self):
+        self.daemon = mock.Mock(spec=Daemon)
+        self.summary = {"root_inputs": 3, "replayed": 3, "changed": False, "divergent_turns": 0, "confidence": 1}
+        self.daemon.cli.return_value = {"summary": self.summary}
+
+    def test_all_roots_including_any_beyond_the_acknowledged_requests_are_replayed(self):
+        for acknowledged in (2, 3):
+            report = {"acknowledged": acknowledged}
+            verify_identity_replay(self.daemon, 4, report, skip=False)
+            self.assertEqual(report["identity_replay"], self.summary)
+
+    def test_an_empty_diff_does_not_prove_coverage(self):
+        cases = ((0, 0, 0), (3, 2, 2), (2, 2, 3), (2, 3, 2), (True, 1, 1), (1, True, 1), (2, 2.0, 2))
+        for roots, replayed, acknowledged in cases:
+            with self.subTest(roots=roots, replayed=replayed, acknowledged=acknowledged):
+                summary = self.summary | {"root_inputs": roots, "replayed": replayed}
+                self.daemon.cli.return_value = {"summary": summary}
+                with self.assertRaisesRegex(Violation, "incomplete identity replay"):
+                    verify_identity_replay(self.daemon, 4, {"acknowledged": acknowledged}, skip=False)
+
+    def test_missing_counts_cannot_pass_as_zero(self):
+        for field in ("root_inputs", "replayed", "divergent_turns"):
+            with self.subTest(field=field), self.assertRaises(Violation):
+                summary = self.summary.copy()
+                del summary[field]
+                self.daemon.cli.return_value = {"summary": summary}
+                verify_identity_replay(self.daemon, 4, {"acknowledged": 2}, skip=False)
+
+    def test_complete_replay_still_requires_an_empty_diff(self):
+        for change in ({"changed": True}, {"divergent_turns": 1}):
+            with self.subTest(change=change), self.assertRaisesRegex(Violation, "not empty"):
+                self.daemon.cli.return_value = {"summary": self.summary | change}
+                verify_identity_replay(self.daemon, 4, {"acknowledged": 2}, skip=False)
+
+    def test_explicit_skip_is_not_a_pass(self):
+        report = {"acknowledged": 2}
+        verify_identity_replay(self.daemon, 4, report, skip=True)
+        self.assertEqual(report["identity_replay"], {"skipped": True})
+        self.daemon.cli.assert_not_called()
 
 
 class CrashDeadLetters(unittest.TestCase):
