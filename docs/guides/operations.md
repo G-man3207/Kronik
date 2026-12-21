@@ -1580,14 +1580,19 @@ acme_directory = "https://acme-staging-v02.api.letsencrypt.org/directory"
 ```
 
 The account and the certificate are cached in
-`<data_dir>/tls/acme/<one directory per ACME server>/`, so a restart serves
-the cached certificate without a new order. The certificate is renewed 30
-days before it expires, or, when it lives less than 90 days (a private CA's
-certificate, or a public CA's short-lived profile), when the last third of
-its life begins. After a failure the gateway keeps serving the certificate it
-has and retries after 1 minute, doubling up to 1 hour. Until the first
-certificate arrives, TLS handshakes fail; the daemon log says why the order
-failed.
+`<data_dir>/tls/acme/<one directory per ACME server>/`. On restart, if the
+cached certificate does not cover every name in `[tls] domains`, the gateway
+immediately orders one for the full list. Names the old certificate covers
+keep working during the order. If it covers none of the configured names,
+the gateway does not serve it. Reordering the list or removing a name does
+not by itself trigger a new order.
+
+The gateway renews a certificate 30 days before it expires. For a certificate
+that lives less than 90 days (a private CA's certificate, or a public CA's
+short-lived profile), it renews when the last third of its life begins.
+After a failure the gateway keeps serving any certificate in use and retries
+after 1 minute, doubling up to 1 hour. Until the first certificate arrives,
+TLS handshakes fail; the daemon log says why the order failed.
 
 The cache contains private keys. The gateway creates directories with mode
 0700 and replaces each file atomically with mode 0600. It accepts an older
