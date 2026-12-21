@@ -108,6 +108,47 @@ fn error_code(out: &Output) -> String {
     v["error"]["code"].as_str().unwrap_or_default().to_owned()
 }
 
+#[test]
+fn a_dry_run_reminds_of_the_socket_that_overrode_the_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let staging = dir.path().join("team's staging");
+    std::fs::create_dir(&staging).unwrap();
+    let (d, _) = Daemon::start(&staging, false, &[]);
+    let token = d.token();
+    let run = |args: &[&str]| {
+        let out = command()
+            .current_dir(dir.path())
+            .env("KRONIK_URL", "http://localhost:1")
+            .args(["--socket", "team's staging/api.sock", "--token", &token])
+            .args([
+                "deploy",
+                &guest("counter"),
+                "--dry-run",
+                "--reason",
+                "review",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(!stdout.contains(&token));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains(&token));
+        stdout
+    };
+    let text = run(&[]);
+    assert!(
+        text.ends_with(&format!(
+            "Next     kronik deploy {} --reason review\n         (each with --socket 'team'\\''s staging/api.sock')\n",
+            guest("counter")
+        )),
+        "{text}"
+    );
+    let json: Value = serde_json::from_str(&run(&["--json"])).unwrap();
+    assert_eq!(json["dry_run"], true);
+    assert_eq!(json["deployment"]["lsn"], 0);
+}
+
 /// Criterion 1: the CLI against a remote API with `$KRONIK_URL` and
 /// `$KRONIK_TOKEN`, over TLS; plain HTTP only to this machine.
 #[test]

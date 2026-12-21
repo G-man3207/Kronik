@@ -51,6 +51,12 @@ a sync replay or a promote's catch-up may take), so a dead connection fails
 with `UNAVAILABLE` instead of hanging. [kronik proposal
 wait](#kronik-proposal-wait) bounds every poll by its `--timeout`.
 
+When you pass `--socket`, the CLI reminds you to add it to the `kronik`
+commands under `Next`, for example `(each with --socket '/run/staging api.sock')`.
+Include that flag when you repeat a dry run without `--dry-run`: otherwise
+`$KRONIK_URL` can send the change to a different daemon. Setting
+`$KRONIK_API_SOCKET` does not override `$KRONIK_URL`.
+
 When a command was given `--url`, the commands under `Next` are printed
 without it, followed by one reminder line: `(each with --url <url>, or
 export KRONIK_URL=<url>)`. An error whose hint names a command gets the
