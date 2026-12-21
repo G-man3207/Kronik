@@ -2611,6 +2611,11 @@ Shows a proposal as `kronik propose` did, with its current status; a
 [kronik proposal status](#kronik-proposal-status) does: the two are the
 same.
 
+For a [rollback by replay](#kronik-rollback), `Next` lists `kronik approve`
+before `kronik promote` even when the policy says `ALLOW`. Once the current
+diff is approved, `Next` skips the approval step. Promotion switches both
+main's state and its code.
+
 ```text
 $ kronik proposals show p-d8e829aa6c7a
 Proposal p-d8e829aa6c7a   counter   b3:d440473283f4 -> b3:9ae922b13c24   (promoted)
@@ -2693,10 +2698,11 @@ Proposal p-3c1f0e8a9b27   counter   b3:d440473283f4 -> b3:9ae922b13c24   (evalua
 
 `kronik approve <PROPOSAL> --reason <REASON> [--diff-hash <HASH>] [--dry-run]`
 
-Approves a proposal's diff when the policy requires an approval. The
-approval holds for that diff: if catch-up at promote changes the diff to a
-stricter outcome, to new changed targets, or no longer replays every root
-input the approved diff sampled, promote asks for a new one.
+Approves a proposal's diff. A rollback by replay always requires approval,
+even when the policy allows it. The approval holds for that diff: if
+catch-up at promote changes the diff to a stricter outcome, to new changed
+targets, or no longer replays every root input the approved diff sampled,
+promote asks for a new one.
 When `promote` returns `APPROVAL_REQUIRED`, the proposal goes back to
 `evaluated`. Its `approvals` history still shows earlier reviews. A dry
 run leaves the saved status and diff unchanged.

@@ -2712,6 +2712,17 @@ fn rollback_by_replay_against_a_daemon() {
     assert_eq!(o.code, 0, "{o:?}");
     let rid = o.stdout.split_whitespace().nth(2).unwrap().to_owned();
     assert!(rid.starts_with("r-"), "{o:?}");
+    let approve = format!("         kronik approve {rid} --reason \"...\"\n");
+    let promote = format!(
+        "         kronik promote {rid} --reason \"...\"   (switches main's state and code)\n"
+    );
+    let check_next = |out: &Out, approval: &str| {
+        assert_eq!(out.code, 0, "{out:?}");
+        let expected =
+            format!("\nPolicy   ALLOW\nNext     kronik diff show {rid} --md\n{approval}{promote}");
+        assert!(out.stdout.contains(&expected), "{expected}: {out:?}");
+    };
+    check_next(&o, &approve);
     for want in [
         format!("Rebase proposal {rid} rolls back epoch {epoch}: replayed main since lsn "),
         "\n  Irreversible  1 external effect of the rolled-back code the old code would not \
@@ -2719,17 +2730,21 @@ fn rollback_by_replay_against_a_daemon() {
             .to_owned(),
         "                http.fetch GET 127.0.0.1/v1/charges/{}/extra (ok, replay-safe) in main:"
             .to_owned(),
-        "\nPolicy   ALLOW\n".to_owned(),
-        format!("Next     kronik diff show {rid} --md\n"),
-        format!("         kronik approve {rid} --reason \"...\"\n"),
-        format!(
-            "         kronik promote {rid} --reason \"...\"   (switches main's state and code)\n"
-        ),
     ] {
         assert!(o.stdout.contains(&want), "{want}: {o:?}");
     }
     let v = d.run(&["--json", "proposals", "show", &rid]).json();
     assert_eq!(v["rebase"]["rolled_back_epoch"].to_string(), epoch, "{v}");
+    let check_status = |approval: &str| {
+        for [noun, verb] in [
+            ["proposal", "status"],
+            ["proposals", "show"],
+            ["proposal", "wait"],
+        ] {
+            check_next(&d.run(&[noun, verb, &rid]), approval);
+        }
+    };
+    check_status(&approve);
 
     // The switch needs an approval; then main runs the old code on the old
     // code's state.
@@ -2738,6 +2753,7 @@ fn rollback_by_replay_against_a_daemon() {
         "APPROVAL_REQUIRED",
     );
     assert_eq!(d.run(&["approve", &rid, "--reason", "read it"]).code, 0);
+    check_status("");
     let o = d.run(&["promote", &rid, "--reason", "undo"]);
     assert!(o.stdout.starts_with("Rebased main at lsn "), "{o:?}");
     for want in [

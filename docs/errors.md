@@ -35,7 +35,7 @@ entries are defined in [Concepts](concepts/glossary.md).
 | --- | --- | --- | --- |
 | [`ACTOR_NOT_FOUND`](#actor_not_found) | 404 | M1 | No such actor or actor type |
 | [`APPROVAL_DIFF_MISMATCH`](#approval_diff_mismatch) | 409 | M3 | The proposal's diff changed since the one the approval names |
-| [`APPROVAL_REQUIRED`](#approval_required) | 403 | M3 | The policy requires an approval first |
+| [`APPROVAL_REQUIRED`](#approval_required) | 403 | M3 | The proposal needs approval before promotion |
 | [`AUDIT_RANGE_GONE`](#audit_range_gone) | 410 | M28 | The requested log range is before the first retained record |
 | [`BAD_REQUEST`](#bad_request) | 400 | M1 | The request is malformed |
 | [`BLOB_MISSING`](#blob_missing) | 500 | M25 | A committed blob reference's bytes are not in the blob store |
@@ -164,15 +164,16 @@ See also: [`proposal`](concepts/glossary.md#proposal), [`behavior-diff`](concept
 
 ## APPROVAL_REQUIRED
 
-HTTP status 403, milestone M3. The policy requires an approval first.
+HTTP status 403, milestone M3. The proposal needs approval before promotion.
 
 Default hint: Read the diff, then run `kronik approve <proposal> --reason '...'`.
 
-The policy outcome for the proposal is `require_approval`, and no approval covers its current diff. Policies are CEL rules against the behavior diff, and the strictest outcome wins.
+No approval covers the proposal's current diff. Approval is required when the policy outcome is `require_approval` or the proposal rolls back a deployment by replay.
 
 Typical causes:
 
 - A rule such as `payments-must-be-exact` matched, for example because payment effects changed.
+- `kronik rollback --by-replay` created the proposal. Promotion switches both state and code, so it needs approval even when the policy says `allow`.
 - The proposal was approved, but catch-up at promote made the outcome stricter, changed new targets, or stopped replaying a root input the approved diff sampled. An approval applies only to the diff it was given for, so a new approval is required.
 
 To fix it, a human reads the diff and approves the proposal (from M5 this needs the `approve` scope), and then it is promoted:
