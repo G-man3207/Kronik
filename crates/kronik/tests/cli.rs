@@ -2236,6 +2236,20 @@ fn live_gets_are_counted_in_diffs_and_dry_runs() {
     let response = gateway_post(&d.http, "/counter/a/fetch-ok", &fetch);
     assert!(response.contains("TURN_FAILED"), "{response}");
 
+    run(&[
+        "propose",
+        COUNTER,
+        "--mode",
+        "both",
+        "--reason",
+        "live test",
+    ]);
+    assert_eq!(
+        hits.swap(0, std::sync::atomic::Ordering::SeqCst),
+        2,
+        "one live GET per replay pass"
+    );
+
     let check = |exact: u64, ratio: &str, pct: &str| {
         let args = [
             "propose",
