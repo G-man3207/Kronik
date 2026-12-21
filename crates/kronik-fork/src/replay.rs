@@ -9,6 +9,7 @@ mod settle_tests;
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::poll_fn;
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
@@ -423,8 +424,8 @@ struct Pending {
 /// What the scheduler runs next at its order key.
 enum Queued {
     Turn(Box<Pending>),
-    /// Start the turn at this LSN early enough to run its first synchronous call.
-    StartCaller(Lsn),
+    /// Start or resume the synchronous caller whose own commit is at this LSN.
+    Caller(Lsn),
     /// Production's `Erasure` of a subject through a key version, at its
     /// place: continuous replay deletes what production deleted there.
     Erasure(String, u32),
@@ -436,6 +437,8 @@ enum Queued {
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct RunPosition(Lsn);
+
+type Caller = BoxFuture<'static, Result<Option<ForkTurn>, ReplayError>>;
 
 struct Runner {
     setup: Arc<ReplaySetup>,
@@ -538,14 +541,21 @@ impl Runner {
         Ok(())
     }
 
+    fn start_at(&self, lsn: Lsn) -> Lsn {
+        if self.isolated {
+            lsn
+        } else {
+            self.setup.index.call_start(lsn)
+        }
+    }
+
     fn push(&self, order: Vec<u64>, p: Pending) {
         let mut queue = lock(&self.queue);
-        if !self.isolated
-            && self.setup.cluster.is_none()
-            && let [lsn] = order.as_slice()
-            && let Some(&first) = self.setup.index.call_starts.get(lsn)
-        {
-            queue.insert(vec![first], Queued::StartCaller(*lsn));
+        if let [lsn] = order.as_slice() {
+            let first = self.start_at(*lsn);
+            if first < *lsn {
+                queue.insert(vec![first], Queued::Caller(*lsn));
+            }
         }
         queue.insert(order, Queued::Turn(Box::new(p)));
     }
@@ -641,14 +651,12 @@ impl Runner {
         if !self.isolated {
             return Ok(());
         }
-        let prod_lsn = if self.setup.cluster.is_some() {
-            order[0] + u64::from(order.len() > 1)
-        } else {
-            let [lsn] = order else { return Ok(()) };
-            if p.key.path.is_empty() {
-                return Ok(());
+        let prod_lsn = match order {
+            [lsn] if self.setup.cluster.is_some() || !p.key.path.is_empty() => {
+                self.setup.index.call_start(*lsn)
             }
-            self.setup.index.call_start(*lsn)
+            [at, _, ..] if self.setup.cluster.is_some() => at + 1,
+            _ => return Ok(()),
         };
         let mut caught = lock(&self.caught_up);
         let from = (*caught).max(self.base).saturating_add(1);
@@ -719,7 +727,7 @@ impl Runner {
         }
     }
 
-    /// Yield a running call chain to `drain` until its next matched turn is due.
+    /// Yield a running call chain until its next matched turn is due.
     async fn wait_for_position(&self, at: Lsn) {
         poll_fn(|_| {
             if at > self.call_position.load(Ordering::Relaxed) {
@@ -730,6 +738,24 @@ impl Runner {
             }
         })
         .await;
+    }
+
+    async fn poll_caller(
+        &self,
+        at: Lsn,
+        caller: &mut Caller,
+    ) -> Result<ControlFlow<Option<ForkTurn>, Lsn>, ReplayError> {
+        poll_fn(|cx| {
+            self.call_position.store(at, Ordering::Relaxed);
+            let result = caller.as_mut().poll(cx);
+            let next = self.call_position.swap(Lsn::MAX, Ordering::Relaxed);
+            match result {
+                Poll::Ready(result) => Poll::Ready(result.map(ControlFlow::Break)),
+                Poll::Pending if next > at => Poll::Ready(Ok(ControlFlow::Continue(next))),
+                Poll::Pending => Poll::Pending,
+            }
+        })
+        .await
     }
 
     /// Runs queued turns in order until the queue is empty. A rebase's last
@@ -751,8 +777,8 @@ impl Runner {
                     queue.pop_first()
                 }
             };
-            let (at, mut caller) = match next {
-                Some((order, queued @ Queued::StartCaller(_))) => {
+            let (at, mut caller): (_, Caller) = match next {
+                Some((order, queued @ Queued::Caller(_))) => {
                     let at = order[0];
                     let step = self.clone().step(order, queued, dispatch.clone());
                     (at, Box::pin(step))
@@ -766,17 +792,7 @@ impl Runner {
                     None => return Ok(()),
                 },
             };
-            self.call_position.store(at, Ordering::Relaxed);
-            let resume = poll_fn(|cx| match caller.as_mut().poll(cx) {
-                Poll::Ready(result) => Poll::Ready(result.map(|_| None)),
-                Poll::Pending => match self.call_position.load(Ordering::Relaxed) {
-                    next if next > at => Poll::Ready(Ok(Some(next))),
-                    _ => Poll::Pending,
-                },
-            })
-            .await;
-            self.call_position.store(Lsn::MAX, Ordering::Relaxed);
-            if let Some(next) = resume? {
+            if let ControlFlow::Continue(next) = self.poll_caller(at, &mut caller).await? {
                 callers.insert(next, caller);
             }
         }
@@ -790,7 +806,7 @@ impl Runner {
     ) -> Result<Option<ForkTurn>, ReplayError> {
         let mut p = match queued {
             Queued::Turn(p) => *p,
-            Queued::StartCaller(lsn) => {
+            Queued::Caller(lsn) => {
                 order[0] = lsn;
                 let Some(Queued::Turn(p)) = lock(&self.queue).remove(&order) else {
                     return Ok(None);
@@ -1258,7 +1274,6 @@ impl Runner {
         Box::pin(async move {
             self.flush_leaves()?;
             if let [lsn] = order.as_slice()
-                && self.setup.cluster.is_none()
                 && matches!(&p.input.kind, Some(pb::input::Kind::Message(m))
                     if m.source == pb::MessageSource::Call as i32)
             {

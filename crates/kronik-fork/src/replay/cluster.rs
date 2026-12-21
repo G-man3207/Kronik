@@ -183,6 +183,16 @@ struct Receipt {
     parent: Lsn,
 }
 
+impl Receipt {
+    fn is_parent(&self, shard: usize, order: &[u64], queued: &Queued) -> bool {
+        self.sender == shard
+            && match queued {
+                Queued::Caller(lsn) => *lsn == self.parent,
+                _ => order[0] == self.parent,
+            }
+    }
+}
+
 struct Shard {
     runner: Arc<Runner>,
     receipts: VecDeque<Receipt>,
@@ -342,7 +352,7 @@ impl ClusterReplay {
                     sender = self.routing.owner(&ActorRef::from_pb(&actor)) as usize;
                 };
                 receipts.push_back(Receipt {
-                    lsn: c.lsn,
+                    lsn: runner.start_at(c.lsn),
                     sender,
                     parent,
                 });
@@ -361,6 +371,9 @@ impl ClusterReplay {
                             .insert(vec![*lsn], Queued::Erasure(subject.clone(), *version));
                     }
                 }
+            }
+            if !index.call_starts.is_empty() {
+                receipts.make_contiguous().sort_unstable_by_key(|r| r.lsn);
             }
             shards.push(Shard {
                 runner,
@@ -603,7 +616,7 @@ impl ClusterReplay {
                 let head = queue.first_key_value();
                 if let Some(r) = shard.receipts.front()
                     && head.is_none_or(|(k, _)| k.as_slice() > [r.lsn].as_slice())
-                    && !(r.sender == i && head.is_some_and(|(k, _)| k[0] == r.parent))
+                    && !head.is_some_and(|(k, q)| r.is_parent(i, k, q))
                 {
                     waiting = true;
                     let first = if r.sender == i {
@@ -618,18 +631,27 @@ impl ClusterReplay {
                     continue;
                 }
                 if let Some((order, queued)) = head {
-                    if order[0] >= calls.first(i) && !calls.is_callee(queued) {
-                        continue;
-                    }
-                    let time = match queued {
-                        Queued::Turn(p) => Some(
-                            shard
+                    let (time, input) = match queued {
+                        Queued::Turn(p) => {
+                            let time = shard
                                 .runner
                                 .matched(&p.key, &p.actor)
-                                .map_or(p.time, |(_, t)| t.logical_time_ms),
-                        ),
-                        _ => None,
+                                .map_or(p.time, |(_, t)| t.logical_time_ms);
+                            (Some(time), Some(&p.input))
+                        }
+                        Queued::Caller(lsn) => {
+                            let index = &shard.runner.setup.index;
+                            let Some(Record::TurnRecord(t)) = index.record(*lsn).map(|c| &c.record)
+                            else {
+                                return Err(ReplayError::Host("missing cluster caller".into()));
+                            };
+                            (Some(t.logical_time_ms), t.input.as_ref())
+                        }
+                        _ => (None, None),
                     };
+                    if order[0] >= calls.first(i) && !calls.is_callee(input) {
+                        continue;
+                    }
                     let new_send = order.get(1) == Some(&u64::MAX) && order.get(3) == Some(&1);
                     let candidate = (time, new_send, std::cmp::Reverse(i));
                     if ready.is_none_or(|old| candidate < old) {
@@ -661,8 +683,8 @@ impl ClusterReplay {
             let next = {
                 let mut queue = lock(&runner.queue);
                 if let Some(r) = shard.receipts.front()
-                    && queue.first_key_value().is_none_or(|(k, _)| {
-                        k.as_slice() >= [r.lsn].as_slice() && !(r.sender == i && k[0] == r.parent)
+                    && queue.first_key_value().is_none_or(|(k, q)| {
+                        k.as_slice() >= [r.lsn].as_slice() && !r.is_parent(i, k, q)
                     })
                 {
                     let lsn = r.lsn;
@@ -739,7 +761,7 @@ impl ClusterReplay {
         let runner = &dest.runner;
         let time = p.time;
         let order = if let Some((at, recorded)) = runner.matched(&p.key, &p.actor) {
-            if at <= dest.last || recorded.logical_time_ms < time {
+            if runner.start_at(at) <= dest.last || recorded.logical_time_ms < time {
                 return Err(ReplayError::Unavailable(
                     "non-causal cluster receive position".into(),
                 ));

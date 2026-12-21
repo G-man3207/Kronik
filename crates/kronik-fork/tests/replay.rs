@@ -1458,6 +1458,8 @@ fn a_synchronous_call_sees_an_independent_input_that_committed_after_the_caller_
 
 fn replay_overlapping_call(independent_first: bool) {
     use kronik_core::ids::ActorRef;
+    use kronik_fork::cluster::{ClusterHistory, Point, Start};
+    use kronik_fork::privacy::ForkPrivacy;
     use kronik_sched::{NodeConfig, SwitchHold};
 
     let dir = tempdir();
@@ -1530,11 +1532,7 @@ fn replay_overlapping_call(independent_first: bool) {
     assert!(caller.start_lsn < first && second < caller.lsn);
     assert_eq!(independent.lsn < callee, independent_first);
 
-    for mode in [Mode::Continuous, Mode::Both] {
-        let out = replay(&p, None, fork_lsn, &opts(mode), 2);
-        assert!(!out.diff.summary.changed, "{mode:?}: {}", json(&out));
-        let fork = out.continuous.unwrap();
-        let turns = fork.turns();
+    let assert_order = |turns: &[kronik_fork::ForkTurn]| {
         assert_eq!(
             turns.iter().map(|t| t.prod_lsn).collect::<Vec<_>>(),
             [Some(first), Some(second), Some(caller.lsn)]
@@ -1542,6 +1540,12 @@ fn replay_overlapping_call(independent_first: bool) {
         assert_eq!(fork_reply(&turns[0]), "allowed");
         assert_eq!(fork_reply(&turns[1]), "1");
         assert_eq!(fork_reply(&turns[2]), expected);
+    };
+    for mode in [Mode::Continuous, Mode::Both] {
+        let out = replay(&p, None, fork_lsn, &opts(mode), 2);
+        assert!(!out.diff.summary.changed, "{mode:?}: {}", json(&out));
+        let fork = out.continuous.unwrap();
+        assert_order(&fork.turns());
         assert_eq!(
             fork.store
                 .db()
@@ -1572,6 +1576,42 @@ fn replay_overlapping_call(independent_first: bool) {
         (report.root_inputs, report.turns, report.unverifiable),
         (2, 3, 0)
     );
+
+    let other = Proc::start(&dir.path().join("shards/1"));
+    let remote = (0..)
+        .map(|n| ActorRef::new("counter", format!("other-{n}")).unwrap())
+        .find(|a| kronik_core::ids::shard_of(a, 2) == 1)
+        .unwrap();
+    let sent = other.send(&remote.to_string(), "increment", "");
+    let heads = [p.node.applied_lsn(), sent.turn_id.lsn];
+    let history = ClusterHistory {
+        env: p.node.env(),
+        data: dir.path(),
+        cluster_id: "two",
+        shards: 2,
+        pinned: &["counter/a", "counter/b"]
+            .map(|s| ActorRef::parse(s).unwrap())
+            .into(),
+        history: Duration::from_secs(3600),
+        privacy: &ForkPrivacy::plain(),
+        committed: &|i| heads.get(i as usize).copied(),
+    };
+    p.rt.block_on(async {
+        let fork = history
+            .capture(Start::At(Point::Lsn(fork_lsn)), Point::Head)
+            .await
+            .unwrap()
+            .into_replay("trial", p.node.code(), &[], None, |_| None)
+            .unwrap();
+        let shards = fork.continuous().await.unwrap();
+        assert_eq!(fork_reply(&shards[1].turns[0]), "1");
+        assert_order(&shards[0].turns);
+        let result = fork
+            .diff(opts(Mode::Both), &kronik_policy::RuleSet::defaults())
+            .await
+            .unwrap();
+        assert!(!result.diff.summary.changed, "{:?}", result.diff);
+    });
 }
 
 /// F5: a fork replay with one worker over calls (one to another actor, and

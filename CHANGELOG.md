@@ -12,6 +12,10 @@ until the v1.0 compatibility promise takes effect.
   `npm update @bytecodealliance/weval`. This also removes the affected
   `tar` dependency from the build tools. Commit both npm files.
 
+- **Cluster replay preserves the order of same-shard calls (#2367).**
+  An independent input to the callee now sees the same writes as in
+  production, avoiding a false behavior diff when the caller commits last.
+
 - **Slow shards no longer fill the sender's memory with waiting messages
   (#2262).** Each outbox reads one batch at a time from the durable mailbox,
   including after a restart. Sending actors do not wait for the other shard.
