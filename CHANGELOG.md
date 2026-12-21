@@ -21,6 +21,12 @@ until the v1.0 compatibility promise takes effect.
   leaves it without a matching certificate until the old one is due for
   renewal. See [TLS](docs/guides/operations.md#tls).
 
+- **OCI opaque whiteouts keep new files in reused directories (#2275).**
+  When unpacking a foreign actor's image, Kronik now removes old files
+  under an opaque directory without dropping new ones, whether or not
+  the layer lists their parent directories. The first start after upgrade
+  rebuilds cached bundles and keeps the actor's persistent data.
+
 - **`kronik build --dir` uses the Rust project's Cargo target directory
   (#2219).** When a project set `build.target-dir` in `.cargo/config.toml`,
   building from outside it could copy an older component into `dist/` or
