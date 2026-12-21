@@ -3,6 +3,8 @@
 //! start and a rebase reload do with the timers `state.db` holds (#1243,
 //! #1653, #1654, #1745, #1746, #1749).
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use kronik_core::causal;
@@ -151,25 +153,9 @@ async fn timer_fires(node: &Node) -> Vec<(String, String, u64)> {
     fired
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn firing_one_timer_reads_only_its_message() {
+fn count_reads(node: &Node) -> Arc<AtomicUsize> {
     use rusqlite::functions::FunctionFlags;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let dir = tempfile::tempdir().unwrap();
-    let node = start_local(env(), dir.path(), NodeConfig::default())
-        .await
-        .unwrap();
-    node.deploy(
-        &std::fs::read(COUNTER).unwrap(),
-        audit(),
-        false,
-        node.local_operator_authority().unwrap(),
-    )
-    .await
-    .unwrap();
-    let actor = ActorRef::parse("counter/a").unwrap();
     let reads = Arc::new(AtomicUsize::new(0));
     let seen = reads.clone();
     node.store()
@@ -185,6 +171,86 @@ async fn firing_one_timer_reads_only_its_message() {
             },
         )
         .unwrap();
+    reads
+}
+
+#[test]
+fn a_restart_loads_future_deadlines_without_reading_messages_or_causal_keys() {
+    const FAR: u64 = 1 << 62;
+    const COUNT: u32 = 128;
+    let dir = tempfile::tempdir().unwrap();
+    run(async {
+        let node = start_local(env(), dir.path(), NodeConfig::default())
+            .await
+            .unwrap();
+        let body = "x".repeat(64 << 10);
+        let timers = (0..COUNT)
+            .map(|ordinal| {
+                let i = u64::from(ordinal);
+                pb::TimerOp {
+                    ordinal,
+                    ..schedule(u64::MAX - i, FAR + i, "store", &body)
+                }
+            })
+            .collect();
+        node.commit(turn("future", "a", 1, timers)).await.unwrap();
+    });
+    run(async {
+        let (park, rx) = crate::StartupPark::new();
+        let config = NodeConfig {
+            test_hold_open_connections: Some(park.clone()),
+            ..NodeConfig::default()
+        };
+        let watch = async {
+            let node = rx.await.unwrap().upgrade().unwrap();
+            let reads = count_reads(&node);
+            node.store()
+                .db()
+                .conn()
+                .execute_batch(
+                    "CREATE TEMP VIEW timers AS SELECT kind, key, timer_id, due_ms, \
+                     count_read(msg) AS msg, count_read(causal) AS causal, lsn FROM main.timers",
+                )
+                .unwrap();
+            park.go();
+            reads
+        };
+        let (node, reads) = tokio::join!(start_local(env(), dir.path(), config), watch);
+        let node = node.unwrap();
+        let actor = ActorRef::parse("counter/a").unwrap();
+        {
+            let wheel = super::lock(&node.wheel);
+            for i in 0..u64::from(COUNT) {
+                assert_eq!(wheel.due(&actor, u64::MAX - i), Some(FAR + i));
+            }
+        }
+        assert_eq!(reads.load(Ordering::Relaxed), 0);
+        let db = node.store().db();
+        assert!(
+            db.timer_at("counter", "a", u64::MAX, FAR)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+    });
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn firing_one_timer_reads_only_its_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = start_local(env(), dir.path(), NodeConfig::default())
+        .await
+        .unwrap();
+    node.deploy(
+        &std::fs::read(COUNTER).unwrap(),
+        audit(),
+        false,
+        node.local_operator_authority().unwrap(),
+    )
+    .await
+    .unwrap();
+    let actor = ActorRef::parse("counter/a").unwrap();
+    let reads = count_reads(&node);
 
     for future in [0, 1_000] {
         let mut timers = Vec::new();

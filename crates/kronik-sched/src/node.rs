@@ -1432,18 +1432,14 @@ impl Node {
         // After recovered turns. A snapshot from the top of start would put
         // a reschedule back at the old due, and the fire would be dropped
         // until the next process start (#1243).
-        let timers = node
-            .store
-            .db()
-            .timers(None)
-            .map_err(|e| node.start_failure(e.into()))?;
         let now = node.timer_now();
-        {
+        let timers = {
             let mut w = lock(&node.wheel);
-            for t in &timers {
-                w.add(t.actor.clone(), t.timer_id, t.due_ms, now);
-            }
+            node.store
+                .db()
+                .scan_timer_deadlines(|actor, id, due_ms| w.add(actor, id, due_ms, now))
         }
+        .map_err(|e| node.start_failure(e.into()))?;
         if let Some(cluster) = &node.cfg.cluster {
             node.wake_call_recovery();
             for shard in remote_mailboxes {
@@ -1519,7 +1515,7 @@ impl Node {
             applied_lsn = node.store.applied.get(),
             pending_messages = pending,
             reruns = rerun_count,
-            timers = timers.len(),
+            timers,
             restart_closes,
             "node started"
         );

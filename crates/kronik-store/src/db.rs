@@ -2461,6 +2461,30 @@ impl StateDb {
         rows.next()?.map(timer_payload).transpose()
     }
 
+    /// Visits pending timers in deadline order without loading their payloads.
+    /// Returns the number of timers visited.
+    pub fn scan_timer_deadlines(
+        &self,
+        mut visit: impl FnMut(kronik_core::ids::ActorRef, u64, u64),
+    ) -> Result<usize, StoreError> {
+        let mut st = self.conn.prepare(
+            "SELECT kind, key, timer_id, due_ms FROM timers ORDER BY due_ms, kind, key, timer_id",
+        )?;
+        let mut rows = st.query([])?;
+        let mut count = 0;
+        while let Some(row) = rows.next()? {
+            let actor = kronik_core::ids::ActorRef {
+                kind: row.get(0)?,
+                key: row.get(1)?,
+            };
+            let id = row.get::<_, i64>(2)? as u64;
+            let due_ms = row.get::<_, i64>(3)? as u64;
+            visit(actor, id, due_ms);
+            count += 1;
+        }
+        Ok(count)
+    }
+
     /// Pending timers, earliest first; of one actor when given.
     pub fn timers(&self, actor: Option<(&str, &str)>) -> Result<Vec<TimerRow>, StoreError> {
         let (k, y) = actor.unwrap_or(("", ""));
