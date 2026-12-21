@@ -623,11 +623,7 @@ async fn pending_messages_are_masked_and_an_intervening_erasure_tombstones_the_i
     }
 }
 
-#[tokio::test]
-async fn a_new_blob_is_read_at_the_destination_without_writing_main() {
-    use kronik_blob::{BlobMeta, BlobStore, Space, StoreConfig};
-
-    let code = code();
+fn media_history(first: &str, second: &str) -> History {
     let mut h = History::new([0, 2, 0]);
     let a = (0..)
         .map(|i| ActorRef::new("media", format!("a{i}")).unwrap())
@@ -639,11 +635,20 @@ async fn a_new_blob_is_read_at_the_destination_without_writing_main() {
         h.data.path(),
         1,
         &[
-            Record::TurnRecord(input(&a, 1, "put?size=64", "")),
-            Record::TurnRecord(input(&a, 2, "send?to=b&op=sum", "")),
+            Record::TurnRecord(input(&a, 1, first, "")),
+            Record::TurnRecord(input(&a, 2, second, "")),
         ],
     );
     log(h.data.path(), 2, &[]);
+    h
+}
+
+#[tokio::test]
+async fn a_new_blob_is_read_at_the_destination_without_writing_main() {
+    use kronik_blob::{BlobMeta, BlobStore, Space, StoreConfig};
+
+    let code = code();
+    let h = media_history("put?size=64", "send?to=b&op=sum");
     let mut stores = Vec::new();
     for i in 0..3 {
         let path = h.source(&|_| None).data_at(i);

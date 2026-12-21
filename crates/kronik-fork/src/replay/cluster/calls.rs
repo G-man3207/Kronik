@@ -214,12 +214,10 @@ impl Calls {
             match m.source() {
                 pb::MessageSource::Call => {
                     if let Some((caller, reply)) = self.waiting.remove(&m.message_id) {
-                        if let Some(pb::outcome::Output::Reply(msg)) =
-                            turn.record.outcome.as_ref().and_then(|o| o.output.as_ref())
-                        {
-                            for blob in &msg.blobs {
-                                replay.copy_blob(i, from, blob).await?;
-                            }
+                        let mut refs = Vec::new();
+                        kronik_proto::blobs::outcome(turn.record.outcome.as_ref(), &mut refs);
+                        for blob in refs {
+                            replay.copy_blob(i, from, blob).await?;
                         }
                         reply.send(turn).map_err(|_| {
                             ReplayError::Unavailable("cluster caller stopped".into())

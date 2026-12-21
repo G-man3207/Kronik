@@ -136,8 +136,11 @@ the root id).
   recorded as `HOST_REDACTION_FAILURE` with the callee's status, as in
   production. In a [cluster fork](../adr/0216-delivery-and-execution-in-a-cluster-fork.md)
   the source also names the callee's shard. The caller waits for the
-  destination's fork turn, not for a recorded reply. If no turn can
-  satisfy a dependency in receiver order, replay stops without a diff.
+  destination's fork turn, not for a recorded reply. Before the caller
+  resumes, its shard receives the blobs in the reply, including a blob
+  returned as an HTTP response body. The caller can read or retain them
+  just as in production. If no turn can satisfy a dependency in receiver
+  order, replay stops without a diff.
 - **Calls whose answer an erasure tombstoned.** The callee committed and its
   reply is the erasure's tombstone. The fork replays the callee at
   production's position and answers the caller the recorded
