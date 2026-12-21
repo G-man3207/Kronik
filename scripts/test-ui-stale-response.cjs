@@ -80,8 +80,8 @@ function hold(name, reply) {
   return entry;
 }
 
-function letters(after) {
-  const start = after ? Number(after.slice(2)) + 1 : 0;
+function letters(after, from) {
+  const start = from ? Number(from.slice(2)) : after ? Number(after.slice(2)) + 1 : 0;
   const rows = [];
   for (let i = start; i < Math.min(LETTERS, start + 50); i += 1) {
     const id = `dl${pad(i)}`;
@@ -114,7 +114,7 @@ function answer(req, url, body) {
   }
   if (url.pathname === '/v1/dead-letters') {
     listAuth.push(req.headers.authorization || null);
-    return { status: 200, body: letters(url.searchParams.get('after')) };
+    return { status: 200, body: letters(url.searchParams.get('after'), url.searchParams.get('from')) };
   }
   const resend = url.pathname.match(/^\/v1\/dead-letters\/(dl\d+)\/resend$/);
   if (resend && req.method === 'POST') {
@@ -497,6 +497,8 @@ async function main() {
     let bearer = 'first';
     await signIn(bearer);
     await shown('deadletter-list', (x) => loaded(x) && x.session.startsWith('Bearer token.'), 'signed in');
+    await press(`document.getElementById('deadletters-first')`);
+    await shown('deadletter-list', (x) => x.rows?.[0]?.[0] === 'dl000', 'first page after sign-in');
     for (const [letter, refusal, shows] of [
       ['dl001', { status: 401, body: { error: { code: 'UNAUTHENTICATED', message: 'Synthetic auth failure.' } } }, 'UNAUTHENTICATED'],
       ['dl002', { status: 401, raw: 'not-json' }, 'invalid JSON response (HTTP 401)'],
@@ -525,6 +527,7 @@ async function main() {
       return { heading: node.querySelector('h2')?.textContent, form: document.getElementById('resend-form') !== null, resent: node.querySelector('[data-testid="turn-open"]')?.textContent ?? null, focus: document.activeElement?.id || null };
     })()`;
     const focusReason = () => evaluate(`document.getElementById('resend-reason').focus()`);
+    const displayedResend = async (id) => (await evaluate(READ('deadletter-list'))).rows.find(([key]) => key === id)[4];
     const reopen = (id) => evaluate(`[...document.querySelectorAll('[data-testid="deadletter-open"]')].find((b) => b.textContent === ${JSON.stringify(id)}).click()`);
     const dryPost = 'POST /v1/dead-letters/dl004/resend';
     for (const [index, fail] of [[5, false], [6, true]]) {
@@ -623,7 +626,8 @@ async function main() {
     await post.arrived;
     await press(`document.getElementById('refresh-button')`);
     v = await shown('deadletter-list', loaded, 'Refresh while a resend is in flight');
-    assert.equal(v.rows[18][4], '—');
+    assert.equal(v.rows[0][0], 'dl018');
+    assert.equal(v.rows[0][4], '—');
     await openLetter('dl018');
     await evaluate(`document.getElementById('refresh-button').focus()`);
     await release(post, '/dl018/resend');
@@ -655,13 +659,13 @@ async function main() {
     await shown('deadletter-list', loaded, 'Refresh while a resend is in flight');
     await post.release();
     assert.deepEqual(await until(REPORT, (x) => !x.hidden, 'a resend whose answer was lost after Refresh'), { ...LOST_REPORT, status: `Dead letters loaded. ${LOST}. ${REFRESH} See the error above.` });
-    assert.equal((await evaluate(READ('deadletter-list'))).rows[20][4], '—');
+    assert.equal(await displayedResend('dl020'), '—');
     await openLetter('dl021');
     const cancelled = hold('GET /v1/dead-letters?limit=50');
     await resendNow();
     await cancelled.arrived;
     await press(`document.getElementById('refresh-button')`);
-    await shown('deadletter-list', (x) => x.rows?.[21]?.[4] === resent.get('dl021'), 'Refresh during the reload after a resend on screen');
+    await shown('deadletter-list', (x) => x.rows?.[0]?.[0] === 'dl021' && x.rows[0][4] === resent.get('dl021'), 'Refresh during the reload after a resend on screen');
     cancelled.release();
     assert.deepEqual(await evaluate(REPORT), { error: '', hidden: true, status: 'Dead letters loaded.', focus: 'view-title' }, 'Refresh during the reload after a resend on screen reported the resend');
     const RESEND = `(() => ({
@@ -683,6 +687,7 @@ async function main() {
       assert.deepEqual(await evaluate(RESEND), { result: ['Resend dead letter result', resent.get(letter)], explanation: 'This input has been resent. Select its new turn to inspect the outcome.', disabled: true }, `the failed reload changed the result of the resend of ${letter}`);
       assert.deepEqual(await violations(), [], `WCAG violations with the result of the resend of ${letter} and the error of its reload`);
     }
+    held.delete('GET /v1/dead-letters?limit=50');
     for (const [index, status, code, message, turn] of [
       [24, 500, 'INTERNAL', 'The reply exceeds the output limit.', 'main:802'],
       [25, 503, 'SECRET_UNAVAILABLE', 'Secret inventory unavailable.', 'main:1:803'],
@@ -700,7 +705,7 @@ async function main() {
         status: `Resend dead letter completed as ${turn}. Reply unavailable.`,
       });
       assert.equal(listAuth.length, reads, 'the reply error must not depend on a second scrubbing-sensitive read');
-      assert.equal((await evaluate(READ('deadletter-list'))).rows[index][4], turn);
+      assert.equal(await displayedResend(letter), turn);
       const detail = await evaluate(DETAIL);
       assert.equal(detail.resent, turn);
       assert.equal(detail.form, false);
@@ -714,7 +719,7 @@ async function main() {
     await post.arrived;
     await release(post, '/dl026/resend');
     assert.equal((await evaluate(REPORT)).status, 'Operation failed. See the error above.');
-    assert.equal((await evaluate(READ('deadletter-list'))).rows[26][4], '—');
+    assert.equal(await displayedResend('dl026'), '—');
     assert.equal((await evaluate(RESEND)).disabled, false);
     await resendNow();
     await shown('deadletter-list', (x) => x.rows?.[26]?.[4] === resent.get('dl026') && x.busy === 'false', 'retry after a refusal');

@@ -497,7 +497,8 @@ ADR 0171 records the decisions; this is how they run.
    ask every shard ([ADR 0176](../adr/0176-lists-ask-every-shard.md)):
    `GET /v1/actors` merges each shard's page after the same `kind/key`;
    `GET /v1/dead-letters` lists shard 0's dead letters, then shard 1's,
-   and so on, and goes on after the shard and LSN of its `after` id.
+   and so on. `from` starts at or after the given shard and LSN, while
+   `after` continues strictly after the previous page's last id.
    Reads of an actor, a turn, a trace or a page of dead letters on another
    member carry shard 0's full scrub inventory. Shard 0 checks the encoded size of
    `/api/<s>` before sending it. A request over 64 MiB, counting names and

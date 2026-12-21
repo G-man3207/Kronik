@@ -29,6 +29,7 @@ const counts = { dead: 50, actors: 50, audits: 0, turns: 50 };
 let vanish = false;
 const pad = (n) => String(n).padStart(3, '0');
 const deadId = (i) => `main:${i + 1}`;
+let deadReads = 0;
 
 function page(total, start, limit, row, cursor) {
   const rows = [];
@@ -42,7 +43,9 @@ function answer(url) {
   const after = url.searchParams.get('after');
   const before = url.searchParams.get('before');
   if (url.pathname === '/v1/dead-letters') {
-    const start = after ? Number(after.split(':')[1]) : 0;
+    deadReads += 1;
+    const from = url.searchParams.get('from');
+    const start = from ? Math.max(0, Number(from.split(':')[1]) - 1) : after ? Number(after.split(':')[1]) : 0;
     const p = vanish && after ? { rows: [], next: null } : page(counts.dead, start, limit, (i) => ({
       id: deadId(i), actor: `counter/a${pad(i)}`, input: { type: 'message', summary: `n${i}` },
       error_code: 'TURN_FAILED', message: 'failed', resent_as: null,
@@ -163,19 +166,43 @@ async function main() {
     await selected('main:52');
 
     counts.dead = 52;
+    deadReads = 0;
     await evaluate('location.reload()');
-    v = await shown('deadletter-list', (x) => x.status === 'Dead letters loaded.' && x.rows.length === 2, 'reloaded page 2');
-    assert.deepEqual(v.rows, ['main:51', 'main:52']);
+    v = await shown('deadletter-list', (x) => x.status === 'Dead letters loaded.' && x.rows[0] === 'main:52', 'reloaded selection');
+    assert.deepEqual(v.rows, ['main:52']);
     await selected('main:52');
+    assert.equal(deadReads, 1);
     assert.deepEqual(await accessible(page.send, `document.getElementById('deadletter-detail')`), { role: 'region', name: 'Dead letter main:52' });
 
-    await evaluate(`location.hash = '#deadletters/main%3A999'`);
-    v = await shown('deadletter-detail', (x) => x.text.includes('main:999 not found'), 'missing dead letter');
+    counts.dead = 10050;
+    deadReads = 0;
+    await evaluate(`location.hash = '#deadletters/main%3A10000'`);
+    await selected('main:10000');
+    assert.equal(deadReads, 1);
+    v = await evaluate(READ('deadletter-list'));
+    assert.equal(v.rows[0], 'main:10000');
+    assert.equal(v.rows.at(-1), 'main:10049');
+    await click('deadletters-next');
+    await shown('deadletter-list', (x) => x.rows[0] === 'main:10050', 'page after selection');
+    await click('deadletters-first');
+    await shown('deadletter-list', (x) => x.rows[0] === 'main:1', 'first page after selection');
+
+    deadReads = 0;
+    await evaluate(`location.hash = '#deadletters/main%3A10051'`);
+    v = await shown('deadletter-detail', (x) => x.text.includes('main:10051 not found'), 'missing dead letter');
+    assert.equal(deadReads, 2);
     assert.match(v.text, /Next dead letters/);
     assert.equal(await evaluate('document.title'), 'Kronik · Dead letters');
     assert.equal(await evaluate('document.activeElement.id'), 'deadletter-detail');
     await click('deadletters-next');
     await shown('deadletter-list', (x) => x.rows[0] === 'main:51', 'paging after a missing link');
+
+    deadReads = 0;
+    await evaluate(`location.hash = '#deadletters/main%3A0'`);
+    await shown('deadletter-detail', (x) => x.text.includes('main:0 not found'), 'missing id before a real row');
+    assert.equal(deadReads, 2);
+    assert.equal(await evaluate(`document.getElementById('resend-form')`), null);
+    counts.dead = 52;
 
     // An empty continuation keeps the rows and does not read as an empty queue.
     vanish = true;

@@ -225,6 +225,18 @@ async fn next_is_set_only_when_another_row_follows() {
     let v = get(format!("/v1/dead-letters?limit=1&after={}", letters[0])).await;
     assert_eq!(ids(&v, "dead_letters", "id"), letters[1..]);
     assert_eq!(v["next"], Value::Null, "{v}");
+    let from = get(format!("/v1/dead-letters?from={}", letters[1])).await;
+    assert_eq!(from, v);
+    let from = get("/v1/dead-letters?from=main%3A1&limit=1".into()).await;
+    assert_eq!(ids(&from, "dead_letters", "id"), letters[..1]);
+    assert_eq!(from["next"], letters[0].as_str());
+    let past = get(format!("/v1/dead-letters?from=main:{}", u64::MAX)).await;
+    assert_eq!(past["dead_letters"], json!([]));
+    assert_eq!(past["next"], Value::Null);
+    for query in ["from=invalid", "from=main:1&after=main:2"] {
+        let v = get(format!("/v1/dead-letters?{query}")).await;
+        assert_eq!(v["error"]["code"], "BAD_REQUEST", "{v}");
+    }
 
     let v = get("/v1/actors/counter/a/history".into()).await;
     let turns = ids(&v, "turns", "turn_id");

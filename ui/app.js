@@ -950,10 +950,17 @@
     }
     let retireDryRun;
     let loads = 0;
-    function page(after) {
-      const query = new URLSearchParams({ limit: "50" });
-      if (after) query.set("after", after);
+    function page(cursor) {
+      const query = new URLSearchParams({ limit: "50", ...cursor });
       return request(`/v1/dead-letters?${query}`, { signal });
+    }
+    async function seek(id) {
+      try {
+        const data = await page({ from: id });
+        if (data.dead_letters[0]?.id === id) return data;
+      } catch (error) {
+        if (error.code !== "BAD_REQUEST" && error.code !== "TURN_NOT_FOUND") throw error;
+      }
     }
     // Only the latest load fills the list, selects from it or reports a
     // failure: an older page would undo a resend's reload (#1364, #1720).
@@ -962,21 +969,12 @@
       listing.setAttribute("aria-busy", "true");
       let data, match;
       try {
-        data = await page(after);
         if (requestedId) {
-          const first = data;
-          while (current === loads) {
-            match = data.dead_letters.find((letter) => letter.id === requestedId);
-            if (match) break;
-            if (!data.next) {
-              data = first;
-              after = null;
-              break;
-            }
-            after = data.next;
-            data = await page(after);
-          }
+          data = await seek(requestedId);
+          if (current !== loads) return;
+          match = data?.dead_letters[0];
         }
+        if (!data) data = await page(after ? { after } : {});
       } catch (error) {
         if (current !== loads) return;
         throw error;
@@ -990,7 +988,7 @@
       const restore = keepSectionFocus(listing);
       listing.replaceChildren(heading(listing, "Dead letters"));
       table(listing, "Failed inputs and uncertain outcomes", [["ID", (letter) => button(letter.id, () => choose(letter), { "data-testid": "deadletter-open" })], ["Actor", (letter) => letter.actor], ["Input", (letter) => `${letter.input.type}: ${letter.input.summary}`], ["Error", (letter) => `${letter.error_code}: ${letter.message}`], ["Resent as", resentLink]], data.dead_letters);
-      if (after) listing.append(button("First dead letters", () => load(), { id: "deadletters-first" }));
+      if (after || match) listing.append(button("First dead letters", () => load(), { id: "deadletters-first" }));
       if (data.next) listing.append(button("Next dead letters", () => load(data.next), { id: "deadletters-next" }));
       restore();
       if (requestedId) {
