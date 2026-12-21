@@ -56,6 +56,17 @@ test('SQL parameters and results convert', () => {
   assert.deepEqual(rows.first(), { id: 1, title: 'milk', done: null });
 });
 
+test('SQL rows use the first exact column name and keep every position', () => {
+  const rows = new SqlRows({
+    columns: ['id', 'id', 'ID', 'note', 'note', '__proto__', '__proto__'],
+    values: [[1, 2, 3, null, 4, 5, 6].map(toSql)],
+  });
+  const expected = { id: 1, ID: 3, note: null, ['__proto__']: 5 };
+  assert.deepEqual(rows.first(), expected);
+  assert.deepEqual(rows.rows(), [expected]);
+  assert.deepEqual(rows.raw[0].map(fromSql), [1, 2, 3, null, 4, 5, 6]);
+});
+
 // The statements are the same in every SDK's tests, so the four keep agreeing.
 test('ORDER BY detection skips literals, identifiers and comments', () => {
   const withOrderBy = [

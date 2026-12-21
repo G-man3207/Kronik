@@ -209,6 +209,13 @@ Each actor has its own SQLite database, owned by the host
 `execute` returns the number of changed rows. Parameters bind to `?`
 placeholders in order.
 
+- **Result names.** All four SDKs use the first column with an exact,
+  case-sensitive name, even if its value is `NULL`. For `SELECT 1 AS id,
+  2 AS id`, reading `id` gives `1`. Go also writes just `{"id":1}` as
+  JSON. Give the columns distinct aliases to read both by name, or use
+  their positions: Rust `Row::get_index(1)`, Go `row.Values[1]`, or
+  `rows.raw[0][1]` in TypeScript and Python for the second value of the
+  first row. The raw values keep their WIT types.
 - **Recorded as changesets.** A turn's statements run in a savepoint and
   are captured as changesets in the turn record, so production, recovery
   and a rebuild from the log build the same database. A failed turn changes

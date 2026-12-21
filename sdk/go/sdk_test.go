@@ -85,6 +85,25 @@ func TestSQLValues(t *testing.T) {
 	}
 }
 
+func TestDuplicateSQLColumns(t *testing.T) {
+	row := toRow([]string{"id", "id", "ID", "note", "note"}, []sql.SQLValue{
+		sql.SQLValueInteger(1), sql.SQLValueInteger(2), sql.SQLValueInteger(3),
+		sql.SQLValueNull(), sql.SQLValueInteger(4),
+	})
+	if id, ok := row.Get("id"); !ok || id != int64(1) {
+		t.Errorf("Get id = %v, %v", id, ok)
+	}
+	if note, ok := row.Get("note"); !ok || note != nil {
+		t.Errorf("Get note = %v, %v", note, ok)
+	}
+	if row.Values[1] != int64(2) || row.Values[4] != int64(4) {
+		t.Errorf("positional values = %v", row.Values)
+	}
+	if got, err := toJSON(row); err != nil || string(got) != `{"id":1,"ID":3,"note":null}` {
+		t.Errorf("row JSON = %s, %v", got, err)
+	}
+}
+
 // The statements are the same in every SDK's tests, so the four keep agreeing.
 func TestHasOrderBy(t *testing.T) {
 	for _, s := range []string{

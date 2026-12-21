@@ -327,8 +327,9 @@ pub struct Row<'a> {
 }
 
 impl Row<'_> {
-    /// The value of the column called `column` as a `T`. A `NULL` converts
-    /// only into an `Option`.
+    /// The value of the first column named exactly `column` as a `T`.
+    /// Use [`Row::get_index`] to read later columns with the same name.
+    /// A `NULL` converts only into an `Option`.
     pub fn get<T: FromSql>(&self, column: &str) -> Result<T, Error> {
         let index = self
             .columns
@@ -410,6 +411,20 @@ mod tests {
             ["INTEGER", "TEXT", "REAL", "NULL", "INTEGER", "BLOB", "TEXT"]
         );
         assert!(crate::params![].is_empty());
+    }
+
+    #[test]
+    fn duplicate_sql_columns() {
+        let columns = ["id", "id", "ID", "note", "note"].map(String::from);
+        let row = Row {
+            columns: &columns,
+            values: &[1.into(), 2.into(), 3.into(), SqlValue::Null, 4.into()],
+        };
+        assert_eq!(row.get::<i64>("id").ok(), Some(1));
+        assert_eq!(row.get::<i64>("ID").ok(), Some(3));
+        assert_eq!(row.get::<Option<i64>>("note").ok(), Some(None));
+        assert_eq!(row.get_index::<i64>(1).ok(), Some(2));
+        assert_eq!(row.get_index::<i64>(4).ok(), Some(4));
     }
 
     #[test]

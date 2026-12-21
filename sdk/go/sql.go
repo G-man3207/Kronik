@@ -43,7 +43,8 @@ func (r *SQLRows) First() (Row, bool) {
 
 // Row is one row of a query. A value is nil (NULL), an int64 (INTEGER), a
 // float64 (REAL), a string (TEXT) or a []byte (BLOB). As JSON it is an
-// object with the columns in the query's order.
+// object with each name once, in query order. Get and JSON use the first
+// column with that exact name. Values keeps every column by position.
 type Row struct {
 	Columns []string
 	Values  []any
@@ -63,7 +64,12 @@ func (r Row) Get(name string) (any, bool) {
 func (r Row) MarshalJSON() ([]byte, error) {
 	var b bytes.Buffer
 	b.WriteByte('{')
+	seen := make(map[string]bool, len(r.Columns))
 	for i, c := range r.Columns {
+		if seen[c] {
+			continue
+		}
+		seen[c] = true
 		if i > 0 {
 			b.WriteByte(',')
 		}

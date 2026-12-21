@@ -325,6 +325,14 @@ class SqlTest(unittest.TestCase):
         self.assertEqual(rows.first(), {"id": 1, "t": None})
         self.assertIsNone(SqlRows(SimpleNamespace(columns=[], values=[])).first())
 
+    def test_duplicate_sql_columns(self):
+        values = [to_sql(v, sql) for v in (1, 2, 3, None, 4)]
+        rows = SqlRows(SimpleNamespace(columns=["id", "id", "ID", "note", "note"], values=[values]))
+        expected = {"id": 1, "ID": 3, "note": None}
+        self.assertEqual(rows.first(), expected)
+        self.assertEqual(rows.rows(), [expected])
+        self.assertEqual([from_sql(v) for v in rows.raw[0]], [1, 2, 3, None, 4])
+
     # The statements are the same in every SDK's tests, so the four keep agreeing.
     def test_has_order_by(self):
         with_order_by = [
