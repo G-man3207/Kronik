@@ -2545,8 +2545,8 @@ impl Node {
             for (i, restored) in order.into_iter().enumerate() {
                 match restored {
                     Restored::Timer((actor, id, _)) => {
-                        if let Some(row) = rows.remove(&(actor.clone(), id)) {
-                            self.enqueue(actor, self.timer_job(row));
+                        if let Some(row) = rows.remove(&(actor, id)) {
+                            self.enqueue_timer(row);
                         }
                     }
                     Restored::Message(row) => self.enqueue_mailbox(*row),
@@ -5039,8 +5039,20 @@ impl Node {
     }
 
     fn fire_timer(&self, actor: ActorRef, id: u64, due_ms: u64) {
-        let row = match self.store.db().timers(Some((&actor.kind, &actor.key))) {
-            Ok(rows) => rows.into_iter().find(|t| t.timer_id == id),
+        let payload = self
+            .store
+            .db()
+            .timer_at(&actor.kind, &actor.key, id, due_ms);
+        match payload {
+            Ok(Some((msg, causal_key, lsn))) => self.enqueue_timer(kronik_store::db::TimerRow {
+                actor,
+                timer_id: id,
+                due_ms,
+                msg,
+                causal_key,
+                lsn,
+            }),
+            Ok(None) => self.timer_done(&actor, id),
             Err(error) => {
                 // A failed read is not a missing timer (#280): put the id
                 // back on the wheel so take_due retries, instead of
@@ -5052,23 +5064,11 @@ impl Node {
                     "reading the timer row failed; the timer stays scheduled"
                 );
                 self.timer_retry(&actor, id, due_ms);
-                return;
             }
-        };
-        let Some(row) = row else {
-            self.timer_done(&actor, id);
-            return;
-        };
-        if row.due_ms != due_ms {
-            // Replaced after take. The new due stays on the wheel.
-            self.timer_done(&actor, id);
-            return;
         }
-        self.enqueue(actor, self.timer_job(row));
     }
 
-    /// The turn that fires the timer `row`.
-    fn timer_job(&self, row: kronik_store::db::TimerRow) -> Job {
+    fn enqueue_timer(&self, row: kronik_store::db::TimerRow) {
         let subject = body_subject(Some(&row.msg));
         let input = pb::Input {
             kind: Some(pb::input::Kind::Timer(pb::TimerInput {
@@ -5078,16 +5078,19 @@ impl Node {
                 scheduled_by: self.turn_id(row.lsn).to_string(),
             })),
         };
-        Job {
-            input,
-            causal_key: row.causal_key,
-            parent_time: row.due_ms,
-            subject,
-            reply: None,
-            rerun: None,
-            origin: OperationOrigin::Internal,
-            born: Born::Lsn(row.lsn),
-        }
+        self.enqueue(
+            row.actor,
+            Job {
+                input,
+                causal_key: row.causal_key,
+                parent_time: row.due_ms,
+                subject,
+                reply: None,
+                rerun: None,
+                origin: OperationOrigin::Internal,
+                born: Born::Lsn(row.lsn),
+            },
+        );
     }
 
     /// The configuration of the current epoch.
