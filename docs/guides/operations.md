@@ -3810,12 +3810,28 @@ still on the old engine have checked the shards that switched, and exits 1
 with the failure. The [CLI
 reference](../reference/cli.md#kronik-upgrade-roll) has the details.
 
-If a step of the rollback fails too, the roll stops where it is and says
-which engine each member runs and whether it is drained. Find out what
-failed and end the drains with `kronik node drain <member> --end --reason
-"..."`. Then either run the roll again with the binary that every member
-should run, which skips the members that run it already, or go on by hand
-with the steps below.
+If the rollback also fails, the roll stops and lists each member's engine
+and drain state. `unverified` means the roll attempted a switch but did not
+confirm the running engine. The switch may not have started, or it may have
+stopped the service or replaced its binary. **Keep the member drained.**
+
+1. Restore access to the host. Check `systemctl status kronik` and
+   `journalctl -u kronik`. If the service is down, there is no running
+   engine to query. Use `systemctl cat kronik` to find the executable and
+   configuration. `--version` identifies a file, not a running daemon.
+   Do not assume `.before-roll` was saved by this roll.
+2. If the service is down, run `upgrade check` on this member with the
+   binary you intend to run, even when going back. Only after it passes,
+   install that binary at the service path if necessary, then run
+   `systemctl reset-failed kronik` and `systemctl start kronik`.
+3. On **that member**, run `kronik cluster status` with the roll's
+   `--config`. Read `engine_version` in the `members[]` row whose
+   `member_id` equals `local_member_id`. Other members cannot report it.
+4. Once the engine is correct and the member has caught up on every shard,
+   end its drain with `kronik node drain <member> --end --reason "..."`.
+   When all members are healthy and no drains remain, retry the roll with
+   the intended binary (members already on it are skipped), or continue
+   by hand as below.
 
 What the roll and the steps below rely on is the admission of an engine by
 each shard

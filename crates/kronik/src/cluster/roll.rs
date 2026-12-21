@@ -32,6 +32,7 @@ const SERVICE: &str = "kronik";
 /// Appended to the binary that a member's service runs, the path where the
 /// roll keeps the binary it replaced.
 const BEFORE: &str = ".before-roll";
+const UNVERIFIED: &str = "unverified";
 /// How long a step may wait for the cluster to be healthy.
 const GIVE_UP: Duration = Duration::from_secs(180);
 /// The time between two rounds of questions to the members.
@@ -115,8 +116,8 @@ pub(crate) struct RollMember {
     host: String,
     /// The engine of its daemon when the roll began.
     engine_before: String,
-    /// The engine of the binary its service runs when the roll ends. After
-    /// a switch that failed, the engine that the switch was to.
+    /// The engine confirmed by the member, or `unverified` if a switch
+    /// was attempted but its health check has not passed.
     engine: String,
     /// Whether the roll leaves it drained. Only a roll that `stopped` does.
     drained: bool,
@@ -824,7 +825,7 @@ impl<O: Ops> Roll<'_, O> {
             .out
             .members
             .iter()
-            .filter(|m| m.engine == from && from != to)
+            .filter(|m| m.engine_before == from && from != to)
             .map(|m| m.member_id)
             .collect();
         let check = check_script(&self.out.binary, &self.window, &self.config);
@@ -856,7 +857,7 @@ impl<O: Ops> Roll<'_, O> {
                 .out
                 .members
                 .iter()
-                .filter(|m| m.engine == from && !replaced.contains(&m.member_id))
+                .filter(|m| m.engine_before == from && !replaced.contains(&m.member_id))
                 .map(|m| m.member_id)
                 .collect();
             for y in old {
@@ -918,7 +919,7 @@ impl<O: Ops> Roll<'_, O> {
     /// A switch that fails may have replaced the binary: the member counts
     /// as switched.
     fn switch(&mut self, m: NodeId, script: &str, engine: &str, back: bool) -> Result<(), Stop> {
-        self.set(m, |m| m.engine = engine.to_owned());
+        self.set(m, |m| UNVERIFIED.clone_into(&mut m.engine));
         let installed = self.out.installed.clone();
         let done = self.ops.host(m, script).and_then(|ran| {
             if ran.ok {
@@ -938,6 +939,9 @@ impl<O: Ops> Roll<'_, O> {
 
     fn health(&mut self, m: NodeId, engine: &str, drained: bool, back: bool) -> Result<(), Stop> {
         let done = self.ops.health(m, engine, drained);
+        if drained && done.is_ok() {
+            self.set(m, |m| engine.clone_into(&mut m.engine));
+        }
         self.record(m, RollAction::Health, back, done)
     }
 
@@ -1017,8 +1021,10 @@ fn stopped(out: &RollOutput, member: NodeId, error: ApiError, back: Option<Stop>
                 e.message
             );
             format!(
-                "{} Go on by hand as docs/guides/operations.md#cluster-members says, or run the \
-                 roll again with the binary that every member should run.",
+                "{} Check `systemctl status {SERVICE}` on the affected host. If the service is \
+                 down, restore it with a checked binary. On that host, read `engine_version` in \
+                 the member's own row of `kronik cluster status`. See \
+                 docs/guides/operations.md#cluster-members before ending drains or retrying.",
                 state(out)
             )
         }
@@ -1032,12 +1038,12 @@ fn state(out: &RollOutput) -> String {
         .members
         .iter()
         .map(|m| {
-            format!(
-                "Member {} runs {}{}.",
-                m.member_id,
-                m.engine,
-                if m.drained { ", drained" } else { "" }
-            )
+            let drained = if m.drained { ", drained" } else { "" };
+            if m.engine == UNVERIFIED {
+                format!("Member {}: engine unverified{drained}.", m.member_id)
+            } else {
+                format!("Member {} runs {}{drained}.", m.member_id, m.engine)
+            }
         })
         .collect();
     lines.join(" ")
@@ -1684,6 +1690,20 @@ mod tests {
         assert!(out.members.iter().all(|m| m.engine == A && !m.drained));
     }
 
+    #[test]
+    fn a_switch_needs_a_passing_health_check_to_confirm_the_engine() {
+        for failure in [format!("switch {B}"), format!("health {B} drained")] {
+            let (out, _, _) = roll(&[(2, &failure), (2, &format!("check {A}"))]);
+            assert_eq!(out.outcome, RollOutcome::Stopped);
+            assert_eq!(out.members[0].engine, "unverified");
+            assert!(out.members[0].drained);
+        }
+
+        let (out, _, _) = roll(&[(2, &format!("switch {B}"))]);
+        assert_eq!(out.outcome, RollOutcome::RolledBack);
+        assert!(out.members.iter().all(|m| m.engine == A && !m.drained));
+    }
+
     /// #2003: when the rollback fails too, the roll stops where it is and
     /// says where each member is and why it stopped.
     #[test]
@@ -1700,13 +1720,17 @@ mod tests {
             error.message
         );
         let hint = error.hint.unwrap();
-        assert!(
-            hint.starts_with(&format!(
-                "Member 2 runs {A}, drained. Member 3 runs {A}. Member 1 runs {A}."
-            )),
-            "{hint}"
-        );
+        let members =
+            format!("Member 2: engine unverified, drained. Member 3 runs {A}. Member 1 runs {A}.");
+        assert_eq!(summary(&out), format!("{members}\n"));
+        assert!(hint.starts_with(&members), "{hint}");
+        assert!(hint.contains("systemctl status kronik"), "{hint}");
+        assert!(hint.contains("kronik cluster status"), "{hint}");
+        assert!(hint.contains("engine_version"), "{hint}");
+        let result = json!(out);
+        assert_eq!(result["members"][0]["engine"], "unverified");
+        assert_eq!(result["members"][0]["engine_before"], A);
+        assert_eq!(result["members"][0]["drained"], true);
         assert!(out.rollback_error.is_some());
-        assert!(out.members[0].drained);
     }
 }

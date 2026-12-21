@@ -746,10 +746,20 @@ drained, checked with the kept binary, switched back, found healthy, and has
 its drain ended. The command then exits 1 with the code of the failure that
 stopped it, for example `ENGINE_UPGRADE_DIVERGED` from a check, and the hint
 says that the roll was rolled back. When a step of the rollback fails too,
-the rollback stops there: the error names both failures, and the hint each
-member's engine and whether it is drained. Go on by hand as [Cluster
-members](../guides/operations.md#cluster-members) says, or run the roll again
-with the binary that every member should run.
+the rollback stops there. The error names both failures. The hint and
+`members[].engine` in JSON report `unverified` for a member whose switch
+was attempted but not confirmed by a passing health check. Neither the old
+nor the intended engine is then known to be running. Keep the member
+drained. If its service is down, restore it with a checked binary first.
+Run `kronik cluster status` on that host and read `engine_version` in its
+own row (`member_id` equal to `local_member_id`). See [Cluster
+members](../guides/operations.md#cluster-members) before ending the drain.
+Once all members are healthy and no drains remain, check which members
+would still change before retrying:
+
+```sh
+kronik upgrade roll --binary /opt/kronik-0.8.0 --reason "resume after recovery" --dry-run
+```
 
 The text has one line for each step as it ends:
 
