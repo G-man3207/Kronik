@@ -16,6 +16,10 @@ until the v1.0 compatibility promise takes effect.
   the command you run. Without it, `$KRONIK_URL` can send the real change
   to a different daemon than the dry run.
 
+- **TypeScript testkit: a failed request no longer takes the next reply
+  (#2290).** If `TestHost.api` rejects a body containing a `BigInt` or a
+  circular reference, you can catch the error and keep using the same host.
+
 - **Admin UI: deep causal trees fit on narrow screens (#2287).** Each
   turn shows its level, so you can follow the chain and tab to its links
   without scrolling sideways.
