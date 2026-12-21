@@ -501,7 +501,7 @@
 2 217824760db4835606cf scripts/chaos-retention.py
 45 72eb071f8761e9468cf7 scripts/chaos.py
 180 8e5cc66066eb8101b66c scripts/ci.sh
-4 515beadb69dcd2e2254b scripts/cluster-connections.py
+2 a2c33768e5436d61cbd8 scripts/cluster-connections.py
 5 7c1162004650f999b5d4 scripts/cluster-docker.py
 6 649ee1e46251427fa2e4 scripts/cluster-leave.py
 2 8cae5a9824c70679f608 scripts/cluster-lists.py

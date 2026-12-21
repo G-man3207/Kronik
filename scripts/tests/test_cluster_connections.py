@@ -1,4 +1,4 @@
-"""A healthy chat alone is not evidence that a room lost its leader (#2294)."""
+"""Live chat must span a room election and cannot replace recovered history."""
 
 import contextlib
 import importlib.util
@@ -21,25 +21,39 @@ spec.loader.exec_module(connections)
 
 class RoomFailover(unittest.TestCase):
     def run_check(self, *, rounds=3, owner=2, successor=3, term=8, stop_error=False,
-                  states=("inactive", "inactive"), drop=None):
+                  states=("inactive", "inactive"), drop=None, recover=None, post_seq=None):
         self.trace = []
         down = set()
+        messages = []
         states = iter(states)
         client = mock.Mock(shard=1, conn="ws", closed=None, ws_frames=[], events=[])
 
-        def connect(gateway, room, wait):
+        def connect(gateway, room, wait, last_event_id):
             client.room = room
             client.closed = None
+            if 1 in down:
+                start = last_event_id or 0
+                backlog = messages[start:start + 100]
+                client.events.extend(recover(backlog) if recover else backlog)
             return client
 
+        def say(user, text):
+            data = {"type": "message", "seq": len(messages) + 1, "user": user, "text": text}
+            messages.append(json.dumps(data, separators=(",", ":")))
+            return messages[-1]
+
+        def post(gateway, path, body, wait):
+            say("http", body)
+            return 200, str(len(messages) if post_seq is None else post_seq), None
+
         def chat(n):
-            if 1 not in down:
-                self.trace.append(("chat", n))
+            self.trace.append(("live" if 1 in down else "chat", n))
+            event = say(client.room, str(n))
             if 1 in down or drop != ("ws", n):
                 client.ws_frames.append(f"echo {n}")
             if 1 in down or drop != ("sse", n):
-                client.events.append(str(n))
-            return [f"echo {n}"], str(n)
+                client.events.append(event)
+            return [f"echo {n}"], event
 
         client.chat.side_effect = chat
 
@@ -85,7 +99,7 @@ class RoomFailover(unittest.TestCase):
                 "--rounds", str(rounds), "--wait", "2"]
         with (mock.patch.object(sys, "argv", argv), mock.patch.object(connections, "Client", connect),
               mock.patch.object(connections.subprocess, "run", command),
-              mock.patch.object(connections, "post", return_value=(200, "5", None)),
+              mock.patch.object(connections, "post", post),
               mock.patch.object(connections, "time") as clock,
               contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()),
               self.assertRaises(SystemExit) as exit):
@@ -98,7 +112,31 @@ class RoomFailover(unittest.TestCase):
     def test_chat_spans_a_confirmed_change_of_the_room_not_the_highest_member(self):
         self.assertEqual(self.run_check(), 0)
         self.assertEqual(self.trace, [("chat", 0), ("chat", 1), ("stop", 2), ("chat", 2),
-                                      ("leader", 3), ("chat", 3), ("start", 2), ("stop", 1), ("start", 1)])
+                                      ("leader", 3), ("chat", 3), ("start", 2), ("stop", 1),
+                                      ("live", 0), ("live", 1), ("start", 1)])
+
+    def test_offline_post_cannot_redefine_the_expected_sequence(self):
+        self.assertIn("expected sequence 5", self.run_check(post_seq=4))
+
+    def test_bad_history_fails_even_when_both_live_rounds_work(self):
+        for fault, recover in {
+            "empty": lambda m: [],
+            "missing offline post": lambda m: m[:-1],
+            "reordered": lambda m: [m[1], m[0], *m[2:]],
+            "duplicate": lambda m: [*m, m[-1]],
+            "wrong sequence": lambda m: [m[0].replace('"seq":1', '"seq":2'), *m[1:]],
+            "wrong sender": lambda m: [*m[:-1], m[-1].replace('"http"', '"other"')],
+            "wrong text": lambda m: [*m[:-1], m[-1].replace('"back"', '"other"')],
+        }.items():
+            with self.subTest(fault=fault):
+                self.assertEqual(self.run_check(recover=recover), 1)
+                self.assertEqual(self.trace[-3:], [("live", 0), ("live", 1), ("start", 1)])
+
+    def test_recovery_window_includes_the_offline_post_at_and_beyond_the_limit(self):
+        for rounds in (98, 99, 150):
+            with self.subTest(rounds=rounds):
+                self.assertEqual(self.run_check(rounds=rounds), 0)
+                self.assertEqual(self.run_check(rounds=rounds, recover=lambda m: m[:-1]), 1)
 
     def test_short_workload_or_no_affected_room_fails_without_killing_anyone(self):
         for args in ({"rounds": 0}, {"rounds": 1}, {"rounds": 2}, {"owner": 1}, {"owner": None}):
