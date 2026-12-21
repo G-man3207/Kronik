@@ -10,9 +10,11 @@ Usage: python3 scripts/cluster-m16.py --hosts SSH_TARGET... --serve-host ADDR
 
 Needs a running cluster of three members and 16 or more shards, each
 reachable as `ssh SSH_TARGET` (root: services are killed and started, clocks
-set, device-mapper tables changed) with its data in /var/lib/kronik and the
-CLI on its PATH, the test guest's `counter` kind (tests/guests/counter.wasm)
-deployed with `kronik limits set counter --effect-timeout 60s` and a grant of
+set, device-mapper tables changed) with its data in /var/lib/kronik, the
+CLI on its PATH, curl, the API at /run/kronik/api.sock and history that
+keeps a check's turns until it ends, the test guest's `counter` kind
+(tests/guests/counter.wasm) deployed with `kronik limits set counter
+--effect-timeout 60s` and a grant of
 `http:<--serve-host>`, and the cluster balanced: every shard has three voters
 and the leader it moves to on its own. This machine serves the members'
 fetches on port 80 of --serve-host (a fetch may name no other port) and must
@@ -32,8 +34,12 @@ fails.
   once every fetch has arrived, so its turn has begun, the member is killed
   (`kill -9`), kept stopped --down seconds and started again. Fails when a
   sender's answers are not 1, 2, ... once each, a counter is not the
-  forwards it sent or received (each arrives once, also when its shard's
-  leader changes in the middle of a delivery), a held fetch did not arrive
+  forwards it sent or received, an acknowledged forward's turn did not
+  send exactly one message to its receiver or that message id did not
+  arrive exactly once there with the same sender and causal root (each
+  arrives once, also when its shard's leader changes in the middle of a
+  delivery; the actors' histories are read as cluster-partition.py reads
+  them), a held fetch did not arrive
   again after the kill from another member with the same `idempotency-key`
   (the new leader re-ran the turn its `TurnBegin` began), was not answered,
   or ran in more than one turn.
@@ -79,6 +85,7 @@ import argparse
 import concurrent.futures as cf
 import http.client
 import http.server
+import importlib.util
 import json
 import pathlib
 import re
@@ -90,6 +97,10 @@ import time
 import cluster_member
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+_spec = importlib.util.spec_from_file_location(
+    "cluster_partition", pathlib.Path(__file__).with_name("cluster-partition.py"))
+partition = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(partition)
 GUESTS = ROOT / "tests" / "guests"
 DATA = "/var/lib/kronik"
 REASON = "--reason 'cluster-m16.py'"
@@ -376,18 +387,20 @@ class Forwards:
         self.pool = cf.ThreadPoolExecutor(workers)
         self.lock, self.stop_at = threading.Lock(), None
         self.acks, self.sent, self.received, self.unanswered = {}, {}, {}, []
+        self.acked = {}
         self.futures, self.halt = [], threading.Event()
         self.thread = threading.Thread(target=self.load, daemon=True)
 
     def answer(self, i, sender, receiver):
         n = 0
         while True:
-            code, text, _ = request(self.c.gateways[(i + n) % len(self.c.gateways)], "POST",
-                                    f"/counter/{sender}/forward", receiver.encode(),
-                                    key=f"{self.run}-f{i}")
+            key = f"{self.run}-f{i}"
+            code, text, turn = request(self.c.gateways[(i + n) % len(self.c.gateways)], "POST",
+                                       f"/counter/{sender}/forward", receiver.encode(), key=key)
             if code == 200:
                 with self.lock:
                     self.acks.setdefault(sender, []).append(text.strip())
+                    self.acked[key] = (turn, f"counter/{sender}", f"counter/{receiver}")
                 return
             if self.stop_at and time.time() > self.stop_at + 120:
                 with self.lock:
@@ -436,7 +449,21 @@ class Forwards:
             time.sleep(2)
         failures += [{"actor": f"counter/{r}", "received": self.received[r], "counter": v}
                      for r, v in late.items()]
+        if not failures:
+            failures += [{"delivery": e} for e in self.deliveries()[:20]]
         return failures
+
+    def deliveries(self):
+        """Each acknowledged forward's send matched to one arrival, from the
+        actors' histories on the leader of shard 0."""
+        lead = self.c.leaders().get(0)
+        if lead is None:
+            return ["no leader of shard 0 to read the forwards' histories"]
+        keys = sorted({k for pair in self.pairs for k in pair})
+        try:
+            return partition.delivery_errors(self.acked, partition.turns(self.c.ms[lead]["host"], keys))
+        except (SystemExit, OSError, subprocess.TimeoutExpired, ValueError) as e:
+            return [f"could not verify the deliveries: {e}"]
 
     def times(self):
         """Per pair, the logical times of the sender's forwards and of the
