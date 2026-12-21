@@ -28,6 +28,12 @@ until the v1.0 compatibility promise takes effect.
   hints and `kronik explain` now give reasons for preview changes and
   show how to choose a fork point to replay unchanged code.
 
+- **The GitHub Action reports why `promote` failed (#2402).** Missing
+  reviews, GitHub API errors and policy denials now set `status=failed`
+  and `outcome=error` instead of leaving the outputs empty or reporting
+  the earlier policy result. The job summary names the proposal and the
+  reason for the failure.
+
 - **GitHub Action approvals cover the verified diff (#2372).** Pass the
   `verify` job's `diff-hash` output to `promote` alongside `proposal`.
   If the diff changes while review is pending, verify again and review

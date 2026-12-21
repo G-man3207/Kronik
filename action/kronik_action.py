@@ -424,17 +424,19 @@ def render(r):
         lines += [f"Commit `{r['sha']}`", ""]
     if r["diff_hash"]:
         lines += [f"Diff hash `{r['diff_hash']}`", ""]
-    if r["error"] is not None:
-        e = r["error"]
+    e = r["error"]
+    if isinstance(e, KronikError):
         lines.append(f"`{e.code}`: {redact(e.message)}")
         if e.hint:
             lines += ["", f"Hint: {redact(e.hint)}"]
+    elif e is not None:
+        lines.append(redact(r["extra"] or str(e)))
     else:
         fired = ", ".join(f"`{f.get('name')}` ({f.get('action')})" for f in r["fired"]) or "none"
         lines += [f"Status `{r['status']}`, policy outcome `{r['outcome']}`; rules fired: {fired}", ""]
         lines.append(r["summary"].strip())
-    if r["extra"]:
-        lines += ["", r["extra"]]
+        if r["extra"]:
+            lines += ["", r["extra"]]
     lines += ["", f"[Workflow run]({run_url()})"]
     return title, "\n".join(lines) + "\n"
 
@@ -475,7 +477,10 @@ def github(method, path, body=None):
         ) from e
     except (urllib.error.URLError, OSError) as e:
         raise Failure(f"GitHub API {method} {path}: {e}") from e
-    return json.loads(data) if data else None
+    try:
+        return json.loads(data) if data else None
+    except ValueError as e:
+        raise Failure(f"GitHub API {method} {path}: invalid JSON response") from e
 
 
 def upsert_comment(repo, number, body):
@@ -587,40 +592,54 @@ def newer_push_run(head):
     )
 
 
+def prepare(command):
+    flag("comment", "true")  # bad values fail before anything runs
+    timeout_seconds()
+    if inp("base-url"):
+        install(inp("base-url"))
+    version = kronik("--version", as_json=False).strip()
+    print(f"Using {version}")
+    if command != "install" and not env("KRONIK_URL"):
+        raise Failure("KRONIK_URL is not set; pass it (and KRONIK_TOKEN) to this step's env from secrets")
+
+
 def promote(event):
     pid = inp("proposal")
     r = blank(pid)
-    if not pid:
-        annotate("notice", "Kronik: nothing to promote: the input proposal is empty (the verify job proposed nothing)")
-        r.update(status="unchanged", outcome="none", summary="Nothing to promote: the proposal input is empty.")
-        report(r, render(r)[1])
-        return r
-    sha = env("GITHUB_SHA")
-    reason = inp("reason", f"GitHub {env('GITHUB_EVENT_NAME')} of {sha[:12]} to {env('GITHUB_REF')} by {env('GITHUB_ACTOR')}: {run_url()}")
     try:
+        if event.get("pull_request"):
+            raise Failure("promote runs on a push to the main branch, not on a pull request")
+        prepare("promote")
+        if not pid:
+            annotate("notice", "Kronik: nothing to promote: the input proposal is empty (the verify job proposed nothing)")
+            r.update(status="unchanged", outcome="none", summary="Nothing to promote: the proposal input is empty.")
+            return r
+        sha = env("GITHUB_SHA")
+        reason = inp("reason", f"GitHub {env('GITHUB_EVENT_NAME')} of {sha[:12]} to {env('GITHUB_REF')} by {env('GITHUB_ACTOR')}: {run_url()}")
         diff_hash = inp("diff-hash")
         if not DIFF_HASH.fullmatch(diff_hash):
             raise KronikError("BAD_REQUEST", "promote requires the verify job's full diff-hash output")
         fetch(r, diff_hash)
+        if not passed(r):
+            raise Failure(f"the policy outcome is {r['outcome']} ({r['status']})")
         if r["status"] == "promoted":
             annotate("notice", f"Kronik: proposal {pid} is already promoted")
-        elif passed(r) and (head := head_of_ref()) != sha:
+        elif (head := head_of_ref()) != sha:
             # An older commit's proposal would put its code back over the
             # newer commit's; skip only if a newer run will promote the newer one.
             moved = f"{env('GITHUB_REF')} moved from {sha[:12]} to {head[:12]}"
             if not newer_push_run(head):
                 cmd = shlex.join(["kronik", "promote", pid, "--reason", reason])
-                r.update(status="failed", outcome="error", extra=f"Not promoted: {moved}, and no newer run of this workflow will promote it.")
-                report(r, render(r)[1])
+                r["extra"] = f"Not promoted: {moved}, and no newer run of this workflow will promote it."
                 raise Failure(
-                    f"Kronik did not promote {pid}: {moved}, and no newer push run of this workflow can promote the new head "
+                    f"{moved}, and no newer push run of this workflow can promote the new head "
                     f"(none is queued or running, or finished with success). "
                     f"Re-run the workflow for the new head, or, if {pid} is still wanted, run: {cmd}"
                 )
             r["status"] = "skipped"
             r["extra"] = f"Not promoted: {moved}; a newer run of this workflow promotes the new head."
             annotate("notice", f"Kronik: did not promote {pid}: {moved}; a newer run of this workflow promotes it")
-        elif passed(r):
+        else:
             if r["outcome"] == "require_approval" and r["status"] != "approved":
                 name = inp("environment", "kronik-production")
                 approval = environment_approval(name, pid)
@@ -641,8 +660,7 @@ def promote(event):
                         f"Or a person who reviewed the proposal can approve it, then re-run this job:\n\n"
                         f"```\n{cmd}\n```"
                     )
-                    report(r, render(r)[1])
-                    raise Failure(f"Kronik proposal {pid} needs an approval, and {why}.{retry} Or run: {cmd}")
+                    raise Failure(f"it needs an approval, and {why}.{retry} Or run: {cmd}")
                 result = kronik(*approve, approval)
                 recorded = result.get("approval")
                 if (result.get("dry_run") is not False or not isinstance(recorded, dict)
@@ -662,11 +680,10 @@ def promote(event):
                 )
             r["status"] = "promoted"
             r["extra"] = f"Promoted: epoch {deployment['epoch']}, lsn {deployment['lsn']}"
-    except KronikError as e:
-        if e.code == "APPROVAL_DIFF_MISMATCH":
+    except Failure as e:
+        if isinstance(e, KronikError) and e.code == "APPROVAL_DIFF_MISMATCH":
             e.hint = "Re-run verification and review the new diff before promoting."
         r.update(status="failed", outcome="error", error=e)
-    report(r, render(r)[1])
     return r
 
 
@@ -696,19 +713,14 @@ def main():
             "and forks do not get the Kronik token (set allow-forks: true to change that)",
         )
         return 0
-    if command == "promote" and pr:
-        raise Failure("promote runs on a push to the main branch, not on a pull request")
-    flag("comment", "true")  # bad values fail before anything runs
-    timeout_seconds()
-    if inp("base-url"):
-        install(inp("base-url"))
-    version = kronik("--version", as_json=False).strip()
-    print(f"Using {version}")
-    if command == "install":
-        return 0
-    if not env("KRONIK_URL"):
-        raise Failure("KRONIK_URL is not set; pass it (and KRONIK_TOKEN) to this step's env from secrets")
-    r = (propose if command == "propose" else promote)(event)
+    if command == "promote":
+        r = promote(event)
+        report(r, render(r)[1])
+    else:
+        prepare(command)
+        if command == "install":
+            return 0
+        r = propose(event)
     if r["error"] is not None:
         raise Failure(f"Kronik proposal {r['id'] or '(none)'} failed: {r['error']}")
     if not passed(r):

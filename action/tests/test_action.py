@@ -48,7 +48,7 @@ class GitHubServer(ThreadingHTTPServer):
     requests: list[dict]
     check_runs: list[dict]
     comments: list[dict]
-    approvals: list[dict] | dict | int
+    approvals: list[dict] | dict | int | bytes
     runs: list[dict] | int
     head: str
     main_head: str
@@ -71,7 +71,7 @@ class FakeGitHub(BaseHTTPRequestHandler):
         url = urllib.parse.urlsplit(self.path)
         query = urllib.parse.parse_qs(url.query)
         s.requests.append({"method": self.command, "path": url.path, "auth": self.headers.get("Authorization"), "body": body})
-        out: dict | list
+        out: dict | list | bytes
         status, out = 404, {"message": "Not Found"}
         if s.deny:
             status, out = 403, {"message": "Resource not accessible by integration"}
@@ -100,7 +100,7 @@ class FakeGitHub(BaseHTTPRequestHandler):
             assert isinstance(body, dict)
             s.check_runs.append(body)
             status, out = 201, {"id": len(s.check_runs)}
-        data = json.dumps(out).encode()
+        data = out if isinstance(out, bytes) else json.dumps(out).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
@@ -649,8 +649,20 @@ class PromoteTest(ActionTest):
     REF = f"/repos/{REPO}/git/ref/heads/main"
 
     def promote(self, scen, proposal="p-1", diff_hash=DIFF_HASH, **inputs):
+        for name in ("output", "summary.md"):
+            (self.tmp / name).unlink(missing_ok=True)
         return self.run_action("promote", scen, event={"ref": "refs/heads/main"}, event_name="push",
                                proposal=proposal, diff_hash=diff_hash, **inputs)
+
+    def assert_promotion_failed(self, p, reason, diff_hash=DIFF_HASH):
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("::error::", p.stdout)
+        self.assertNotIn("Traceback", p.stderr)
+        self.assertEqual(self.outputs(), {"proposal-id": "p-1", "diff-hash": diff_hash, "outcome": "error", "status": "failed"})
+        summary = (self.tmp / "summary.md").read_text()
+        self.assertTrue(summary.startswith("### Kronik proposal `p-1`: FAILED\n"), summary)
+        self.assertEqual(summary.count("### Kronik proposal"), 1)
+        self.assertIn(reason, summary)
 
     def approval(self, login, state="approved", environment="kronik-production", comment=""):
         return {"state": state, "comment": comment, "user": {"login": login}, "environments": [{"name": environment}]}
@@ -733,8 +745,7 @@ class PromoteTest(ActionTest):
         for value in ("", "b3:1234"):
             with self.subTest(value=value):
                 p, calls = self.promote(scenario(), diff_hash=value)
-                self.assertEqual(p.returncode, 1, p.stdout)
-                self.assertIn("diff-hash", p.stdout)
+                self.assert_promotion_failed(p, "diff-hash", diff_hash="")
                 self.assertNotIn("promote", self.subcommands(calls))
 
     def test_diff_change_during_approval_stops_promotion(self):
@@ -765,10 +776,10 @@ class PromoteTest(ActionTest):
             with self.subTest(approvals=approvals):
                 self.gh.approvals = approvals
                 p, calls = self.promote(scenario("require_approval"))
-                self.assertEqual(p.returncode, 1)
+                self.assert_promotion_failed(p, "No reviewer of the GitHub environment kronik-production approved this run")
                 self.assertEqual(self.subcommands(calls), ["--version", "proposal", "diff"], "no approve, no promote")
                 command = f"kronik approve p-1 --diff-hash {DIFF_HASH} --reason 'reviewed proposal p-1 of {REPO}: {RUN_URL}'"
-                self.assertIn(command, p.stdout)
+                self.assertIn(command, (self.tmp / "summary.md").read_text())
                 self.assertIn("no reviewer of the GitHub environment kronik-production approved this run", p.stdout)
                 self.assertEqual(self.gh.requests[-1]["path"], self.APPROVALS)
 
@@ -795,10 +806,9 @@ class PromoteTest(ActionTest):
             with self.subTest(comment=comment):
                 self.gh.approvals = [self.approval("bob", comment=comment)]
                 p, calls = self.promote(scenario("require_approval"), extra_env=rerun)
-                self.assertEqual(p.returncode, 1)
+                self.assert_promotion_failed(p, "re-run this job and approve the deployment with a comment that names p-1.")
                 self.assertEqual(self.subcommands(calls), ["--version", "proposal", "diff"], "no approve, no promote")
                 self.assertIn("This is attempt 2 of the run", p.stdout)
-                self.assertIn("re-run this job and approve the deployment with a comment that names p-1.", p.stdout)
         self.gh.approvals = [self.approval("bob", comment="p-1 looks right")]
         p, calls = self.promote(scenario("require_approval"), extra_env=rerun)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
@@ -807,15 +817,14 @@ class PromoteTest(ActionTest):
 
     def test_approvals_api_errors_fail(self):
         # A3: no approval is read from an error or an answer that is not a list.
-        for answer, want in ((403, "HTTP 403"), (404, "HTTP 404"), ({"total_count": 1}, "not a list")):
+        for answer, want in ((403, "HTTP 403"), (404, "HTTP 404"), ({"total_count": 1}, "not a list"),
+                             (b"<html>maintenance</html>", "invalid JSON response")):
             with self.subTest(answer=answer):
                 self.gh.approvals = answer
                 p, calls = self.promote(scenario("require_approval"))
-                self.assertEqual(p.returncode, 1)
+                self.assert_promotion_failed(p, f"GitHub API GET {self.APPROVALS}: {want}")
                 self.assertEqual(self.subcommands(calls), ["--version", "proposal", "diff"], "no approve, no promote")
                 self.assertIn(want, p.stdout)
-                self.assertIn("::error::", p.stdout)
-                self.assertNotIn("Traceback", p.stderr)
 
     RUNS = f"/repos/{REPO}/actions/workflows/kronik.yml/runs"
 
@@ -840,14 +849,8 @@ class PromoteTest(ActionTest):
         self.gh.runs = runs
         for outcome in outcomes:
             with self.subTest(runs=runs, outcome=outcome):
-                for name in ("output", "summary.md"):
-                    (self.tmp / name).unlink(missing_ok=True)
                 p, calls = self.promote(scenario(outcome))
-                self.assertEqual(p.returncode, 1, p.stdout)
-                self.assertEqual(self.outputs(), {"proposal-id": "p-1", "diff-hash": DIFF_HASH, "outcome": "error", "status": "failed"})
-                summary = (self.tmp / "summary.md").read_text()
-                self.assertTrue(summary.startswith("### Kronik proposal `p-1`: FAILED\n"), summary)
-                self.assertIn(f"Not promoted: refs/heads/main moved from {MERGE_SHA[:12]} to cccccccccccc, and no newer run", summary)
+                self.assert_promotion_failed(p, f"Not promoted: refs/heads/main moved from {MERGE_SHA[:12]} to cccccccccccc, and no newer run")
                 self.assertEqual(self.subcommands(calls), ["--version", "proposal", "diff"], "no approve, no promote")
                 self.assertIn("no newer push run of this workflow can promote the new head", p.stdout)
                 self.assertIn("kronik promote p-1 --reason", p.stdout)
@@ -877,15 +880,14 @@ class PromoteTest(ActionTest):
             with self.subTest(runs=runs):
                 self.gh.runs = runs
                 p, calls = self.promote(scenario("allow"))
-                self.assertEqual(p.returncode, 1, p.stdout)
+                self.assert_promotion_failed(p, f"HTTP {runs}")
                 self.assertNotIn("promote", self.subcommands(calls)[1:])
                 self.assertIn(f"HTTP {runs}", p.stdout)
-                self.assertNotIn("Traceback", p.stderr)
 
     def test_head_check_error_fails(self):
         self.gh.deny = True
         p, calls = self.promote(scenario("allow"))
-        self.assertEqual(p.returncode, 1)
+        self.assert_promotion_failed(p, f"GitHub API GET {self.REF}: HTTP 403")
         self.assertNotIn("promote", self.subcommands(calls)[1:])
         self.assertIn("HTTP 403", p.stdout)
 
@@ -923,7 +925,7 @@ class PromoteTest(ActionTest):
 
     def test_deny_fails(self):
         p, calls = self.promote(scenario("deny", "rejected"))
-        self.assertEqual(p.returncode, 1)
+        self.assert_promotion_failed(p, "the policy outcome is deny (rejected)")
         self.assertNotIn("promote", self.subcommands(calls)[2:])
         self.assertNotIn("approve", self.subcommands(calls))
         self.assertIn("the policy outcome is deny", p.stdout)
@@ -968,13 +970,12 @@ class PromoteTest(ActionTest):
 
     def test_promote_error_fails(self):
         p, _ = self.promote(scenario("allow", promote_error="PROPOSAL_STALE"))
-        self.assertEqual(p.returncode, 1)
+        self.assert_promotion_failed(p, "`PROPOSAL_STALE`: PROPOSAL_STALE happened")
         self.assertIn("PROPOSAL_STALE", p.stdout)
-        self.assertEqual(self.outputs(), {"proposal-id": "p-1", "diff-hash": DIFF_HASH, "outcome": "error", "status": "failed"})
 
     def test_refused_on_pull_request(self):
-        p, calls = self.run_action("promote")
-        self.assertEqual(p.returncode, 1)
+        p, calls = self.run_action("promote", proposal="p-1")
+        self.assert_promotion_failed(p, "not on a pull request", diff_hash="")
         self.assertIn("not on a pull request", p.stdout)
         self.assertEqual(calls, [])
 
