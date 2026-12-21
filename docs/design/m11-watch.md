@@ -37,10 +37,12 @@ checked:
 
 The scan starts at the first segment whose highest logical time reaches
 `t_d - for` (`segments.last_time_ms`) and then reads only new records on
-each evaluation. The window before is final once the scan passed the
-deployment: its percentiles are computed once and its samples dropped.
-`for` is at most 24 hours (`watch::MAX_FOR_MS`), which bounds the samples
-kept for the window after.
+each evaluation. Each measured turn updates the exact p50 and p99 once.
+An evaluation with no new measurement reuses those values even if the
+turn count or error rate changed. Once the scan passes the deployment,
+it keeps only the final metrics for the window before. For the window
+after, it keeps one count per distinct duration for up to 24 hours
+(`watch::MAX_FOR_MS`).
 
 ## 2. Guards
 
