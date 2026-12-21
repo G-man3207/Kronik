@@ -2324,7 +2324,10 @@ body keys and effect URLs' user info and queries as `[redacted]`
 - **Causes**: the origins, the first turns whose outcome differs although
   their input is the same as production's, and their consequences further
   down the same causal trees.
-- **Responses**: the HTTP root inputs whose response changed.
+- **Responses**: the HTTP root inputs whose status, headers or body changed
+  after noise filters. A reply is a `200` with the message body and its
+  `Content-Type` (default `application/octet-stream`). A committed turn
+  with no output is a `204`, not a missing or failed turn.
 - **Effects**: external effects added, removed or changed, paired with
   production by the turn's operation ordinal, per target. A call inserted
   or removed before another call appears as `changed` at each shifted

@@ -412,8 +412,15 @@ normalization.
 
 ### 5.4 `responses`
 
-Per HTTP root input (isolated mode): `{"unchanged": N, "changed": N, "items": [{"root_lsn", "route", "turn_prod", "turn_fork", "status": {"prod", "fork"}, "headers": [{"name", "prod", "fork"}], "body": [ <json diff ops> ]}]}`, items in root LSN
-order. Body diff: when both bodies are JSON, a list of `{"op": "add" |
+Count each HTTP root input once, using isolated replay when both modes run.
+The turn comparison and `responses` use the HTTP answer the gateway sends:
+a reply is `200` with its body and `content-type` (default
+`application/octet-stream`), and a commit without output is `204`. A
+missing or failed turn has no committed status (`null`). Turns replayed
+on pseudonyms or erased data do not enter either response count.
+
+`{"unchanged": N, "changed": N, "items": [{"root_lsn", "route", "turn_prod", "turn_fork", "status": {"prod", "fork"}, "headers": [{"name", "prod", "fork"}], "body": [ <json diff ops> ]}]}`, items in root LSN
+order in isolated replay. Body diff: when both bodies are JSON, a list of `{"op": "add" |
 "remove" | "replace", "path": "/a/0/b", "prod", "fork"}` (JSON Pointer
 paths, sorted); otherwise `[{"op": "replace", "path": "", "prod": <text or
 base64>, "fork": …}]`. Values with a subject tag are redacted:

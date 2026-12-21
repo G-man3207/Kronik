@@ -817,6 +817,28 @@ fn accept_headers(accept: &pb::ConnectionAccept) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The content type sent when an HTTP handler returns a message.
+pub fn reply_content_type(reply: &pb::Message) -> &str {
+    if reply.content_type.is_empty() {
+        "application/octet-stream"
+    } else {
+        &reply.content_type
+    }
+}
+
+/// The actor's response headers that reach the client, without the gateway's turn id.
+pub fn response_headers(response: &pb::HttpResponse) -> impl Iterator<Item = &pb::Header> {
+    response.headers.iter().filter(|h| {
+        !kronik_core::http::hop_by_hop(&h.name)
+            && !h.name.eq_ignore_ascii_case(TURN_ID_HEADER)
+            && !(h.name.eq_ignore_ascii_case("set-cookie")
+                && h.value
+                    .as_ref()
+                    .and_then(pb::Sealable::plain)
+                    .is_some_and(|v| reserved_admin_cookie(&String::from_utf8_lossy(v))))
+    })
+}
+
 /// The HTTP response for a finished turn.
 pub fn turn_response(r: &TurnResult) -> HttpResponse {
     turn_response_with(r, |_| false)
@@ -885,13 +907,7 @@ fn turn_response_with(r: &TurnResult, blob_erased: impl Fn(&pb::BlobRef) -> bool
                 resp.headers.push(id);
                 return resp;
             }
-            let mut headers: Vec<(String, String)> = h
-                .headers
-                .iter()
-                .filter(|hd| {
-                    !kronik_core::http::hop_by_hop(&hd.name)
-                        && !hd.name.eq_ignore_ascii_case(TURN_ID_HEADER)
-                })
+            let mut headers: Vec<(String, String)> = response_headers(h)
                 .map(|hd| {
                     (
                         hd.name.clone(),
@@ -905,9 +921,6 @@ fn turn_response_with(r: &TurnResult, blob_erased: impl Fn(&pb::BlobRef) -> bool
                     )
                 })
                 .collect();
-            headers.retain(|(name, value)| {
-                !name.eq_ignore_ascii_case("set-cookie") || !reserved_admin_cookie(value)
-            });
             headers.push(id);
             let body = match h.body.as_ref().and_then(|b| b.value.as_ref()) {
                 Some(pb::body::Value::Inline(s)) => s.plain().unwrap_or_default().to_vec(),
@@ -934,17 +947,7 @@ fn turn_response_with(r: &TurnResult, blob_erased: impl Fn(&pb::BlobRef) -> bool
         }
         Some(pb::outcome::Output::Reply(m)) => HttpResponse {
             status: 200,
-            headers: vec![
-                (
-                    "content-type".into(),
-                    if m.content_type.is_empty() {
-                        "application/octet-stream".into()
-                    } else {
-                        m.content_type.clone()
-                    },
-                ),
-                id,
-            ],
+            headers: vec![("content-type".into(), reply_content_type(m).into()), id],
             body: m
                 .body
                 .as_ref()
