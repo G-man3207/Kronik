@@ -1272,38 +1272,93 @@ impl Norm {
         }
     }
 
-    fn headers(&self, h: &[pb::Header]) -> BTreeMap<String, Vec<Vec<u8>>> {
-        let mut out: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
-        for x in h {
-            let name = x.name.to_ascii_lowercase();
+    fn headers<'a>(
+        &self,
+        headers: impl IntoIterator<Item = &'a pb::Header>,
+    ) -> BTreeMap<String, HeaderValues<'a>> {
+        let mut out = BTreeMap::new();
+        for h in headers {
+            let name = h.name.to_ascii_lowercase();
             if self.ignore_headers.contains(&name) {
                 continue;
             }
-            out.entry(name).or_default().push(
-                x.value
-                    .as_ref()
-                    .and_then(pb::Sealable::plain)
-                    .unwrap_or_default()
-                    .to_vec(),
-            );
+            let entry = out.entry(name).or_insert_with(HeaderValues::default);
+            let value = h.value.as_ref();
+            entry
+                .values
+                .push(value.and_then(pb::Sealable::plain).unwrap_or_default());
+            if let Some(subject) = value.and_then(|v| v.subject.as_deref()) {
+                entry.subject = Some(subject);
+            }
         }
         out
     }
-}
 
-fn http_body(r: &pb::HttpResponse) -> Option<&pb::Sealable> {
-    match r.body.as_ref().and_then(|b| b.value.as_ref()) {
-        Some(pb::body::Value::Inline(s)) => Some(s),
-        _ => None,
+    fn http<'a>(&self, r: &'a pb::HttpResponse) -> HttpOutput<'a> {
+        let mut response = HttpOutput {
+            status: Some(r.status),
+            headers: self.headers(kronik_gateway::response_headers(r)),
+            ..Default::default()
+        };
+        match r.body.as_ref().and_then(|b| b.value.as_ref()) {
+            Some(pb::body::Value::Inline(s)) => response.body = Some(s),
+            Some(pb::body::Value::Blob(blob)) => response.blob = Some(blob),
+            None => {}
+        }
+        response
+    }
+
+    fn response<'a>(&self, t: &'a pb::TurnRecord) -> HttpOutput<'a> {
+        if !committed(t) {
+            return HttpOutput::default();
+        }
+        match t.outcome.as_ref().and_then(|o| o.output.as_ref()) {
+            Some(pb::outcome::Output::Http(r)) => self.http(r),
+            Some(pb::outcome::Output::Reply(m)) => {
+                let mut response = HttpOutput {
+                    status: Some(200),
+                    body: m.body.as_ref(),
+                    ..Default::default()
+                };
+                if !self.ignore_headers.contains("content-type") {
+                    response.headers.insert(
+                        "content-type".into(),
+                        HeaderValues {
+                            values: vec![kronik_gateway::reply_content_type(m).as_bytes()],
+                            subject: response.body.and_then(|s| s.subject.as_deref()),
+                        },
+                    );
+                }
+                response
+            }
+            None => HttpOutput {
+                status: Some(204),
+                ..Default::default()
+            },
+            Some(pb::outcome::Output::Accept(_)) => HttpOutput::default(),
+        }
     }
 }
 
-/// A response's blob body (M25): compared and shown by reference.
-fn http_blob(r: &pb::HttpResponse) -> Option<&pb::BlobRef> {
-    match r.body.as_ref().and_then(|b| b.value.as_ref()) {
-        Some(pb::body::Value::Blob(blob)) => Some(blob),
-        _ => None,
-    }
+#[derive(Default)]
+struct HeaderValues<'a> {
+    values: Vec<&'a [u8]>,
+    subject: Option<&'a str>,
+}
+
+#[derive(Default)]
+struct HttpOutput<'a> {
+    status: Option<u32>,
+    headers: BTreeMap<String, HeaderValues<'a>>,
+    body: Option<&'a pb::Sealable>,
+    blob: Option<&'a pb::BlobRef>,
+}
+
+fn http_input(t: &pb::TurnRecord) -> bool {
+    matches!(
+        t.input.as_ref().and_then(|i| i.kind.as_ref()),
+        Some(pb::input::Kind::Http(_))
+    )
 }
 
 /// A blob as the diff shows it (M25 §9): its identity and size, never its
@@ -1318,26 +1373,18 @@ fn same_blob(a: &pb::BlobRef, b: &pb::BlobRef) -> bool {
 
 /// The body operations of two HTTP responses: a blob body is compared by
 /// reference (equal identity and size is unchanged), else as `body_ops`.
-fn response_body_ops(
-    n: &Norm,
-    p: Option<&pb::HttpResponse>,
-    f: Option<&pb::HttpResponse>,
-) -> Vec<BodyOp> {
-    let (pb_, fb) = (p.and_then(http_blob), f.and_then(http_blob));
-    if pb_.is_none() && fb.is_none() {
-        return body_ops(n, p.and_then(http_body), f.and_then(http_body));
+fn response_body_ops(n: &Norm, p: &HttpOutput<'_>, f: &HttpOutput<'_>) -> Vec<BodyOp> {
+    if p.blob.is_none() && f.blob.is_none() {
+        return body_ops(n, p.body, f.body);
     }
-    if let (Some(a), Some(b)) = (pb_, fb)
+    if let (Some(a), Some(b)) = (p.blob, f.blob)
         && same_blob(a, b)
     {
         return Vec::new();
     }
-    let side = |r: Option<&pb::HttpResponse>| match r {
-        Some(r) => match http_blob(r) {
-            Some(blob) => blob_json(blob),
-            None => sealable_json(&n.sealer, http_body(r)),
-        },
-        None => Value::Null,
+    let side = |r: &HttpOutput<'_>| match r.blob {
+        Some(blob) => blob_json(blob),
+        None => sealable_json(&n.sealer, r.body),
     };
     vec![BodyOp {
         op: "replace".into(),
@@ -1363,27 +1410,29 @@ struct TurnView {
 }
 
 fn view(t: &pb::TurnRecord, n: &Norm) -> TurnView {
-    let o = t.outcome.clone().unwrap_or_default();
-    let output = match &o.output {
-        Some(pb::outcome::Output::Reply(m)) => {
+    let o = t.outcome.as_ref();
+    let output = match o.and_then(|o| o.output.as_ref()) {
+        Some(pb::outcome::Output::Reply(m)) if !http_input(t) => {
             let mut v = b"reply\0".to_vec();
             v.extend_from_slice(m.name.as_bytes());
             v.push(0);
             v.extend(n.body_key(m.body.as_ref()));
             v
         }
-        Some(pb::outcome::Output::Http(r)) => {
-            let mut v = format!("http\0{}\0", r.status).into_bytes();
-            for (name, vals) in n.headers(&r.headers) {
+        None if !http_input(t) => Vec::new(),
+        Some(pb::outcome::Output::Http(_) | pb::outcome::Output::Reply(_)) | None => {
+            let r = n.response(t);
+            let mut v = format!("http\0{}\0", r.status.unwrap_or_default()).into_bytes();
+            for (name, vals) in r.headers {
                 v.extend_from_slice(name.as_bytes());
-                for x in vals {
+                for x in vals.values {
                     v.push(1);
-                    v.extend(x);
+                    v.extend_from_slice(x);
                 }
                 v.push(0);
             }
             // A blob body is its reference; the tag keeps the two apart.
-            match http_blob(r) {
+            match r.blob {
                 Some(blob) => {
                     v.push(1);
                     v.extend_from_slice(blob.hash.as_bytes());
@@ -1391,7 +1440,7 @@ fn view(t: &pb::TurnRecord, n: &Norm) -> TurnView {
                 }
                 None => {
                     v.push(0);
-                    v.extend(n.body_key(http_body(r)));
+                    v.extend(n.body_key(r.body));
                 }
             }
             v
@@ -1409,18 +1458,19 @@ fn view(t: &pb::TurnRecord, n: &Norm) -> TurnView {
             .into_bytes();
             for (name, vals) in n.headers(&a.headers) {
                 v.extend_from_slice(name.as_bytes());
-                for x in vals {
+                for x in vals.values {
                     v.push(1);
-                    v.extend(x);
+                    v.extend_from_slice(x);
                 }
                 v.push(0);
             }
             v
         }
-        None => Vec::new(),
     };
     TurnView {
-        outcome: (o.kind, o.error_code),
+        outcome: o
+            .map(|o| (o.kind, o.error_code.clone()))
+            .unwrap_or_default(),
         output,
         writes: t
             .writes
@@ -2539,60 +2589,47 @@ impl Acc {
     }
 
     fn response(&mut self, root_lsn: Position, prod: ProdTurn<'_>, fork: Option<&ForkTurn>) {
-        let Some(pb::input::Kind::Http(_)) = prod.1.input.as_ref().and_then(|i| i.kind.as_ref())
-        else {
+        if !http_input(prod.1) {
             return;
-        };
+        }
         // The response of a turn the replay could not run on the recorded
         // data is not a change either (S-16, ADR 0109 points 3-4).
         if fork.is_some_and(unverified_input) {
             return;
         }
-        let http = |t: &pb::TurnRecord| match t.outcome.as_ref().and_then(|o| o.output.as_ref()) {
-            Some(pb::outcome::Output::Http(r)) => Some(r.clone()),
-            _ => None,
-        };
-        let pr = http(prod.1);
-        let fr = fork.and_then(|f| http(&f.record));
+        let pr = self.norm.response(prod.1);
+        let fr = fork
+            .map(|f| self.norm.response(&f.record))
+            .unwrap_or_default();
         let status = ProdFork {
-            prod: pr.as_ref().map(|r| r.status),
-            fork: fr.as_ref().map(|r| r.status),
+            prod: pr.status,
+            fork: fr.status,
         };
-        let empty = Vec::new();
-        let ph = self
-            .norm
-            .headers(pr.as_ref().map_or(&empty, |r| &r.headers));
-        let fh = self
-            .norm
-            .headers(fr.as_ref().map_or(&empty, |r| &r.headers));
+        let (ph, fh) = (&pr.headers, &fr.headers);
         let names: BTreeSet<&String> = ph.keys().chain(fh.keys()).collect();
         // A header value with a subject is that subject's data.
-        let subjects = |r: Option<&pb::HttpResponse>| -> BTreeMap<String, String> {
-            r.iter()
-                .flat_map(|r| &r.headers)
-                .filter_map(|h| {
-                    let s = h.value.as_ref()?.subject.clone()?;
-                    Some((h.name.to_ascii_lowercase(), s))
-                })
-                .collect()
-        };
-        let (psub, fsub) = (subjects(pr.as_ref()), subjects(fr.as_ref()));
-        let sealer = &self.norm.sealer;
-        let hv = |v: Option<&Vec<Vec<u8>>>, s: Option<&String>| match (v, s) {
-            (None, _) => Value::Null,
-            (Some(v), Some(s)) => Value::Array(v.iter().map(|b| redacted(sealer, s, b)).collect()),
-            (Some(v), None) => Value::Array(v.iter().map(|b| bytes_json(b)).collect()),
+        let hv = |h: Option<&HeaderValues<'_>>| match h {
+            None => Value::Null,
+            Some(h) => Value::Array(
+                h.values
+                    .iter()
+                    .map(|b| match h.subject {
+                        Some(s) => redacted(&self.norm.sealer, s, b),
+                        None => bytes_json(b),
+                    })
+                    .collect(),
+            ),
         };
         let headers: Vec<HeaderDiff> = names
             .into_iter()
-            .filter(|n| ph.get(*n) != fh.get(*n))
+            .filter(|n| ph.get(*n).map(|h| &h.values) != fh.get(*n).map(|h| &h.values))
             .map(|n| HeaderDiff {
                 name: n.clone(),
-                prod: hv(ph.get(n), psub.get(n)),
-                fork: hv(fh.get(n), fsub.get(n)),
+                prod: hv(ph.get(n)),
+                fork: hv(fh.get(n)),
             })
             .collect();
-        let body = response_body_ops(&self.norm, pr.as_ref(), fr.as_ref());
+        let body = response_body_ops(&self.norm, &pr, &fr);
         let kind = kind_of(prod.1);
         if status.prod == status.fork && headers.is_empty() && body.is_empty() {
             self.kind(kind).responses.unchanged += 1;
@@ -3948,6 +3985,251 @@ fn finish(
 mod tests {
     use super::*;
 
+    fn http_turn(output: Option<pb::outcome::Output>) -> pb::TurnRecord {
+        pb::TurnRecord {
+            actor: Some(pb::ActorRef {
+                kind: "counter".into(),
+                key: "a".into(),
+            }),
+            causal_key: Some(pb::CausalKey {
+                root: "1".into(),
+                path: vec![],
+            }),
+            input: Some(pb::Input {
+                kind: Some(pb::input::Kind::Http(pb::HttpInput {
+                    method: "POST".into(),
+                    route: "/counter/{key}/{op}".into(),
+                    ..Default::default()
+                })),
+            }),
+            outcome: Some(pb::Outcome {
+                kind: pb::OutcomeKind::Committed as i32,
+                output,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn reply(content_type: &str, body: &str) -> pb::TurnRecord {
+        http_turn(Some(pb::outcome::Output::Reply(pb::Message {
+            name: "reply".into(),
+            content_type: content_type.into(),
+            body: Some(pb::Sealable::new_plain(None, body)),
+            ..Default::default()
+        })))
+    }
+
+    #[test]
+    fn http_reply_changes_reach_the_turn_response_and_policy_in_each_mode() {
+        use kronik_policy::{Action, RuleSet};
+        let rules = RuleSet::parse_toml(
+            r#"[[rule]]
+name = "response-change"
+when = "diff.responses.changed > 0 && diff.kinds.exists(k, k.kind == 'counter' && k.responses.changed > 0)"
+action = "deny"
+"#,
+        )
+        .unwrap();
+        let store = Store::memory().unwrap();
+        let compare = |mode: Mode, prod, record, changed: bool| {
+            let index = ProductionIndex::from_records(
+                vec![kronik_log::Committed {
+                    lsn: 1,
+                    pos: kronik_log::Position {
+                        segment: 1,
+                        offset: 0,
+                    },
+                    record: Record::TurnRecord(prod),
+                }],
+                0,
+                1,
+            );
+            let trees = [TreeResult {
+                root_lsn: 1,
+                turns: vec![ForkTurn {
+                    id: "f:1".into(),
+                    record,
+                    ..Default::default()
+                }],
+            }];
+            let diff = build(DiffInput {
+                fork: "f",
+                proposal_id: None,
+                index: &index,
+                before: vec![],
+                after: vec![],
+                options: &DiffOptions {
+                    mode,
+                    ..Default::default()
+                },
+                isolated: mode.isolated().then_some(&trees),
+                continuous: mode.continuous().then_some(ContinuousView {
+                    turns: &trees[0].turns,
+                    prod: &store,
+                    fork: &store,
+                    skipped: &[],
+                }),
+                rebase: false,
+            })
+            .unwrap();
+            let count = u64::from(changed);
+            assert_eq!(diff.summary.changed, changed, "{mode:?}");
+            assert_eq!(diff.summary.divergent_turns, count);
+            assert_eq!(diff.responses.changed, count);
+            assert_eq!(diff.responses.unchanged, 1 - count);
+            assert_eq!(diff.responses.items.len(), count as usize);
+            assert_eq!(diff.kinds[0].responses.changed, count);
+            assert_eq!(diff.kinds[0].responses.unchanged, 1 - count);
+            let policy = rules.evaluate(&serde_json::to_value(&diff).unwrap());
+            assert!(policy.errors.is_empty(), "{policy:?}");
+            assert_eq!(
+                policy.outcome,
+                if changed { Action::Deny } else { Action::Allow }
+            );
+            diff.responses.items
+        };
+        for mode in [Mode::Isolated, Mode::Continuous, Mode::Both] {
+            let ok = || reply("text/plain", "ok");
+            let headers = compare(mode, ok(), reply("text/vcard", "ok"), true);
+            let h = &headers[0];
+            assert_eq!((h.status.prod, h.status.fork), (Some(200), Some(200)));
+            assert_eq!(h.headers.len(), 1);
+            assert_eq!(h.headers[0].name, "content-type");
+            assert_eq!(h.headers[0].prod, json!(["text/plain"]));
+            assert_eq!(h.headers[0].fork, json!(["text/vcard"]));
+            assert!(h.body.is_empty());
+
+            let body = compare(mode, ok(), reply("text/plain", "new"), true);
+            assert!(body[0].headers.is_empty());
+            assert_eq!(body[0].body.len(), 1);
+            assert_eq!(body[0].body[0].prod, "ok");
+            assert_eq!(body[0].body[0].fork, "new");
+
+            let none = compare(mode, ok(), http_turn(None), true);
+            let n = &none[0];
+            assert_eq!((n.status.prod, n.status.fork), (Some(200), Some(204)));
+            assert_eq!(n.headers[0].prod, json!(["text/plain"]));
+            assert_eq!(n.headers[0].fork, Value::Null);
+            assert_eq!(n.body[0].prod, "ok");
+            assert_eq!(n.body[0].fork, Value::Null);
+
+            compare(mode, ok(), ok(), false);
+            compare(
+                mode,
+                reply("", "ok"),
+                reply("application/octet-stream", "ok"),
+                false,
+            );
+            compare(mode, http_turn(None), http_turn(None), false);
+        }
+    }
+
+    #[test]
+    fn a_committed_no_output_is_not_a_missing_failed_or_unverifiable_turn() {
+        let pos = Position::local(1);
+        let prod = http_turn(None);
+        let compare = |fork: Option<&ForkTurn>| {
+            let mut acc = Acc::new(&DiffOptions::default(), Arc::new(Sealer::plain()));
+            acc.response(pos, (pos, &prod), fork);
+            acc.responses
+        };
+        let mut failed = ForkTurn {
+            record: http_turn(None),
+            ..Default::default()
+        };
+        failed.record.outcome.as_mut().unwrap().kind = pb::OutcomeKind::Failed as i32;
+        for fork in [None, Some(&failed)] {
+            let r = compare(fork);
+            assert_eq!((r.changed, r.unchanged), (1, 0));
+            let item = &r.items[0];
+            assert_eq!((item.status.prod, item.status.fork), (Some(204), None));
+            assert_eq!(item.turn_fork.is_some(), fork.is_some());
+        }
+        for erased in [false, true] {
+            let fork = ForkTurn {
+                record: reply("text/plain", "private"),
+                erased,
+                pseudonyms: !erased,
+                ..Default::default()
+            };
+            let r = compare(Some(&fork));
+            assert_eq!((r.changed, r.unchanged), (0, 0));
+            assert!(r.items.is_empty());
+        }
+    }
+
+    #[test]
+    fn http_replies_use_the_same_filters_and_redaction_as_http_outputs() {
+        let pos = Position::local(1);
+        let compare = |prod, record, options: DiffOptions, changed| {
+            let fork = ForkTurn {
+                record,
+                ..Default::default()
+            };
+            let mut acc = Acc::new(&options, Arc::new(Sealer::plain()));
+            assert_eq!(
+                view(&prod, &acc.norm) != view(&fork.record, &acc.norm),
+                changed
+            );
+            acc.response(pos, (pos, &prod), Some(&fork));
+            assert_eq!(acc.responses.changed, u64::from(changed));
+            acc.responses.items
+        };
+        compare(
+            reply("text/plain", r#"{"at":1,"n":2}"#),
+            reply("text/vcard", r#"{"n":2,"at":3}"#),
+            DiffOptions {
+                ignore_headers: vec!["Content-Type".into()],
+                ignore_json_paths: vec!["$.at".into()],
+                ..Default::default()
+            },
+            false,
+        );
+        let header = |name: &str, value: &str| pb::Header {
+            name: name.into(),
+            value: Some(pb::Sealable::new_plain(None, value)),
+        };
+        let http = http_turn(Some(pb::outcome::Output::Http(pb::HttpResponse {
+            status: 200,
+            headers: vec![
+                header("Content-Type", "text/plain"),
+                header("Connection", "close"),
+                header("Kronik-Turn-Id", "actor"),
+                header("Set-Cookie", "__Host-kronik-session=value"),
+            ],
+            body: Some(pb::Body {
+                value: Some(pb::body::Value::Inline(pb::Sealable::new_plain(None, "ok"))),
+            }),
+        })));
+        compare(
+            reply("text/plain", "ok"),
+            http,
+            DiffOptions::default(),
+            false,
+        );
+
+        let tagged = |content_type: &str, body: &str| {
+            http_turn(Some(pb::outcome::Output::Reply(pb::Message {
+                content_type: content_type.into(),
+                body: Some(pb::Sealable::new_plain(Some("user:1".into()), body)),
+                ..Default::default()
+            })))
+        };
+        let items = compare(
+            tagged("text/private", "alice"),
+            tagged("text/other", "bob"),
+            DiffOptions::default(),
+            true,
+        );
+        assert_eq!(items[0].headers[0].prod[0]["redacted"], true);
+        assert_eq!(items[0].body[0].fork["redacted"], true);
+        let shown = serde_json::to_string(&items).unwrap();
+        for marker in ["user:1", "text/private", "text/other", "alice", "bob"] {
+            assert!(!shown.contains(marker), "{shown}");
+        }
+    }
+
     /// M25 §9: blob bodies compare by reference. Equal identity and size is
     /// unchanged; another blob, or a blob against inline bytes, is one
     /// `replace` showing `{"blob", "size"}`, never bytes or a subject.
@@ -3975,9 +4257,12 @@ mod tests {
                 ))),
             }),
         };
+        let compare = |a: &pb::HttpResponse, b: &pb::HttpResponse| {
+            response_body_ops(&norm, &norm.http(a), &norm.http(b))
+        };
         let a = blob(0xaa, 10, None);
-        assert!(response_body_ops(&norm, Some(&a), Some(&blob(0xaa, 10, None))).is_empty());
-        let other = response_body_ops(&norm, Some(&a), Some(&blob(0xbb, 10, Some("user:1"))));
+        assert!(compare(&a, &blob(0xaa, 10, None)).is_empty());
+        let other = compare(&a, &blob(0xbb, 10, Some("user:1")));
         assert_eq!(other.len(), 1);
         assert_eq!(
             (other[0].op.as_ref(), other[0].path.as_str()),
@@ -3988,9 +4273,9 @@ mod tests {
             json!({"blob": format!("b3:{}", "aa".repeat(32)), "size": 10})
         );
         assert!(!other[0].fork.to_string().contains("user:1"));
-        let mixed = response_body_ops(&norm, Some(&a), Some(&inline));
+        let mixed = compare(&a, &inline);
         assert_eq!(mixed[0].fork, json!("text"));
-        assert!(response_body_ops(&norm, Some(&inline), Some(&inline)).is_empty());
+        assert!(compare(&inline, &inline).is_empty());
     }
 
     /// The diff's orphans are the store's (#30): a failed turn's call whose
