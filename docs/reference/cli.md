@@ -137,9 +137,16 @@ hint:  Start the daemon with `kronik serve --api-socket /run/kronik/api.sock`, o
 docs:  kronik explain UNAVAILABLE
 ```
 
-An answer that is not the API's, such as a proxy's error page, is the same
-`UNAVAILABLE` error in both forms, with the start of the page in the
-message:
+The CLI checks a successful HTTP response before printing it. With `--json`
+it prints the API's original object unchanged. If a proxy sends HTML with
+status 200, the JSON is incomplete, or a required receipt is missing, the CLI
+exits nonzero and prints one `UNAVAILABLE` error instead, without quoting the
+response. A missing receipt does not mean the operation failed. For `send`
+and `dead-letters resend` the turn outcome is unknown: check `kronik history
+<kind/key>` before sending again. The CLI does not retry the message.
+
+For an HTTP error status without a Kronik error object, the `UNAVAILABLE`
+message includes the start of the response:
 
 ```text
 $ kronik --url https://kronik.example.com actors list

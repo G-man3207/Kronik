@@ -48,16 +48,9 @@ pub(super) fn keys(ctx: &Ctx, command: KeysCommand) -> Result<ExitCode, Error> {
     match command {
         KeysCommand::Status => {
             let bytes = ctx.get("/v1/keys")?;
-            if ctx.json {
-                ctx.print_raw(&bytes);
-            } else {
-                show(
-                    ctx,
-                    &ctx.decode::<KeyStatus>(&bytes)?,
-                    false,
-                    &["kronik keys status".into()],
-                );
-            }
+            return ctx.show(&bytes, |s: KeyStatus| {
+                render(&s, false, &["kronik keys status".into()])
+            });
         }
         KeysCommand::Rewrap { mutation } => {
             let why = reason(&mutation)?;
@@ -68,12 +61,9 @@ pub(super) fn keys(ctx: &Ctx, command: KeysCommand) -> Result<ExitCode, Error> {
                     dry_run: mutation.dry_run,
                 },
             )?;
-            if ctx.json {
-                ctx.print_raw(&bytes);
-            } else {
-                let r: KeysChangeResponse = ctx.decode(&bytes)?;
-                show(ctx, &r.keys, r.dry_run, &["kronik keys status".into()]);
-            }
+            return ctx.show(&bytes, |r: KeysChangeResponse| {
+                render(&r.keys, r.dry_run, &["kronik keys status".into()])
+            });
         }
         KeysCommand::Wrap(args) => {
             let why = reason(&args.mutation)?;
@@ -189,7 +179,7 @@ pub(super) fn keys(ctx: &Ctx, command: KeysCommand) -> Result<ExitCode, Error> {
                     "kronik --socket {} keys status",
                     shell_quote(&socket.display().to_string())
                 ));
-                show(ctx, &response.keys, response.dry_run, &commands);
+                ctx.print(&render(&response.keys, response.dry_run, &commands));
             }
         }
         KeysCommand::Enroll { config: path } => {
@@ -241,8 +231,8 @@ pub(super) fn keys(ctx: &Ctx, command: KeysCommand) -> Result<ExitCode, Error> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn show(ctx: &Ctx, s: &KeyStatus, dry_run: bool, commands: &[String]) {
-    ctx.print(&format!(
+fn render(s: &KeyStatus, dry_run: bool, commands: &[String]) -> String {
+    format!(
         "{}Master key source {}{}{}; key check {}\n{}",
         if dry_run { "Dry run: " } else { "" },
         s.source,
@@ -253,5 +243,5 @@ fn show(ctx: &Ctx, s: &KeyStatus, dry_run: bool, commands: &[String]) {
             .unwrap_or_default(),
         if s.check_ok { "ok" } else { "failed" },
         next(commands)
-    ));
+    )
 }

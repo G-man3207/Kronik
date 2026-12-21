@@ -790,6 +790,17 @@ impl Error {
     }
 }
 
+const UNKNOWN_OUTCOME_HINT: &str = "Check the API endpoint and the daemon's history before repeating a mutation. Do not retry automatically.";
+
+fn invalid_response() -> Error {
+    ApiError::new(
+        ErrorCode::Unavailable,
+        "the API did not return the expected JSON object; the request outcome is unknown",
+    )
+    .with_hint(UNKNOWN_OUTCOME_HINT)
+    .into()
+}
+
 struct Ctx {
     /// The API, or why the options and the configuration do not give one.
     endpoint: Result<http::Endpoint, ApiError>,
@@ -930,14 +941,21 @@ impl Ctx {
             timeout,
         )
         .map_err(|f| {
-            failure_error(
+            let uncertain =
+                method == "POST" && matches!(f, http::Failure::Io(_) | http::Failure::Timeout);
+            let mut error = failure_error(
                 endpoint,
                 f,
                 &format!(
                     "within {}",
                     units::duration(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX))
                 ),
-            )
+            );
+            if uncertain {
+                error.message.push_str("; the request outcome is unknown");
+                error = error.with_hint(UNKNOWN_OUTCOME_HINT);
+            }
+            error
         })?;
         if (200..300).contains(&r.status) {
             Ok(r.body)
@@ -968,18 +986,12 @@ impl Ctx {
         })
     }
 
-    /// Parses a successful response for human output.
+    /// Requires an API object: serde also accepts arrays for structs.
     fn decode<T: DeserializeOwned>(&self, body: &[u8]) -> Result<T, Error> {
-        serde_json::from_slice(body).map_err(|e| {
-            ApiError::new(
-                ErrorCode::Internal,
-                format!("unexpected response from the daemon: {e}"),
-            )
-            .with_hint(
-                "Check that the CLI and the daemon are the same version (`kronik --version`).",
-            )
-            .into()
-        })
+        if !body.trim_ascii_start().starts_with(b"{") {
+            return Err(invalid_response());
+        }
+        serde_json::from_slice(body).map_err(|_| invalid_response())
     }
 
     /// Prints a response body unchanged, for `--json`.
@@ -1019,18 +1031,21 @@ impl Ctx {
         let _ = out.flush();
     }
 
-    /// Prints the API's body for `--json`, else parses it for `render`.
+    fn print_response(&self, body: &[u8], render: impl FnOnce() -> String) {
+        if self.json {
+            self.print_raw(body);
+        } else {
+            self.print(&render());
+        }
+    }
+
     fn show<T: DeserializeOwned>(
         &self,
         body: &[u8],
         render: impl FnOnce(T) -> String,
     ) -> Result<ExitCode, Error> {
-        if self.json {
-            self.print_raw(body);
-        } else {
-            let r: T = self.decode(body)?;
-            self.print(&render(r));
-        }
+        let response = self.decode(body)?;
+        self.print_response(body, || render(response));
         Ok(ExitCode::SUCCESS)
     }
 
@@ -1310,12 +1325,36 @@ fn loopback(addr: &str) -> String {
     }
 }
 
-/// The exit code for a turn: failure unless it committed (or was a dry run).
-fn turn_exit(t: &TurnResponse) -> ExitCode {
-    match &t.outcome {
-        Some(o) if o.kind != "committed" => ExitCode::FAILURE,
-        _ => ExitCode::SUCCESS,
+fn turn_exit(id: &str, kind: &str) -> Result<ExitCode, Error> {
+    if id.trim().is_empty() {
+        return Err(invalid_response());
     }
+    match kind {
+        "committed" => Ok(ExitCode::SUCCESS),
+        "rejected"
+        | "failed"
+        | "trap"
+        | "fuel_exhausted"
+        | "memory_limit"
+        | "effect_outcome_unknown" => Ok(ExitCode::FAILURE),
+        _ => Err(invalid_response()),
+    }
+}
+
+fn show_turn(
+    ctx: &Ctx,
+    raw: &[u8],
+    dry_run: bool,
+    context: impl FnOnce() -> TurnContext,
+) -> Result<ExitCode, Error> {
+    let t: TurnResponse = ctx.decode(raw)?;
+    let exit = match (t.turn_id.as_deref(), &t.outcome) {
+        (None, None) if dry_run && t.dry_run && t.reply.is_none() => ExitCode::SUCCESS,
+        (Some(id), Some(outcome)) if !dry_run && !t.dry_run => turn_exit(id, &outcome.kind)?,
+        _ => return Err(invalid_response()),
+    };
+    ctx.print_response(raw, || render::turn(&t, &context()));
+    Ok(exit)
 }
 
 #[derive(Debug, Subcommand)]
@@ -1350,14 +1389,19 @@ fn deploy(ctx: &Ctx, a: DeployArgs) -> Result<ExitCode, Error> {
             dry_run: a.mutation.dry_run,
         },
     )?;
-    ctx.show(&body, |r: DeployResponse| {
+    let r: DeployResponse = ctx.decode(&body)?;
+    if r.dry_run != a.mutation.dry_run || (!r.dry_run && !r.unchanged && r.deployment.lsn == 0) {
+        return Err(invalid_response());
+    }
+    ctx.print_response(&body, || {
         let rerun = format!(
             "kronik deploy {} --reason {}",
             shell_quote(&a.wasm.to_string_lossy()),
             shell_quote(reason)
         );
         render::deploy(&r, &rerun, &gateway(ctx))
-    })
+    });
+    Ok(ExitCode::SUCCESS)
 }
 
 fn send(ctx: &Ctx, a: SendArgs) -> Result<ExitCode, Error> {
@@ -1402,45 +1446,32 @@ fn send(ctx: &Ctx, a: SendArgs) -> Result<ExitCode, Error> {
             ),
             &request,
         )?;
-        let parsed = serde_json::from_slice::<ForkTurnResponse>(&raw);
-        let exit = |t: &ForkTurnResponse| match t.outcome.kind.as_str() {
-            "committed" => ExitCode::SUCCESS,
-            _ => ExitCode::FAILURE,
-        };
-        if ctx.json {
-            ctx.print_raw(&raw);
-            return Ok(parsed.map_or(ExitCode::SUCCESS, |t| exit(&t)));
-        }
         let t: ForkTurnResponse = ctx.decode(&raw)?;
-        ctx.print(&render::fork_turn(&t, &actor.to_string()));
-        return Ok(exit(&t));
+        if request.dry_run || t.fork != *fork {
+            return Err(invalid_response());
+        }
+        let exit = turn_exit(&t.turn_id, &t.outcome.kind)?;
+        ctx.print_response(&raw, || render::fork_turn(&t, &actor.to_string()));
+        return Ok(exit);
     }
     let raw = ctx.post(&format!("{}/messages", actor_path(&actor)), &request)?;
-    let parsed = serde_json::from_slice::<TurnResponse>(&raw);
-    if ctx.json {
-        ctx.print_raw(&raw);
-        return Ok(parsed.map_or(ExitCode::SUCCESS, |t| turn_exit(&t)));
-    }
-    let t: TurnResponse = ctx.decode(&raw)?;
-    let mut rerun = format!("kronik send {actor} {}", shell_quote(&a.name));
-    if let Some(text) = &a.text {
-        rerun.push_str(&format!(" --text {}", shell_quote(text)));
-    }
-    if let Some(path) = &a.file {
-        rerun.push_str(&format!(" --file {}", shell_quote(&path.to_string_lossy())));
-    }
-    if let Some(ct) = &a.content_type {
-        rerun.push_str(&format!(" --content-type {}", shell_quote(ct)));
-    }
-    rerun.push_str(&format!(" --reason {}", shell_quote(reason)));
-    ctx.print(&render::turn(
-        &t,
-        &TurnContext::Send {
+    show_turn(ctx, &raw, request.dry_run, || {
+        let mut rerun = format!("kronik send {actor} {}", shell_quote(&a.name));
+        if let Some(text) = &a.text {
+            rerun.push_str(&format!(" --text {}", shell_quote(text)));
+        }
+        if let Some(path) = &a.file {
+            rerun.push_str(&format!(" --file {}", shell_quote(&path.to_string_lossy())));
+        }
+        if let Some(ct) = &a.content_type {
+            rerun.push_str(&format!(" --content-type {}", shell_quote(ct)));
+        }
+        rerun.push_str(&format!(" --reason {}", shell_quote(reason)));
+        TurnContext::Send {
             actor: actor.to_string(),
             rerun,
-        },
-    ));
-    Ok(turn_exit(&t))
+        }
+    })
 }
 
 fn trace(ctx: &Ctx, turn_id: &str) -> Result<ExitCode, Error> {
@@ -1595,24 +1626,14 @@ fn resend(ctx: &Ctx, id: &str, mutation: Mutation) -> Result<ExitCode, Error> {
             dry_run: mutation.dry_run,
         },
     )?;
-    let parsed = serde_json::from_slice::<TurnResponse>(&raw);
-    if ctx.json {
-        ctx.print_raw(&raw);
-        return Ok(parsed.map_or(ExitCode::SUCCESS, |t| turn_exit(&t)));
-    }
-    let t: TurnResponse = ctx.decode(&raw)?;
-    ctx.print(&render::turn(
-        &t,
-        &TurnContext::Resend {
-            id: id.to_owned(),
-            rerun: format!(
-                "kronik dead-letters resend {} --reason {}",
-                shell_quote(id),
-                shell_quote(reason)
-            ),
-        },
-    ));
-    Ok(turn_exit(&t))
+    show_turn(ctx, &raw, mutation.dry_run, || TurnContext::Resend {
+        id: id.to_owned(),
+        rerun: format!(
+            "kronik dead-letters resend {} --reason {}",
+            shell_quote(id),
+            shell_quote(reason)
+        ),
+    })
 }
 
 fn grant(ctx: &Ctx, a: GrantArgs) -> Result<ExitCode, Error> {
