@@ -206,7 +206,7 @@ pub struct ReplayRequest {
     pub dry_run: bool,
 }
 
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct WebhookStatus {
     pub name: String,
     pub enabled: bool,
@@ -215,12 +215,12 @@ pub struct WebhookStatus {
     pub gaps: u64,
 }
 
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct WebhooksResponse {
     pub webhooks: Vec<WebhookStatus>,
 }
 
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ReplayResponse {
     pub dry_run: bool,
     pub cursor: ResumeCursor,

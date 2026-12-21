@@ -181,6 +181,9 @@ A successful run shows:
 4. `promote` then approves the proposal in Kronik when the policy asks for
    it, naming the GitHub reviewers, and promotes exactly that proposal.
    The job's summary says `Promoted: epoch …, lsn …`.
+   If the reply does not identify the deployment by epoch and LSN, the job
+   fails without retrying. Check `kronik proposal status <id>` before
+   deciding whether to run it again.
 5. On the server, `kronik deployments list` shows the `promote` deployment.
    `POST /counter/a/increment` now counts by 2.
 

@@ -318,7 +318,9 @@ def kronik(*args, as_json=True):
     err = out.get("error") if isinstance(out, dict) else None
     if isinstance(err, dict):
         raise KronikError(err.get("code", "ERROR"), err.get("message", ""), err.get("hint", ""))
-    raise KronikError("EXIT", f"`{shlex.join(argv)}` exited with {p.returncode} without JSON: {p.stdout.strip()[:500]}")
+    if p.returncode == 0:
+        raise KronikError("UNAVAILABLE", f"`{shlex.join(argv)}` returned no JSON object; the outcome is unknown")
+    raise KronikError("EXIT", f"`{shlex.join(argv)}` exited with {p.returncode} without JSON")
 
 
 def components():
@@ -623,9 +625,20 @@ def promote(event):
                     report(r, render(r)[1])
                     raise Failure(f"Kronik proposal {pid} needs an approval, and {why}.{retry} Or run: {cmd}")
                 kronik("approve", pid, "--reason", approval)
-            deployment = kronik("promote", pid, "--reason", reason).get("deployment") or {}
+            receipt = kronik("promote", pid, "--reason", reason)
+            deployment = receipt.get("deployment")
+            if (
+                receipt.get("dry_run") is not False
+                or not isinstance(deployment, dict)
+                or not all(type(n) is int and 0 < n < 2**64 for n in (deployment.get("epoch"), deployment.get("lsn")))
+            ):
+                raise KronikError(
+                    "UNAVAILABLE",
+                    "No valid deployment receipt; the promotion outcome is unknown",
+                    f"Check `kronik proposal status {pid}` before retrying.",
+                )
             r["status"] = "promoted"
-            r["extra"] = f"Promoted: epoch {deployment.get('epoch')}, lsn {deployment.get('lsn')}"
+            r["extra"] = f"Promoted: epoch {deployment['epoch']}, lsn {deployment['lsn']}"
     except KronikError as e:
         r.update(status="failed", outcome="error", error=e)
     report(r, render(r)[1])

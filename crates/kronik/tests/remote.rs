@@ -779,6 +779,101 @@ fn a_proxy_error_page_is_reported_as_error_json() {
 }
 
 #[test]
+fn json_validates_the_response_before_printing_any_bytes() {
+    let wasm = guest("counter");
+    let deploy = &["--json", "deploy", &wasm, "--reason", "test"][..];
+    for (args, status, reply) in [
+        (deploy, 200, "<html>maintenance</html>"),
+        (deploy, 200, r#"{"dry_run":false,"maintenance":"#),
+        (deploy, 204, ""),
+        (deploy, 200, "{}"),
+        (&["--json", "deployments", "list"], 200, "[[]]"),
+        (&["--json", "promote", "p-1", "--reason", "test"], 200, "{}"),
+        (&["--json", "proposal", "status", "p-1"], 200, "{}"),
+        (&["--json", "watches", "show", "w-1"], 200, "{}"),
+        (&["--json", "keys", "status"], 200, "{}"),
+        (&["--json", "events", "webhooks", "status"], 200, "{}"),
+    ] {
+        let url = fake_api(move |_, _| Some((status, reply.to_owned())));
+        let out = remote(&[("KRONIK_URL", &url)], args);
+        assert_eq!(out.status.code(), Some(1), "{args:?} {out:?}");
+        assert_eq!(error_code(&out), "UNAVAILABLE", "{args:?} {out:?}");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("maintenance"));
+    }
+}
+
+#[test]
+fn unreadable_turns_have_unknown_outcomes_and_are_never_retried() {
+    let send = &["--json", "send", "counter/a", "inc", "--reason", "test"][..];
+    let fork = &[
+        "--json",
+        "send",
+        "counter/a",
+        "inc",
+        "--fork",
+        "f",
+        "--reason",
+        "test",
+    ][..];
+    let resend = &[
+        "--json",
+        "dead-letters",
+        "resend",
+        "main:1",
+        "--reason",
+        "test",
+    ][..];
+    for (args, reply) in [
+        (send, "<html>maintenance</html>"),
+        (send, r#"{"dry_run":false}"#),
+        (send, r#"{"dry_run":true}"#),
+        (send, r#"{"dry_run":false,"outcome":{"kind":"committed"}}"#),
+        (
+            send,
+            r#"{"dry_run":false,"turn_id":"main:2","outcome":{"kind":"maintenance"}}"#,
+        ),
+        (fork, "{}"),
+        (resend, r#"{"dry_run":false,"turn_id":"main:2","outcome":"#),
+        (resend, r#"{"dry_run":false,"turn_id":"main:2"}"#),
+    ] {
+        let (tx, rx) = mpsc::channel();
+        let url = fake_api(move |n, _| {
+            tx.send(n).unwrap();
+            Some((200, reply.to_owned()))
+        });
+        let out = remote(&[("KRONIK_URL", &url)], args);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [0], "{out:?}");
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert_eq!(error_code(&out), "UNAVAILABLE", "{out:?}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(stdout.contains("outcome is unknown"), "{stdout}");
+        assert!(!stdout.contains("maintenance"), "{stdout}");
+    }
+}
+
+#[test]
+fn json_keeps_valid_turn_bytes_and_exit_codes() {
+    for (reply, code) in [
+        (
+            r#" {"dry_run":false,"turn_id":"main:2","outcome":{"kind":"committed"},"extra":2} "#,
+            0,
+        ),
+        (
+            r#" {"dry_run":false,"turn_id":"main:2","outcome":{"kind":"rejected"}} "#,
+            1,
+        ),
+    ] {
+        let url = fake_api(move |_, _| Some((200, reply.to_owned())));
+        let out = remote(
+            &[("KRONIK_URL", &url)],
+            &["--json", "send", "counter/a", "inc", "--reason", "test"],
+        );
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        assert_eq!(out.stdout, format!("{reply}\n").as_bytes());
+    }
+}
+
+#[test]
 fn blobs_get_refuses_non_blob_success_before_writing() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("report.pdf");

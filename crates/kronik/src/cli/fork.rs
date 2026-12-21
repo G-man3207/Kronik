@@ -656,11 +656,11 @@ pub fn replay(ctx: &Ctx, a: ReplayArgs) -> Result<ExitCode, Error> {
             reason: reason.to_owned(),
         },
     )?;
+    let r: ReplayResponse = ctx.decode(&body)?;
     if ctx.json {
         ctx.print_raw(&body);
         return Ok(ExitCode::SUCCESS);
     }
-    let r: ReplayResponse = ctx.decode(&body)?;
     let diff = fetch_diff(ctx, &r.fork)?;
     let s = &r.summary;
     let mut out = format!(
@@ -807,7 +807,7 @@ pub fn propose(ctx: &Ctx, a: ProposeArgs) -> Result<ExitCode, Error> {
     // Always a job (a dry run is the exception: the API answers it at
     // once), followed here: a broken connection loses no replay and still
     // names the proposal.
-    let mut body = ctx.post(
+    let body = ctx.post(
         "/v1/proposals",
         &ProposeRequest {
             wasm_base64: wasm,
@@ -823,23 +823,24 @@ pub fn propose(ctx: &Ctx, a: ProposeArgs) -> Result<ExitCode, Error> {
             run_async: !a.mutation.dry_run,
         },
     )?;
-    if !a.run_async && !a.mutation.dry_run {
-        let started: ProposeResponse = ctx.decode(&body)?;
-        let (proposal, _) = wait_done(ctx, &started.proposal.id, None)?;
+    let mut r: ProposeResponse = ctx.decode(&body)?;
+    if r.dry_run != a.mutation.dry_run {
+        return Err(super::invalid_response());
+    }
+    if !a.run_async && !r.dry_run {
+        let (proposal, _) = wait_done(ctx, &r.proposal.id, None)?;
         if proposal.status == "failed" {
             return Err(failure(&proposal));
         }
-        body = serde_json::to_vec(&ProposeResponse {
-            dry_run: false,
-            proposal,
-        })
-        .map_err(|e| ApiError::new(ErrorCode::Internal, format!("encoding JSON failed: {e}")))?;
-    }
-    if ctx.json {
+        r.proposal = proposal;
+        if ctx.json {
+            super::print_json(ctx, &r)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+    } else if ctx.json {
         ctx.print_raw(&body);
         return Ok(ExitCode::SUCCESS);
     }
-    let r: ProposeResponse = ctx.decode(&body)?;
     let p = &r.proposal;
     let mut out = String::new();
     if r.dry_run {
@@ -972,16 +973,15 @@ pub fn proposal(ctx: &Ctx, c: ProposalCommand) -> Result<ExitCode, Error> {
 /// proposal), else the proposal with its diff in short.
 fn status(ctx: &Ctx, id: &str) -> Result<ExitCode, Error> {
     let body = ctx.get(&proposal_path(id))?;
+    let p: ProposalInfo = ctx.decode(&body)?;
     if ctx.json {
-        let failed = ctx.decode::<Value>(&body)?["status"] == "failed";
         ctx.print_raw(&body);
-        return Ok(if failed {
+        return Ok(if p.status == "failed" {
             ExitCode::FAILURE
         } else {
             ExitCode::SUCCESS
         });
     }
-    let p: ProposalInfo = ctx.decode(&body)?;
     let out = match p.status.as_str() {
         "running" => {
             let mut out = running_lines(&p);
@@ -1710,13 +1710,12 @@ pub fn promote(ctx: &Ctx, a: ProposalArgs) -> Result<ExitCode, Error> {
             dry_run: a.mutation.dry_run,
         },
     )?;
-    let rerun = format!(
-        "kronik promote {} --reason {}",
-        shell_quote(&a.proposal),
-        shell_quote(reason)
-    );
-    ctx.show(&body, |r: PromoteResponse| {
-        let d = &r.deployment;
+    let r: PromoteResponse = ctx.decode(&body)?;
+    let d = &r.deployment;
+    if r.dry_run != a.mutation.dry_run || (!r.dry_run && (d.epoch == 0 || d.lsn == 0)) {
+        return Err(super::invalid_response());
+    }
+    ctx.print_response(&body, || {
         let mut out = String::new();
         if r.dry_run {
             let _ = writeln!(
@@ -1727,7 +1726,11 @@ pub fn promote(ctx: &Ctx, a: ProposalArgs) -> Result<ExitCode, Error> {
             cluster_lines(&mut out, d.cluster.as_ref(), d.diff_hash.as_deref());
             warning_lines(&mut out, &r.warnings);
             policy_lines(&mut out, &r.policy);
-            out.push_str(&next(&[rerun]));
+            out.push_str(&next(&[format!(
+                "kronik promote {} --reason {}",
+                shell_quote(&a.proposal),
+                shell_quote(reason)
+            )]));
             return out;
         }
         if let Some(rb) = &r.rebase {
@@ -1792,7 +1795,8 @@ pub fn promote(ctx: &Ctx, a: ProposalArgs) -> Result<ExitCode, Error> {
             "kronik actors list".to_owned(),
         ]));
         out
-    })
+    });
+    Ok(ExitCode::SUCCESS)
 }
 
 /// `kronik rollback <epoch> --by-replay`: the rebase proposal, its summary
@@ -1808,11 +1812,11 @@ fn rollback_by_replay(ctx: &Ctx, a: &RollbackArgs) -> Result<ExitCode, Error> {
             dry_run: a.mutation.dry_run,
         },
     )?;
+    let r: ProposeResponse = ctx.decode(&body)?;
     if ctx.json {
         ctx.print_raw(&body);
         return Ok(ExitCode::SUCCESS);
     }
-    let r: ProposeResponse = ctx.decode(&body)?;
     let p = &r.proposal;
     let rb = p.rebase.as_ref();
     let mut out = String::new();
@@ -1940,7 +1944,6 @@ pub fn watch(ctx: &Ctx, a: WatchArgs) -> Result<ExitCode, Error> {
             run_async: !dry_run,
         },
     )?;
-    let r: WatchResponse = ctx.decode(&body)?;
     if dry_run || a.run_async {
         let rerun = format!(
             "kronik watch {} --for {} --reason {}",
@@ -1980,6 +1983,7 @@ pub fn watch(ctx: &Ctx, a: WatchArgs) -> Result<ExitCode, Error> {
             }
         });
     }
+    let r: WatchResponse = ctx.decode(&body)?;
     let id = r.watch.id;
     let _ = writeln!(
         std::io::stderr(),
@@ -1993,11 +1997,7 @@ pub fn watch(ctx: &Ctx, a: WatchArgs) -> Result<ExitCode, Error> {
         let body = watch_status(ctx, &id)?;
         let w: WatchInfo = ctx.decode(&body)?;
         if w.status != "watching" {
-            if ctx.json {
-                ctx.print_raw(&body);
-            } else {
-                ctx.print(&watch_report(&w));
-            }
+            ctx.print_response(&body, || watch_report(&w));
             return Ok(watch_exit(&w));
         }
         let line = w.metrics.as_ref().map(metrics_line);
@@ -2147,13 +2147,8 @@ pub fn watches(ctx: &Ctx, c: WatchesCommand) -> Result<ExitCode, Error> {
         }),
         WatchesCommand::Show { id } => {
             let body = ctx.get(&format!("/v1/watches/{id}"))?;
-            if ctx.json {
-                ctx.print_raw(&body);
-                let w: WatchInfo = ctx.decode(&body)?;
-                return Ok(watch_exit(&w));
-            }
             let w: WatchInfo = ctx.decode(&body)?;
-            ctx.print(&watch_report(&w));
+            ctx.print_response(&body, || watch_report(&w));
             Ok(watch_exit(&w))
         }
         WatchesCommand::Stop { id, mutation } => {
@@ -2347,7 +2342,16 @@ pub fn policy(ctx: &Ctx, c: PolicyCommand) -> Result<ExitCode, Error> {
                     proposal: proposal.clone(),
                 },
             )?;
-            ctx.show(&body, |v: Value| {
+            let v: Value = ctx.decode(&body)?;
+            if !matches!(
+                v["outcome"].as_str(),
+                Some("allow" | "require_approval" | "deny")
+            ) || !v["fired"].is_array()
+                || !v["errors"].is_array()
+            {
+                return Err(super::invalid_response());
+            }
+            ctx.print_response(&body, || {
                 let mut out = String::new();
                 let _ = writeln!(
                     out,
@@ -2366,7 +2370,8 @@ pub fn policy(ctx: &Ctx, c: PolicyCommand) -> Result<ExitCode, Error> {
                     None => format!("kronik diff show {} --md", shell_quote(&proposal)),
                 }]));
                 out
-            })
+            });
+            Ok(ExitCode::SUCCESS)
         }
     }
 }

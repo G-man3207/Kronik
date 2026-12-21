@@ -106,12 +106,12 @@ pub enum WebhooksCommand {
 }
 
 pub(super) fn events(ctx: &Ctx, command: EventsCommand) -> Result<ExitCode, Error> {
-    let body = match command {
+    match command {
         EventsCommand::Tail {
             source,
             cursor,
             limit,
-        } => return tail(ctx, source, cursor, limit),
+        } => tail(ctx, source, cursor, limit),
         EventsCommand::List {
             source,
             cursor,
@@ -121,15 +121,18 @@ pub(super) fn events(ctx: &Ctx, command: EventsCommand) -> Result<ExitCode, Erro
                 .map(|value| read_cursor(&value, &mut io::stdin().lock()))
                 .transpose()?;
             let encoded = cursor.as_ref().map(encode_cursor).transpose()?;
-            ctx.request(
+            let body = ctx.request(
                 "GET",
                 &target("/v1/events", source, limit),
                 None,
                 encoded.as_deref(),
-            )?
+            )?;
+            show::<kronik_fleet::events::Page>(ctx, &body)
         }
-        EventsCommand::Schemas => ctx.get("/v1/events/schemas")?,
-        EventsCommand::Webhooks(WebhooksCommand::Status) => ctx.get("/v1/events/webhooks")?,
+        EventsCommand::Schemas => show::<serde_json::Value>(ctx, &ctx.get("/v1/events/schemas")?),
+        EventsCommand::Webhooks(WebhooksCommand::Status) => {
+            show::<kronik_api::events::WebhooksResponse>(ctx, &ctx.get("/v1/events/webhooks")?)
+        }
         EventsCommand::Webhooks(WebhooksCommand::Replay {
             name,
             cursor,
@@ -137,16 +140,23 @@ pub(super) fn events(ctx: &Ctx, command: EventsCommand) -> Result<ExitCode, Erro
         }) => {
             let why = reason(&mutation)?;
             let cursor = read_cursor(&cursor, &mut io::stdin().lock())?;
-            ctx.post(
+            let body = ctx.post(
                 &format!("/v1/events/webhooks/{}/replay", percent_encode(&name)),
                 &json!({"cursor": cursor, "reason": why, "dry_run": mutation.dry_run}),
-            )?
+            )?;
+            show::<kronik_api::events::ReplayResponse>(ctx, &body)
         }
-    };
+    }
+}
+
+fn show<T: serde::de::DeserializeOwned + serde::Serialize>(
+    ctx: &Ctx,
+    body: &[u8],
+) -> Result<ExitCode, Error> {
+    let value: T = ctx.decode(body)?;
     if ctx.json {
-        ctx.print_raw(&body);
+        ctx.print_raw(body);
     } else {
-        let value: serde_json::Value = ctx.decode(&body)?;
         let text = serde_json::to_string_pretty(&value)
             .map_err(|_| ApiError::new(ErrorCode::Internal, "cannot render the API response"))?;
         ctx.print(&format!("{text}\n"));
