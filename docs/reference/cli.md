@@ -1479,6 +1479,10 @@ the close code, and the fates of a send's frames: `written`, `queued`,
 `dropped` (the connection was closed or not live) or `unknown` (a restart
 hid whether they were written). `--connection <ID>` shows only one
 connection's turns: its inputs and the turns that sent to it or closed it.
+Each request scans at most 5,000 of the actor's turns. Even if none match,
+follow the `Next` history command to keep looking for older turns. With
+`--json`, pass `next` as `--before` until `next` is null, keeping the same
+`--connection` and `--limit`.
 
 ```text
 $ kronik history chat/lobby --connection c-3f9a0d1c4b2e4f6a8d7c5b1e0a9f8e7d --limit 1

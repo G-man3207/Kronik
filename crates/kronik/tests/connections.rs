@@ -270,6 +270,16 @@ fn the_cli_lists_inspects_and_closes_connections() {
         "{h}"
     );
 
+    let (ok, shown) = cli(&["history", "room/lobby", "--connection", &id]);
+    assert!(ok, "{shown}");
+    let inspect = shown
+        .lines()
+        .find_map(|line| line.strip_prefix("Next     kronik "))
+        .unwrap();
+    assert_eq!(inspect, "actors inspect room/lobby");
+    let (ok, actor) = cli(&inspect.split_whitespace().collect::<Vec<_>>());
+    assert!(ok && actor.starts_with("Actor    room/lobby "), "{actor}");
+
     // A frame turn that fails is a dead letter, listed as a connection
     // input.
     ada.send(Message::text("fail")).unwrap();
