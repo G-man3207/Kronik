@@ -1425,6 +1425,9 @@ fn metrics_show_the_cpu_memory_and_pids_of_each_started_sandbox() {
 /// source), and from a layout by ref name.
 #[test]
 fn foreign_add_from_a_registry_and_by_ref_name() {
+    const REGISTRY_IMAGE: &str =
+        "registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373";
+
     if !should_run() {
         return;
     }
@@ -1452,7 +1455,7 @@ fn foreign_add_from_a_registry_and_by_ref_name() {
         &name,
         "-p",
         "127.0.0.1::5000",
-        "registry:2",
+        REGISTRY_IMAGE,
     ]));
     let _container = Container(name.clone());
     let port = run(Command::new("docker").args(["port", &name, "5000"]))

@@ -128,8 +128,11 @@ unnoticed. It also runs the conformance harness's own regressions
 actor root, which needs root, so the suite fails without it and lives
 outside `scripts/tests`. The trusted actor needs runc at `/usr/bin/runc` (CI
 installs it), and the registry test needs Docker and skopeo; under require a
-missing binary fails the foreign test instead of skipping. It also builds the hostile `foreign-probe` image and runs
-M21's malicious actor, bounded for CI: root in its gVisor sandbox under the
+missing binary fails the foreign test instead of skipping. Docker starts the
+registry from the multi-architecture digest in `REGISTRY_IMAGE` in
+`crates/kronik/tests/foreign.rs`. The `foreign` step also builds the hostile
+`foreign-probe` image and runs M21's malicious actor, bounded for CI:
+root in its gVisor sandbox under the
 root daemon, the probe tries the host's TCP, UDP, Unix and abstract-socket
 listeners, its files, processes and devices, writes into its directories and a
 neighbouring sandbox, and must fail at all of it while its own controls work
@@ -287,10 +290,11 @@ for the local smoke test and the optional public promotion exercise.
 
 These proofs need more than a CI runner gives a pull request, and no
 workflow runs them (#921). Run one when you change what it proves, and list
-the run and its result in the pull request. A script names each Docker image
-by its digest, never by a tag alone, so that a run is reproducible from the
-repository (#2146); `scripts/tests/test_e2e_images.py` fails on a tag
-without a digest.
+the run and its result in the pull request. Pin each external Docker image by
+digest so that a run is reproducible from the repository. The `action` step
+runs `scripts/tests/test_e2e_images.py` on the scripts' image constants
+and the foreign test's registry image. A tag alone or a bare repository
+name fails the check.
 
 | Script | Proves | Needs | How to run | Where the result is recorded |
 | --- | --- | --- | --- | --- |

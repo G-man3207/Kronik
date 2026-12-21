@@ -1,38 +1,50 @@
-"""Every Docker image a script of scripts/ names is pinned by digest (#2146).
+"""Docker images in the scripts and foreign tests are pinned by digest (#2146, #2300).
 
-A tag such as `debian:13-slim` moves: the harness then runs on another image
-with no commit, and a failure cannot be reproduced from the repository. The
-Docker-based harnesses name their images in constants (`IMAGE`, `RUNTIME`,
-`BASE`, `IMAGES`, `PG_BASE=` or `image=${KRONIK_S3_IMAGE:-...}`), and a
-constant holding a `NAME:TAG` reference must also carry its `@sha256:`
-digest. A bare name such as `kronik-cluster-member`, which cluster-docker.py
-builds, has no tag and is not checked.
+Both `debian:13-slim` and `debian` can change without a commit. Only the
+cluster member image is built locally rather than pulled from a registry.
 """
-from pathlib import Path
 import ast
 import re
 import unittest
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 TAGGED = re.compile(r"(?=[a-z])[a-z0-9._/-]+(?::[0-9]+/[a-z0-9._/-]+)?:\w[\w.-]*")
-SHELL = re.compile(r"""^\s*(?:(?:export|local|readonly)\s+)?\w+=["']?(?:\$\{\w+:?-)?([^"'\s}]+)""", re.M)
+DIGEST = re.compile(r"@sha256:[0-9a-f]{64}\Z")
+SHELL = re.compile(r"""^\s*(?:(?:export|local|readonly)\s+)?(\w+)=["']?(?:\$\{\w+:?-)?([^"'\s}]+)""",
+                   re.MULTILINE)
+RUST_IMAGE = re.compile(r'\bconst\s+(\w+_IMAGE)\s*:\s*&str\s*=\s*"([^"]*)"')
+IMAGE_NAMES = {"IMAGE", "IMAGES", "BASE", "RUNTIME", "PG_BASE", "image"}
+
+
+def python_constants(text):
+    for statement in ast.parse(text).body:
+        if not isinstance(statement, (ast.Assign, ast.AnnAssign)) or statement.value is None:
+            continue
+        targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+        key = next((t.id for t in targets if isinstance(t, ast.Name) and t.id in IMAGE_NAMES), None)
+        value = statement.value
+        for node in ast.walk(value):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                is_key = isinstance(value, ast.Dict) and node in value.keys
+                yield None if is_key else key, node.value
 
 
 def floating(name, text):
-    """The image references with a tag and no digest that the module-level
-    assignments of the Python `text`, or the shell assignments of the shell
-    `text`, name."""
-    if name.endswith(".py"):
-        values = [node.value for statement in ast.parse(text).body
-                  if isinstance(statement, (ast.Assign, ast.AnnAssign)) and statement.value
-                  for node in ast.walk(statement.value)
-                  if isinstance(node, ast.Constant) and isinstance(node.value, str)]
-    else:
-        values = SHELL.findall(text)
-    return [value for value in values if TAGGED.fullmatch(value)]
+    values = python_constants(text) if name.endswith(".py") else SHELL.findall(text)
+    return [value for key, value in values
+            if (key in IMAGE_NAMES or TAGGED.fullmatch(value))
+            and (name, key, value) != ("cluster-docker.py", "IMAGE", "kronik-cluster-member")
+            and not DIGEST.search(value)]
 
 
 class E2eImages(unittest.TestCase):
+    def test_foreign_registry_is_pinned_by_digest(self):
+        images = RUST_IMAGE.findall((ROOT / "crates/kronik/tests/foreign.rs").read_text())
+        self.assertIn("REGISTRY_IMAGE", [key for key, _ in images])
+        for key, value in images:
+            self.assertRegex(value, DIGEST, key)
+
     def test_every_docker_script_pins_its_images_by_digest(self):
         scripts = {path.name: path.read_text() for pattern in ("*.py", "*.sh")
                    for path in (ROOT / "scripts").glob(pattern)}
@@ -46,6 +58,12 @@ class E2eImages(unittest.TestCase):
         self.assertEqual(floating("e2e-x.sh", "PG_BASE=postgres:16\n"
                                               "    local image=${KRONIK_X_IMAGE:-localhost:5000/moto:5}\n"),
                          ["postgres:16", "localhost:5000/moto:5"])
+
+    def test_implicit_latest_and_incomplete_digests_float(self):
+        self.assertEqual(floating("e2e-x.py", 'IMAGE = "debian"\nIMAGES = {"aws": "motoserver/moto"}\n'),
+                         ["debian", "motoserver/moto"])
+        self.assertEqual(floating("e2e-x.sh", "PG_BASE=postgres\nimage=${KRONIK_X_IMAGE:-moto@sha256:abc}\n"),
+                         ["postgres", "moto@sha256:abc"])
 
     def test_a_digest_a_local_name_and_other_constants_do_not(self):
         digest = "@sha256:" + "0" * 64

@@ -537,8 +537,9 @@ decimals (`0.5`). `--json` prints the response body unchanged.
   backoff; a secret reaches the program's environment and never the log.
 - **Registry fetch**: `crates/kronik/tests/foreign.rs`'s
   `foreign_add_from_a_registry_and_by_ref_name` adds a foreign actor from a
-  local `registry:2` container (skopeo pushes the layout) and runs in the
-  `foreign` step; `kronik serve --test-insecure-registry <host:port>`
+  local `registry:2` container pinned by its multi-architecture index digest.
+  Skopeo pushes the layout. The test runs in the `foreign` step;
+  `kronik serve --test-insecure-registry <host:port>`
   (hidden) lets a daemon test pull over plain HTTP.
 
 ## 18. As built

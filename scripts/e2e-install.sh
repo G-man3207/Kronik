@@ -71,11 +71,12 @@ awk -v dir="$work/upgrade" '
     node && shell { print > (dir "/" step ".sh") }
 ' docs/guides/operations.md
 
+image=ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b
 docker run --rm --name "$name" --network host \
     -e RUNSC="${RUNSC:-0}" -e PORT="$port" \
     -v "$release:/release:ro" -v "$work/bad:/bad:ro" -v "$work/unsigned:/unsigned:ro" \
     -v "$work/upgrade:/upgrade:ro" -v "$fixture/data:/fixture:ro" \
-    ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b bash -euo pipefail -c '
+    "$image" bash -euo pipefail -c '
 apt-get update -qq >/dev/null
 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates bzip2 >/dev/null
 
