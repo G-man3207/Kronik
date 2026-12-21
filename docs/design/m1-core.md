@@ -199,6 +199,7 @@ its plaintext form.
 | 51 | `ClusterConfig` | a membership change: voters and learners (M16) |
 | 52 | `ClusterMeta` | a change to the metadata group, on shard 0's log (M16) |
 | 53 | `OutboxDelivered` | another shard's leader has taken this shard's outbox (M16) |
+| 54 | `CallReceipt` | a cross-shard call fence or the callee's decision on a call or compensation (M16, ADR 0225) |
 
 Kind 0 and every value not in the table are `STORAGE_CORRUPT`, except kind
 255, the footer readers skip. Kind 19 stays absent (ADR 0118): it is
@@ -206,7 +207,7 @@ reserved, not a record, so a reader rejects it as an unknown kind. The
 messages are in `proto/kronik/log/v1/`: `common`, `input`, `turn`,
 `config`, `branch` and `cluster`; `effects` holds the requests and
 responses an effect record carries, and `control` the control-plane
-operations an `AuditEvent` carries. `cluster.proto` holds kinds 50 to 53;
+operations an `AuditEvent` carries. `cluster.proto` holds kinds 50 to 54;
 an engine that does not know them refuses the log.
 Decisions beyond the brief:
 

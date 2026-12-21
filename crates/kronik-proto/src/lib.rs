@@ -128,6 +128,7 @@ records! {
     ClusterConfig = CLUSTER_CONFIG = 51,
     ClusterMeta = CLUSTER_META = 52,
     OutboxDelivered = OUTBOX_DELIVERED = 53,
+    CallReceipt = CALL_RECEIPT = 54,
 }
 
 impl Record {
@@ -244,6 +245,16 @@ impl Record {
                     ),
                 )),
             },
+            Record::CallReceipt(r) => {
+                enum_value::<pb::call_receipt::State>(r.state, "CallReceipt.state")?;
+                if r.call_message_id.is_empty()
+                    || r.shard >= MAX_SHARD_COUNT
+                    || (r.lsn == 0) != (r.state() == pb::call_receipt::State::Fence)
+                {
+                    return Err(invalid("CallReceipt", "invalid call id or callee position"));
+                }
+                actor(r.callee.as_ref(), "CallReceipt.callee")
+            }
             Record::OutboxDelivered(o) => {
                 if o.message_ids.is_empty() || o.message_ids.iter().any(String::is_empty) {
                     return Err(invalid("OutboxDelivered.message_ids", "required"));
@@ -1159,7 +1170,7 @@ mod tests {
             kind::ALL,
             [
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 40, 45, 46, 50, 51, 52,
-                53
+                53, 54
             ]
         );
     }

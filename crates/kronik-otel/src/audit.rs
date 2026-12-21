@@ -887,7 +887,8 @@ fn projected_lines(
         | Record::ClusterTerm(_)
         | Record::ClusterConfig(_)
         | Record::ClusterMeta(_)
-        | Record::OutboxDelivered(_) => {}
+        | Record::OutboxDelivered(_)
+        | Record::CallReceipt(_) => {}
     }
     if out.is_empty() {
         return Ok(out);

@@ -2714,9 +2714,8 @@ impl TurnFx {
             )),
             parent_time: self.spec.time,
             subject,
-            gateway: String::new(),
             erasures,
-            token: String::new(),
+            ..Default::default()
         };
         let env = self.node.env.clone();
         let run = async move {

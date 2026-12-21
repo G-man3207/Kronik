@@ -29,6 +29,9 @@ const HASHED_TABLES: &[&str] = &[
     "orphans",
     // Rows only: empty in every state from before it, whose hash it leaves.
     "timed_out_calls",
+    "waiting_callees",
+    "remote_outcomes",
+    "remote_resolutions",
     "deployments",
     "kinds",
     "config_records",

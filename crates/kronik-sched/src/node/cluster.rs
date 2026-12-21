@@ -27,6 +27,9 @@ use kronik_core::authority::Principal;
 use kronik_core::env::BoxFuture;
 use kronik_store::db::{MailboxCursor, MailboxRow};
 
+mod calls;
+pub(super) use calls::CallProbe;
+
 #[cfg(test)]
 mod tests;
 
@@ -143,6 +146,11 @@ pub struct RemoteJob {
     /// sender that does not set it.
     #[prost(string, tag = "8")]
     pub token: String,
+    /// With no input: reconcile a timed-out call or its compensation.
+    #[prost(string, tag = "9")]
+    pub probe_call: String,
+    #[prost(string, tag = "10")]
+    pub probe_compensation: String,
 }
 
 /// What an operator's send or resend carries to another shard for its
@@ -182,6 +190,8 @@ pub struct RemoteDone {
     /// leader that does not set it, which is treated as queued.
     #[prost(bool, tag = "7")]
     pub not_queued: bool,
+    #[prost(message, optional, boxed, tag = "8")]
+    pub receipt: Option<Box<pb::CallReceipt>>,
 }
 
 impl RemoteDone {
@@ -319,6 +329,7 @@ struct ConnectionQueue {
 /// connection whose owner is on another shard.
 #[derive(Default)]
 pub(crate) struct Outboxes {
+    calls: Mutex<Option<mpsc::Sender<()>>>,
     to: std::sync::Mutex<HashMap<u32, mpsc::Sender<()>>>,
     connections: std::sync::Mutex<HashMap<String, ConnectionQueue>>,
 }
@@ -652,6 +663,7 @@ impl Node {
             gateway,
             erasures,
             token,
+            ..RemoteJob::default()
         };
         if let Some((id, _)) = connection {
             let Some(me) = self.me() else { return };
@@ -1052,6 +1064,9 @@ impl Node {
         for s in started {
             out.push(match s {
                 Ok(Started::Done(d)) => d,
+                Ok(Started::Probe(rx)) => rx
+                    .await
+                    .unwrap_or_else(|_| RemoteDone::failed(&not_begun())),
                 Ok(Started::Running(rx, check)) => self.finish_remote(rx, check).await,
                 Err(e) => RemoteDone::refused(&e),
             });
@@ -1074,7 +1089,13 @@ impl Node {
                 format!("{}/{} is not on shard {}", to.kind, to.key, self.cfg.shard),
             ));
         }
-        let input = job.input.ok_or_else(|| bad("an input"))?;
+        if !job.probe_call.is_empty() && job.input.is_none() {
+            return self.start_call_probe(to, job.probe_call, job.probe_compensation);
+        }
+        let mut input = job.input.ok_or_else(|| bad("an input"))?;
+        if let Some(pb::input::Kind::Message(m)) = &mut input.kind {
+            m.remote_call = m.source() == pb::MessageSource::Call;
+        }
         let causal_key = job.causal_key.ok_or_else(|| bad("a causal key"))?;
         let db = self.store.db();
         let check = match &input.kind {
@@ -1139,6 +1160,7 @@ impl Node {
             to,
             Job {
                 input,
+                probe: None,
                 causal_key,
                 parent_time: job.parent_time,
                 subject,
@@ -1228,6 +1250,7 @@ impl Node {
 }
 
 enum Started {
+    Probe(oneshot::Receiver<RemoteDone>),
     Done(RemoteDone),
     Running(oneshot::Receiver<Result<TurnResult, ApiError>>, Check),
 }

@@ -525,6 +525,9 @@ impl Node {
             }
             other => other?,
         };
+        if !timed_out.is_empty() || deliver_compensations {
+            self.wake_call_recovery();
+        }
         if deliver_compensations {
             for message in compensations {
                 let compensates = causal::message_id(&key, message.ordinal);

@@ -112,3 +112,20 @@ message OutboxDelivered {
   uint32 shard = 1;
   repeated string message_ids = 2;
 }
+
+message CallReceipt {
+  enum State {
+    STATE_UNSPECIFIED = 0;
+    STATE_FENCE = 1;
+    STATE_NOT_RUN = 2;
+    STATE_COMMITTED = 3;
+    STATE_FAILED = 4;
+    STATE_COMPENSATED = 5;
+    STATE_DEAD_LETTER = 6;
+  }
+  string call_message_id = 1;
+  ActorRef callee = 2;
+  uint32 shard = 3;
+  uint64 lsn = 4;
+  State state = 5;
+}
