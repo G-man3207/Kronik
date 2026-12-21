@@ -272,6 +272,7 @@ export class TestHost {
       this.#fail(new Error(`the test host exited (${signal ?? `code ${code}`}); its errors are above, on stderr`));
     });
     child.on('error', (e) => this.#fail(e));
+    child.stdin.on('error', (e) => this.#fail(e));
   }
 
   #fail(error: Error): void {
@@ -292,24 +293,35 @@ export class TestHost {
     const seed = options.seed ?? process.env.KRONIK_TEST_SEED;
     if (seed !== undefined) args.push('--seed', String(seed));
     const host = new TestHost(spawn(bin, args, { stdio: ['pipe', 'pipe', 'inherit'] }));
-    await host.#next();
+    await host.#enqueue().promise;
     return host;
   }
 
-  /** The next answer. `T` is the answer's shape in the protocol. */
-  #next<T>(): Promise<T> {
+  #enqueue(): PromiseWithResolvers<unknown> {
     const waiter = Promise.withResolvers<unknown>();
-    if (this.#exited) waiter.reject(this.#exited);
-    else this.#waiting.push(waiter);
-    // The protocol defines the shape of each answer; ok was checked above.
-    const answer = waiter.promise as Promise<T>;
-    return answer;
+    this.#waiting.push(waiter);
+    return waiter;
+  }
+
+  #cancel(waiter: PromiseWithResolvers<unknown>, error: unknown): void {
+    const index = this.#waiting.indexOf(waiter);
+    if (index !== -1) this.#waiting.splice(index, 1);
+    waiter.reject(error);
   }
 
   #call<T>(request: Record<string, unknown>): Promise<T> {
-    const answer = this.#next<T>();
-    this.#child.stdin.write(`${JSON.stringify(request)}\n`);
-    return answer;
+    if (this.#exited) return Promise.reject(this.#exited);
+    const line = `${JSON.stringify(request)}\n`;
+    const waiter = this.#enqueue();
+    try {
+      this.#child.stdin.write(line, (error) => {
+        if (error) this.#cancel(waiter, error);
+      });
+    } catch (error) {
+      this.#cancel(waiter, error);
+    }
+    // The protocol defines the shape of each answer; ok was checked above.
+    return waiter.promise as Promise<T>;
   }
 
   /** Sends an HTTP request through the gateway, as a client would. */
@@ -408,6 +420,7 @@ export class TestHost {
    * Any request to the daemon's API, as `kronik` sends it over its socket
    * (`/v1/...`): the status and the JSON body. `path` may carry a query after
    * `?`; the host appends `query`, such as `limit=10&after=x`, to it.
+   * If the body cannot be serialized as JSON, only this request rejects.
    */
   async api(method: string, path: string, body?: unknown, options: { query?: string } = {}): Promise<ApiAnswer> {
     const answer = await this.#call<ApiAnswer>({ op: 'api', method, path, query: options.query, body });
