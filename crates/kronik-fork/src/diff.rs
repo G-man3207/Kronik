@@ -227,7 +227,7 @@ pub struct Summary {
     pub divergent_turns: u64,
     pub origins: u64,
     pub consequences: u64,
-    /// Changed sends across shard boundaries in the compared trees.
+    /// Distinct sends across shard boundaries changed in either replay mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inter_shard_messages_changed: Option<u64>,
     pub exact: u64,
@@ -2164,7 +2164,7 @@ enum Change<'a> {
 
 struct Acc {
     routing: Option<crate::index::ShardView>,
-    inter_shard_messages_changed: u64,
+    changed_sends: BTreeSet<(Vec<u8>, u32)>,
     norm: Norm,
     /// Divergent turns by causal key, with their actor kind.
     divergent: BTreeMap<Vec<u8>, String>,
@@ -2283,7 +2283,7 @@ impl Acc {
     fn new(opts: &DiffOptions, sealer: Arc<Sealer>) -> Acc {
         Acc {
             routing: None,
-            inter_shard_messages_changed: 0,
+            changed_sends: BTreeSet::new(),
             norm: Norm::new(opts, sealer),
             divergent: BTreeMap::new(),
             pii_masked: BTreeSet::new(),
@@ -2703,8 +2703,8 @@ impl Acc {
 
     /// Compares one set of production turns with the fork turns that
     /// replaced them: an isolated tree (`root_lsn` set) or the whole
-    /// continuous window. `full = false` only records divergence and errors
-    /// (continuous replay next to isolated replay).
+    /// continuous window. When both run, the continuous pass (`full = false`)
+    /// still contributes divergence, changed sends and errors.
     fn compare<'a>(
         &mut self,
         prod: &[ProdTurn<'a>],
@@ -2868,6 +2868,11 @@ impl Acc {
                     Change::Missing { prod } => prod.1,
                 };
                 self.divergent.insert(key.clone(), kind_of(t));
+                if let Some(routing) = &self.routing {
+                    let ordinals = cluster::changed_sends(change, routing);
+                    self.changed_sends
+                        .extend(ordinals.map(|ordinal| (key.clone(), ordinal)));
+                }
                 counted.insert(key.clone());
             }
         }
@@ -2939,9 +2944,6 @@ impl Acc {
                 .or(root_turn.map(|r| r.0))
                 .or(lsn)
                 .unwrap_or_default();
-            if let Some(routing) = &self.routing {
-                self.inter_shard_messages_changed += cluster::changed_sends(c, routing);
-            }
             if origins.contains(key) && !returns.contains_key(key) {
                 self.origins += 1;
                 let actor = kind_of(t);
@@ -4036,7 +4038,7 @@ fn finish(
         inter_shard_messages_changed: input
             .cluster
             .as_ref()
-            .map(|_| acc.inter_shard_messages_changed),
+            .map(|_| acc.changed_sends.len() as u64),
         exact,
         approximate,
         synthetic,

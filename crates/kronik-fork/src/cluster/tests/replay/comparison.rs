@@ -120,21 +120,38 @@ async fn incomplete_results_cannot_claim_full_cluster_coverage() {
 async fn sampling_stratifies_across_shards_and_only_full_replay_verifies_the_vector() {
     let code = code();
     let replay = colliding(&code).await;
+    let rules = RuleSet::parse_toml(
+        r#"
+        [[rule]]
+        name = "both-senders"
+        when = "diff.summary.inter_shard_messages_changed > 1"
+        action = "deny"
+    "#,
+    )
+    .unwrap();
     let mut selected = None;
     for mode in [Mode::Isolated, Mode::Both, Mode::Continuous] {
-        let d = replay
+        let result = replay
             .diff(
                 DiffOptions {
                     mode,
                     sample: 0.5,
                     ..Default::default()
                 },
-                &rules(),
+                &rules,
             )
             .await
-            .unwrap()
-            .diff;
+            .unwrap();
+        let d = result.diff;
         let s = &d.summary;
+        let (sends, verdict) = if mode.continuous() {
+            (2, Action::Deny)
+        } else {
+            (1, Action::Allow)
+        };
+        assert_eq!(s.inter_shard_messages_changed, Some(sends));
+        assert!(result.policy.errors.is_empty());
+        assert_eq!(result.policy.outcome, verdict);
         assert_eq!(s.replayed, if mode.isolated() { 1 } else { 2 });
         assert_eq!(s.turns_prod, s.replayed * 2);
         assert_eq!(s.turns_fork, s.turns_prod);

@@ -244,7 +244,7 @@ fn append_turns(out: &mut Vec<ForkTurn>, mut turns: Vec<ForkTurn>, index: &Produ
     out.append(&mut turns);
 }
 
-pub(super) fn changed_sends(change: &Change<'_>, routing: &ShardView) -> u64 {
+pub(super) fn changed_sends(change: &Change<'_>, routing: &ShardView) -> impl Iterator<Item = u32> {
     let (prod, fork) = match change {
         Change::Changed { prod, fork, .. } => (Some(prod.1), Some(&fork.record)),
         Change::New { fork } => (None, Some(&fork.record)),
@@ -263,7 +263,9 @@ pub(super) fn changed_sends(change: &Change<'_>, routing: &ShardView) -> u64 {
             }
         }
     }
-    sends.values().filter(|[a, b]| a != b).count() as u64
+    sends
+        .into_iter()
+        .filter_map(|(ordinal, [a, b])| (a != b).then_some(ordinal))
 }
 
 pub(super) fn return_paths(

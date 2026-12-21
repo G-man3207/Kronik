@@ -594,9 +594,12 @@ the entire saved `diff.json` byte string and reported BLAKE3 hash against
 the first one-member result for that mode and code. Unchanged isolated,
 continuous and combined replay must have no behavior change. A broken
 read on shard 5 must be denied, and two changed deliveries between nonzero
-shards must require approval. A further read after approval must prevent
-promotion even with shard 0 idle. Losing a worker during replay must leave
-the previous evidence untouched. None of these checks alone accepts M18.
+shards must require approval. A separate `propose --mode both --sample 50%`
+must report both changed sends in its saved diff, require approval and
+verify every shard through the end of the window. A further read after
+approval must prevent promotion even with shard 0 idle. Losing a worker
+during replay must leave the previous evidence untouched. None of these
+checks alone accepts M18.
 
 ### Three-VPS result (2026-12-21, #2206)
 

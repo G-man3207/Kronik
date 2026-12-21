@@ -166,6 +166,10 @@ until the v1.0 compatibility promise takes effect.
   keys and SQL rows match. Reviewers and policy can see the operations and
   final holds by hash and size, without blob contents or subject IDs.
 
+- **Cluster: count changed sends outside the isolated sample (#1076).**
+  In `--mode both`, the diff and policy now count cross-shard sends that
+  changed in either replay pass, once per send.
+
 - **Cluster: proposals and promotion review every shard (#2205).** Forks
   and proposals now show the replay window and verified position for each
   shard. `kronik promote` checks new traffic across the cluster and applies

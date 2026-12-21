@@ -372,7 +372,7 @@ exclusive coverage fields:
 | `turns_fork` | int | fork turns of the replayed trees |
 | `divergent_turns` | int | turns that differ (§4) and are not `pii_masked` or `unverifiable`, both modes deduplicated by causal key |
 | `origins`, `consequences` | int | §4 |
-| `inter_shard_messages_changed` | int | whole-cluster only: sends added, removed, redirected or changed across shards, by sender turn and ordinal in the compared trees; retries do not count |
+| `inter_shard_messages_changed` | int | whole-cluster only: sends added, removed, redirected or changed across shards in either replay pass, once per sender turn and ordinal; retries do not count |
 | `exact`, `approximate`, `synthetic`, `live`, `forked` | int | totals across all grounding rows (§5.3). `live` counts allowlisted GETs (§11) and `forked` counts answers from copies of foreign actors (ADR 0020) |
 | `confidence` | number | `exact / (exact + approximate + synthetic + live + forked)`, or `1.0` without effects |
 | `verified_through_lsn` | int | the last main LSN whose root inputs ran through the fork's code: the window's end when continuous replay ran or isolated replay ran every root input, the fork point when isolated replay alone ran a sample (§6) |
