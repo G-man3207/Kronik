@@ -35,11 +35,17 @@ async function main() {
     }
     const id = decodeURIComponent(turnId || '');
     if (!(id in bounds)) return reply(404, { error: { code: 'NOT_FOUND', message: url.pathname } });
-    const input = { kind: 'timer', summary: 'tick' };
+    const input = { type: 'timer', summary: 'tick' };
     const outcome = { kind: 'committed' };
     const by = bounds[id];
+    let descendants = [];
+    if (trace && id === 'main:1') {
+      for (let lsn = 16; lsn > 1; lsn--) {
+        descendants = [{ turn_id: `main:${lsn}`, actor: 'clock/a', input, outcome, children: descendants }];
+      }
+    }
     reply(200, trace
-      ? { actor: 'clock/a', root: null, ancestors: [], turn: { turn_id: id, input, outcome }, descendants: [], truncated: by.length > 0, ...(by.length ? { truncated_by: by } : {}) }
+      ? { actor: 'clock/a', root: null, ancestors: [], turn: { turn_id: id, input, outcome }, descendants, truncated: by.length > 0, ...(by.length ? { truncated_by: by } : {}) }
       : { turn_id: id, actor: 'clock/a', lsn: 1, input, outcome, effects: [] });
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -62,7 +68,26 @@ async function main() {
     throw new Error(`timeout: ${await evaluate(`document.getElementById('status')?.textContent + ' | ' + document.getElementById('error')?.textContent`)}`);
   }
   try {
+    await page.send('Emulation.setDeviceMetricsOverride', { width: 320, height: 640, deviceScaleFactor: 1, mobile: false });
     assert.deepEqual(await notes('main:1'), []);
+    assert.ok(await evaluate('document.documentElement.scrollWidth <= innerWidth'), 'horizontal overflow at 320 CSS px');
+    const deepest = '#causal-tree' + ' > ul > li'.repeat(16);
+    assert.match(await evaluate(`document.querySelector('${deepest}').innerText`), /^Level 16 · main:16/);
+    await evaluate(`document.querySelector('#causal-tree ul a').focus()`);
+    const tab = { key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9, nativeVirtualKeyCode: 9 };
+    for (let level = 2; level <= 16; level++) {
+      await page.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...tab });
+      await page.send('Input.dispatchKeyEvent', { type: 'keyUp', ...tab });
+    }
+    assert.ok(await evaluate(`(() => {
+      const link = document.querySelector('${deepest} > a');
+      const style = getComputedStyle(link);
+      const ring = parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset);
+      const rect = link.getBoundingClientRect();
+      return link.matches(':focus-visible') && parseFloat(style.outlineWidth) > 0 &&
+        rect.left >= ring && rect.right + ring <= innerWidth && rect.top >= ring && rect.bottom + ring <= innerHeight;
+    })()`), 'Tab reaches the deepest link with its focus outline in view');
+
     const [descendants] = await notes('main:2');
     assert.match(descendants, /more than 1,000 turns: the tree shows the first 1,000\.$/);
     const [turns] = await notes('main:3');
