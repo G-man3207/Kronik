@@ -143,6 +143,12 @@ class Interruption(unittest.TestCase):
         self.assertEqual(self.drill.interrupted("user:a", 1, 0.05), "the daemon's process did not go")
         self.assertTrue(self.alive())
 
+    def test_a_connection_slower_than_the_erasure_still_interrupts_it(self):
+        os.environ["ERASE_TAKES"] = "0.3"
+        with mock.patch.object(privacy.cluster_member, "argv", lambda host, cmd: ["sh", "-c", f"sleep 0.4; {cmd}"]):
+            self.assertEqual(self.drill.interrupted("user:a", 1, 0.02), "interrupted")
+        self.assertFalse(self.alive())
+
     def test_a_member_without_a_daemon_is_not(self):
         (self.dir / "pid").write_text("0\n")
         self.assertEqual(self.drill.interrupted("user:a", 1, 0.05), "the member had no daemon")

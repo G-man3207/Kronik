@@ -248,35 +248,46 @@ class Test:
     def interrupted(self, subject, victim, delay):
         """Erases `subject` on the leader and kills `victim` once the command
         has run there for `delay` s, at least 20 ms: "interrupted" when the
-        victim's daemon died while the erasure had no answer, else why not."""
+        victim's daemon died while the erasure had no answer, else why not.
+        The kill's session is open before the erasure starts, so the kill
+        costs one message, not a new SSH connection, which can outlast an
+        erasure."""
         before = self.daemon(victim)
-        erase = subprocess.Popen(
-            cluster_member.argv(self.ms[self.lead]["host"],
-                                f"echo started && exec kronik privacy erase {subject} {self.why} --json"),
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if before is None:
+            return "the member had no daemon"
+        kill = subprocess.Popen(
+            cluster_member.argv(self.ms[victim]["host"],
+                                "echo ready && read go && systemctl kill -s KILL --kill-whom=main kronik || exit 3; "
+                                f"for i in $(seq {GONE_WITHIN_TENTHS_OF_S}); do "
+                                f"test -e /proc/{before} || exit 0; sleep 0.1; done; exit 4"),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
-            if erase.stdout.readline().strip() != "started":
-                return "the erasure did not start"
-            if before is None:
-                return "the member had no daemon"
-            time.sleep(max(delay, 0.02))
-            if erase.poll() is not None:
-                return "the erasure answered before the kill"
-            if subprocess.run(
-                    cluster_member.argv(self.ms[victim]["host"], "systemctl kill -s KILL --kill-whom=main kronik"),
-                    capture_output=True, timeout=60).returncode != 0:
-                return "the kill failed"
-            if subprocess.run(
-                    cluster_member.argv(self.ms[victim]["host"],
-                                        f"for i in $(seq {GONE_WITHIN_TENTHS_OF_S}); do "
-                                        f"test -e /proc/{before} || exit 0; sleep 0.1; done; exit 1"),
-                    capture_output=True, timeout=60).returncode != 0:
-                return "the daemon's process did not go"
-            if erase.poll() == 0:
-                return "the erasure succeeded while the daemon died"
-            return "interrupted"
+            if kill.stdout.readline().strip() != "ready":
+                return "the kill's session did not open"
+            erase = subprocess.Popen(
+                cluster_member.argv(self.ms[self.lead]["host"],
+                                    f"echo started && exec kronik privacy erase {subject} {self.why} --json"),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                if erase.stdout.readline().strip() != "started":
+                    return "the erasure did not start"
+                time.sleep(max(delay, 0.02))
+                if erase.poll() is not None:
+                    return "the erasure answered before the kill"
+                kill.stdin.write("go\n")
+                kill.stdin.flush()
+                killed = kill.wait(timeout=60)
+                if killed == 3:
+                    return "the kill failed"
+                if killed != 0:
+                    return "the daemon's process did not go"
+                if erase.poll() == 0:
+                    return "the erasure succeeded while the daemon died"
+                return "interrupted"
+            finally:
+                erase.communicate(timeout=180)
         finally:
-            erase.communicate(timeout=180)
+            kill.communicate(timeout=60)
 
     def start(self, n):
         ssh(self.ms[n]["host"], "systemctl start kronik", check=False)
