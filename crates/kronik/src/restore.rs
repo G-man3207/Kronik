@@ -228,6 +228,12 @@ fn execute(args: RestoreArgs) -> Result<(String, RestoreOutput), ApiError> {
             Ok::<_, ApiError>(Some(report))
         })?
     };
+    if let Some(archive) = report.as_ref().and_then(|r| r.fork_archive.as_ref()) {
+        eprintln!(
+            "Local forks, proposals and their diffs were set aside in {} and will not be loaded.",
+            archive.display()
+        );
+    }
     let output = RestoreOutput {
         dry_run,
         from: from.clone(),
@@ -566,6 +572,12 @@ fn render(
                 "Existing",
                 &["state.db would be replaced".to_owned()],
                 "",
+            );
+        }
+        if o.branch == "main" {
+            let _ = writeln!(
+                out,
+                "Any local forks, proposals and their diffs would be set aside, not loaded."
             );
         }
         let _ = writeln!(

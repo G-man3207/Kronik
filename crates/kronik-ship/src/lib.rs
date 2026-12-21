@@ -10,7 +10,7 @@
 //! ```
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -1635,6 +1635,9 @@ pub struct RestoreReport {
     pub keys_missing: Vec<String>,
     /// The blobs the restored state and log reference (ADR 0122 §5).
     pub blobs: BlobRestore,
+    /// Where this install set aside the destination's local forks, if any.
+    #[serde(skip)]
+    pub fork_archive: Option<PathBuf>,
 }
 
 /// `kronik restore` (m6-storage §6): the newest remote snapshot, every
@@ -2703,6 +2706,50 @@ fn list_some(items: &[String]) -> String {
     }
 }
 
+fn archive_forks(data: &Path) -> std::io::Result<Option<PathBuf>> {
+    let branches = data.join("branches");
+    let mut forks = Vec::new();
+    for entry in std::fs::read_dir(&branches)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == "main" {
+            continue;
+        }
+        let dir = entry.path();
+        match dir.metadata() {
+            Ok(meta) if !meta.is_dir() => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+            Ok(_) => {}
+        }
+        if dir.join("proposal.json").try_exists()?
+            || dir.join(kronik_sched::blob_gc::FORK_ROOTS).try_exists()?
+        {
+            forks.push(name);
+        }
+    }
+    if forks.is_empty() {
+        return Ok(None);
+    }
+
+    let mut n = 1u64;
+    let archive = loop {
+        let path = data.join(format!("pre-restore-forks-{n}"));
+        match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+            Ok(()) => break path,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e),
+        }
+    };
+    sync_path(data)?;
+    for name in forks {
+        std::fs::rename(branches.join(&name), archive.join(name))?;
+    }
+    sync_path(&archive)?;
+    sync_path(&branches)?;
+    Ok(Some(archive))
+}
+
 fn sync_path(path: &Path) -> std::io::Result<()> {
     #[cfg(test)]
     if FAIL_INSTALL_SYNC.with(|fail| fail.get()) {
@@ -2933,6 +2980,11 @@ fn install_staged(
     let marker = serde_json::json!({ "through_lsn": s.through_lsn }).to_string();
     snapshots::write_synced(&branch_dir.join(RESTORE_MARKER), marker.as_bytes())?;
     fault("commit")?;
+    let fork_archive = if branch == "main" {
+        archive_forks(data)?
+    } else {
+        None
+    };
     // The old WAL is named for state.db. It must be durably gone before the
     // replacement takes that name, or the next open would replay it into the
     // restored file. The previous state.db stays until this rename.
@@ -2973,6 +3025,7 @@ fn install_staged(
         keystore: s.keystore,
         keys_missing: s.keys_missing,
         blobs: s.blobs,
+        fork_archive,
     })
 }
 

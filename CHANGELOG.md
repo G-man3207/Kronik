@@ -21,6 +21,11 @@ until the v1.0 compatibility promise takes effect.
   the new service. Protect the backup and turn shipping off before that
   start, then stop the unit and set its new data aside before restoring.
 
+- **Restore sets aside local proposals (#2226).** Restoring `main` over a
+  used directory no longer shows promotions missing from the recovered log.
+  Existing forks, proposals and diffs are kept in a private directory whose
+  path `kronik restore` prints on stderr.
+
 - **Replay reports changes to actor blob holds (#2218).** A missing
   `retain` or `release` now counts as a divergent turn even when the reply,
   keys and SQL rows match. Reviewers and policy can see the operations and

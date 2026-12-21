@@ -3359,13 +3359,25 @@ a tree could not be put back does it name `.restore/previous`. `--dry-run`
 checks that the bucket can be listed and writes nothing, not even a missing
 `file://` directory. It reads no manifest, so it does not say which snapshot
 the restore would install: the newest one the bucket's log reaches. Restore writes no log record, so it takes no
-`--reason`. It does not bring back forks, proposals or their diffs: on the
-restored node, `kronik proposals list` shows only proposals made after the
-restore, and an earlier one answers `PROPOSAL_NOT_FOUND`. Deployments and
-approvals are log records and are restored, each approval with the hash of
-the diff it was given for (`diff_hash`). File/env sources need the
-original master key before restore; KMS sources install the shipped
-wrapped key and unwrap it using the supplied configuration.
+`--reason`.
+
+Forks, previews, proposals and their diffs are local, not shipped. When
+restoring `main` into a used directory, even with `--force`, restore moves
+them to a new private `<data-dir>/pre-restore-forks-<number>/` and prints
+the path on stderr. A dry run or a failed backup check leaves them in place.
+On the restored node, `kronik proposals list` shows only proposals made
+after the restore, and an earlier ID answers `PROPOSAL_NOT_FOUND`.
+Deployments and approvals in the recovered log remain history, each
+approval with the hash of the diff it was given for (`diff_hash`).
+
+Treat the files set aside as sensitive backups. They are outside the
+daemon's retention and erasure passes. Keep them only as long as needed;
+do not copy them back into `branches/`. Propose again against the restored
+history. To keep the old installation intact, stop it and restore into a
+new, empty `--data-dir` without `--force`. Supply the original master key
+for file/env sources before restore; KMS sources install the shipped
+wrapped key and unwrap it using the supplied configuration. Start `kronik
+serve` with the same new `--data-dir`.
 
 A built-in secret's value is in the bucket only inside a snapshot: the log
 records each version's name, number and keyed hash, never the value. So a
