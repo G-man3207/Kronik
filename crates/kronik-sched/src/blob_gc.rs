@@ -19,6 +19,8 @@
 //! can still say why a file without roots has none).
 
 use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -156,38 +158,52 @@ fn read_roots_file(path: &Path) -> std::io::Result<BTreeSet<BlobId>> {
 /// A fork of `<data>/branches`: its fork LSN and the blobs its base state
 /// roots.
 struct ForkRoots {
+    name: OsString,
     fork_lsn: Option<Lsn>,
     ids: BTreeSet<BlobId>,
 }
 
 /// The fork LSN of a fork directory: the header of its `blobs.roots`, or
 /// the `fork_lsn` of its `proposal.json` (a fork from before blobs).
-fn fork_of(dir: &Path) -> ForkRoots {
+fn fork_of(dir: &Path, name: OsString) -> Result<Option<ForkRoots>, ApiError> {
     let roots = dir.join(FORK_ROOTS);
-    if let Ok(text) = std::fs::read_to_string(&roots) {
-        let fork_lsn = text
-            .lines()
-            .next()
-            .and_then(|line| line.strip_prefix("fork_lsn "))
-            .and_then(|n| n.trim().parse().ok());
-        let ids = text
-            .lines()
-            .filter_map(|line| BlobId::parse(line.trim()).ok())
-            .collect();
-        return ForkRoots { fork_lsn, ids };
+    match std::fs::read_to_string(&roots) {
+        Ok(text) => {
+            let fork_lsn = text
+                .lines()
+                .next()
+                .and_then(|line| line.strip_prefix("fork_lsn "))
+                .and_then(|n| n.trim().parse().ok());
+            let ids = text
+                .lines()
+                .filter_map(|line| BlobId::parse(line.trim()).ok())
+                .collect();
+            return Ok(Some(ForkRoots {
+                name,
+                fork_lsn,
+                ids,
+            }));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(internal(format!("{}: {e}", roots.display()))),
     }
     #[derive(serde::Deserialize)]
     struct Proposal {
         fork_lsn: Lsn,
     }
-    let fork_lsn = std::fs::read(dir.join("proposal.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Proposal>(&bytes).ok())
-        .map(|p| p.fork_lsn);
-    ForkRoots {
-        fork_lsn,
+    let proposal = dir.join("proposal.json");
+    let bytes = match std::fs::read(&proposal) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(internal(format!("{}: {e}", proposal.display()))),
+    };
+    Ok(Some(ForkRoots {
+        name,
+        fork_lsn: serde_json::from_slice::<Proposal>(&bytes)
+            .ok()
+            .map(|p| p.fork_lsn),
         ids: BTreeSet::new(),
-    }
+    }))
 }
 
 /// The forks of `<data>/branches` (every branch but `branch`). A directory
@@ -195,25 +211,33 @@ fn fork_of(dir: &Path) -> ForkRoots {
 /// that stopped before its first record, with no state to keep. It is
 /// skipped with a warning, rather than keeping every record the log holds
 /// for as long as it lies there.
-fn forks(data: &Path, branch: &str) -> Vec<ForkRoots> {
-    let Ok(dir) = std::fs::read_dir(data.join("branches")) else {
-        return Vec::new();
-    };
-    dir.flatten()
-        .filter(|e| e.file_name() != branch && e.path().is_dir())
-        .filter(|e| {
-            let dir = e.path();
-            let fork = dir.join(FORK_ROOTS).exists() || dir.join("proposal.json").exists();
-            if !fork {
-                tracing::warn!(
-                    dir = %dir.display(),
-                    "a branch directory without blobs.roots or proposal.json is not a fork; its blobs are not kept"
-                );
-            }
-            fork
-        })
-        .map(|e| fork_of(&e.path()))
-        .collect()
+fn forks(data: &Path, branch: &str) -> Result<Vec<ForkRoots>, ApiError> {
+    let branches = data.join("branches");
+    let listing = |e| internal(format!("listing {}: {e}", branches.display()));
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(&branches).map_err(listing)? {
+        let entry = entry.map_err(listing)?;
+        let name = entry.file_name();
+        if name == branch {
+            continue;
+        }
+        let dir = entry.path();
+        let metadata = dir
+            .metadata()
+            .map_err(|e| internal(format!("{}: {e}", dir.display())))?;
+        if !metadata.is_dir() {
+            continue;
+        }
+        if let Some(fork) = fork_of(&dir, name)? {
+            out.push(fork);
+        } else {
+            tracing::warn!(
+                dir = %dir.display(),
+                "a branch directory without blobs.roots or proposal.json is not a fork; its blobs are not kept"
+            );
+        }
+    }
+    Ok(out)
 }
 
 /// The roots of one pass over main's store.
@@ -279,6 +303,10 @@ impl Node {
 
     /// The floor of a pass now (M26 §6.2).
     pub fn blob_floor(&self) -> Result<Lsn, ApiError> {
+        self.blob_floor_and_forks().map(|(floor, _)| floor)
+    }
+
+    fn blob_floor_and_forks(&self) -> Result<(Lsn, Vec<ForkRoots>), ApiError> {
         let data = self.blob_data_dir()?;
         let mut floor = crate::snapshots::log_first_in(&data, self.branch())?;
         // Tests and the simulator only: retention as if compaction had kept
@@ -286,7 +314,8 @@ impl Node {
         if let Some(lag) = self.cfg.blobs.as_ref().and_then(|b| b.gc_floor_lag) {
             floor = floor.max(self.applied_lsn().saturating_add(1).saturating_sub(lag));
         }
-        for fork in forks(&data, self.branch()) {
+        let forks = forks(&data, self.branch())?;
+        for fork in &forks {
             // A fork whose point cannot be read keeps every record the log
             // holds: the floor goes to the start.
             floor = floor.min(fork.fork_lsn.map_or(1, |lsn| lsn + 1));
@@ -296,11 +325,11 @@ impl Node {
         {
             floor = floor.min(lease);
         }
-        Ok(floor.max(1))
+        Ok((floor.max(1), forks))
     }
 
     /// Every kept snapshot's and every fork's blob roots.
-    fn other_blob_roots(&self) -> Result<BTreeSet<BlobId>, ApiError> {
+    fn other_blob_roots(&self, forks: Vec<ForkRoots>) -> Result<BTreeSet<BlobId>, ApiError> {
         let data = self.blob_data_dir()?;
         let mut out = BTreeSet::new();
         for (dir, _) in crate::snapshots::try_list(&data, self.branch(), true).map_err(internal)? {
@@ -312,7 +341,7 @@ impl Node {
                 Err(e) => return Err(internal(format!("{}: {e}", dir.display()))),
             }
         }
-        for fork in forks(&data, self.branch()) {
+        for fork in forks {
             out.extend(fork.ids);
         }
         Ok(out)
@@ -331,7 +360,8 @@ impl Node {
         }
         let node = self.arc()?;
         let started = self.env.clock.monotonic();
-        let floor = self.blob_floor()?;
+        let (floor, forks) = self.blob_floor_and_forks()?;
+        let other = self.other_blob_roots(forks)?;
         // A writer whose part file could not be deleted is live until it is
         // (#1637): the delete is tried again before the writers are read.
         if !options.dry_run {
@@ -370,7 +400,7 @@ impl Node {
             node,
             floor,
             ignored,
-            other: self.other_blob_roots()?,
+            other,
             erased: erased.clone(),
         };
         let report = store
@@ -746,10 +776,10 @@ impl Node {
             }
         }
         let mut roots = Vec::new();
+        let (floor, forks) = self.blob_floor_and_forks()?;
         if let Some(r) = &row
             && !r.erased
         {
-            let floor = self.blob_floor()?;
             if r.last_ref_lsn >= floor {
                 roots.push(BlobRoot::Log {
                     last_ref_lsn: r.last_ref_lsn,
@@ -776,16 +806,13 @@ impl Node {
                 roots.push(BlobRoot::Snapshot { lsn: manifest.lsn });
             }
         }
-        if let Ok(entries) = std::fs::read_dir(data.join("branches")) {
-            let mut forks: Vec<String> = entries
-                .flatten()
-                .filter(|e| e.file_name() != self.branch())
-                .filter(|e| fork_of(&e.path()).ids.contains(&id))
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .collect();
-            forks.sort();
-            roots.extend(forks.into_iter().map(|name| BlobRoot::Fork { name }));
-        }
+        let mut names: Vec<_> = forks
+            .into_iter()
+            .filter(|fork| fork.ids.contains(&id))
+            .map(|fork| fork.name.to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        roots.extend(names.into_iter().map(|name| BlobRoot::Fork { name }));
         if store.leases().is_leased(&id) {
             roots.push(BlobRoot::Lease);
         }
@@ -969,7 +996,7 @@ mod tests {
             &[a.clone(), b.clone()],
         )
         .unwrap();
-        let roots = fork_of(&fork);
+        let roots = fork_of(&fork, "f1".into()).unwrap().unwrap();
         assert_eq!(roots.fork_lsn, Some(41));
         let ids: Vec<String> = roots.ids.iter().map(|id| id.to_string()).collect();
         assert_eq!(ids, [a.clone(), b]);
@@ -980,13 +1007,14 @@ mod tests {
             br#"{"id": "p-1", "fork_lsn": 17, "status": "ready"}"#,
         )
         .unwrap();
-        let from_proposal = fork_of(&proposal);
+        let from_proposal = fork_of(&proposal, "p-1".into()).unwrap().unwrap();
         assert_eq!(from_proposal.fork_lsn, Some(17));
         assert!(from_proposal.ids.is_empty());
         // Main is no fork; an unreadable fork point keeps everything.
         std::fs::create_dir_all(dir.path().join("branches/main")).unwrap();
         std::fs::create_dir_all(dir.path().join("branches/broken")).unwrap();
         let mut points: Vec<Option<Lsn>> = forks(dir.path(), "main")
+            .unwrap()
             .into_iter()
             .map(|f| f.fork_lsn)
             .collect();

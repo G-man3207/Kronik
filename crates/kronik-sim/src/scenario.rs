@@ -2118,7 +2118,10 @@ pub fn run(seed: u64, cfg: ScenarioConfig) -> Report {
             };
         }
     };
-    let storage_root = match tempfile::tempdir() {
+    let storage_root = match tempfile::tempdir().and_then(|root| {
+        std::fs::create_dir(root.path().join("branches"))?;
+        Ok(root)
+    }) {
         Ok(root) => root,
         Err(e) => {
             return Report {
