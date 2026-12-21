@@ -71,6 +71,14 @@ applies to the defaults in `/var/tmp`. If an earlier version left an unmarked
 directory, move it aside or remove it after saving any results you need.
 `KRONIK_DEMO_RESET` does not override these checks.
 
+`acceptance-m1.sh` needs Bash 5.1 or later. For both the counter and SQL
+loads, `load-m1.py` sends `SIGKILL` just after sending a request once half
+the requests have been acknowledged. The script checks that the daemon died
+by that signal before restarting it. Each JSON report must show progress at
+the kill (`acked_at_kill`) and a key whose request lost its reply and was
+acknowledged on retry (`retried_key`). Connection failures while the daemon
+is down do not count as interrupted requests.
+
 | Script | Milestone |
 | --- | --- |
 | `acceptance-m1.sh`, `load-m1.py`, `e2e-m1.sh` | M1: the core runtime |

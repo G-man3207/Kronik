@@ -482,7 +482,7 @@
 34 569544ca3201c1a4ce54 proto/kronik/log/v1/effects.proto
 66 4ec18aa3c4c8a13ff1ce proto/kronik/log/v1/input.proto
 93 60a98abda74f097b2aa8 proto/kronik/log/v1/turn.proto
-31 2d6dfcb8a10af4b35a1f scripts/acceptance-m1.sh
+30 a1cac0605cf799624469 scripts/acceptance-m1.sh
 20 c7cb2df79e681bd56f59 scripts/acceptance-m10-hold.sh
 28 cf82c5b0d001549a2dc5 scripts/acceptance-m15.sh
 21 ec115eff62a02f1d4e4f scripts/acceptance-m24.sh
