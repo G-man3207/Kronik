@@ -24,14 +24,14 @@ Before the failover, for each of --sets sets of four actors:
   and retains it (an answer that may cross shards),
 
 and every actor's `held-sum` is read. The leader of shard 0 then creates
-two tokens with the read scope and revokes one of them. Its service is
-killed and kept stopped until a member that survived leads shard 0. The
-test fails when, through the survivors' gateways and the new leader,
+two tokens with the read scope and revokes one of them. On both the old
+and the new leader, `GET /v1/actors` must complete with HTTP 200 for the
+kept token and HTTP 401 for the revoked one.
 
-- an actor's `held-sum` is not the one it read before (a blob the new
-  leader of its shard lacks reads as BLOB_MISSING), or
-- the kept token is refused by `GET /v1/actors`, or the revoked one is
-  not.
+The old leader's service is killed and kept stopped until a survivor leads
+shard 0. Through the survivors' gateways, every actor's `held-sum` must
+match the one read before (a blob the new leader of its shard lacks reads
+as BLOB_MISSING).
 
 The stopped member is started again at the end, also when the test fails.
 """
@@ -46,9 +46,11 @@ import time
 
 import cluster_member
 
+EXPECTED_TOKEN_STATUSES = {"kept": "200", "revoked": "401"}
+
 
 def ssh(host, cmd, check=True):
-    r = subprocess.run(cluster_member.argv(host, cmd),
+    r = subprocess.run(cluster_member.argv(host, cmd), check=False,
                        capture_output=True, text=True, timeout=120)
     if check and r.returncode != 0:
         raise SystemExit(f"ssh {host} {cmd!r} failed: {r.stderr.strip()}")
@@ -99,9 +101,22 @@ def token(host, args):
     return json.loads(out)
 
 
-def api(host, port, secret):
-    return ssh(host, f"curl -s -o /dev/null -w '%{{http_code}}' -H 'Authorization: Bearer {secret}' "
-                     f"http://127.0.0.1:{port}/v1/actors", check=False).strip()
+def token_statuses(host, port, kept, revoked):
+    cmd = cluster_member.argv(host, "curl -q -s -o /dev/null -w '%{http_code}' -H @- "
+                                    f"http://127.0.0.1:{port}/v1/actors")
+
+    def status(secret):
+        try:
+            r = subprocess.run(cmd, check=False, input=f"Authorization: Bearer {secret}\n".encode(),
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=120)
+        except subprocess.TimeoutExpired:
+            return "timed out"
+        if r.returncode:
+            return f"command exited {r.returncode}"
+        code = r.stdout.strip()
+        return code.decode() if len(code) == 3 and code.isdigit() else "invalid HTTP status"
+
+    return {"kept": status(kept), "revoked": status(revoked)}
 
 
 def main():
@@ -151,9 +166,10 @@ def main():
     kept = token(old, f"create --name {run}-kept --scopes read")["secret"]
     gone = token(old, f"create --name {run}-gone --scopes read")["secret"]
     token(old, f"revoke {run}-gone")
-    if api(old, a.api, kept) != "200" or api(old, a.api, gone) == "200":
-        raise SystemExit("the tokens do not work as made on the old leader: "
-                         "is server.api_listen set on every member?")
+    tokens = token_statuses(old, a.api, kept, gone)
+    if tokens != EXPECTED_TOKEN_STATUSES:
+        raise SystemExit(f"GET /v1/actors on the old leader: expected {EXPECTED_TOKEN_STATUSES}, "
+                         f"got {tokens}; is server.api_listen set on every member?")
 
     survivors = [n for n in sorted(ms) if n != lead]
     try:
@@ -176,12 +192,10 @@ def main():
             if (status, text) != (200, before[actor]):
                 failures.append({"actor": f"media/{actor}", "before": before[actor],
                                  "after": f"{status} {text[:300]}"})
-        host = ms[new]["host"]
-        tokens = {"kept": api(host, a.api, kept), "revoked": api(host, a.api, gone)}
-        if tokens["kept"] != "200":
-            failures.append({"kept token on the new leader": tokens["kept"]})
-        if tokens["revoked"] in ("200", ""):
-            failures.append({"revoked token on the new leader": tokens["revoked"]})
+        tokens = token_statuses(ms[new]["host"], a.api, kept, gone)
+        for name, expected in EXPECTED_TOKEN_STATUSES.items():
+            if tokens[name] != expected:
+                failures.append({f"{name} token on the new leader": tokens[name]})
     finally:
         ssh(old, "systemctl start kronik", check=False)
 
