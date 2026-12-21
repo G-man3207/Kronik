@@ -46,6 +46,10 @@ until the v1.0 compatibility promise takes effect.
   maintenance page or a 204 response no longer replaces an existing file
   or reaches standard output as a successful download.
 
+- **Shipping keeps the log needed for restore (#2256).** A failed snapshot
+  upload no longer leaves the bucket's previous snapshot without the log
+  segments needed to recover from it.
+
 - **Restore sets aside local proposals (#2226).** Restoring `main` over a
   used directory no longer shows promotions missing from the recovered log.
   Existing forks, proposals and diffs are kept in a private directory whose

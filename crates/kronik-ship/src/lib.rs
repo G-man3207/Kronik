@@ -762,7 +762,7 @@ pub async fn current_keystore_revision(
 /// What has been uploaded (`<data>/ship.json`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShipState {
-    /// Closed segments uploaded, by start LSN.
+    /// Uploaded closed segments, plus any expired partial upload awaiting deletion.
     pub segments: BTreeSet<Lsn>,
     /// The active segment's start and the size last uploaded.
     pub active: Option<(Lsn, u64)>,
@@ -1098,12 +1098,10 @@ async fn put_compressed(
 
 /// Uploads what is missing remotely: the blobs that what follows references
 /// (ADR 0122), closed segments (once), the active segment when it grew (so
-/// an idle node's last records leave within one round), snapshots (files,
-/// then the manifest), components; deletes remote segments and snapshots
-/// that retention removed locally, among them the partial upload of an
-/// active segment that retention removed before a round uploaded it as a
-/// closed one (it does so only once the hold of [`ship_loop`] has given way),
-/// and last the remote blobs gone locally.
+/// an idle node's last records leave within one round) and snapshots (files,
+/// then the manifest). Lists snapshots before the log so the uploaded log
+/// reaches them. Prunes expired snapshots and the log prefix only after a
+/// kept snapshot covers it, then ships components and removes obsolete blobs.
 ///
 /// A closed segment `state` already lists is not opened unless a reseal mark
 /// names it, and the active segment is not opened when its length is the one
@@ -1152,24 +1150,16 @@ pub async fn ship_once_with_fault(
             report.bytes += bytes;
         }
     }
+    let local = snapshots::try_list(data, branch, state.snapshots.is_empty());
     let log_dir = data.join("branches").join(branch).join("log");
     let starts = kronik_log::segment_starts(&log_dir)?;
     let seg_rel = |s: Lsn| format!("{branch}/segments/{}.zst", kronik_log::segment_name(s));
-    // The active segment of an earlier round, uploaded while it grew and in no
-    // other list until a round uploads it as a closed one, is gone locally
-    // when retention got to it first (the node could not ship for longer than
-    // `history`). Its partial object would stay in the bucket for good: the
-    // retention step below knows closed segments only, and the loop below
-    // replaces `active` by the new one. So it goes first, before anything can
-    // forget it; an object that is gone already is the state wanted.
     let first = starts.first().copied().unwrap_or(1);
     if let Some((stale, _)) = state.active
         && stale < first
     {
-        remote.delete_object(&seg_rel(stale)).await?;
+        state.segments.insert(stale);
         state.active = None;
-        report.deleted += 1;
-        state.save(data)?;
     }
     for (i, &start) in starts.iter().enumerate() {
         let closed = i + 1 < starts.len();
@@ -1235,24 +1225,7 @@ pub async fn ship_once_with_fault(
         }
         state.save(data)?;
     }
-    // Retention: segments gone locally go remotely too.
-    let gone: Vec<Lsn> = state
-        .segments
-        .iter()
-        .copied()
-        .filter(|s| *s < first)
-        .collect();
-    for s in gone {
-        remote.delete_object(&seg_rel(s)).await?;
-        state.segments.remove(&s);
-        report.deleted += 1;
-        state.save(data)?;
-        fault("segment-delete")?;
-    }
-    // Snapshots: files first, the manifest last.
-    // Both pruning and the sweep of untracked files need the full kept
-    // set. Retention removes individual snapshots, not the branch directory.
-    let local = snapshots::try_list(data, branch, state.snapshots.is_empty())?;
+    let local = local?;
     for (dir, m) in &local {
         if state.snapshots.contains(&m.lsn) {
             continue;
@@ -1291,6 +1264,16 @@ pub async fn ship_once_with_fault(
     }
     let kept: BTreeSet<Lsn> = local.iter().map(|(_, m)| m.lsn).collect();
     let pruned: Vec<Lsn> = state.snapshots.difference(&kept).copied().collect();
+    if (!pruned.is_empty() || state.segments.first().is_some_and(|&s| s < first))
+        && !kept
+            .range(first.saturating_sub(1)..)
+            .any(|lsn| state.snapshots.contains(lsn))
+    {
+        return Err(std::io::Error::other(format!(
+            "no published snapshot covers retention up to the log starting at lsn {first}"
+        ))
+        .into());
+    }
     for lsn in pruned {
         // Manifest first, so a half-deleted snapshot is never complete; one
         // gone already (a lifecycle rule, a round that stopped here) is the
@@ -1305,6 +1288,15 @@ pub async fn ship_once_with_fault(
         report.deleted += 1;
         state.save(data)?;
         fault("snapshot-delete")?;
+    }
+    while let Some(&start) = state.segments.first()
+        && start < first
+    {
+        remote.delete_object(&seg_rel(start)).await?;
+        state.segments.remove(&start);
+        report.deleted += 1;
+        state.save(data)?;
+        fault("segment-delete")?;
     }
     // Older rounds forgot a snapshot after deleting only its top-level
     // objects. Look only under snapshot names this branch no longer keeps.

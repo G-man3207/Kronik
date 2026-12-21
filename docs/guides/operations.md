@@ -3270,6 +3270,9 @@ does.
   is compressed as it is read and goes up in 8 MiB parts, so the shipper's
   memory does not grow with the size of `state.db` or an actor database.
   Retention removes expired segments and snapshots from the bucket too.
+  The shipper publishes the snapshot that covers the expired records
+  before removing the old log segments, oldest first. If the upload
+  fails, the bucket keeps the log the previous snapshot needs for restore.
   The shipper deletes a snapshot's manifest first, then all its files,
   including the actor databases. It also clears files left by earlier
   rounds under a snapshot LSN that has no manifest in the bucket and is
