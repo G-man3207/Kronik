@@ -67,6 +67,9 @@ daemon/secrets setup below. Its strict manifest path is
 A second PR head changes only the reason, after the first actual check/comment
 exists, to prove that the same comment is updated for the new head/proposal.
 The only other allowed component is the hash-pinned `counter.wasm` baseline.
+Selecting it makes `verify` report `unchanged` and clean up the fixture
+without taking a snapshot or uploading an artifact. With no proposal ID,
+GitHub skips `promote` without requesting an environment review.
 The repository ships without the manifest, so installing the workflow
 does not itself start a proof run.
 
@@ -76,7 +79,8 @@ its private bridge address using a freshly issued certificate for that exact
 address; wrong/missing trust and missing/wrong tokens fail. The signed
 v0.6.0 binary (Wasmtime 50.0.3) is hash-pinned. No Rust/guest build is added.
 
-`verify` stops the real daemon cleanly and uploads only the synthetic state,
+For `counter-step2.wasm`, `verify` stops the real daemon cleanly and
+uploads only the synthetic state,
 code, proposal/diff and correlation metadata. Plaintext bearer/bootstrap/master
 credentials and all private CA/TLS keys are excluded; unknown-file bearer or
 private-key material is refused. A digest binds both archive and metadata to
