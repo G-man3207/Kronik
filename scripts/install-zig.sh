@@ -36,7 +36,13 @@ if [ "$("$zig_dir/zig" version)" != "$zig_version" ]; then
     echo "install-zig: wrong pinned Zig version in $zig_dir" >&2
     exit 1
 fi
-if [ "$(PATH="$tools/bin:$PATH" cargo-zigbuild --version 2>/dev/null)" != "cargo-zigbuild $zigbuild_version" ]; then
+zigbuild_installed() {
+    local version
+    version=$("$tools/bin/cargo-zigbuild" --version 2>/dev/null) || return 1
+    [ "$version" = "cargo-zigbuild $zigbuild_version" ]
+}
+if ! zigbuild_installed; then
     cargo install --locked --root "$tools" --version "$zigbuild_version" cargo-zigbuild >&2
+    zigbuild_installed || { echo "install-zig: expected cargo-zigbuild $zigbuild_version in $tools/bin" >&2; exit 1; }
 fi
 echo "$zig_dir"

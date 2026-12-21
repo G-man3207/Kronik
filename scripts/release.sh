@@ -58,10 +58,17 @@ if [ "$with_keyhelper" = yes ] && [ "$host" != x86_64 ]; then
     exit 1
 fi
 zig_dir="$(scripts/install-zig.sh "$tools")"
-export PATH="$zig_dir:$tools/bin:$PATH"
+export PATH="$zig_dir:$PATH"
+export CARGO_ZIGBUILD_ZIG_COMMAND="$zig_dir/zig"
 
-if [ "$(cargo cyclonedx --version 2>/dev/null)" != "cargo-cyclonedx-cyclonedx $cyclonedx_version" ]; then
+cyclonedx_installed() {
+    local version
+    version=$("$tools/bin/cargo-cyclonedx" cyclonedx --version 2>/dev/null) || return 1
+    [ "$version" = "cargo-cyclonedx-cyclonedx $cyclonedx_version" ]
+}
+if ! cyclonedx_installed; then
     cargo install --locked --root "$tools" --version "$cyclonedx_version" cargo-cyclonedx
+    cyclonedx_installed || { echo "release: expected cargo-cyclonedx $cyclonedx_version in $tools/bin" >&2; exit 1; }
 fi
 rustup target add "${targets[@]}"
 
@@ -83,11 +90,11 @@ for target in "${targets[@]}"; do
         cargo build --locked --release -p "$package" --target "$target" "${features[@]}" \
             --config 'profile.release.strip = "symbols"'
     else
-        cargo zigbuild --locked --release -p kronik --target "$target" \
+        "$tools/bin/cargo-zigbuild" zigbuild --locked --release -p kronik --target "$target" \
             --config 'profile.release.strip = "symbols"'
     fi
     # Each archive carries only its own target-specific SBOM.
-    cargo cyclonedx --manifest-path "crates/$package/Cargo.toml" --format json \
+    "$tools/bin/cargo-cyclonedx" cyclonedx --manifest-path "crates/$package/Cargo.toml" --format json \
         --spec-version 1.5 --target "$target" "${features[@]}" --override-filename "$package.cdx"
     mv "crates/$package/$package.cdx.json" "$work/$package.cdx.json"
     python3 - "$work/$package.cdx.json" <<'PY'

@@ -205,8 +205,11 @@ is required, rather than silently excluding every null Cargo `source`.
 Release candidates from `scripts/release.sh` are unsigned. The manual exact-tag
 workflow uses `scripts/reproduce-release.py` for two independent compiled builds
 before keyless attestation. No compiled Kronik output is shared; pinned tools
-and source inputs may be. Actual comparison evidence and a real signed
-Kronik run are required before release claims. The workflow then installs what
+and source inputs may be. Both builds use the copies of Zig, `cargo-zigbuild`
+and `cargo-cyclonedx` in the proof's temporary tools directory, even if the
+same versions are on `PATH`. `reproducibility.json` records their SHA-256
+hashes. Actual comparison evidence and a real signed Kronik run are required
+before release claims. The workflow then installs what
 it attested: the x86_64 archives in the job that built them, and the aarch64
 one on an arm64 runner (`install-aarch64.yml`: `scripts/e2e-install.sh`, then
 the Action). It makes the draft only after both. The aarch64 install also runs
