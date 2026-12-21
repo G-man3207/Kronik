@@ -2743,6 +2743,23 @@ fifty. `crates/kronik-sched/src/scrub/tests.rs` checks that the kept
 matcher is rebuilt only for other names or values, and that an empty or
 oversized inventory does not replace it.
 
+## Appending to a continuous fork (issue #2263)
+
+A message into a live fork and a proposal catching up with production
+used to copy all retained turns before selecting the ones to log. The
+writer now finds the first turn past the last logged LSN by binary search
+and borrows the suffix. It releases the turn list before sealing or
+writing any records. The cursor is an LSN, not a count: a preview may
+already have discarded some logged turns.
+
+`proposal::log_tests` in `kronik-fork` counts copies of four large inputs
+while appending zero turns and one small turn. The inputs are SQL messages
+in a `--no-pii` fork: they stay in memory but are concealed in the log,
+so reopening the active segment cannot allocate their bodies. A snapshot
+of the retained turns is the positive control. The test also reads the
+log back and compares every record and LSN. This measures copies from
+memory, not the cost of reopening the segment or building a diff.
+
 ## M32 benchmark and regression contract
 
 The M32 targets are unchanged:

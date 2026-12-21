@@ -37,6 +37,8 @@ use crate::{CodeEntry, fork_kinds, markdown, sample};
 
 mod cluster;
 mod copies;
+#[cfg(test)]
+mod log_tests;
 pub mod preview;
 mod rebase;
 mod turn_index;
@@ -1251,13 +1253,13 @@ impl Proposals {
             let head_born = self.node.born_now();
             records.extend(live.head.iter().cloned().map(|r| (r, head_born)));
         }
-        let turns = c.turns();
-        records.extend(
-            turns
-                .iter()
-                .filter(|t| t.lsn > live.logged_to)
-                .map(|t| (Record::TurnRecord(shown_record(t)), self.fork_born(t))),
-        );
+        c.with_turns_after(live.logged_to, |turns| {
+            records.extend(
+                turns
+                    .iter()
+                    .map(|t| (Record::TurnRecord(shown_record(t)), self.fork_born(t))),
+            );
+        });
         if records.is_empty() {
             return Ok(());
         }

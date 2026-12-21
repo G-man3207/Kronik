@@ -64,6 +64,11 @@ until the v1.0 compatibility promise takes effect.
   Existing forks, proposals and diffs are kept in a private directory whose
   path `kronik restore` prints on stderr.
 
+- **Appending to a continuous fork no longer copies its whole history
+  (#2263).** A message into a live fork or a proposal catching up with
+  production now copies only the new turns for its log. The records and
+  turn IDs are unchanged.
+
 - **Replay reports changes to actor blob holds (#2218).** A missing
   `retain` or `release` now counts as a divergent turn even when the reply,
   keys and SQL rows match. Reviewers and policy can see the operations and

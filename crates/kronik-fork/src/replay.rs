@@ -4642,6 +4642,13 @@ impl Continuous {
         lock(&self.runner.turns).clone()
     }
 
+    /// Borrows the retained turns strictly after `lsn` in fork log order.
+    pub(crate) fn with_turns_after(&self, lsn: Lsn, f: impl FnOnce(&[ForkTurn])) {
+        let turns = lock(&self.runner.turns);
+        let start = turns.partition_point(|t| t.lsn <= lsn);
+        f(&turns[start..]);
+    }
+
     /// The production LSNs of the connection inputs the fork did not run,
     /// because its actor never accepted their connection (M24 §7.2), in log
     /// order: `frames.skipped` of the diff.
