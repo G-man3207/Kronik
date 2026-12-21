@@ -87,10 +87,14 @@ A check's report is local to its member and is never copied (ADR 0203).
    A roll that rolled back exits 1 with the code of the failure that
    stopped it, and with `--json` prints its result with `outcome`
    `rolled_back`. When a step of the rollback fails too, the rollback stops
-   there, with `outcome` `stopped`. The roll then names each member's
-   engine and whether it is drained, and both failures. The operator goes
-   on by hand, as the operations guide says, or runs the roll again with
-   the binary that every member should run.
+   there, with `outcome` `stopped`. The roll reports both failures and
+   each member's drain state and confirmed engine. A switch may have
+   replaced the binary even if it failed, so it still needs rollback.
+   But the script may not even have started: until the member passes its
+   first health check after the attempt, its engine is `unverified` in
+   both text and JSON (#2272). The operator goes on by hand, as the
+   operations guide says, or runs the roll again with the binary that
+   every member should run.
 6. **The output says what happened.** The text has one line for each step
    as it ends. `--json` prints one result with the plan, every step, the
    outcome and the errors, also when the command exits 1.

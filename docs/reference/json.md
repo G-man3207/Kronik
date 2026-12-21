@@ -8631,7 +8631,7 @@ below it was is unknown, and `frames_written` is null.
       "type": "boolean"
     },
     "engine": {
-      "description": "The engine of the binary its service runs when the roll ends. After\na switch that failed, the engine that the switch was to.",
+      "description": "The engine confirmed by the member, or `unverified` if a switch\nwas attempted but its health check has not passed.",
       "type": "string"
     },
     "engine_before": {
