@@ -638,10 +638,12 @@ def check_epoch(c, a, failures, report):
 
         with cf.ThreadPoolExecutor(a.workers) as pool:
             futures = [pool.submit(load, i) for i in range(a.workers)]
-            time.sleep(a.before)
-            promoted = c.cli(f"promote {info['id']} {REASON}")["deployment"]
-            time.sleep(a.before)
-            stop.set()
+            try:
+                time.sleep(a.before)
+                promoted = c.cli(f"promote {info['id']} {REASON}")["deployment"]
+                time.sleep(a.before)
+            finally:
+                stop.set()
             for f in futures:
                 f.result()
         new = {k["kind"]: k["code_hash"] for k in promoted["kinds"]}
