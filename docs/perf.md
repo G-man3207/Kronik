@@ -975,8 +975,10 @@ acceptance scripts at the end of the list with the commands below. It does not r
     - the first turn after the restart is later in logical time than every
       turn in the recovered log;
     - no unsafe request is sent twice;
-    - an unsafe request the kill cut off ends `EFFECT_OUTCOME_UNKNOWN` with
-      a dead letter;
+    - each unsafe turn that ends `EFFECT_OUTCOME_UNKNOWN` has exactly one
+      dead letter with the same turn id, actor and error code, and there are
+      no other letters. The test reads every page after each restart.
+      `unsafe_dead_letters` counts the verified letters once across all cycles;
     - keyed retries carry the same key and body.
   - Every 50 cycles and at the end, the recovered state (`state.db` and every
     SQL database) must equal the state rebuilt from the log alone.
