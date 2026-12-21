@@ -3309,11 +3309,12 @@ does.
   ```
 
 - **What is uploaded:** each closed log segment once, the active segment
-  again whenever it has grown (so the last records of an idle node leave
-  within one round), each snapshot (its files, then its manifest), and the
-  code. The shipper uploads a component before the first segment or
-  snapshot that needs it. If it cannot list `<data_dir>/code` or read or
-  upload a new component, the round fails and the next round retries.
+  again whenever it has grown, each snapshot (its files, then its manifest),
+  and the code. On a cluster only records committed by a majority leave
+  the leader. A commit makes them eligible for the next round even if
+  nothing else is written. The shipper uploads a component before the first
+  segment or snapshot that needs it. If it cannot list `<data_dir>/code` or
+  read or upload a new component, the round fails and the next round retries.
   Everything but manifests is compressed with zstd. A snapshot file
   is compressed as it is read and goes up in 8 MiB parts, so the shipper's
   memory does not grow with the size of `state.db` or an actor database.
@@ -3332,9 +3333,9 @@ does.
   failure persists, check `<data_dir>/snapshots/main` and its manifests.
   `<data_dir>/ship.json` records what is already up. A round does not
   open a closed segment that file already lists, unless a privacy reseal
-  marked the segment to be uploaded again, and it opens the active segment
-  only when the file has grown. A segment that is gone by the time the
-  round reads it (retention removed it after the listing) is skipped; the
+  marked the segment to be uploaded again. It checks the active segment
+  when the file is longer than the uploaded prefix. If retention removes
+  a segment after the listing but before the read, it is skipped; the
   round still uploads the rest. A closed segment that does not decode to
   its end is not uploaded: the round fails with `closed segment … is
   invalid at offset …`. Only the active segment may end in a record being

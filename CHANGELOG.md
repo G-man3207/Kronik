@@ -6,6 +6,11 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Cluster backups stop at the majority commit (#2258).** A restore no
+  longer replays a leader's local writes that the cluster could still
+  discard. The next shipping round picks up newly committed entries even
+  if the log file has not grown. Single-node shipping is unchanged.
+
 - **`kronik upgrade roll` marks an unconfirmed engine as `unverified`
   (#2272).** If rollback stops, the recovery hint and JSON no longer
   report a switch's target as running without a passing health check.

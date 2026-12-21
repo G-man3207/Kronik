@@ -1689,7 +1689,7 @@ fn start_shipper(p: &Proc, remote: &Remote, src: &Path) -> tokio::task::JoinHand
         Duration::from_millis(20),
         p.node.key_source().unwrap().clone(),
         p.node.sealer().keystore().unwrap().clone(),
-        p.node.ship_hold().clone(),
+        Arc::downgrade(&p.node),
     ))
 }
 

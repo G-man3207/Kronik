@@ -714,6 +714,21 @@ pub fn scan_segment_image<E: From<LogError>>(
     allow_tail: bool,
     f: impl FnMut(Committed) -> Result<(), E>,
 ) -> Result<Lsn, E> {
+    scan_segment_prefix(image, branch, expected_start, from, upto, allow_tail, f)
+        .map(|(next, _)| next)
+}
+
+/// Like [`scan_segment_image`], also returning the original bytes through
+/// `upto`, without any incomplete tail or later records.
+pub fn scan_segment_prefix<'a, E: From<LogError>>(
+    image: &'a [u8],
+    branch: &str,
+    expected_start: Lsn,
+    from: Lsn,
+    upto: Lsn,
+    allow_tail: bool,
+    f: impl FnMut(Committed) -> Result<(), E>,
+) -> Result<(Lsn, &'a [u8]), E> {
     let header = parse_header(image)
         .ok_or_else(|| corrupt(format!("segment {expected_start} has no valid header")))?;
     if header.start_lsn != expected_start || header.branch != branch {
@@ -727,7 +742,7 @@ pub fn scan_segment_image<E: From<LogError>>(
         ))
         .into());
     }
-    Ok(scan.next_lsn)
+    Ok((scan.next_lsn, &image[..scan.valid_end as usize]))
 }
 
 /// What [`rewrite_segment`] did.
@@ -1608,6 +1623,7 @@ impl Pending {
     fn settle(&mut self, commit: Lsn, committed: &mpsc::UnboundedSender<Committed>) {
         if commit > self.commit {
             self.commit = commit;
+            self.head.store(commit, Ordering::Release);
         }
         while self.queue.front().is_some_and(|w| w.lsn <= self.commit) {
             let Some(w) = self.queue.pop_front() else {
@@ -1623,7 +1639,6 @@ impl Pending {
             };
             let _ = w.append.done.send(result);
         }
-        self.head.store(self.commit, Ordering::Release);
     }
 
     fn fail(&mut self, msg: &Stop) {

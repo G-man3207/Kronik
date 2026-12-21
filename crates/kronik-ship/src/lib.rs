@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use kronik_core::env::Env;
@@ -764,7 +764,7 @@ pub async fn current_keystore_revision(
 pub struct ShipState {
     /// Uploaded closed segments, plus any expired partial upload awaiting deletion.
     pub segments: BTreeSet<Lsn>,
-    /// The active segment's start and the size last uploaded.
+    /// The active segment's start and the size of its last uploaded prefix.
     pub active: Option<(Lsn, u64)>,
     pub snapshots: BTreeSet<Lsn>,
     pub code: BTreeSet<String>,
@@ -993,11 +993,12 @@ fn read_segment_for_upload(
     path: &Path,
     data: &Path,
     branch: &str,
-    start: Lsn,
+    range: std::ops::RangeInclusive<Lsn>,
     closed: bool,
     already: bool,
     active: Option<(Lsn, u64)>,
 ) -> Result<SegmentToUpload, ShipError> {
+    let (start, through) = range.into_inner();
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1005,31 +1006,42 @@ fn read_segment_for_upload(
         }
         Err(error) => return Err(error.into()),
     };
-    let size = bytes.len() as u64;
-    if !closed && active == Some((start, size)) {
-        return Ok(SegmentToUpload::Current);
-    }
     let dirty = closed && kronik_sched::reupload_ready(data, start, &bytes);
     if closed && already && !dirty {
         return Ok(SegmentToUpload::Current);
     }
     let mut ids = BTreeSet::new();
     let mut code = BTreeSet::new();
-    kronik_log::scan_segment_image(&bytes, branch, start, 0, Lsn::MAX, !closed, |c| {
-        for r in kronik_proto::blobs::refs(&c.record) {
-            if let Ok(id) = kronik_blob::BlobId::parse(&r.hash) {
-                ids.insert(id);
+    let (next, prefix) =
+        kronik_log::scan_segment_prefix(&bytes, branch, start, 0, through, !closed, |c| {
+            for r in kronik_proto::blobs::refs(&c.record) {
+                if let Ok(id) = kronik_blob::BlobId::parse(&r.hash) {
+                    ids.insert(id);
+                }
             }
+            note_deployment_hashes(&c.record, &mut code)
+        })
+        .map_err(|e| ShipError::Restore(format!("segment {start}: {e}")))?;
+    let image = if through == Lsn::MAX {
+        &bytes[..]
+    } else {
+        if !closed && next <= through {
+            return Err(ShipError::Restore(format!(
+                "segment {start} ends before committed lsn {through}"
+            )));
         }
-        note_deployment_hashes(&c.record, &mut code)
-    })
-    .map_err(|e| ShipError::Restore(format!("segment {start}: {e}")))?;
+        prefix
+    };
+    let size = image.len() as u64;
+    if !closed && active == Some((start, size)) {
+        return Ok(SegmentToUpload::Current);
+    }
     Ok(SegmentToUpload::Upload(PreparedSegment {
         size,
         dirty,
         ids: ids.into_iter().collect(),
         code,
-        compressed: compress(&bytes)?,
+        compressed: compress(image)?,
     }))
 }
 
@@ -1159,6 +1171,18 @@ pub async fn ship_once_with_fault(
     state: &mut ShipState,
     fault: &(dyn Fn(&str) -> std::io::Result<()> + Sync),
 ) -> Result<ShipReport, ShipError> {
+    ship_round(env, remote, data, branch, state, None, fault).await
+}
+
+async fn ship_round(
+    env: &Env,
+    remote: &Remote,
+    data: &Path,
+    branch: &str,
+    state: &mut ShipState,
+    node: Option<&Weak<kronik_sched::Node>>,
+    fault: &(dyn Fn(&str) -> std::io::Result<()> + Sync),
+) -> Result<ShipReport, ShipError> {
     let mut report = ShipReport::default();
     for entry in std::fs::read_dir(data.join("code"))? {
         let file = entry?.file_name();
@@ -1186,6 +1210,14 @@ pub async fn ship_once_with_fault(
         }
     }
     let local = snapshots::try_list(data, branch, state.snapshots.is_empty());
+    let through = match node {
+        Some(node) => node
+            .upgrade()
+            .ok_or_else(|| std::io::Error::other("shipping node stopped"))?
+            .replicated_head()
+            .unwrap_or(Lsn::MAX),
+        None => Lsn::MAX,
+    };
     let log_dir = data.join("branches").join(branch).join("log");
     let starts = kronik_log::segment_starts(&log_dir)?;
     let seg_rel = |s: Lsn| format!("{branch}/segments/{}.zst", kronik_log::segment_name(s));
@@ -1197,12 +1229,13 @@ pub async fn ship_once_with_fault(
         state.active = None;
     }
     for (i, &start) in starts.iter().enumerate() {
-        let closed = i + 1 < starts.len();
+        if start > through {
+            break;
+        }
+        let closed = starts
+            .get(i + 1)
+            .is_some_and(|&next| next <= through.saturating_add(1));
         let path = log_dir.join(kronik_log::segment_name(start));
-        // ADR 0122 §3: decide from ship.json and the reseal mark before
-        // opening a segment. A closed segment already uploaded, with no
-        // mark, is not read. The active one is read only when its length
-        // changed. One stat of the active file is enough to know that.
         let already = state.segments.contains(&start);
         if closed && already && !kronik_sched::reupload_marked(data, start) {
             continue;
@@ -1227,7 +1260,17 @@ pub async fn ship_once_with_fault(
             let path = path.clone();
             let data = data.to_path_buf();
             let branch = branch.to_owned();
-            move || read_segment_for_upload(&path, &data, &branch, start, closed, already, active)
+            move || {
+                read_segment_for_upload(
+                    &path,
+                    &data,
+                    &branch,
+                    start..=through,
+                    closed,
+                    already,
+                    active,
+                )
+            }
         })
         .await?;
         let prepared = match read {
@@ -1519,9 +1562,8 @@ pub fn hold_log(node: &kronik_sched::Node, data: &Path, branch: &str) {
 }
 
 /// Ships every `interval` until the node stops (a task of `kronik serve`
-/// when `[ship] enabled`), and moves `hold` (the node's, set by [`hold_log`])
-/// with what the bucket has.
-// The parts of the node it needs, and not the node, so that it can stop.
+/// when `[ship] enabled`), and moves the node's hold (set by [`hold_log`])
+/// with what the bucket has. The shipper must not keep the node alive.
 #[allow(clippy::too_many_arguments)]
 pub async fn ship_loop(
     env: Env,
@@ -1531,7 +1573,7 @@ pub async fn ship_loop(
     interval: Duration,
     source: Arc<KeySource>,
     keystore: Arc<kronik_privacy::keystore::Keystore>,
-    hold: Arc<snapshots::RetentionHold>,
+    node: Weak<kronik_sched::Node>,
 ) {
     loop {
         let mut state = match ShipState::load(&data) {
@@ -1547,7 +1589,17 @@ pub async fn ship_loop(
         };
         let mut reload = false;
         let round_ms = env.clock.wall_ms();
-        match ship_once(&env, &remote, &data, &branch, &mut state).await {
+        match ship_round(
+            &env,
+            &remote,
+            &data,
+            &branch,
+            &mut state,
+            Some(&node),
+            &|_| Ok(()),
+        )
+        .await
+        {
             Ok(r) if r.objects + r.deleted > 0 => {
                 tracing::info!(
                     objects = r.objects,
@@ -1585,14 +1637,18 @@ pub async fn ship_loop(
         // What is durable in the bucket may go, also after a round that
         // stopped midway; only a whole one has caught up, with what the node
         // had when it started.
+        let Some(live) = node.upgrade() else {
+            return;
+        };
         match state.through(&data, &branch) {
-            Ok(through) if reload => hold.advance(through),
-            Ok(through) => hold.set(through, round_ms),
+            Ok(through) if reload => live.ship_hold().advance(through),
+            Ok(through) => live.ship_hold().set(through, round_ms),
             Err(error) => tracing::warn!(
                 code = error.code(),
                 "the log cannot be listed; the ship hold stays where it is"
             ),
         }
+        drop(live);
         let mut nonce = [0u8; 24];
         env.entropy.fill(&mut nonce);
         let retention = Duration::from_millis(kronik_sched::keystore_retention_ms(&data));

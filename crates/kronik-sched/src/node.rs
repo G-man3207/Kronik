@@ -1685,6 +1685,11 @@ impl Node {
         self.log.committed_head()
     }
 
+    /// The majority commit index, only for a replicated log.
+    pub fn replicated_head(&self) -> Option<Lsn> {
+        self.cfg.replication.as_ref().map(|_| self.committed_head())
+    }
+
     /// `[sql] max_size_per_actor` for this node (1 GiB unless `serve` set it).
     pub fn sql_bytes_per_actor(&self) -> u64 {
         self.cfg.sql_bytes_per_actor
