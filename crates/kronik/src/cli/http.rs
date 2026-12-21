@@ -414,7 +414,7 @@ fn event_cursor(cursor: Option<&str>) -> Result<Option<&str>, Failure> {
     Ok(Some(cursor))
 }
 
-/// One request over one connection: `Connection: close`, JSON or SSE. The
+/// One request over one connection: `Connection: close`, JSON, SSE or a blob. The
 /// `target` is the already-encoded path and query; `bearer` is sent as
 /// `Authorization: Bearer`; the cursor as Last-Event-ID, never interpolated
 /// into the target.
@@ -550,10 +550,36 @@ async fn hyper_handshake(
         .map_err(|e| Failure::Io(io::Error::other(format!("the HTTP connection failed: {e}"))))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StreamType {
+    Events,
+    Blob,
+}
+
+impl StreamType {
+    fn media_type(self) -> &'static str {
+        match self {
+            Self::Events => "text/event-stream",
+            Self::Blob => "application/octet-stream",
+        }
+    }
+
+    fn from_headers(headers: &hyper::HeaderMap) -> Option<Self> {
+        let mut values = headers.get_all(hyper::header::CONTENT_TYPE).into_iter();
+        let mime = values.next()?.to_str().ok()?.split(';').next()?.trim();
+        if values.next().is_some() {
+            return None;
+        }
+        [Self::Events, Self::Blob]
+            .into_iter()
+            .find(|kind| mime.eq_ignore_ascii_case(kind.media_type()))
+    }
+}
+
 /// An incremental response: reading the body applies HTTP transfer framing.
 pub(super) struct StreamResponse {
     pub status: u16,
-    pub content_type: Option<String>,
+    pub content_type: Option<StreamType>,
     pub body: Box<dyn Read + Send>,
 }
 
@@ -580,7 +606,7 @@ pub(super) fn stream(
         last_event_id,
         cancelled,
         CONNECT_TIMEOUT,
-        None,
+        StreamType::Events,
     )
 }
 
@@ -602,12 +628,12 @@ pub(super) fn download(
         None,
         Arc::new(AtomicBool::new(false)),
         silence,
-        Some(silence),
+        StreamType::Blob,
     )
 }
 
 /// The opening result a stream's pump thread reports.
-type Opening = Result<(u16, Option<String>), Failure>;
+type Opening = Result<(u16, Option<StreamType>), Failure>;
 
 fn stream_with_opening(
     endpoint: &Endpoint,
@@ -616,7 +642,7 @@ fn stream_with_opening(
     last_event_id: Option<&str>,
     cancelled: Arc<AtomicBool>,
     opening: Duration,
-    silence: Option<Duration>,
+    kind: StreamType,
 ) -> Result<StreamResponse, Failure> {
     // Targets are built from constant paths and encoded query values, never
     // raw input, and the cursor is a bounded field value: refusals happen
@@ -626,10 +652,11 @@ fn stream_with_opening(
     {
         return Err(Failure::Malformed("invalid streaming request".into()));
     }
+    let silence = (kind == StreamType::Blob).then_some(opening);
     let request = build_request(
         "GET",
         target,
-        "text/event-stream",
+        kind.media_type(),
         &[],
         bearer,
         event_cursor(last_event_id)?,
@@ -708,23 +735,12 @@ async fn pump(
     };
     // API error bodies retain the opening deadline instead of hanging at
     // startup; a successful SSE body may idle indefinitely.
-    let deadline = (silence.is_none() && !is_live_sse(status, content_type.as_deref()))
-        .then(|| started + opening);
+    let live_sse = (200..300).contains(&status) && content_type == Some(StreamType::Events);
+    let deadline = (silence.is_none() && !live_sse).then(|| started + opening);
     if opened.send(Ok((status, content_type))).is_err() {
         return;
     }
     forward(body, blocks, &cancelled, deadline, silence).await;
-}
-
-/// A successful SSE response: the only body allowed to idle indefinitely.
-fn is_live_sse(status: u16, content_type: Option<&str>) -> bool {
-    (200..300).contains(&status)
-        && content_type.is_some_and(|value| {
-            value
-                .split(';')
-                .next()
-                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
-        })
 }
 
 /// Connects and reads one streamed response's head, watching cancellation.
@@ -736,7 +752,7 @@ async fn open_head(
     request: hyper::Request<Full<Bytes>>,
     cancelled: &AtomicBool,
     opening: Duration,
-) -> Result<(u16, Option<String>, Incoming), Failure> {
+) -> Result<(u16, Option<StreamType>, Incoming), Failure> {
     let deadline = tokio::time::Instant::from_std(Instant::now() + opening);
     let mut check = tokio::time::interval(Duration::from_millis(250));
     check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -775,11 +791,7 @@ async fn open_head(
             ));
         }
         let status = response.status().as_u16();
-        let content_type = response
-            .headers()
-            .get(hyper::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
+        let content_type = StreamType::from_headers(response.headers());
         Ok((status, content_type, response.into_body()))
     });
     loop {
@@ -1144,7 +1156,7 @@ mod tests {
             None,
             Arc::new(AtomicBool::new(false)),
             Duration::from_millis(50),
-            None,
+            StreamType::Events,
         );
         assert!(
             matches!(result, Err(Failure::Timeout)) && started.elapsed() < Duration::from_secs(2),
@@ -1174,7 +1186,7 @@ mod tests {
             None,
             Arc::new(AtomicBool::new(false)),
             Duration::from_millis(50),
-            None,
+            StreamType::Events,
         )
         .unwrap();
         assert_eq!(response.status, 403);
@@ -1205,7 +1217,7 @@ mod tests {
             None,
             cancelled.clone(),
             Duration::from_millis(50),
-            None,
+            StreamType::Events,
         )
         .unwrap();
         assert_eq!(response.status, 200);
@@ -1231,7 +1243,12 @@ mod tests {
         let listener = UnixListener::bind(&moving_path).unwrap();
         let moving_server = std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
-            read_head(&mut socket);
+            let head = String::from_utf8(read_head(&mut socket)).unwrap();
+            assert!(
+                head.lines()
+                    .any(|line| line.eq_ignore_ascii_case("Accept: application/octet-stream")),
+                "{head}"
+            );
             socket
                 .write_all(
                     b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
@@ -1490,7 +1507,12 @@ mod tests {
         let listener = UnixListener::bind(&path).unwrap();
         let server = std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
-            read_head(&mut socket);
+            let head = String::from_utf8(read_head(&mut socket)).unwrap();
+            assert!(
+                head.lines()
+                    .any(|line| line.eq_ignore_ascii_case("Accept: text/event-stream")),
+                "{head}"
+            );
             socket
                 .write_all(
                     b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
@@ -1513,7 +1535,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(response.status, 200);
-        assert_eq!(response.content_type.as_deref(), Some("text/event-stream"));
+        assert_eq!(response.content_type, Some(StreamType::Events));
         // The first chunk arrives before the stream is terminated.
         let mut first = [0u8; 3];
         response.body.read_exact(&mut first).unwrap();
@@ -1545,7 +1567,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(response.status, 200);
-            assert_eq!(response.content_type.as_deref(), Some("text/event-stream"));
+            assert_eq!(response.content_type, Some(StreamType::Events));
             let mut received = String::new();
             response.body.read_to_string(&mut received).unwrap();
             assert_eq!(received, body);

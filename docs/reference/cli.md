@@ -3561,13 +3561,19 @@ Writes a blob's bytes to `FILE`, or to standard output
 (`GET /v1/blobs/{hash}/content`, scope `read`, and `pii:read` for a
 subject's blob). The bytes go through the secret output matcher, as every
 answer of the daemon does: a secret value in them reads `[secret:NAME]`.
+The CLI requests `application/octet-stream`. It accepts only HTTP 200
+with that media type, even for an empty blob. A proxy's HTML page or an
+unexpected 204 fails with `UNAVAILABLE` before any bytes are written.
+
 The daemon reads the blob to count and check what it sends, so the
-transfer has its exact length. When that is at most 1 MiB, it is sent from
-this read; a larger blob is read a second time as it is sent. A transfer
-cut short fails and leaves no file. A download may take as long as the
-blob needs: as for every request, it fails with `UNAVAILABLE` only when
-the daemon stays silent for an hour, while it counts or between two parts
-of the body.
+transfer has its exact length, which can differ from the stored size.
+When that is at most 1 MiB, it is sent from this read; a larger blob is
+read a second time as it is sent. With `-o`, the CLI replaces the file
+only after the whole transfer succeeds. A cut transfer fails, but bytes
+already written to standard output cannot be taken back. A download may
+take as long as the blob needs: it times out with `UNAVAILABLE` if the
+daemon stays silent for an hour while it counts or between two parts of
+the body.
 `--json` prints the hash, path and bytes written, with `-o` only. Only
 blobs that a record within retention or the state references can be read:
 `BLOB_NOT_FOUND` otherwise, `SUBJECT_ERASED` for an erased subject's blob,

@@ -8,6 +8,7 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use super::http::StreamType;
 use super::render::{next, shell_quote, table};
 use super::{Ctx, Error, Mutation, units};
 use kronik_api::types::{
@@ -251,6 +252,17 @@ fn get(ctx: &Ctx, a: GetArgs) -> Result<ExitCode, Error> {
             status: response.status,
             body: text,
         });
+    }
+    if response.status != 200 || response.content_type != Some(StreamType::Blob) {
+        return Err(ApiError::new(
+            ErrorCode::Unavailable,
+            format!(
+                "the API answered HTTP {} without a complete blob; expected HTTP 200 with Content-Type application/octet-stream",
+                response.status
+            ),
+        )
+        .with_hint("Check the API URL and any proxy between the CLI and the daemon.")
+        .into());
     }
     let written = match &a.output {
         Some(path) => {

@@ -21,6 +21,10 @@ until the v1.0 compatibility promise takes effect.
   the new service. Protect the backup and turn shipping off before that
   start, then stop the unit and set its new data aside before restoring.
 
+- **`kronik blobs get` rejects non-blob responses (#2232).** A proxy's
+  maintenance page or a 204 response no longer replaces an existing file
+  or reaches standard output as a successful download.
+
 - **Restore sets aside local proposals (#2226).** Restoring `main` over a
   used directory no longer shows promotions missing from the recovered log.
   Existing forks, proposals and diffs are kept in a private directory whose
