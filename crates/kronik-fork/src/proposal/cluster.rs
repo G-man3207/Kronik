@@ -54,7 +54,7 @@ struct Evidence {
 
 impl Evidence {
     fn update(&mut self, meta: &mut Proposal) -> Result<(), ApiError> {
-        let d = &self.report.diff;
+        let d = &mut self.report.diff;
         meta.manifest = Some(self.saved.clone());
         meta.cluster = d.base.cluster.clone();
         meta.cluster_sampled = Some(std::mem::take(&mut self.sampled));
@@ -62,6 +62,7 @@ impl Evidence {
         meta.diff_hash.clone_from(&self.report.hash);
         meta.summary = serde_json::to_value(&d.summary).map_err(internal)?;
         if !meta.plain_fork {
+            meta.additional_effect_targets = std::mem::take(&mut d.effects.additional_targets);
             meta.policy = serde_json::to_value(&self.report.policy).map_err(internal)?;
             meta.status = if meta.policy["outcome"] == "deny" {
                 "rejected"
@@ -504,9 +505,10 @@ impl Proposals {
                     .is_some_and(|audit| !audit.reason.trim().is_empty())
         });
         Ok(recorded
-            && meta.cluster_sampled.as_ref().is_some_and(|sampled| {
-                covers(a, &evidence.report.diff, &evidence.report.hash, sampled)
-            }))
+            && meta
+                .cluster_sampled
+                .as_ref()
+                .is_some_and(|sampled| covers(a, &evidence.report.diff, meta, sampled)))
     }
 
     pub(super) async fn promote_cluster(
@@ -659,7 +661,7 @@ fn trace_key<'a>(id: &str, turn: &'a pb::TurnRecord) -> Option<(bool, &'a str)> 
 pub(super) fn covers(
     a: &Approved,
     d: &diff::Diff,
-    hash: &str,
+    meta: &Proposal,
     sampled: &BTreeSet<(u32, Lsn)>,
 ) -> bool {
     let Some(approved) = a.cluster.as_ref() else {
@@ -680,10 +682,11 @@ pub(super) fn covers(
                     && old.to_lsn == old.verified_through_lsn
                     && old.to_lsn <= new.to_lsn
             })
-        && (a.diff_hash == hash
-            || (a
-                .cluster_sampled
+        && (a.diff_hash == meta.diff_hash
+            || a.cluster_sampled
                 .as_ref()
-                .is_some_and(|s| s.is_subset(sampled))
-                && changed_targets(d).iter().all(|t| a.targets.contains(t))))
+                .is_some_and(|s| s.is_subset(sampled)))
+        && meta
+            .changed_targets(d, &meta.diff_hash)
+            .is_subset(&a.targets)
 }

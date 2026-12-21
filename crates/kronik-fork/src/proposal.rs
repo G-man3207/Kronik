@@ -82,7 +82,7 @@ pub struct Approved {
     pub outcome: String,
     /// Targets with approximate, forked or synthetic effects, or changed
     /// effects, when approved.
-    pub targets: Vec<String>,
+    pub targets: BTreeSet<String>,
     /// Root inputs the approved diff replayed in isolation (§6), sorted.
     /// A later catch-up diff may use this approval only if it replays all of
     /// them: evidence may not get narrower. `None` (an approval written
@@ -119,6 +119,9 @@ pub struct Proposal {
     pub policy: Value,
     /// The diff's summary (§5.1).
     pub summary: Value,
+    /// Changed effect targets outside the saved diff's item list (§5.5).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub additional_effect_targets: BTreeSet<String>,
     /// Root inputs the saved diff replayed in isolation (§6), sorted; `None`
     /// while running and for a proposal saved before this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -220,6 +223,20 @@ impl Proposal {
         self.decode(&self.unchanged)
     }
 
+    fn changed_targets(&self, d: &diff::Diff, hash: &str) -> BTreeSet<String> {
+        let mut out: BTreeSet<String> = d
+            .grounding
+            .iter()
+            .filter(|g| g.approximate + g.synthetic + g.forked > 0)
+            .map(|g| format!("{} {} {}{}", g.kind, g.method, g.host, g.route))
+            .collect();
+        out.extend(d.effects.items.iter().map(diff::EffectItem::target));
+        if self.diff_hash == hash {
+            out.extend(self.additional_effect_targets.iter().cloned());
+        }
+        out
+    }
+
     /// Points the record at `diff`, the bytes of its `diff.json`, when it
     /// describes another diff (#1708). `save` replaces `diff.json`, then
     /// `proposal.json`, so a process that stops between the two, or a diff
@@ -247,6 +264,7 @@ impl Proposal {
         self.verified_through_lsn = d.summary.verified_through_lsn;
         self.sampled = None;
         self.cluster_sampled = None;
+        self.additional_effect_targets.clear();
         if self.manifest.is_some() && self.cluster != d.base.cluster {
             self.status = "stale".into();
             self.manifest = None;
@@ -492,22 +510,6 @@ fn not_found(id: &str) -> ApiError {
     )
 }
 
-fn changed_targets(d: &diff::Diff) -> BTreeSet<String> {
-    let mut out: BTreeSet<String> = d
-        .grounding
-        .iter()
-        .filter(|g| g.approximate + g.synthetic + g.forked > 0)
-        .map(|g| format!("{} {} {}{}", g.kind, g.method, g.host, g.route))
-        .collect();
-    out.extend(
-        d.effects
-            .items
-            .iter()
-            .map(|e| format!("{} {} {}{}", e.kind, e.method, e.host, e.route)),
-    );
-    out
-}
-
 fn outcome_rank(o: &str) -> u8 {
     match o {
         "allow" => 0,
@@ -527,12 +529,12 @@ fn approval_holds(
     sampled: &BTreeSet<Lsn>,
     changed: &BTreeSet<String>,
 ) -> bool {
-    a.diff_hash == hash
-        || (outcome_rank(outcome) <= outcome_rank(&a.outcome)
-            && a.sampled
-                .as_ref()
-                .is_some_and(|approved| approved.is_subset(sampled))
-            && changed.iter().all(|t| a.targets.contains(t)))
+    changed.is_subset(&a.targets)
+        && (a.diff_hash == hash
+            || (outcome_rank(outcome) <= outcome_rank(&a.outcome)
+                && a.sampled
+                    .as_ref()
+                    .is_some_and(|approved| approved.is_subset(sampled))))
 }
 
 /// The latest `Policy` record, or the defaults. Recovery needs the same
@@ -1715,7 +1717,7 @@ impl Proposals {
             )
             .await?;
         live.window_cut = p.window_cut.clone();
-        let (d, bytes, hash) = self.build(id, &live, &p.options)?;
+        let (mut d, bytes, hash) = self.build(id, &live, &p.options)?;
         let policy = evaluate(&self.node, &bytes)?;
         let denied = policy["outcome"] == "deny";
         if denied {
@@ -1731,6 +1733,7 @@ impl Proposals {
             policy,
             summary: serde_json::to_value(&d.summary).map_err(internal)?,
             sampled: Some(live.sampled()),
+            additional_effect_targets: std::mem::take(&mut d.effects.additional_targets),
             ..self.initial(p)
         };
         if dry_run {
@@ -1857,9 +1860,9 @@ impl Proposals {
                     .flatten();
                 meta.approved = Some(Approved {
                     lsn,
+                    targets: meta.changed_targets(&d, &current),
                     diff_hash: current,
                     outcome: meta.policy["outcome"].as_str().unwrap_or("deny").to_owned(),
-                    targets: changed_targets(&d).into_iter().collect(),
                     sampled,
                     cluster: d.base.cluster,
                     cluster_sampled: meta.cluster_sampled.clone(),
@@ -2012,7 +2015,7 @@ impl Proposals {
             ));
         }
         let d: diff::Diff = serde_json::from_slice(&bytes).map_err(internal)?;
-        let targets = changed_targets(&d).into_iter().collect();
+        let targets = meta.changed_targets(&d, &current);
         let hash_bytes = blake3::hash(&bytes).as_bytes().to_vec();
         // The log record and the proposal name the file just read: its hash
         // and its verified LSN (#1607). Its sample is the proposal's only
@@ -2080,7 +2083,7 @@ impl Proposals {
         dry_run: bool,
         rebase: bool,
     ) -> Result<(diff::Diff, Vec<u8>, Value), ApiError> {
-        let (d, bytes, hash) = self.build(id, live, options)?;
+        let (mut d, bytes, hash) = self.build(id, live, options)?;
         let policy = evaluate(&self.node, &bytes)?;
         let outcome = policy["outcome"].as_str().unwrap_or("deny").to_owned();
         let sampled = live.sampled();
@@ -2089,6 +2092,7 @@ impl Proposals {
         meta.policy = policy.clone();
         meta.summary = serde_json::to_value(&d.summary).map_err(internal)?;
         meta.sampled = Some(sampled.clone());
+        meta.additional_effect_targets = std::mem::take(&mut d.effects.additional_targets);
         meta.shards = Some(ShardCoverage::of(&self.node));
         if outcome == "deny" {
             if !dry_run {
@@ -2104,7 +2108,13 @@ impl Proposals {
         let needs_approval = rebase || outcome == "require_approval";
         let approved = !needs_approval
             || meta.approved.as_ref().is_some_and(|a| {
-                approval_holds(a, &outcome, &hash, &sampled, &changed_targets(&d))
+                approval_holds(
+                    a,
+                    &outcome,
+                    &hash,
+                    &sampled,
+                    &meta.changed_targets(&d, &hash),
+                )
             });
         if !approved {
             if !dry_run {
@@ -3227,7 +3237,7 @@ mod tests {
             lsn: 7,
             diff_hash: "b3:approved".into(),
             outcome: "require_approval".into(),
-            targets: vec!["counter POST /counter/{key}/{op}".into()],
+            targets: BTreeSet::from(["counter POST /counter/{key}/{op}".into()]),
             sampled: sampled.map(|roots| roots.iter().copied().collect()),
             cluster: None,
             cluster_sampled: None,
@@ -3240,7 +3250,7 @@ mod tests {
     #[test]
     fn an_approval_covers_a_later_diff_only_with_its_sampled_roots() {
         let a = approval(Some(&[1, 2]));
-        let changed: BTreeSet<String> = a.targets.iter().cloned().collect();
+        let changed = &a.targets;
         let covered: BTreeSet<Lsn> = [1, 2, 3].into_iter().collect();
         let narrower: BTreeSet<Lsn> = [1, 3].into_iter().collect();
         assert!(!approval_holds(
@@ -3248,7 +3258,7 @@ mod tests {
             "require_approval",
             "b3:new",
             &narrower,
-            &changed
+            changed
         ));
         assert!(approval_holds(
             &a,
@@ -3262,14 +3272,14 @@ mod tests {
             "require_approval",
             "b3:new",
             &covered,
-            &changed
+            changed
         ));
         assert!(!approval_holds(
             &approval(None),
             "require_approval",
             "b3:new",
             &covered,
-            &changed
+            changed
         ));
         assert!(!approval_holds(
             &a,
@@ -3278,7 +3288,14 @@ mod tests {
             &covered,
             &BTreeSet::from(["other".into()])
         ));
-        assert!(!approval_holds(&a, "deny", "b3:new", &covered, &changed));
+        assert!(!approval_holds(
+            &a,
+            "require_approval",
+            &a.diff_hash,
+            &covered,
+            &BTreeSet::from(["other".into()])
+        ));
+        assert!(!approval_holds(&a, "deny", "b3:new", &covered, changed));
     }
 
     #[test]
@@ -3290,15 +3307,14 @@ mod tests {
         let mut a = approval(None);
         a.cluster = d.base.cluster.clone();
         a.cluster_sampled = Some(BTreeSet::from([(1, 1)]));
-        a.targets = changed_targets(&d).into_iter().collect();
+        let mut meta = Proposal {
+            diff_hash: "b3:new".into(),
+            ..Default::default()
+        };
+        a.targets = meta.changed_targets(&d, &meta.diff_hash);
         let both = BTreeSet::from([(1, 1), (2, 1)]);
-        assert!(cluster::covers(&a, &d, "b3:new", &both));
-        assert!(!cluster::covers(
-            &a,
-            &d,
-            "b3:new",
-            &BTreeSet::from([(2, 1)])
-        ));
+        assert!(cluster::covers(&a, &d, &meta, &both));
+        assert!(!cluster::covers(&a, &d, &meta, &BTreeSet::from([(2, 1)])));
         d.grounding.push(diff::GroundingRow {
             kind: "http".into(),
             method: "POST".into(),
@@ -3312,14 +3328,19 @@ mod tests {
             forked: 0,
             confidence: 0.0,
         });
-        assert!(!cluster::covers(&a, &d, "b3:new", &both));
-        a.targets = changed_targets(&d).into_iter().collect();
-        assert!(cluster::covers(&a, &d, "b3:new", &both));
+        assert!(!cluster::covers(&a, &d, &meta, &both));
+        a.targets = meta.changed_targets(&d, &meta.diff_hash);
+        assert!(cluster::covers(&a, &d, &meta, &both));
+        meta.diff_hash.clone_from(&a.diff_hash);
+        meta.additional_effect_targets
+            .insert("http GET other/".into());
+        assert!(!cluster::covers(&a, &d, &meta, &both));
+        meta.additional_effect_targets.clear();
         a.outcome = "allow".into();
-        assert!(!cluster::covers(&a, &d, &a.diff_hash, &both));
+        assert!(!cluster::covers(&a, &d, &meta, &both));
         a.outcome = "require_approval".into();
         a.cluster = None;
-        assert!(!cluster::covers(&a, &d, &a.diff_hash, &both));
+        assert!(!cluster::covers(&a, &d, &meta, &both));
     }
 
     /// An answer from a foreign actor's copy is below exact (ADR 0020), so
@@ -3333,7 +3354,7 @@ mod tests {
         .unwrap();
         let d: diff::Diff = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(
-            changed_targets(&d),
+            Proposal::default().changed_targets(&d, ""),
             BTreeSet::from(["foreign.http POST pg/sql".to_owned()])
         );
     }

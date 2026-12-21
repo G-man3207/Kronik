@@ -5,7 +5,7 @@ mod common;
 mod shards;
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
@@ -19,6 +19,7 @@ use kronik_fork::cluster::{ClusterHistory, Coordinator, Topology};
 use kronik_fork::privacy::ForkPrivacy;
 use kronik_fork::proposal::Proposals;
 use kronik_fork::replay::cluster::distributed::Work;
+use kronik_sched::Node;
 use shards::Two;
 
 const HEALTHY: u8 = 0;
@@ -101,6 +102,129 @@ impl Coordinator for Member {
             .await
         })
     }
+}
+
+#[test]
+fn single_node_catch_up_checks_removals_beyond_the_item_limit() {
+    let dir = tempdir();
+    let p = Proc::open(dir.path(), Default::default());
+    p.rt.block_on(check_removals(dir.path(), &p.node, None));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cluster_catch_up_checks_removals_beyond_the_item_limit() {
+    let dir = tempdir();
+    let member = Arc::new(Member {
+        two: Two::start(dir.path()).await,
+        data: dir.path().to_path_buf(),
+        fault: AtomicU8::new(HEALTHY),
+    });
+    check_removals(dir.path(), &member.two.zero, Some(&member)).await;
+}
+
+async fn check_removals(dir: &Path, node: &Arc<Node>, member: Option<&Arc<Member>>) {
+    let owner = || node.local_operator_authority().unwrap();
+    let open = || {
+        let props = Proposals::open(node.clone(), dir.to_path_buf()).unwrap();
+        Arc::new(props.with_cluster(member.map(|m| m.clone() as Arc<dyn Coordinator>)))
+    };
+    let wasm = std::fs::read(guest("counter-fetch-extra")).unwrap();
+    node.deploy(&wasm, audit(), false, owner()).await.unwrap();
+    node.grant(
+        "counter",
+        "http:127.0.0.1",
+        None,
+        None,
+        kronik_effects::InForks::Recorded,
+        audit(),
+        false,
+        owner(),
+    )
+    .await
+    .unwrap();
+    node.set_policy(
+        r#"
+        [[rule]]
+        name = "review-removals"
+        when = "diff.effects.removed > 0"
+        action = "require_approval"
+        "#,
+        audit(),
+        false,
+        owner(),
+    )
+    .await
+    .unwrap();
+    if let Some(m) = member {
+        m.two.copy().await;
+    }
+    let actor = (0..)
+        .map(|i| ActorRef::new("counter", format!("one{i}")).unwrap())
+        .find(|a| shard_of(a, 2) == 1)
+        .unwrap();
+    let (addr, _) = server();
+    let fetch = |path: &str, extra: usize| {
+        let spec = format!("GET http://{addr}/{path}{}", "\nT extra".repeat(extra - 1));
+        node.send(
+            actor.clone(),
+            msg("fetch-ok", &spec),
+            audit(),
+            false,
+            owner(),
+        )
+    };
+    assert!(fetch("a", 200).await.unwrap().unwrap().committed());
+    let props = open();
+    let request = propose_request(vec![std::fs::read(guest("counter")).unwrap()]);
+    let (meta, _) = props.propose(request, owner()).await.unwrap();
+    let id = &meta.id;
+    assert_eq!(meta.policy["outcome"], "require_approval");
+    let (approved, _) = props
+        .approve(id, audit(), false, Some(&meta.diff_hash), None, owner())
+        .await
+        .unwrap();
+    assert_eq!(
+        approved.targets,
+        BTreeSet::from(["http.fetch GET 127.0.0.1/a/extra".into()])
+    );
+
+    assert!(fetch("z", 1).await.unwrap().unwrap().committed());
+    let epoch = node.epoch();
+    let error = props
+        .promote(id, audit(), false, owner())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ApprovalRequired, "{error}");
+    assert_eq!(node.epoch(), epoch);
+    let bytes = props.diff(id, false, false).await.unwrap();
+    let diff: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    check_schema("catch-up with a new removed target", &diff);
+    assert_eq!(diff["effects"]["removed"], 201);
+    let items = diff["effects"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 200);
+    assert!(items.iter().all(|i| i["route"] == "/a/extra"));
+    assert!(
+        diff["grounding"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|g| g["route"] != "/z/extra")
+    );
+
+    drop(props);
+    let props = open();
+    let caught = props.get(id).await.unwrap();
+    let (reviewed, _) = props
+        .approve(id, audit(), false, Some(&caught.diff_hash), None, owner())
+        .await
+        .unwrap();
+    assert!(
+        reviewed
+            .targets
+            .contains("http.fetch GET 127.0.0.1/z/extra")
+    );
+    assert!(fetch("z", 1).await.unwrap().unwrap().committed());
+    props.promote(id, audit(), false, owner()).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

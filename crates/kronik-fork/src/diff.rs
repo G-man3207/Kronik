@@ -461,12 +461,21 @@ pub struct EffectItem {
     pub fields: Vec<FieldDiff>,
 }
 
+impl EffectItem {
+    pub(crate) fn target(&self) -> String {
+        format!("{} {} {}{}", self.kind, self.method, self.host, self.route)
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Effects {
     pub added: u64,
     pub removed: u64,
     pub changed: u64,
     pub items: Vec<EffectItem>,
+    /// Changed targets absent from `items`, saved with the proposal's sample.
+    #[serde(skip)]
+    pub(crate) additional_targets: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3920,7 +3929,16 @@ fn finish(
             &b.turn_prod,
         ))
     });
-    items.truncate(MAX_ITEMS);
+    if items.len() > MAX_ITEMS {
+        let mut seen = BTreeSet::new();
+        for (index, item) in items.iter().enumerate() {
+            let target = (&item.kind, &item.method, &item.host, &item.route);
+            if seen.insert(target) && index >= MAX_ITEMS {
+                effects.additional_targets.insert(item.target());
+            }
+        }
+        items.truncate(MAX_ITEMS);
+    }
     effects.items = items;
     let fuel = ProdFork {
         prod: percentiles(acc.fuel.0),

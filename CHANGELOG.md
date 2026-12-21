@@ -12,6 +12,10 @@ until the v1.0 compatibility promise takes effect.
   `npm update @bytecodealliance/weval`. This also removes the affected
   `tar` dependency from the build tools. Commit both npm files.
 
+- **Promotion checks every changed effect target (#2371).** On one node
+  and in a cluster, a new target during catch-up needs fresh approval even
+  if its only change is a removed call beyond the 200 items shown.
+
 - **Cluster replay preserves the order of same-shard calls (#2367).**
   An independent input to the callee now sees the same writes as in
   production, avoiding a false behavior diff when the caller commits last.
