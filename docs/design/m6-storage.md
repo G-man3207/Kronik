@@ -235,7 +235,14 @@ before anything moves into place.
   on total machine loss is at most one round (10 s) plus the upload. A
   failed round is retried at the next; uploads never block turns. Remote
   segments and snapshots are deleted with the local ones by retention
-  (§5). The shipper deletes a snapshot's manifest first so restore cannot
+  (§5). The round lists snapshots before it reads the log, so a snapshot
+  taken after the read cannot displace the bucket's last usable one.
+  Before pruning, a kept snapshot must have its manifest in the bucket
+  and cover at least the LSN before the first retained segment (#2256).
+  The shipper deletes expired snapshots, then segments oldest first, so
+  an interruption leaves a continuous log. This includes a partial upload
+  of an active segment that expired locally before it shipped as closed.
+  The shipper deletes a snapshot's manifest first so restore cannot
   select a half-deleted snapshot. It removes the entire snapshot, including
   `sql/<2 hex>/*.db.zst`, before dropping the LSN from `ship.json`. After
   uploads and pruning, the round also removes files left by earlier rounds

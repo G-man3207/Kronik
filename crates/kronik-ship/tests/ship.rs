@@ -78,11 +78,8 @@ fn bucket_starts(rt: &Runtime, remote: &Remote) -> Vec<u64> {
     starts
 }
 
-/// A shipper round uploads a snapshot after the segments that were read at
-/// the round's start, but the node applies records while the round runs and
-/// a snapshot taken after that read can be in the same round, ahead of the
-/// log. A bucket can therefore hold a snapshot whose records no segment
-/// object does. Restore must take the newest snapshot the staged log
+/// Older shippers could upload a snapshot taken after the round read the
+/// log. Restore must take the newest snapshot the staged log
 /// reaches and name the ones it skipped without fetching their manifests
 /// (m6-storage §6 step 2).
 fn restore_covered_snapshot(remote: &Remote) {
@@ -691,6 +688,81 @@ fn ship_destroy_and_restore_from_s3() {
     let endpoint = std::env::var("KRONIK_TEST_S3_ENDPOINT").ok();
     let remote = Remote::open(&url, endpoint.as_deref()).unwrap();
     ship_and_restore(&remote);
+}
+
+#[test]
+fn a_failed_manifest_put_and_each_interrupted_prefix_delete_leave_a_restorable_bucket() {
+    let src = tempdir("ship-prefix-");
+    let bucket = tempdir("ship-prefix-bucket-");
+    let remote = Remote::open(&format!("file://{}", bucket.path().display()), None).unwrap();
+    let p = start(src.path(), Some(Duration::ZERO));
+    p.deploy("counter");
+    let old = p.snapshot();
+    turns(&p, 60);
+    p.ship(&remote, src.path());
+    let before = bucket_segments(bucket.path());
+    let key = std::fs::read(src.path().join("keys/master.key")).unwrap();
+
+    let new = p.snapshot();
+    p.age_and_compact();
+    let first = log_first(&p);
+    let expired = before.partition_point(|&s| s < first);
+    assert!(expired >= 2 && before[1] > old.lsn + 1, "{before:?}");
+    let expected = state(&p);
+    let check_restore = |snapshot| {
+        let dst = destination("ship-prefix-dst-", &key);
+        let report = restore_main(&remote, dst.path()).unwrap();
+        assert_eq!(report.snapshot_lsn, snapshot);
+        assert_eq!(report.log_last_lsn, expected.0);
+        assert_eq!(state(&start(dst.path(), None)), expected);
+    };
+    let env = Env::real(p.rt.handle().clone());
+    let round = || {
+        p.rt.block_on(kronik_ship::ship_once_with_fault(
+            &env,
+            &remote,
+            src.path(),
+            "main",
+            &mut ShipState::load(src.path()).unwrap(),
+            &|step| match step {
+                "segment-delete" => Err(std::io::Error::other("interrupted")),
+                _ => Ok(()),
+            },
+        ))
+    };
+
+    let replacement = bucket
+        .path()
+        .join(format!("main/snapshots/{:020}", new.lsn));
+    let manifest = replacement.join("manifest.json");
+    std::fs::create_dir_all(&manifest).unwrap();
+    let failed = round();
+    assert!(matches!(failed, Err(ShipError::Store(_))), "{failed:?}");
+    assert!(replacement.join("state.db.zst").is_file());
+    std::fs::remove_dir(&manifest).unwrap();
+    let starts = bucket_segments(bucket.path());
+    assert!(starts.starts_with(&before));
+    check_restore(old.lsn);
+
+    let local = src.path().join(format!("snapshots/main/{:020}", new.lsn));
+    let aside = src.path().join("aside");
+    std::fs::rename(&local, &aside).unwrap();
+    assert!(round().is_err());
+    assert_eq!(bucket_segments(bucket.path()), starts);
+    check_restore(old.lsn);
+    std::fs::rename(&aside, &local).unwrap();
+
+    for removed in 1..=expired {
+        let stopped = round().unwrap_err();
+        assert!(matches!(stopped, ShipError::Io(e) if e.to_string() == "interrupted"));
+        assert_eq!(bucket_segments(bucket.path()), &starts[removed..]);
+        check_restore(new.lsn);
+    }
+    p.ship(&remote, src.path());
+    let local = kronik_log::segment_starts(&src.path().join("branches/main/log")).unwrap();
+    assert_eq!(bucket_segments(bucket.path()), local);
+    assert_eq!(p.ship(&remote, src.path()).deleted, 0);
+    check_restore(new.lsn);
 }
 
 #[test]
