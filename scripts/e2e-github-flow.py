@@ -26,6 +26,7 @@ import urllib.request
 import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
+PROMOTE_ACTION = ROOT / "pinned/action"
 REPOSITORY = "G-man3207/Kronik"
 BINARY_SHA256 = "ae42c5abb7fd885b7fc202662b8d3a0c146261b8f01a4adad5efc49cefb4faab"
 COMPONENTS = {
@@ -240,7 +241,7 @@ def expose(root, token):
     s = state(root)
     print("::add-mask::" + token, flush=True)
     values = {"M10_FIXTURE": str(root), "KRONIK_URL": s["api"], "KRONIK_TOKEN": token,
-              "SSL_CERT_FILE": str(root / "tls/ca.pem"), "SSL_CERT_DIR": str(root / "empty-ca")}
+              "SSL_CERT_FILE": str(root / "tls/ca.pem")}
     with open(os.environ["GITHUB_ENV"], "a") as stream:
         for name, value in values.items():
             stream.write(f"{name}={value}\n")
@@ -491,19 +492,30 @@ def completed(root, proposal, github=True):
     return report
 
 
+def stale_refusal(exit_code: int, stdout: str, proposal: str, previous_sha: str, head_sha: str) -> bool:
+    expected = (f"::error::Kronik did not promote {proposal}: refs/heads/main moved from "
+                f"{previous_sha[:12]} to {head_sha[:12]}, and no newer push run of this workflow exists to promote it.")
+    return exit_code == 1 and stdout.rstrip().rpartition("\n")[2].startswith(expected)
+
+
 def reject_stale(root, proposal, previous_sha):
-    if not re.fullmatch(r"[0-9a-f]{40}", previous_sha) or previous_sha == identity()["head_sha"]:
-        raise ValueError("stale-head proof requires an actual different prior commit")
+    head_sha = identity()["head_sha"]
+    if not re.fullmatch(r"[0-9a-f]{40}", previous_sha) or previous_sha[:12] == head_sha[:12]:
+        raise ValueError("stale-head proof requires a distinguishable prior commit")
     before = operator(root, "proposal", "status", proposal)
     deployments = operator(root, "deployments", "list")
-    assert before["status"] == "evaluated"
-    env = dict(os.environ, GITHUB_SHA=previous_sha, INPUT_COMMAND="promote",
-               INPUT_PROPOSAL=proposal, INPUT_DIFF_HASH=state(root)["proof"]["diff_hash"],
-               INPUT_ENVIRONMENT="kronik-production")
-    result = run("python3", ROOT / "action/kronik_action.py", env=env, check=False)
-    assert result.returncode != 0, "the actual stale-head promotion must fail"
-    assert operator(root, "proposal", "status", proposal) == before
-    assert operator(root, "deployments", "list") == deployments
+    if before["status"] != "evaluated":
+        raise ValueError("stale-head proof requires an evaluated proposal")
+    env = dict(os.environ, GITHUB_SHA=previous_sha, INPUT_COMMAND="promote", INPUT_PROPOSAL=proposal,
+               INPUT_ENVIRONMENT="kronik-production", INPUT_TIMEOUT="2m")
+    result = run("python3", PROMOTE_ACTION / "kronik_action.py", env=env, check=False)
+    if not stale_refusal(result.returncode, result.stdout.decode(errors="replace"), proposal, previous_sha, head_sha):
+        raise AssertionError(f"expected stale-head refusal for {proposal} from {previous_sha[:12]} "
+                             f"to {head_sha[:12]} (Action exited {result.returncode})")
+    if operator(root, "proposal", "status", proposal) != before:
+        raise AssertionError("the stale-head attempt changed the proposal")
+    if operator(root, "deployments", "list") != deployments:
+        raise AssertionError("the stale-head attempt changed the deployments")
 
 
 def smoke():

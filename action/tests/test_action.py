@@ -819,6 +819,33 @@ class PromoteTest(ActionTest):
 
     RUNS = f"/repos/{REPO}/actions/workflows/kronik.yml/runs"
 
+    @unittest.skipIf(yaml is None, "PyYAML is not installed; skipping the YAML structure checks")
+    def test_stale_head_proof_requires_the_pinned_actions_refusal(self):
+        proof = runpy.run_path(str(ROOT / "scripts/e2e-github-flow.py"))
+        steps = load(ROOT / ".github/workflows/kronik.yml")["jobs"]["promote"]["steps"]
+        (checkout,) = [s["with"] for s in steps if s.get("uses", "").startswith("actions/checkout@") and "path" in s["with"]]
+        (promote,) = [s for s in steps if s.get("with", {}).get("command") == "promote"]
+        self.assertRegex(checkout["ref"], r"^[0-9a-f]{40}$")
+        self.assertEqual(promote["uses"], f"./{checkout['path']}/action")
+        self.assertEqual(ROOT / promote["uses"], proof["PROMOTE_ACTION"])
+        script = self.tmp / "kronik_action.py"
+        script.write_bytes(subprocess.check_output(["git", "-C", str(ROOT), "show",
+                                                    f"{checkout['ref']}:action/kronik_action.py"]))
+        refused = proof["stale_refusal"]
+        self.gh.main_head = HEAD_SHA
+        p, calls = self.promote(scenario("require_approval"), script=script)
+        self.assertTrue(refused(p.returncode, p.stdout, "p-1", MERGE_SHA, HEAD_SHA))
+        self.assertEqual(self.subcommands(calls), ["--version", "proposal", "diff"])
+        self.assertFalse(refused(0, p.stdout, "p-1", MERGE_SHA, HEAD_SHA))
+        self.assertFalse(refused(1, p.stdout, "p-2", MERGE_SHA, HEAD_SHA))
+        self.assertFalse(refused(1, p.stdout, "p-1", "c" * 40, HEAD_SHA))
+        self.assertFalse(refused(1, p.stdout, "p-1", MERGE_SHA, "c" * 40))
+        self.gh.runs = 403
+        for scen in (scenario("require_approval"), scenario(wait_error="UNAVAILABLE")):
+            p, _ = self.promote(scen, script=script)
+            self.assertEqual(p.returncode, 1)
+            self.assertFalse(refused(p.returncode, p.stdout, "p-1", MERGE_SHA, HEAD_SHA))
+
     def test_moved_branch_skips_when_a_newer_run_exists(self):
         # A1: an older commit's proposal would undo the newer commit's code.
         self.gh.main_head = "c" * 40
