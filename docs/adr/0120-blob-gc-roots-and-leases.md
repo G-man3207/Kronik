@@ -1,8 +1,8 @@
 # 0120. Collecting blobs: roots, leases and a two-phase sweep
 
 - **Status:** Accepted (2026-11-13), amended 2026-11-18, 2026-12-04 (the
-  dry run's reasons) and 2026-12-20 (a turn's lease starts with its first
-  blob)
+  dry run's reasons), 2026-12-20 (a turn's lease starts with its first
+  blob) and 2026-12-21 (operator authority)
 - **Date:** 2026-11-13
 
 ## Context
@@ -213,3 +213,18 @@ with `NOT_IMPLEMENTED`. Building the host only for a component that
 imports the interface, or for an input with references, would change those
 outcomes, and fork replays, which build a host for every turn, would no
 longer agree with production.
+
+## Amendment (2026-12-21): operator authority
+
+An operator's pass commits `blobs.gc` with `immediate` before the first
+delete. A pass can take longer than the caller's authority lasts. The
+original authority therefore admits each file separately (ADR 0107),
+including erased files in forks and retries of part-file deletes. An
+admitted delete finishes under the usual store locks; revocation refuses
+the next one. Dropping the request does not drop an in-flight delete.
+
+On failure the node records `blobs.gc.failed` with the committed intent's
+scrubbed attribution and the error code. This is a receipt for work already
+admitted, not a new operation by the revoked caller. Counts are known only
+after the pass and stay in the response and last-pass status. Dry runs
+and automatic collection do not write operator intents.

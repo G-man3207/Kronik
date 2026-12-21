@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
+use kronik_core::authority::Authority;
 use kronik_core::env::{Env, File, OpenMode};
 use kronik_core::ids::hex;
 use kronik_core::sync::lock;
@@ -259,11 +260,16 @@ impl BlobStore {
     /// Tries again to delete the part files whose delete failed, ending the
     /// writer of each one that is gone. The collector calls it before a pass
     /// reads [`BlobStore::live_writers`].
-    pub async fn retry_part_deletes(&self) {
+    pub async fn retry_part_deletes(
+        &self,
+        authority: Option<&dyn Authority>,
+    ) -> Result<(), BlobError> {
         let parts: Vec<PathBuf> = lock(&self.undeleted).keys().cloned().collect();
         for part in parts {
-            self.delete_held_part(part).await;
+            self.delete_held_part(crate::sweep::admit_delete(part, authority)?)
+                .await;
         }
+        Ok(())
     }
 
     /// One delete of a part file [`BlobStore::delete_part`] holds.

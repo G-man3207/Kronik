@@ -45,6 +45,9 @@ pub use sweep::{Roots, SweepOptions, SweepReport, Unrooted};
 /// Why a blob operation failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BlobError {
+    /// The caller lost authority during a collector pass.
+    #[error(transparent)]
+    Authority(#[from] kronik_core::error::ApiError),
     /// A blob is not in the store (`BLOB_MISSING` for a committed reference).
     #[error("blob {0} is not in the blob store")]
     NotFound(BlobId),

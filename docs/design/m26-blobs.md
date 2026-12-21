@@ -448,8 +448,9 @@ turn or effect's pin without its row is drift: only its turn record deletes
 it. `kronik blobs gc --dry-run --verify` exits 1 on drift.
 
 `kronik blobs gc --reason R [--immediate]` (`POST /v1/blobs/gc`, scope
-`operate`, `dry_run` supported) runs a pass now and records an `AuditEvent`
-`blobs.gc`. `kronik blobs inspect <hash>` lists the roots that keep a blob,
+`operate`, `dry_run` supported) commits `blobs.gc` before a non-dry pass
+and records `blobs.gc.failed` if it fails (ADR 0120).
+`kronik blobs inspect <hash>` lists the roots that keep a blob,
 as built: `{"roots": [{"kind": "log", "lsn": …, "floor": …}, {"kind": "held",
 "actor": "media/alice", "lsn": …}, {"kind": "pin", "source": "timer", "owner":
 "media/alice/7", "lsn": …}, {"kind": "snapshot", "lsn": …}, {"kind": "fork",

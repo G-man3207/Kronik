@@ -263,6 +263,7 @@ async fn a_pass_for_an_erasure_deletes_the_subjects_loose_files_at_once() {
             &Space::Main,
             &mut roots,
             kronik_blob::SweepOptions::default(),
+            None,
         )
         .await
         .unwrap();
@@ -280,6 +281,7 @@ async fn a_pass_for_an_erasure_deletes_the_subjects_loose_files_at_once() {
                 erased_now: true,
                 ..Default::default()
             },
+            None,
         )
         .await
         .unwrap();
@@ -317,9 +319,11 @@ async fn a_forks_files_of_an_erased_subject_go_by_their_header() {
     }
     let path = |meta: &BlobMeta| store.object_path(&fork, &meta.id);
     let (files, bytes) = store
-        .delete_erased_subjects(&fork, &|subject: &str, version: u32| {
-            subject == "user:1" && version <= 1
-        })
+        .delete_erased_subjects(
+            &fork,
+            &|subject: &str, version: u32| subject == "user:1" && version <= 1,
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(files, 2);
@@ -366,12 +370,15 @@ async fn a_failed_header_read_fails_an_erasures_pass() {
     let erased = |subject: &str, version: u32| subject == "user:1" && version <= 1;
     *fail.lock().unwrap() = Some(store.object_path(&fork, &forked.id));
     assert!(matches!(
-        store.delete_erased_subjects(&fork, &erased).await,
+        store.delete_erased_subjects(&fork, &erased, None).await,
         Err(BlobError::Io(_))
     ));
     assert!(store.object_path(&fork, &forked.id).exists());
     *fail.lock().unwrap() = None;
-    let (files, _) = store.delete_erased_subjects(&fork, &erased).await.unwrap();
+    let (files, _) = store
+        .delete_erased_subjects(&fork, &erased, None)
+        .await
+        .unwrap();
     assert_eq!(files, 1);
     assert!(!store.object_path(&fork, &forked.id).exists());
     assert!(store.object_path(&fork, &undecodable.id).exists());
@@ -393,13 +400,13 @@ async fn a_failed_header_read_fails_an_erasures_pass() {
     };
     *fail.lock().unwrap() = Some(object(dir.path(), &loose));
     assert!(matches!(
-        store.sweep(&Space::Main, &mut roots, options).await,
+        store.sweep(&Space::Main, &mut roots, options, None).await,
         Err(BlobError::Io(_))
     ));
     assert!(object(dir.path(), &loose).exists());
     *fail.lock().unwrap() = None;
     let report = store
-        .sweep(&Space::Main, &mut roots, options)
+        .sweep(&Space::Main, &mut roots, options, None)
         .await
         .unwrap();
     assert_eq!(report.erased_deleted, 1, "{report:?}");
@@ -535,13 +542,13 @@ async fn a_writer_whose_part_file_cannot_be_deleted_stays_live() {
     assert_eq!(failed.load(Ordering::SeqCst), 3);
     assert_eq!(subjects(), ["user:1", "user:2", "user:3"]);
     assert_eq!(tmp_files(dir.path()), 3);
-    store.retry_part_deletes().await;
+    store.retry_part_deletes(None).await.unwrap();
     assert_eq!(failed.load(Ordering::SeqCst), 6);
     assert_eq!(subjects(), ["user:1", "user:2", "user:3"]);
     let gone = std::fs::read_dir(&tmp).unwrap().next().unwrap().unwrap();
     std::fs::remove_file(gone.path()).unwrap();
     fail.store(false, Ordering::SeqCst);
-    store.retry_part_deletes().await;
+    store.retry_part_deletes(None).await.unwrap();
     assert_eq!(subjects(), Vec::<String>::new());
     assert_eq!(tmp_files(dir.path()), 0);
 }

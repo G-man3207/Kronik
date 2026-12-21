@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::io;
 
+use kronik_core::authority::Authority;
 use kronik_core::env::OpenMode;
 use kronik_core::ids::hex;
 
@@ -77,11 +78,15 @@ impl BlobStore {
         &self,
         space: &Space,
         erased: &(dyn Fn(&str, u32) -> bool + Send + Sync),
+        authority: Option<&dyn Authority>,
     ) -> Result<(u64, u64), BlobError> {
         let fs = &self.env.fs;
         let root = self.root(space);
         let (mut files, mut bytes) = (0u64, 0u64);
         for shard in 0..=255u8 {
+            if let Some(authority) = authority {
+                authority.check()?;
+            }
             let dir_path = root.join("objects").join(hex(&[shard]));
             let names = match fs.read_dir(dir_path.clone()).await {
                 Ok(names) => names,
@@ -117,7 +122,10 @@ impl BlobStore {
             let _claim = dir.claim.lock().await;
             let mut changed = false;
             for (path, len) in doomed {
-                match fs.remove_file(path).await {
+                match fs
+                    .remove_file(crate::sweep::admit_delete(path, authority)?)
+                    .await
+                {
                     Ok(()) => {
                         files += 1;
                         bytes += len;

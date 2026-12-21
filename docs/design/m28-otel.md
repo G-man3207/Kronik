@@ -526,7 +526,7 @@ It is written by:
 
 Rules for `AuditEvent`:
 - **Ordering, security-relevant routes**: secret set, secret
-  delete, token create and token revoke append their `AuditEvent` *before*
+  delete, token create, token revoke and operator blob GC append their `AuditEvent` *before*
   the change, as the intent. If the change then fails, a second event with
   the action plus `.failed` and the error code follows. A crash in between
   leaves an intent without a change, which over-reports: the safe side.

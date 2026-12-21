@@ -28,9 +28,12 @@ use std::time::Duration;
 use kronik_blob::{BlobError, BlobId, Roots, Space, SweepReport};
 /// The store's options and reader, for the API.
 pub use kronik_blob::{BlobReader, SweepOptions};
+use kronik_core::authority::{AuthLease, Authority};
 use kronik_core::error::{ApiError, ErrorCode};
 use kronik_core::ids::Lsn;
 use kronik_core::sync::lock;
+use kronik_proto::Record;
+use kronik_proto::log::v1 as pb;
 
 use crate::Node;
 use crate::node::internal;
@@ -116,9 +119,11 @@ pub(crate) struct GcState {
 }
 
 /// A blob store error as the API reports it: `STORAGE_CORRUPT` for a file
-/// that fails a check, `BLOB_STORE_FULL` for a full store, else internal.
+/// that fails a check, `BLOB_STORE_FULL` for a full store. A refused
+/// deletion keeps the original authority error.
 pub fn blob_error(e: BlobError) -> ApiError {
     match e {
+        BlobError::Authority(error) => error,
         BlobError::Corrupt { .. } => ApiError::new(ErrorCode::StorageCorrupt, e.to_string()),
         BlobError::StoreFull { .. } => ApiError::new(ErrorCode::BlobStoreFull, e.to_string()),
         _ => ApiError::new(ErrorCode::Internal, e.to_string()),
@@ -347,9 +352,54 @@ impl Node {
         Ok(out)
     }
 
-    /// One collector pass over main's store, or a dry run. `None` when
-    /// blobs are off.
+    /// An operator's pass: commit the intent before admitting any deletion.
+    pub async fn blob_gc_authorized(
+        &self,
+        immediate: bool,
+        audit: pb::Audit,
+        authority: AuthLease,
+    ) -> Result<Option<GcOutcome>, ApiError> {
+        let node = self.arc()?;
+        self.authorized_effect(authority.clone(), move || async move {
+            let intent = node
+                .audit_event_record_waiting(
+                    "blobs.gc",
+                    "main",
+                    [("immediate".into(), immediate.to_string())].into(),
+                    audit,
+                )
+                .await?;
+            let Record::AuditEvent(mut failed) = intent.clone() else {
+                return Err(internal("Invalid blob GC intent"));
+            };
+            node.commit_authorized(intent, authority.clone()).await?;
+            let options = SweepOptions {
+                immediate,
+                ..SweepOptions::default()
+            };
+            let result = node.blob_gc_pass(options, Some(authority.as_ref())).await;
+            if let Err(error) = &result {
+                failed.action = "blobs.gc.failed".into();
+                failed
+                    .details
+                    .insert("code".into(), error.code.as_str().into());
+                node.commit(Record::AuditEvent(failed)).await?;
+            }
+            result
+        })
+        .await
+    }
+
+    /// An automatic collector pass or a dry run. `None` when blobs are off.
     pub async fn blob_gc(&self, options: SweepOptions) -> Result<Option<GcOutcome>, ApiError> {
+        self.blob_gc_pass(options, None).await
+    }
+
+    async fn blob_gc_pass(
+        &self,
+        options: SweepOptions,
+        authority: Option<&dyn Authority>,
+    ) -> Result<Option<GcOutcome>, ApiError> {
         let Some(store) = self.blobs.clone() else {
             return Ok(None);
         };
@@ -365,7 +415,10 @@ impl Node {
         // A writer whose part file could not be deleted is live until it is
         // (#1637): the delete is tried again before the writers are read.
         if !options.dry_run {
-            store.retry_part_deletes().await;
+            store
+                .retry_part_deletes(authority)
+                .await
+                .map_err(blob_error)?;
         }
         // The erasures this pass is for (M26 §9.3): it deletes their
         // subjects' files without a root at once, and every such file of a
@@ -404,7 +457,7 @@ impl Node {
             erased: erased.clone(),
         };
         let report = store
-            .sweep(&Space::Main, &mut roots, options)
+            .sweep(&Space::Main, &mut roots, options, authority)
             .await
             .map_err(blob_error)?;
         if options.erased_now
@@ -418,7 +471,7 @@ impl Node {
                     .await?
             {
                 let (files, bytes) = store
-                    .delete_erased_subjects(&space, &is_erased)
+                    .delete_erased_subjects(&space, &is_erased, authority)
                     .await
                     .map_err(blob_error)?;
                 if files > 0 {
@@ -490,6 +543,9 @@ impl Node {
                 {
                     gone.push(hash);
                 }
+            }
+            if let Some(authority) = authority {
+                authority.check()?;
             }
             forgotten = self
                 .store()

@@ -260,10 +260,11 @@ impl Api {
         }
         let outcome = self
             .node
-            .blob_gc(SweepOptions {
-                immediate: r.immediate,
-                ..SweepOptions::default()
-            })
+            .blob_gc_authorized(
+                r.immediate,
+                self.node_scrubbed_audit(req, r.reason),
+                req.authority.clone(),
+            )
             .await?;
         let answer = match &outcome {
             Some(o) => BlobGcResponse {
@@ -277,14 +278,6 @@ impl Api {
             },
             None => BlobGcResponse::default(),
         };
-        let details = [
-            ("deleted", answer.deleted.to_string()),
-            ("bytes", answer.bytes.to_string()),
-            ("candidates", answer.candidates.to_string()),
-            ("immediate", r.immediate.to_string()),
-        ];
-        self.audit_event(req, "blobs.gc", "main", &details, r.reason)
-            .await?;
         ok(&answer)
     }
 

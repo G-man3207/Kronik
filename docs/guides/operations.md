@@ -3687,7 +3687,10 @@ and running turns keep what they use. If the collector cannot list the
 local snapshots or forks, read a snapshot manifest or read a fork's blob
 roots, it stops before sweeping blobs, even with `--immediate`. Check that
 the daemon can read the reported path, then retry with `--dry-run`.
-Each pass records an `AuditEvent` `blobs.gc`.
+An operator's pass records `blobs.gc` before deleting anything. If the
+pass fails, `blobs.gc.failed` records the error code. Revoking the caller's
+access stops further deletions; a deletion already admitted can finish.
+Run `kronik blobs gc --dry-run` to see what remains.
 
 The metrics:
 - `kronik_blob_objects` and `kronik_blob_bytes`: what the store holds;

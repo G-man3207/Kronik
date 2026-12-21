@@ -28,12 +28,29 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 
+use kronik_core::authority::Authority;
 use kronik_core::env::{File, OpenMode};
 use kronik_core::ids::hex;
 use kronik_core::sync::lock;
 
 use crate::format::{HEADER_LEN, Header};
 use crate::{BlobError, BlobId, BlobStore, Mutation, Space};
+
+pub(crate) fn admit_delete(
+    path: PathBuf,
+    authority: Option<&dyn Authority>,
+) -> Result<PathBuf, BlobError> {
+    let Some(authority) = authority else {
+        return Ok(path);
+    };
+    let mut pending = Some(path);
+    let mut admitted = None;
+    authority.admit(&mut || {
+        admitted = pending.take();
+        Ok(())
+    })?;
+    admitted.ok_or_else(|| BlobError::Invalid("Blob deletion was not admitted".into()))
+}
 
 /// What keeps the blobs of a space, shard by shard.
 pub trait Roots: Send {
@@ -128,6 +145,7 @@ impl BlobStore {
         space: &Space,
         roots: &mut dyn Roots,
         options: SweepOptions,
+        authority: Option<&dyn Authority>,
     ) -> Result<SweepReport, BlobError> {
         let _one = self.sweep.running.lock().await;
         let start = self.touch_seq.load(Ordering::Acquire);
@@ -145,6 +163,9 @@ impl BlobStore {
         let mut report = SweepReport::default();
         let fs = &self.env.fs;
         for shard in 0..=255u8 {
+            if let Some(authority) = authority {
+                authority.check()?;
+            }
             let dir_path = root.join("objects").join(hex(&[shard]));
             let names = match fs.read_dir(dir_path.clone()).await {
                 Ok(names) => names,
@@ -182,7 +203,7 @@ impl BlobStore {
                 if erased {
                     drop(file);
                     let _claim = dir.claim.lock().await;
-                    match fs.remove_file(path).await {
+                    match fs.remove_file(admit_delete(path, authority)?).await {
                         Ok(()) => {
                             report.deleted += 1;
                             report.deleted_bytes += bytes;
@@ -224,7 +245,7 @@ impl BlobStore {
                     next.insert(id);
                     continue;
                 }
-                match fs.remove_file(path).await {
+                match fs.remove_file(admit_delete(path, authority)?).await {
                     Ok(()) => {
                         report.objects -= 1;
                         report.bytes -= bytes;
@@ -249,6 +270,9 @@ impl BlobStore {
             }
         }
         if !options.dry_run {
+            if let Some(authority) = authority {
+                authority.check()?;
+            }
             report.candidates = next.len() as u64;
             lock(&self.sweep.candidates).insert(root, next);
         }
