@@ -587,7 +587,13 @@ def media_private_after(ex):
     ex.api("POST", "/v1/privacy/erase", {"subject": "user:ben", "reason": REASON})
     ex.wait_for("after ben's erasure, only ana's image left in both albums (a share of hers is hers)",
                 lambda: ids("trip") == ["img-1"] and ids("family") == ["img-1"])
-    ex.check("ana's image that ben shared survives his erasure", read("family", "img-1") == ex.media["a1"])
+    new_image = picture(10_000, 27)
+    for album, next_id in (("trip", "img-4"), ("family", "img-3")):
+        upload = ex.expect("POST", f"/media/{album}/images", 201, new_image,
+                           {"x-user-id": "user:ana", "content-type": "image/png"})
+        ex.check(f"{album} continues at {next_id} after ben's erasure", upload["id"] == next_id, upload)
+        ex.check(f"{album} keeps ana's original image", read(album, "img-1") == ex.media["a1"])
+        ex.check(f"{album} serves the new image", read(album, next_id) == new_image)
     ex.api("POST", "/v1/privacy/erase", {"subject": "user:ana", "reason": REASON})
     ex.wait_for("after ana's erasure, no image left in either album", lambda: ids("trip") == [] and ids("family") == [])
 
