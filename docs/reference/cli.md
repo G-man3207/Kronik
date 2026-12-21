@@ -801,10 +801,9 @@ with a hyphen or a dot, an IPv4 address, or an IPv6 address in brackets:
 `kronik upgrade roll` gives the host to `ssh`. `--shards` (default 256, 1
 to 4096) is the number of shards, fixed for the cluster's life: actors are
 placed by a hash of `kind/key`, and the actors the node has so far stay on
-shard 0 with their
-history (ADR 0171). A cluster of more than one shard refuses state rebases
-with `NOT_IMPLEMENTED`; `--shards 1` keeps the whole node on one replicated
-log with them.
+shard 0 with their history (ADR 0171). A cluster of more than one shard
+refuses state rebases and deployment watches with `NOT_IMPLEMENTED`;
+`--shards 1` supports both on one replicated log.
 
 `--zone` records this member's failure zone in `labels.zone`. Use 1 to 63
 lowercase ASCII letters, digits or hyphens, with no leading or trailing
@@ -2854,6 +2853,11 @@ changed a schema version alerts instead. Each guard that fires is a
 `GuardTriggered` record in the log with the metrics it saw. Without a
 `guard` key in the policy the default guards apply (see
 [M11 watch design](../design/m11-watch.md) §2).
+
+On a cluster with more than one shard, `watch` returns `NOT_IMPLEMENTED`,
+including with `--async` or `--dry-run`: shard 0's log cannot show the
+whole deployment's traffic. An unfinished watch fails at restart with the
+same error instead of evaluating guards.
 
 Only the latest deployment of its kinds can be watched (`BAD_REQUEST`
 otherwise). A later deployment of any of them ends the watch `superseded`

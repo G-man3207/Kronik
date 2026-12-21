@@ -709,7 +709,8 @@ ADR 0171 records the decisions; this is how they run.
   no leader, a turn that needs a key its shard has not used in this term
   waits, and a shard above 0 that changed leaders does not start (ADR 0181).
 - With more than one shard, refused with `NOT_IMPLEMENTED`:
-  `rollback --by-replay` (#1071).
+  `rollback --by-replay` (#1071) and [deployment watches](m11-watch.md)
+  (#2235).
 - A send or resend that another shard runs is checked there against the
   caller's token only (ADR 0186): a browser session's logout and a fleet
   binding are checked by shard 0 before each try, not by that shard. A

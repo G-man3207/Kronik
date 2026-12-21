@@ -94,3 +94,20 @@ the watch ends `superseded`, as its read of the log would have ended it. A
 later deployment that names only other kinds changes no watched kind's
 epoch and leaves the watch running. Promote and `kronik rollback` are
 unchanged: their pins still compare code.
+
+## Amendment 2026-12-21: refuse a partial deployment watch (#2235)
+
+A deployment takes effect on every shard, but the watch reads the log
+of shard 0 alone ([ADR 0171](0171-shards-a-node-per-led-shard.md)).
+An idle shard can hide a regression elsewhere. A busy one can trigger a
+rollback that the combined error rate would not justify.
+
+With more than one shard, refuse a start or dry run with `NOT_IMPLEMENTED`
+before auditing a start. Fail unfinished watches at startup with the same
+error, clearing partial metrics but keeping any recorded guard outcomes.
+Leave finished watches as history. Standalone and one-shard watches still
+have the whole log.
+
+A warning would not prevent an automatic rollback. Supporting such a watch
+requires both windows across all shards, including evidence of which
+committed positions they cover. A missing shard is not an empty window.
