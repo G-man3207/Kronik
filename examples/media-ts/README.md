@@ -35,6 +35,9 @@ How it uses blobs:
   expiry run under that subject, whoever asks: the copy in the receiving
   album and the timer are the owner's too, and erasing the owner takes
   them all.
+- The image counter belongs to the album, not the uploader. The album
+  writes `next_id` with `ctx.state.setFor(null, ...)` so erasing a user
+  never resets the counter or reuses an image ID.
 - A blob that nothing holds, carries or keeps any more is deleted by
   collection once retention passes its last record.
 
@@ -77,6 +80,7 @@ kronik blobs gc --dry-run
 `kronik` binary); `scripts/identity-examples.py` replays a workload of
 uploads, reads, shares, imports and expiries through the same code and
 expects an empty diff. Its `media-ts-private` variant does the same with
-privacy mode on and two users, then checks that erasing a user who shared
-another's image leaves that image, and that erasing its owner removes it
-from both albums.
+privacy mode on and two users. After erasing the last uploader, it checks
+that both the original and receiving albums keep the first user's image
+and assign the next ID to a new upload. Erasing the first user then
+empties both albums.

@@ -56,7 +56,7 @@ function hold(ctx: Ctx, blob: BlobRef | undefined, bytes: () => Uint8Array): Blo
 /** A row for `blob`, which the album holds, with the next id; ids are never reused. */
 function add(ctx: Ctx, blob: BlobRef, contentType: string): Image {
   const n = (ctx.state.getJson<number>('next_id') ?? 0) + 1;
-  ctx.state.setJson('next_id', n);
+  ctx.state.setFor(null, 'next_id', JSON.stringify(n));
   const row: Image = { id: `img-${n}`, hash: blob.hash, size: Number(blob.size), content_type: contentType, created_ms: ctx.now() };
   ctx.sql.execute('INSERT INTO images (id, hash, size, content_type, created_ms) VALUES (?1, ?2, ?3, ?4, ?5)', [
     row.id,
