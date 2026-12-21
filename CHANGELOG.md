@@ -17,6 +17,11 @@ until the v1.0 compatibility promise takes effect.
   the new diff. Both automatic and manual approvals use `--diff-hash`.
   This requires an Action, CLI and daemon newer than `v0.6.5`.
 
+- **Revoking access stops further deletions by `kronik blobs gc`.** The
+  audit log records `blobs.gc` before the pass and `blobs.gc.failed` on
+  failure. Deletion counts are still in the command's output and
+  `kronik blobs status` (#2378).
+
 - **TypeScript projects use patched build dependencies.** New projects
   from `kronik init --lang ts` use `minimatch` 11.0.20. To update an
   existing project, run `npm pkg set overrides.minimatch=11.0.20` and

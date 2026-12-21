@@ -1536,6 +1536,120 @@ async fn a_failed_token_create_writes_its_intent_and_failed() {
     assert_eq!(events[1].target, "agent-1");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revoking_a_token_during_blob_gc_stops_deletion_and_records_failure() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use kronik_core::env::test_fs::{FsCall, Then, hooked};
+    use tokio::sync::Notify;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut env = Env::real(tokio::runtime::Handle::current());
+    let armed = Arc::new(AtomicBool::new(false));
+    let paused = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    env.fs = hooked(env.fs.clone(), {
+        let objects = dir.path().join("blobs/objects");
+        let armed = armed.clone();
+        let paused = paused.clone();
+        let resume = resume.clone();
+        move |call| match call {
+            FsCall::Len(path)
+                if path.starts_with(&objects) && armed.swap(false, Ordering::SeqCst) =>
+            {
+                paused.notify_one();
+                let resume = resume.clone();
+                Then::Wait(Box::pin(async move {
+                    resume.notified().await;
+                    Ok(())
+                }))
+            }
+            _ => Then::Forward,
+        }
+    });
+    let config = NodeConfig {
+        blobs: Some(kronik_sched::BlobsConfig {
+            gc_interval: Duration::ZERO,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let node = start_local(env, dir.path(), config).await.unwrap();
+    let mut tokens =
+        kronik_api::tokens::TokenStore::open_file(&dir.path().join("tokens.db")).unwrap();
+    tokens
+        .bind_before_any_issuer(node.publication_domain())
+        .unwrap();
+    let api = Api::new(node.clone())
+        .with_tokens(Arc::new(tokens))
+        .unwrap();
+    let (status, token) = call(
+        &api,
+        "POST",
+        "/v1/tokens",
+        json!({"name": "collector", "scopes": ["operate"], "reason": "allow GC"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{token}");
+    let deploy = json!({"wasm_base64": wasm("media"), "reason": "deploy"});
+    let (status, value) = call(&api, "POST", "/v1/deployments", deploy).await;
+    assert_eq!(status, 200, "{value}");
+    let (status, value) = call(
+        &api,
+        "POST",
+        "/v1/actors/media/a/messages",
+        json!({"name": "write-discard?size=1000", "reason": "leave a loose blob"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{value}");
+
+    let path = "/v1/blobs/gc";
+    let body = json!({"immediate": true, "reason": "collect loose blobs"});
+    let request = ApiRequest {
+        method: "POST".into(),
+        path: path.into(),
+        query: String::new(),
+        body: body.to_string().into_bytes(),
+        token_id: "tcp:test".into(),
+        bearer: Some(token["secret"].as_str().unwrap().into()),
+    };
+    armed.store(true, Ordering::SeqCst);
+    let (response, intent) = tokio::join!(api.handle(request), async {
+        tokio::time::timeout(Duration::from_secs(10), paused.notified())
+            .await
+            .unwrap();
+        let events = events_of(&node, "blobs.gc").await;
+        assert_eq!(events.len(), 1);
+        let (_, intent) = events.into_iter().next().unwrap();
+        assert_eq!(intent.details["immediate"], "true");
+        let audit = intent.audit.as_ref().unwrap();
+        assert_eq!(audit.token_id, "token:collector");
+        assert_eq!(audit.reason, "collect loose blobs");
+        let (status, value) = call(
+            &api,
+            "POST",
+            "/v1/tokens/collector/revoke",
+            json!({"reason": "stop GC"}),
+        )
+        .await;
+        assert_eq!(status, 200, "{value}");
+        resume.notify_one();
+        intent
+    });
+    let error: Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(response.status, 401, "{error}");
+    assert_eq!(error["error"]["code"], "UNAUTHENTICATED");
+    let failures = events_of(&node, "blobs.gc.failed").await;
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].1.audit, intent.audit);
+    assert_eq!(failures[0].1.details["code"], "UNAUTHENTICATED");
+
+    let (status, collected) = call(&api, "POST", path, body).await;
+    assert_eq!(status, 200, "{collected}");
+    assert_eq!(collected["deleted"], 1, "{collected}");
+}
+
 /// The `AuditEvent`s of `action` in main's log, with their LSNs.
 async fn events_of(node: &kronik_sched::Node, action: &str) -> Vec<(u64, pb::AuditEvent)> {
     let mut out = Vec::new();

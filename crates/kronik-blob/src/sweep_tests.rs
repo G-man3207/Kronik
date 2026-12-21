@@ -67,7 +67,10 @@ fn exists(store: &BlobStore, id: &BlobId) -> bool {
 
 /// One pass over main with `roots`.
 async fn sweep(store: &BlobStore, roots: &mut dyn Roots, options: SweepOptions) -> SweepReport {
-    store.sweep(&Space::Main, roots, options).await.unwrap()
+    store
+        .sweep(&Space::Main, roots, options, None)
+        .await
+        .unwrap()
 }
 
 fn immediate() -> SweepOptions {

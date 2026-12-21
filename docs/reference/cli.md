@@ -3686,8 +3686,10 @@ it without one too, so a file goes within two passes; the daemon runs a pass
 after every retention pass and every `[blobs] gc_interval`. With `--reason`
 (`POST /v1/blobs/gc`, scope `operate`) it runs a pass now; `--immediate`
 deletes every file without a root at once, and `--dry-run` with a reason
-says what such a pass would delete. A pass records an `AuditEvent`
-`blobs.gc`.
+says what such a pass would delete. A non-dry run records `blobs.gc`
+before the pass and `blobs.gc.failed` with the error code on failure.
+Revocation stops new deletions, not ones already admitted. The counts
+are in the command's answer and `kronik blobs status`, not the intent.
 
 ```text
 $ kronik blobs gc --dry-run --verify
