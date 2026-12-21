@@ -547,6 +547,94 @@ memory and stays cached.
 
 
 
+## Cluster replay (M18)
+
+This is the relative replay gate, not M32's real-time rate. Use three
+separate four-vCPU Linux VPSs with at least 8 GB of memory each. Set `A`,
+`B` and `C` to root SSH destinations on the same private IPv4 network.
+They need synchronized clocks, systemd, Python 3, OpenSSL, a writable
+executable `/var/tmp` and TCP 32206 free on loopback and reachable between
+their private interfaces. Use a release build compatible with all three.
+
+```sh
+cargo build --locked --release -p kronik
+python3 scripts/cluster-m18.py --binary target/release/kronik --hosts "$A" "$B" "$C"
+```
+
+The script checks distinct kernel boot IDs, forms a fresh six-shard cluster
+with three voters per shard and keeps it intact for both measurements.
+It uses only its own temporary directories, sockets and transient services
+(6 GiB per daemon, concurrency 24). It never restarts an installed service.
+The last control kills its own third daemon. Cleanup runs on exit, including
+a failed check.
+
+The recording mixes messaging, calls, recorded HTTP and CPU-bound Wasm.
+A held HTTP request blocks a receiver. The fork starts after the send but
+before its delivery and excludes the open fetch. Two senders then write
+different values to the same receiver, in the opposite order at receipt.
+The script checks the send and receive histories, replies, cut positions,
+final values and the upstream's single request. Twelve rounds each run
+`spin` (85 million iterations) and overwrite `last` on one actor per
+member, in three independent replay groups. This is a compute-heavy
+workload with parallelism, not a prediction for one connected shard group.
+
+For the unchanged fork, time the complete `replay` CLI request and response
+over an established SSH connection, including both modes, comparison and
+persistence. Exclude recording, evidence inspection and policy checks.
+Warm up once at each width, then measure 1/3, 3/1, 1/3 participating members
+in that order. Divide the median of the three one-member wall times by
+the median of the three three-member times; below 2.5 fails. No outliers
+are removed. Only `--threads` changes within a comparison. The same saved
+window, fork ID, binary, code and 100% sample keep the sampling inputs fixed.
+Pass the final shard-0 probe's LSN as `--to` every time: otherwise replay's
+own audit records would move the end of the next comparison.
+
+Every run checks worker completion counts, coverage of every shard and
+the entire saved `diff.json` byte string and reported BLAKE3 hash against
+the first one-member result for that mode and code. Unchanged isolated,
+continuous and combined replay must have no behavior change. A broken
+read on shard 5 must be denied, and two changed deliveries between nonzero
+shards must require approval. A further read after approval must prevent
+promotion even with shard 0 idle. Losing a worker during replay must leave
+the previous evidence untouched. None of these checks alone accepts M18.
+
+### Three-VPS result (2026-12-21, #2206)
+
+The v0.7.0-dev release build (Wasmtime 50.0.5) passed on three separate
+Linux x86-64 VPSs with four shared vCPUs and 8 GB RAM each. The coordinator
+(Skylake class) also did the one-member replay; the other two were EPYC
+Genoa class. The machines and resource limits stayed fixed. The difference
+in CPU models, shared CPU time and network latency limit how far the ratio
+generalizes.
+
+| Participating members | Warm-up (s) | Pair 1 (s) | Pair 2 (s) | Pair 3 (s) | Median (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 22.059477 | 22.684299 | 22.435225 | 21.823956 | 22.435225 |
+| 3 | 7.711206 | 7.536151 | 7.607941 | 7.807122 | 7.607941 |
+
+**2.948922×**. Both widths replayed all 81 roots and 87 turns over the
+same cut, `[31, 11, 11, 11, 10, 11]` through `[57, 19, 47, 13, 34, 13]`
+in shard order. The inherited delivery accounts for the extra isolated
+tree. Worker completion logs showed 82 trees and six continuous shards
+on the coordinator alone, versus 28/27/27 trees and 2/3/1 shards on the
+three members. The receiver ended with `last=2`, not `1`; the changed
+interaction produced `3`. Only the recording contacted the upstream.
+
+| Code and mode | Identical bytes | BLAKE3 of both files |
+| --- | ---: | --- |
+| Unchanged, isolated | 3,930 | `c70063f57f8a74f7bfb226326627c2b763d155118d0ba44aee7a8c5f020acb66` |
+| Unchanged, continuous | 3,932 | `3e5d853f54f069a087fd4f0e4a485681fe7eba81df50fd8fc1e6ed6a295925b7` |
+| Unchanged, both | 3,926 | `222378d1e5f4438655bf8905c22b9d6313cc34935008817522003d625e52bf0c` |
+| Broken read, both | 4,416 | `83704a76020f6c8f43dfd26c8285d0a975069e41073730afc709ff0d45d096f0` |
+| Changed delivery, both | 9,409 | `898d46fd450590c2f7383ad2ca625b1aa29c8aea7359a94e8c2264a841caee17` |
+
+All unchanged diffs were empty of behavior changes. The two changed
+cases produced `deny` and `require_approval` respectively. A new read on
+shard 5 turned an approved proposal into `POLICY_DENIED` with a different
+hash and no deployment. Killing the third worker during replay returned
+`UNAVAILABLE`; neither the saved diff nor its coverage advanced. The hashes
+above compare participants within this recording, not different recordings.
+
 ## Startup after a crash (M6)
 
 The build brief: "start with 1 GB of log after the latest snapshot: under 30
