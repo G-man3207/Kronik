@@ -261,7 +261,7 @@
 90 95c7da21f55a57a00ed5 crates/kronik-sched/src/secrets/recovery/tests.rs
 15 e2a8ec7e0331c72a80c9 crates/kronik-sched/src/secrets/shard.rs
 19 d1e5042f4d03f0b0fcbc crates/kronik-sched/src/secrets/shard/tests.rs
-143 a0479ef346241c1e47da crates/kronik-sched/src/secrets/tests.rs
+140 ca1cd03565ae8d740261 crates/kronik-sched/src/secrets/tests.rs
 95 65409195f5cc78c7d74a crates/kronik-sched/src/snapshots.rs
 9 615247d4f71114cf911e crates/kronik-sched/src/snapshots/follower_tests.rs
 4 2403ad36775dba613097 crates/kronik-sched/src/snapshots/install_tests.rs

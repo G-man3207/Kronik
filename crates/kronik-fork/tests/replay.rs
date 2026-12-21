@@ -1727,7 +1727,7 @@ fn extending_replay_fires_pending_timers_in_order_and_keeps_recorded_matches() {
     let fork = p.node.applied_lsn();
     let scheduled = p.send("counter/t", "schedule", "1 increment").turn_id.lsn;
     p.wait_kv("counter/t", "n");
-    let fired = p.node.applied_lsn();
+    let fired = p.settle();
     let next = p.send("counter/t", "increment", "").turn_id.lsn;
     let setup = |index: ProductionIndex| {
         let kinds = fork_kinds(
