@@ -218,11 +218,28 @@ async function main() {
   const reported = (what) => ({ error: `INTERNAL\nSynthetic failure of ${what}.`, hidden: false, status: 'Operation failed. See the error above.', focus: 'error' });
   // Clicks a control as a pointer does, which focuses it first.
   const press = (control) => evaluate(`(() => { const node = ${control}; node.focus(); node.click(); })()`);
+  const type = (text) => page.send('Input.insertText', { text });
   const actorButton = (name) => `[...document.querySelectorAll('[data-testid="actor-open"]')].find((b) => b.textContent === ${JSON.stringify(name)})`;
   try {
     // An older actor filter's answer arrives after the newer one's.
     let v = await shown('actors', (x) => x.status === 'History loaded.' && x.rows && x.rows.length > 0, 'history');
     assert.deepEqual(await named('actor-history'), { role: 'region', name: 'Actor history' }, 'actor history before a load is not named by its heading');
+    for (const [control, query, turn] of [
+      [actorButton('counter/a1'), '', 'main:2'],
+      [`document.getElementById('history-next')`, '&before=2', 'main:1'],
+    ]) {
+      const history = hold(`GET /v1/actors/counter/a1/history?limit=50${query}`);
+      await press(control);
+      await history.arrived;
+      await evaluate(`document.getElementById('actor-kind').focus(); document.getElementById('actor-kind').select()`);
+      await type('cou');
+      await release(history, '/counter/a1/history');
+      assert.equal((await evaluate(READ('actor-history'))).rows[0][0], turn);
+      assert.equal((await evaluate(REPORT)).focus, 'actor-kind', 'loading turns took focus from Actor kind');
+      await type('nter');
+      assert.equal(await evaluate(`document.getElementById('actor-kind').value`), 'counter');
+    }
+
     const slow = hold('GET /v1/actors?limit=50&kind=slow');
     await filter('slow');
     await slow.arrived;
