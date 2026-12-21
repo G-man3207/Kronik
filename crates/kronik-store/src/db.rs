@@ -2291,34 +2291,43 @@ impl StateDb {
             .is_some())
     }
 
+    /// The message, causal key and scheduling LSN if this schedule is still pending.
+    pub fn timer_at(
+        &self,
+        kind: &str,
+        key: &str,
+        id: u64,
+        due_ms: u64,
+    ) -> Result<Option<(pb::Message, pb::CausalKey, Lsn)>, StoreError> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT msg, causal, lsn FROM timers \
+             WHERE kind = ?1 AND key = ?2 AND timer_id = ?3 AND due_ms = ?4",
+        )?;
+        let mut rows = st.query(params![kind, key, id as i64, i(due_ms)])?;
+        rows.next()?.map(timer_payload).transpose()
+    }
+
     /// Pending timers, earliest first; of one actor when given.
     pub fn timers(&self, actor: Option<(&str, &str)>) -> Result<Vec<TimerRow>, StoreError> {
         let (k, y) = actor.unwrap_or(("", ""));
         let mut st = self.conn.prepare_cached(
-            "SELECT kind, key, timer_id, due_ms, msg, causal, lsn FROM timers \
+            "SELECT msg, causal, lsn, kind, key, timer_id, due_ms FROM timers \
              WHERE (?1 = '' OR (kind = ?1 AND key = ?2)) ORDER BY due_ms, kind, key, timer_id",
         )?;
-        let rows = st.query_map(params![k, y], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, Vec<u8>>(4)?,
-                r.get::<_, Vec<u8>>(5)?,
-                r.get::<_, i64>(6)?,
-            ))
-        })?;
+        let mut rows = st.query(params![k, y])?;
         let mut out = Vec::new();
-        for row in rows {
-            let (kind, key, id, due, msg, causal, lsn) = row?;
+        while let Some(row) = rows.next()? {
+            let (msg, causal_key, lsn) = timer_payload(row)?;
             out.push(TimerRow {
-                actor: kronik_core::ids::ActorRef { kind, key },
-                timer_id: id as u64,
-                due_ms: due as u64,
-                msg: decode(&msg, "timer message")?,
-                causal_key: decode(&causal, "timer causal key")?,
-                lsn: lsn as u64,
+                actor: kronik_core::ids::ActorRef {
+                    kind: row.get(3)?,
+                    key: row.get(4)?,
+                },
+                timer_id: row.get::<_, i64>(5)? as u64,
+                due_ms: row.get::<_, i64>(6)? as u64,
+                msg,
+                causal_key,
+                lsn,
             });
         }
         Ok(out)
@@ -2460,6 +2469,19 @@ impl StateDb {
             .optional()?
             .is_some())
     }
+}
+
+fn timer_payload(row: &rusqlite::Row<'_>) -> Result<(pb::Message, pb::CausalKey, Lsn), StoreError> {
+    let blob = |col| {
+        row.get_ref(col)?
+            .as_blob()
+            .map_err(|e| corrupt(format!("timer in state.db: {e}")))
+    };
+    Ok((
+        decode(blob(0)?, "timer message")?,
+        decode(blob(1)?, "timer causal key")?,
+        row.get::<_, i64>(2)? as Lsn,
+    ))
 }
 
 fn actor_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ActorRow> {

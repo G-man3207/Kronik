@@ -151,6 +151,98 @@ async fn timer_fires(node: &Node) -> Vec<(String, String, u64)> {
     fired
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn firing_one_timer_reads_only_its_message() {
+    use rusqlite::functions::FunctionFlags;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let node = start_local(env(), dir.path(), NodeConfig::default())
+        .await
+        .unwrap();
+    node.deploy(
+        &std::fs::read(COUNTER).unwrap(),
+        audit(),
+        false,
+        node.local_operator_authority().unwrap(),
+    )
+    .await
+    .unwrap();
+    let actor = ActorRef::parse("counter/a").unwrap();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let seen = reads.clone();
+    node.store()
+        .db()
+        .conn()
+        .create_scalar_function(
+            "count_read",
+            1,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_INNOCUOUS,
+            move |ctx| {
+                seen.fetch_add(1, Ordering::Relaxed);
+                ctx.get::<Vec<u8>>(0)
+            },
+        )
+        .unwrap();
+
+    for future in [0, 1_000] {
+        let mut timers = Vec::new();
+        for ordinal in 0..future {
+            let mut op = schedule(u64::from(ordinal), 1 << 62, "increment", "");
+            op.ordinal = ordinal;
+            timers.push(op);
+        }
+        let mut due = schedule(u64::MAX, 10, "store", "ready");
+        due.ordinal = future;
+        timers.push(due.clone());
+        let root = format!("schedule-{future}");
+        let lsn = node.commit(turn(&root, "a", 1, timers)).await.unwrap();
+        node.store()
+            .db()
+            .conn()
+            .execute_batch(
+                "CREATE TEMP VIEW timers AS SELECT kind, key, timer_id, due_ms, \
+                 count_read(msg) AS msg, causal, lsn FROM main.timers",
+            )
+            .unwrap();
+        let listed = node.store().db().timers(Some(("counter", "a"))).unwrap();
+        assert_eq!(listed.len(), future as usize + 1);
+        assert_eq!(listed[0].timer_id, due.timer_id);
+        assert_eq!(reads.swap(0, Ordering::Relaxed), listed.len());
+
+        node.fire_timer(actor.clone(), due.timer_id, due.due_ms + 1);
+        assert_eq!(reads.load(Ordering::Relaxed), 0);
+        node.fire_timer(actor.clone(), due.timer_id, due.due_ms);
+        assert_eq!(
+            reads.swap(0, Ordering::Relaxed),
+            1,
+            "{future} future timers"
+        );
+        node.store()
+            .db()
+            .conn()
+            .execute_batch("DROP VIEW temp.timers")
+            .unwrap();
+
+        until(&node, "the timer turn", || node.actors_idle()).await;
+        let record = node.read_record(node.applied_lsn()).await.unwrap().unwrap();
+        let fired = record.record.turn().unwrap();
+        let Some(pb::input::Kind::Timer(input)) = &fired.input.as_ref().unwrap().kind else {
+            panic!("expected a timer turn");
+        };
+        assert_eq!(input.msg, due.msg);
+        assert_eq!(input.timer_id, due.timer_id);
+        assert_eq!(input.due_ms, due.due_ms);
+        assert_eq!(input.scheduled_by, node.turn_id(lsn).to_string());
+        assert_eq!(
+            fired.causal_key,
+            Some(causal::child(&causal::root(root), &actor, due.ordinal))
+        );
+        assert_eq!(kv(&node, "a", "stored").as_deref(), Some(&b"ready"[..]));
+    }
+}
+
 /// Rescheduling timer 7 after it has been taken, but before its turn runs,
 /// leaves the new row and fires it at the new time with the new message.
 /// The stale turn does not run. Cancelling still suppresses a taken fire.
