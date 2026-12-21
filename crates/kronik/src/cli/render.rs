@@ -1,6 +1,10 @@
 //! Human output: short, in English, and ending with the exact next
 //! commands. `--json` bypasses all of this.
 
+mod shell;
+
+pub use shell::shell_quote;
+
 use std::fmt::Write as _;
 
 use kronik_api::types::{
@@ -1635,18 +1639,6 @@ pub fn clip(s: &str, max: usize) -> String {
         let mut cut: String = flat.chars().take(max.saturating_sub(1)).collect();
         cut.push('…');
         cut
-    }
-}
-
-/// Quotes a word for a POSIX shell when it needs it.
-pub fn shell_quote(s: &str) -> String {
-    let plain = !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_./:=@%+,".contains(&b));
-    if plain {
-        s.to_owned()
-    } else {
-        format!("'{}'", s.replace('\'', r"'\''"))
     }
 }
 

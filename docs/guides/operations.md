@@ -178,11 +178,15 @@ usermod -aG kronik alice        # takes effect at alice's next login
 
 ### What the install proves
 
-`serve --init` ends by running `kronik doctor` (with `--rootless` for the
-nonroot service) against the running service. A check that fails fails the
-install. A warning does not: the service runs and answers, but something is not
-proven, such as the sandbox smoke under the service's identity or a delegated
-cgroup. `serve --init` prints those warnings at the end, with their hints
+`serve --init` ends by running `kronik doctor` against the running service.
+To repeat the checks, run the command under `Next`. It includes `--config`
+with the file the installer checked, even at the default path, and `--rootless`
+for the nonroot service.
+
+A failed check stops the installation. A warning does not: the service runs
+and answers, but a check could not confirm, for example, that a sandbox runs
+under the service's identity or that the service has a delegated cgroup.
+`serve --init` prints those warnings at the end, with their hints
 (`warnings`, a list of `{check, message, hint}`, with `--json`). Nothing in the
 install proves that sandboxes work. The first foreign actor you add, in gVisor
 or in a microVM, is the real proof: add one that you can afford to remove, and
