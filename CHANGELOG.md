@@ -20,6 +20,12 @@ until the v1.0 compatibility promise takes effect.
   (#2290).** If `TestHost.api` rejects a body containing a `BigInt` or a
   circular reference, you can catch the error and keep using the same host.
 
+- **The TypeScript SDK rejects missing JSON values (#2288).** If the
+  top-level value is `undefined` or its `toJSON()` returns `undefined`,
+  `ctx.state.setJson` and `ctx.json` throw a `KronikError` of kind `json`
+  instead of overwriting state or replying with an empty body. Use `null`
+  for JSON null. You can still omit a message body or an optional property.
+
 - **Admin UI: deep causal trees fit on narrow screens (#2287).** Each
   turn shows its level, so you can follow the chain and tab to its links
   without scrolling sideways.

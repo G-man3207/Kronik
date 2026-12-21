@@ -113,18 +113,29 @@ export function toWitMessage(msg: OutgoingMessage): WitMessage {
 export const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
 export const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 
+/** JSON text for `value`. A missing top-level value, NaN and the infinities throw a {@link KronikError}. */
+export function toJson(value: unknown): string {
+  const text = stringify(value, 'throw');
+  if (text === undefined) {
+    throw new KronikError('json', 'the value cannot be written as JSON', 'JSON.stringify returned undefined; use null for a missing value', 'message');
+  }
+  return text;
+}
+
+/** Log text keeps strings verbatim and writes non-finite numbers as `null`. */
+export function logText(value: unknown): string {
+  return typeof value === 'string' ? value : (stringify(value, 'null') ?? String(value));
+}
+
 /**
- * JSON text for `value`; a `bigint` becomes a number if it is a safe integer,
- * else a string. NaN and the infinities are not JSON: they throw a
- * {@link KronikError}, as in the other SDKs, unless `nonFinite` is `'null'`
- * (log text), which writes them as `JSON.stringify` does. Plain
+ * A `bigint` becomes a number if it is a safe integer, else a string. Plain
  * `JSON.stringify` runs first: a replacer is a call into JavaScript per
  * value, which costs a large response much fuel, and only a bigint, or a
  * non-finite number that `JSON.stringify` wrote as `null`, needs it. Text
  * without `null` has none; text with one is checked by {@link mayHoldNonFinite},
  * which costs less than half the fuel of the replacer.
  */
-export function toJson(value: unknown, nonFinite: 'throw' | 'null' = 'throw'): string {
+function stringify(value: unknown, nonFinite: 'throw' | 'null'): string | undefined {
   try {
     const text = JSON.stringify(value);
     if (nonFinite === 'null' || text === undefined || !text.includes('null')) return text;
