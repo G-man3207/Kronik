@@ -373,22 +373,21 @@ before anything moves into place.
   expiry even if more turns have committed. Independent compaction
   passes use the live mark (#1762).
 
-  Saved call outcomes
-  (`deliveries`) below the history floor are deleted in the same pass,
-  except a row an open turn began before (ADR 0120, ADR 0157). So are
-  the orphans resolved below it: both turns of such a call are gone, and
-  nothing acts on it again. An unresolved orphan stays whatever its age.
+  Local message receipts and saved call outcomes (`deliveries`) below
+  the history floor are deleted in the same pass, except a row an open
+  turn began before (ADR 0120, ADR 0157). Receipts for messages from
+  another shard stay: its sender can still retry (#2259). Compaction
+  also deletes orphans resolved below the floor: both turns are gone and
+  nothing acts on them again. An unresolved orphan stays whatever its age.
   A snapshot copied before its pass compacted still has those orphans, as
   does a state.db a crash left between a segment's delete and the
   compaction, so startup deletes the orphans resolved below the log's
   first LSN after the replay, as it expires ingress keys (#2054).
-  `DELETE FROM ingress_keys WHERE logical_time_ms < ?`,
-  `DELETE FROM deliveries WHERE lsn < ?` and
-  `DELETE FROM orphans WHERE resolved_lsn < ?` use `ingress_keys_time`,
-  `deliveries_lsn` and `orphans_resolved`, so they search rather than
-  scan under the store lock. A
-  pass that deletes no segment, has no ingress key past TTL, and has no
-  delivery below the floor does not run them. `DELETE FROM trees WHERE lsn < ?`
+  The deletes use `ingress_keys_time`, the partial index
+  `deliveries_expirable` and `orphans_resolved`, so they search rather than
+  scan under the store lock. A pass that deletes no segment, has no ingress
+  key past TTL, and has no expirable delivery below the floor does not run
+  them. `DELETE FROM trees WHERE lsn < ?`
   scans, and runs only in a compaction that removes a `segments` row, that
   is, after a segment went: `trees` is ordered by its random root, so an
   index on the LSN would be as large as the table and no faster (ADR 0165).

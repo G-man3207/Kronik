@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS mailbox (
 CREATE INDEX IF NOT EXISTS mailbox_order ON mailbox (lsn, ordinal);
 CREATE TABLE IF NOT EXISTS deliveries (
   message_id TEXT PRIMARY KEY, lsn INTEGER NOT NULL, outcome BLOB,
-  subject TEXT) WITHOUT ROWID;
+  subject TEXT, from_mailbox INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS ingress_keys (
   kind TEXT NOT NULL, key TEXT NOT NULL, idem_key TEXT NOT NULL,
   request_hash BLOB NOT NULL, lsn INTEGER NOT NULL, logical_time_ms INTEGER NOT NULL,
@@ -345,10 +345,12 @@ fn rerun_unavailable_key(branch: &str, execution_id: &str) -> String {
 /// exception: it scans, and runs only when a segment went (#981).
 const COMPACT_TREES: &str = "DELETE FROM trees WHERE lsn < ?1";
 const COMPACT_INGRESS: &str = "DELETE FROM ingress_keys WHERE logical_time_ms < ?1";
-const COMPACT_DELIVERIES: &str = "DELETE FROM deliveries WHERE lsn < ?1";
+const COMPACT_DELIVERIES: &str =
+    "DELETE FROM deliveries WHERE lsn < ?1 AND (from_mailbox OR outcome IS NOT NULL)";
 const COMPACT_ORPHANS: &str = "DELETE FROM orphans WHERE resolved_lsn < ?1";
 const INGRESS_BEFORE: &str = "SELECT 1 FROM ingress_keys WHERE logical_time_ms < ?1 LIMIT 1";
-const DELIVERIES_BEFORE: &str = "SELECT 1 FROM deliveries WHERE lsn < ?1 LIMIT 1";
+const DELIVERIES_BEFORE: &str =
+    "SELECT 1 FROM deliveries WHERE lsn < ?1 AND (from_mailbox OR outcome IS NOT NULL) LIMIT 1";
 
 /// Statements a `state.db` connection keeps prepared, more than the store
 /// has. rusqlite's default of 16 is fewer than one apply and replay turn
@@ -452,6 +454,16 @@ impl StateDb {
         }
         add_queued_subjects(&conn, false)?;
         add_subject_columns(&conn)?;
+        let has_from_mailbox: bool = conn.query_row(
+            "SELECT count(*) > 0 FROM pragma_table_info('deliveries') WHERE name = 'from_mailbox'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_from_mailbox {
+            conn.execute_batch(
+                "ALTER TABLE deliveries ADD COLUMN from_mailbox INTEGER NOT NULL DEFAULT 0",
+            )?;
+        }
         ensure_subject_indexes(&conn)?;
         conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
         let db = StateDb {
@@ -1774,8 +1786,8 @@ impl StateDb {
         Ok(())
     }
 
-    /// Whether a saved call outcome is below `before`. `deliveries_lsn`
-    /// makes this a search, not a scan (#196).
+    /// Whether a local receipt or saved call outcome is below `before`.
+    /// The partial index excludes receipts another shard can still retry.
     pub fn has_deliveries_before(&self, before: Lsn) -> Result<bool, StoreError> {
         Ok(self
             .conn
@@ -1787,8 +1799,9 @@ impl StateDb {
 
     /// Compaction (m6-storage §5): forgets index rows of LSNs below
     /// `first_lsn` (their segments are gone), ingress keys older than
-    /// `ingress_before_ms`, saved call outcomes below the history floor, and
-    /// orphans resolved below it (#2054); an unresolved orphan stays.
+    /// `ingress_before_ms`, local receipts and saved call outcomes below the
+    /// history floor, and orphans resolved below it (#2054). A message that
+    /// did not consume a local mailbox row keeps its receipt (#2259).
     /// A delivery an open turn began before stays, so a re-run can still
     /// find the saved answer (ADR 0120, ADR 0157). The deletes search (#162, #196),
     /// except the one of `trees`, which runs only when a `segments` row goes.
@@ -2877,26 +2890,27 @@ fn apply_turn_input(
                 pb::MessageSource::try_from(m.source).unwrap_or(pb::MessageSource::Unspecified);
             if matches!(
                 source,
-                pb::MessageSource::Actor | pb::MessageSource::Compensation
-            ) {
-                tx.prepare_cached("DELETE FROM mailbox WHERE message_id = ?1")?
-                    .execute([&m.message_id])?;
-                blobs::unpin(tx, blob_source::MAILBOX, &m.message_id, lsn as Lsn)?;
-            }
-            if matches!(
-                source,
                 pb::MessageSource::Actor
                     | pb::MessageSource::Compensation
                     | pb::MessageSource::Call
             ) {
                 let call = source == pb::MessageSource::Call;
+                let from_mailbox = if call {
+                    false
+                } else {
+                    let removed = tx
+                        .prepare_cached("DELETE FROM mailbox WHERE message_id = ?1")?
+                        .execute([&m.message_id])?;
+                    blobs::unpin(tx, blob_source::MAILBOX, &m.message_id, lsn as Lsn)?;
+                    removed != 0
+                };
                 let saved = call.then(|| outcome.encode_to_vec());
                 let subject = outcome_subject(outcome).filter(|_| call);
                 tx.prepare_cached(
-                    "INSERT OR IGNORE INTO deliveries (message_id, lsn, outcome, subject) \
-                     VALUES (?1, ?2, ?3, ?4)",
-                )?
-                .execute(params![m.message_id, lsn, saved, subject])?;
+                     "INSERT OR IGNORE INTO deliveries \
+                      (message_id, lsn, outcome, subject, from_mailbox) VALUES (?1, ?2, ?3, ?4, ?5)",
+                 )?
+                 .execute(params![m.message_id, lsn, saved, subject, from_mailbox])?;
                 if call {
                     blobs::pin_delivery(tx, &m.message_id, outcome, lsn)?;
                 }
@@ -3684,7 +3698,9 @@ fn ensure_subject_indexes(conn: &Connection) -> Result<(), StoreError> {
          CREATE INDEX IF NOT EXISTS timers_subject ON timers (subject);
          CREATE INDEX IF NOT EXISTS mailbox_subject ON mailbox (subject);
          CREATE INDEX IF NOT EXISTS deliveries_subject ON deliveries (subject);
-         CREATE INDEX IF NOT EXISTS deliveries_lsn ON deliveries (lsn);",
+         DROP INDEX IF EXISTS deliveries_lsn;
+         CREATE INDEX IF NOT EXISTS deliveries_expirable ON deliveries (lsn)
+           WHERE from_mailbox OR outcome IS NOT NULL;",
     )?;
     Ok(())
 }
@@ -5404,7 +5420,7 @@ mod tests {
                  VALUES ('counter', 'a', 'old', x'', 1, 10, x''),
                         ('counter', 'a', 'new', x'', 2, 100, x'');
                  INSERT INTO deliveries (message_id, lsn, outcome, subject)
-                 VALUES ('old', 1, NULL, 'user:1'), ('new', 9, NULL, 'user:1');",
+                 VALUES ('old', 1, x'', 'user:1'), ('new', 9, x'', 'user:1');",
             )
             .unwrap();
         assert!(db.has_ingress_before(50).unwrap());
@@ -5476,6 +5492,50 @@ mod tests {
         assert_eq!(db.segments().unwrap(), [(5, 9, 0)]);
     }
 
+    #[test]
+    fn compaction_forgets_only_messages_consumed_from_this_mailbox() {
+        use pb::MessageSource::{Actor, Compensation};
+
+        let mut db = StateDb::open(Connection::open_in_memory().unwrap()).unwrap();
+        let send = scheduling_turn("send", "user:1", 1);
+        let receive = |id, source| turn(id, id, message(source, id, "user:1"));
+        db.apply(&[
+            committed(1, Record::TurnRecord(send)),
+            committed(2, receive("send-m", Actor)),
+            committed(3, receive("remote", Actor)),
+            committed(4, receive("compensation", Compensation)),
+        ])
+        .unwrap();
+        assert_eq!(db.delivery("send-m").unwrap(), Some(2));
+        assert!(db.has_deliveries_before(5).unwrap());
+        db.compact(5, 0).unwrap();
+        assert_eq!(db.delivery("send-m").unwrap(), None);
+        assert_eq!(db.delivery("remote").unwrap(), Some(3));
+        assert_eq!(db.delivery("compensation").unwrap(), Some(4));
+        assert!(!db.has_deliveries_before(5).unwrap());
+    }
+
+    #[test]
+    fn upgrading_keeps_receipts_of_unknown_origin_but_expires_calls() {
+        let old = StateDb::open(Connection::open_in_memory().unwrap()).unwrap();
+        old.conn
+            .execute_batch(
+                "DROP INDEX deliveries_expirable;
+                 ALTER TABLE deliveries DROP COLUMN from_mailbox;
+                 CREATE INDEX deliveries_lsn ON deliveries (lsn);
+                 INSERT INTO deliveries VALUES ('message', 1, NULL, NULL), ('call', 2, x'', NULL);",
+            )
+            .unwrap();
+        let hash = crate::snapshot::hash_for_test(&old, &["deliveries"]);
+        let mut db = StateDb::open(old.conn).unwrap();
+        assert_eq!(crate::snapshot::hash_for_test(&db, &["deliveries"]), hash);
+        assert!(db.has_deliveries_before(3).unwrap());
+        db.compact(3, 0).unwrap();
+        assert_eq!(db.delivery("call").unwrap(), None);
+        assert_eq!(db.delivery("message").unwrap(), Some(1));
+        assert!(!db.has_deliveries_before(3).unwrap());
+    }
+
     /// Issue #196: deliveries below the floor go, except one an open turn
     /// began before (a re-run may repeat that call).
     #[test]
@@ -5485,8 +5545,9 @@ mod tests {
             .execute_batch(
                 "INSERT INTO open_turns (execution_id, lsn, kind, key, segment, offset) \
                  VALUES ('e', 4, 'notes', 'n', 1, 0);
-                 INSERT INTO deliveries (message_id, lsn, subject) \
-                 VALUES ('before', 2, 'user:1'), ('at', 4, 'user:1'), ('after', 6, 'user:1');",
+                 INSERT INTO deliveries (message_id, lsn, outcome, subject) \
+                 VALUES ('before', 2, x'', 'user:1'), ('at', 4, x'', 'user:1'), \
+                        ('after', 6, x'', 'user:1');",
             )
             .unwrap();
         db.compact(8, 0).unwrap();

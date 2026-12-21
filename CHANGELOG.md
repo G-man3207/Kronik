@@ -16,6 +16,11 @@ until the v1.0 compatibility promise takes effect.
   report a switch's target as running without a passing health check.
   See [Cluster members](docs/guides/operations.md#cluster-members).
 
+- **Cross-shard messages survive a lost acknowledgement without running
+  twice (#2259).** A sender restarting after the receiving shard has
+  compacted its history now gets a receipt even if the original batch's
+  reply exceeded 64 MiB. See [A cluster](docs/guides/operations.md#a-cluster).
+
 - **The CLI reminds you which socket to use for follow-up commands
   (#2278).** If you pass `--socket`, add the flag shown under `Next` to
   the command you run. Without it, `$KRONIK_URL` can send the real change

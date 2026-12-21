@@ -51,9 +51,11 @@ const HASHED_TABLES: &[&str] = &[
 /// which is already hashed, so an old snapshot's hash does not move when
 /// the column is added on open. `mailbox` omits `released_ms` (#1653) too:
 /// only a start reads it, and a database from before it, or rows a release
-/// without it applied, hold NULL for the same records.
+/// without it applied, hold NULL for the same records. The delivery's
+/// `from_mailbox` is a compaction hint absent from older snapshots (#2259).
 const HASHED_COLUMNS: &[(&str, &[&str])] = &[
     ("blob_refs", &["kind", "key", "hash"]),
+    ("deliveries", &["message_id", "lsn", "outcome", "subject"]),
     (
         "timers",
         &["kind", "key", "timer_id", "due_ms", "msg", "causal", "lsn"],

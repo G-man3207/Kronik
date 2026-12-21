@@ -49,8 +49,8 @@ pub trait ClusterLink: Send + Sync + 'static {
     /// Runs `jobs` on the node that leads `shard`, in order; resolves with
     /// one result per input. A link-level `NotLeader` means no job was
     /// dispatched; a lost answer after dispatch is `Unavailable` instead.
-    /// A link-level `PayloadTooLarge` means the jobs are more than the
-    /// cluster port takes: none was dispatched, and none would be again.
+    /// A link-level `PayloadTooLarge` can mean the request or the answer
+    /// exceeded the port limit. The latter can follow committed turns.
     /// A result with [`RemoteDone::not_queued`] was refused before its turn
     /// was queued.
     fn run(

@@ -2148,8 +2148,8 @@ impl Node {
     /// store lock; the disk loop must not take it every minute while a
     /// released hold has nothing left to delete (perf review R2-cost). The
     /// hourly pass skips them too unless an ingress key is past TTL or a
-    /// saved call outcome is below the floor. Those probes use indexes, not
-    /// a scan of `trees` (#162, #196).
+    /// local receipt or saved call outcome is below the floor. Those probes
+    /// use indexes, not a scan of `trees` (#162, #196).
     fn compact_with(
         &self,
         storage: &StorageConfig,
