@@ -186,9 +186,9 @@ default ports (47811, 17812, 47821 and 47822, and 17510 and 17511 for M24)
 must be free, so two `ts` runs on one machine collide. See
 [compatibility](https://github.com/G-man3207/Kronik/wiki/Compatibility) and [performance](docs/perf.md)
 for the historical results and remaining physical gates.
-`hygiene` checks every argument of literal workflow `ci.sh` calls against
-the default step inventory; missing, unknown, duplicate or reordered steps
-fail. A change must keep it green; GitHub does not start CI on the pull request.
+`hygiene` checks literal `scripts/ci.sh` commands in workflow `run:` fields
+against the default step inventory; missing, unknown, duplicate or reordered
+steps fail. A change must keep it green; GitHub does not start CI on the pull request.
 
 The HTTP listeners in `kronik-api` and `kronik-gateway` keep their runtime
 dependencies behind the `server` feature, which the `kronik` binary enables.
@@ -270,9 +270,11 @@ step checks both with `scripts/check-ci-steps.py`, so a new default step in
 `scripts/ci.sh` must also go into one of the jobs. It also checks that the
 workflow step running `foreign`, `s3` or `identity` sets
 `KRONIK_FOREIGN_TESTS`, `KRONIK_TEST_S3` or `KRONIK_TEST_FAKETIME` to
-`require`, in its own command or in an `env:` that reaches it (the step's,
-its job's or the workflow's; another step's `env:` does not), so that CI
-never passes by skipping them.
+exactly `require` so that CI never passes by skipping them. Set it on the
+command itself, export it earlier in the same `run:` block, or set it in an
+`env:` that reaches the command (the step's, its job's or the workflow's).
+An assignment on another command, such as `KRONIK_TEST_S3=require echo
+preparing`, does not carry over to `scripts/ci.sh s3`.
 
 The synthetic M10 workflow (`.github/workflows/kronik.yml`) is not a general
 build. It still starts only when `examples/github-flow/proof/change.json`

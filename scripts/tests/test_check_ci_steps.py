@@ -96,6 +96,57 @@ class CheckCiSteps(unittest.TestCase):
             with self.subTest(case), self.assertRaisesRegex(ValueError, "s3 without KRONIK_TEST_S3=require"):
                 CHECK["check"](script, text(job, top))
 
+    def test_only_a_command_in_run_counts(self):
+        for item in (
+            "run: echo scripts/ci.sh test",
+            "run: 'echo scripts/ci.sh test'",
+            "run: echo 'scripts/ci.sh test'",
+            "name: scripts/ci.sh test\n        run: echo preparing",
+            "env:\n          EXAMPLE: scripts/ci.sh test\n        run: echo preparing",
+            "run: echo preparing # scripts/ci.sh test",
+            "run: |\n          # scripts/ci.sh test\n          echo preparing",
+            "run: env LABEL=ci echo scripts/ci.sh test",
+            "run: sudo -E env PATH=x echo scripts/ci.sh test",
+        ):
+            with self.subTest(item), self.assertRaisesRegex(ValueError, r"missing: \['test'\]"):
+                CHECK["check"]("set -- test\n", f"jobs:\n  tests:\n    steps:\n      - {item}\n")
+
+    def test_require_must_reach_the_command_in_the_run_block(self):
+        for run in (
+            "KRONIK_TEST_S3=require echo preparing\n  scripts/ci.sh s3",
+            "scripts/ci.sh s3 # KRONIK_TEST_S3=require",
+            "echo KRONIK_TEST_S3=require; scripts/ci.sh s3",
+            "scripts/ci.sh s3\n  export KRONIK_TEST_S3=require",
+            "KRONIK_TEST_S3=require-later scripts/ci.sh s3",
+            "KRONIK_TEST_S3=require\n  scripts/ci.sh s3",
+            "export KRONIK_TEST_S3=require\n  unset KRONIK_TEST_S3\n  export KRONIK_TEST_S3\n  scripts/ci.sh s3",
+            "export KRONIK_TEST_S3=require\n  KRONIK_TEST_S3=skip\n  scripts/ci.sh s3",
+            "export KRONIK_TEST_S3=require; KRONIK_TEST_S3=skip scripts/ci.sh s3",
+        ):
+            with self.subTest(run), self.assertRaisesRegex(ValueError, "s3 without KRONIK_TEST_S3=require"):
+                CHECK["check"]("set -- s3\n", f"run: |\n  {run}\n")
+        for run in (
+            "KRONIK_TEST_S3='require' scripts/ci.sh s3",
+            "env KRONIK_TEST_S3=require ./scripts/ci.sh s3",
+            "export KRONIK_TEST_S3=require; echo preparing && scripts/ci.sh s3",
+            "KRONIK_TEST_S3=require; export KRONIK_TEST_S3; sudo -E scripts/ci.sh s3",
+            "sudo -E env \"PATH=$PATH\" KRONIK_TEST_S3=require \\\n    scripts/ci.sh s3 || status=$?",
+        ):
+            with self.subTest(run):
+                CHECK["check"]("set -- s3\n", f"run: |\n  {run}\n")
+
+    def test_local_assignments_do_not_carry_over_between_ci_calls(self):
+        run = "run: |\n  KRONIK_TEST_S3=require scripts/ci.sh fmt\n  scripts/ci.sh s3\n"
+        with self.assertRaisesRegex(ValueError, "s3 without KRONIK_TEST_S3=require"):
+            CHECK["check"]("set -- fmt s3\n", run)
+        CHECK["check"]("set -- fmt s3\n", "run: 'scripts/ci.sh fmt; KRONIK_TEST_S3=require scripts/ci.sh s3'\n")
+
+    def test_env_requires_an_exact_value(self):
+        for value in ("require-later", "'require-later'", "skip # KRONIK_TEST_S3: require"):
+            with self.subTest(value), self.assertRaisesRegex(ValueError, "s3 without KRONIK_TEST_S3=require"):
+                CHECK["check"]("set -- s3\n", f"env:\n  KRONIK_TEST_S3: {value}\nrun: scripts/ci.sh s3\n")
+        CHECK["check"]("set -- s3\n", "env:\n  KRONIK_TEST_S3: 'require' # mandatory\nrun: scripts/ci.sh s3\n")
+
     def test_identity_needs_libfaketime_required(self):
         script = 'if [ "$#" -eq 0 ]; then\n    set -- test identity\nfi\n'
         def text(identity):
@@ -145,8 +196,8 @@ class CheckCiSteps(unittest.TestCase):
         text = (ROOT / ".github/workflows/ci.yml").read_text()
         CHECK["check"](script, text)
         jobs = CHECK["jobs"](text)
-        self.assertEqual(CHECK["calls"](jobs["musl"], []), ["musl"])
-        self.assertEqual(CHECK["calls"](jobs["s3"], []), ["s3"])
+        for job in ("musl", "s3"):
+            self.assertEqual([args for args, _ in CHECK["job_calls"](jobs[job], {})], [[job]])
 
 
 if __name__ == "__main__":
