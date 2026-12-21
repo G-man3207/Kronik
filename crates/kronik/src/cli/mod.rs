@@ -1479,7 +1479,8 @@ fn inspect(ctx: &Ctx, actor: &str) -> Result<ExitCode, Error> {
 }
 
 fn history(ctx: &Ctx, a: HistoryArgs) -> Result<ExitCode, Error> {
-    let actor = actor_ref(a.actor.as_deref().unwrap_or_default())?;
+    let name = a.actor.as_deref().unwrap_or_default();
+    let actor = actor_ref(name)?;
     let body = ctx.get(&format!(
         "{}/history{}",
         actor_path(&actor),
@@ -1490,11 +1491,7 @@ fn history(ctx: &Ctx, a: HistoryArgs) -> Result<ExitCode, Error> {
         ])
     ))?;
     ctx.show(&body, |r: HistoryResponse| {
-        let mut listed = actor.to_string();
-        if let Some(c) = &a.connection {
-            let _ = write!(listed, " --connection {c}");
-        }
-        render::history(&listed, &r, a.limit)
+        render::history(name, &r, a.limit, a.connection.as_deref())
     })
 }
 

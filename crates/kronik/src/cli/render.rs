@@ -354,10 +354,7 @@ fn blobs_cell(blobs: &[BlobReference]) -> String {
         .join(", ")
 }
 
-pub fn history(actor: &str, r: &HistoryResponse, limit: Option<u32>) -> String {
-    if r.turns.is_empty() {
-        return format!("{actor} has no turns.\n");
-    }
+fn history_tables(r: &HistoryResponse) -> String {
     let with_blobs = r.turns.iter().any(|t| !t.blobs.is_empty());
     let rows = r
         .turns
@@ -455,6 +452,22 @@ pub fn history(actor: &str, r: &HistoryResponse, limit: Option<u32>) -> String {
             ops,
         ));
     }
+    out
+}
+
+pub fn history(
+    actor: &str,
+    r: &HistoryResponse,
+    limit: Option<u32>,
+    connection: Option<&str>,
+) -> String {
+    let mut out = if !r.turns.is_empty() {
+        history_tables(r)
+    } else if r.next.is_some() || connection.is_some() {
+        format!("No matching turns in this scan of {actor}.\n")
+    } else {
+        return format!("{actor} has no turns.\n");
+    };
     // A denied effect's hint is the exact command that grants it.
     let mut cmds: Vec<String> = Vec::new();
     for hint in r
@@ -467,7 +480,11 @@ pub fn history(actor: &str, r: &HistoryResponse, limit: Option<u32>) -> String {
         }
     }
     if let Some(before) = r.next {
-        let mut more = format!("kronik history {actor} --before {before}");
+        let mut more = format!("kronik history {}", shell_quote(actor));
+        if let Some(id) = connection {
+            let _ = write!(more, " --connection {}", shell_quote(id));
+        }
+        let _ = write!(more, " --before {before}");
         if let Some(l) = limit {
             let _ = write!(more, " --limit {l}");
         }
@@ -477,7 +494,7 @@ pub fn history(actor: &str, r: &HistoryResponse, limit: Option<u32>) -> String {
         cmds.push("kronik dead-letters list".to_owned());
     }
     if cmds.is_empty() {
-        cmds.push(format!("kronik actors inspect {actor}"));
+        cmds.push(format!("kronik actors inspect {}", shell_quote(actor)));
     }
     out.push_str(&next(&cmds));
     out
@@ -1869,6 +1886,29 @@ mod tests {
     }
 
     #[test]
+    fn empty_connection_history_continues_from_the_scan_cursor() {
+        use clap::Parser as _;
+
+        let mut page = HistoryResponse {
+            turns: vec![],
+            next: Some(42),
+        };
+        let shown = history("chat/lobby", &page, Some(7), Some(ADA));
+        let (message, more) = shown.split_once("\nNext     ").unwrap();
+        assert_eq!(message, "No matching turns in this scan of chat/lobby.");
+        assert_eq!(
+            more.trim_end(),
+            format!("kronik history chat/lobby --connection {ADA} --before 42 --limit 7")
+        );
+        crate::Cli::try_parse_from(more.split_whitespace()).unwrap();
+
+        page.next = None;
+        let done = history("chat/lobby", &page, Some(7), Some(ADA));
+        assert!(done.contains("No matching turns"), "{done}");
+        assert!(!done.contains("--before"), "{done}");
+    }
+
+    #[test]
     fn history_lists_what_turns_sent_on_connections() {
         use kronik_api::types::{ConnectionFates, ConnectionOpSummary};
         let t = TurnSummary {
@@ -1912,6 +1952,7 @@ mod tests {
                 next: None,
             },
             None,
+            Some(ADA),
         );
         println!("{out}");
         assert!(out.contains("frame c-3f9a0d1c… #3 text 27 B"), "{out}");
@@ -1941,6 +1982,7 @@ mod tests {
                 turns: vec![summary("main:9")],
                 next: None,
             },
+            None,
             None,
         );
         println!("{shown}");
@@ -2190,7 +2232,7 @@ mod tests {
             ],
             next: None,
         };
-        let shown = history("billing/a", &r, None);
+        let shown = history("billing/a", &r, None, None);
         let lines: Vec<String> = shown
             .lines()
             .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
@@ -2295,7 +2337,7 @@ mod tests {
             ],
             next: None,
         };
-        let lines = words(&history("billing/acme", &r, None));
+        let lines = words(&history("billing/acme", &r, None, None));
         for want in [
             "TURN EFFECT TARGET DELIVERY STATUS ERROR SECRETS",
             "main:9 http.fetch POST api.example.com/hooks/acme idempotency-keyed ok - \
@@ -2316,7 +2358,7 @@ mod tests {
             )],
             next: None,
         };
-        let lines = words(&history("billing/acme", &plain, None));
+        let lines = words(&history("billing/acme", &plain, None, None));
         assert!(lines.contains(&"TURN EFFECT TARGET DELIVERY STATUS ERROR".to_owned()));
         assert!(!lines.iter().any(|l| l.contains("SECRETS")), "{lines:#?}");
     }
@@ -2473,6 +2515,7 @@ mod tests {
                 turns: vec![trapped],
                 next: None,
             },
+            None,
             None,
         );
         assert!(
