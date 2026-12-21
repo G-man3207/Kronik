@@ -1,4 +1,4 @@
-`kronik rollback <deployment>` switches back to the previous hash, but the actor type's schema version has changed since then: the newer code has migrated the state with `migrate`. In v0.1 such a rollback is rejected. Rollback via replay, which handles schema changes, comes after v0.1 (M13).
+`kronik rollback <deployment>` would lower the schema version of at least one actor type. This can happen if a promotion raised the version while the rollback waited. No actor type is rolled back, even if no actor has run `migrate` yet.
 
 To fix it, fix forward: propose a corrected version that keeps or raises the current schema version, and promote it after review:
 

@@ -2931,7 +2931,7 @@ impl Proposals {
         dry_run: bool,
         authority: AuthLease,
     ) -> Result<(u64, Lsn, Vec<pb::KindVersion>), ApiError> {
-        let (_, kinds) = self.plan_rollback(epoch)?;
+        let (_, kinds) = self.rollback_versions(epoch)?;
         let (new_epoch, lsn, _) = self
             .node
             .switch_code(
@@ -2960,7 +2960,7 @@ impl Proposals {
         audit: pb::Audit,
     ) -> Result<(u64, Lsn, Vec<pb::KindVersion>), ApiError> {
         // Only the configured daemon guard may use the fixed-origin producer.
-        let (target, kinds) = self.plan_rollback(epoch)?;
+        let (target, kinds) = self.rollback_versions(epoch)?;
         let (new_epoch, lsn, _) = self
             .node
             .switch_code_from_guard(
@@ -2982,11 +2982,13 @@ impl Proposals {
     /// in the log; `ROLLBACK_SCHEMA_CHANGED` when one of them would move a
     /// schema version back.
     pub fn rollback_plan(&self, epoch: u64) -> Result<Vec<pb::KindVersion>, ApiError> {
-        Ok(self.plan_rollback(epoch)?.1)
+        let (_, kinds) = self.rollback_versions(epoch)?;
+        self.node.check_rollback_schemas(&kinds)?;
+        Ok(kinds)
     }
 
-    /// The deployment `epoch`'s kinds, and [`Proposals::rollback_plan`].
-    fn plan_rollback(
+    /// The kinds deployed at `epoch` and their versions just before it.
+    fn rollback_versions(
         &self,
         epoch: u64,
     ) -> Result<(Vec<pb::KindVersion>, Vec<pb::KindVersion>), ApiError> {
@@ -2997,19 +2999,18 @@ impl Proposals {
                 format!("no deployment with epoch {epoch}; run: kronik deployments list"),
             ));
         };
-        let mut before: BTreeMap<String, pb::KindVersion> = BTreeMap::new();
-        let mut now: BTreeMap<String, pb::KindVersion> = BTreeMap::new();
+        let mut before = BTreeMap::new();
         for (_, d) in &deployments {
+            if d.epoch >= epoch {
+                break;
+            }
             for k in &d.kinds {
-                if d.epoch < epoch {
-                    before.insert(k.kind.clone(), k.clone());
-                }
-                now.insert(k.kind.clone(), k.clone());
+                before.insert(k.kind.as_str(), k);
             }
         }
-        let mut kinds = Vec::new();
+        let mut kinds = Vec::with_capacity(target.kinds.len());
         for k in &target.kinds {
-            let Some(prev) = before.get(&k.kind) else {
+            let Some(&prev) = before.get(k.kind.as_str()) else {
                 return Err(ApiError::new(
                     ErrorCode::BadRequest,
                     format!(
@@ -3023,16 +3024,6 @@ impl Proposals {
                      other kinds together: kronik propose <earlier components> --reason \"...\"",
                 ));
             };
-            let current = now.get(&k.kind).map_or(0, |c| c.schema_version);
-            if prev.schema_version < current {
-                return Err(ApiError::new(
-                    ErrorCode::RollbackSchemaChanged,
-                    format!(
-                        "kind {:?} would go from schema version {current} back to {}",
-                        k.kind, prev.schema_version
-                    ),
-                ));
-            }
             kinds.push(prev.clone());
         }
         Ok((target.kinds.clone(), kinds))
