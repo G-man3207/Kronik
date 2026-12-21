@@ -620,6 +620,30 @@ class ProposeTest(ActionTest):
         self.assertEqual(self.subcommands(calls), ["--version", "propose", "proposal", "diff"])
         self.assertEqual(len(self.gh.check_runs), 1)
 
+    @unittest.skipIf(yaml is None, "PyYAML is not installed; cannot read the workflow pins")
+    def test_proof_skips_artifacts_when_main_already_runs_counter(self):
+        jobs = load(ROOT / ".github/workflows/kronik.yml")["jobs"]
+        steps = jobs["verify"]["steps"]
+        (propose,) = [s for s in steps if s.get("id") == "propose"]
+        self.assertRegex(propose["uses"], r"^G-man3207/Kronik/action@[0-9a-f]{40}$")
+        pin = propose["uses"].split("@")[1]
+        script = self.tmp / "kronik_action.py"
+        script.write_bytes(subprocess.check_output(["git", "-C", str(ROOT), "show", f"{pin}:action/kronik_action.py"]))
+        p, _ = self.run_action("propose", scenario(propose_error="NOTHING_TO_PROPOSE"), event={}, event_name="push",
+                               script=script, components=str(ROOT / "tests/guests/counter.wasm"))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        outputs = self.outputs()
+        self.assertEqual(outputs["status"], "unchanged")
+        self.assertEqual(outputs["proposal-id"], "")
+
+        (snapshot,) = [s for s in steps if s.get("id") == "snapshot"]
+        (upload,) = [s for s in steps if s.get("uses", "").startswith("actions/upload-artifact@")]
+        for step in (snapshot, upload):
+            self.assertEqual(step.get("if"), "steps.propose.outputs.proposal-id != ''", step)
+        (cleanup,) = [s for s in steps if "e2e-github-flow.py cleanup" in s.get("run", "")]
+        self.assertEqual(cleanup["if"], "always()")
+        self.assertEqual(jobs["promote"]["if"], "needs.verify.outputs.proposal-id != ''")
+
     def test_push_event_checks_the_commit(self):
         p, _ = self.run_action("propose", event={}, event_name="push")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
