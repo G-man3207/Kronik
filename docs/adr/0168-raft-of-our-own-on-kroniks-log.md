@@ -8,8 +8,8 @@
   2026-12-07 (a reseal's new envelopes), 2026-12-08 (membership changes in
   the simulation; the group simulation's seeds, a planted bug and failing
   fetches), 2026-12-09 (what a heartbeat commits; a reseal's old
-  envelopes on their way), 2026-12-15 (the full fault grid) and 2026-12-19
-  (a transfer holds the writer's batch)
+  envelopes on their way), 2026-12-15 (the full fault grid), 2026-12-19
+  (a transfer holds the writer's batch) and 2026-12-21 (catch-up reads)
 
 ## Context
 
@@ -418,3 +418,19 @@ milliseconds. `a_leader_hands_over_while_its_writer_appends` hands a batch to
 a leader whose target lacks an entry, while time stands still.
 `a_writers_batch_goes_on_once_the_transfer_is_given_up` asks for the transfer
 at every tick.
+
+## Amendment 2026-12-21: resume a follower's catch-up at a verified offset
+
+On a miss in the leader's entry cache, each append of up to 512 entries
+checked the segment again from its header (#2376). The reader now remembers
+the next LSN and byte offset together. Only complete, consecutive entries
+with valid CRCs advance the offset. An entry left for the next append by
+the byte limit stays at that offset. A request further ahead checks every
+intervening entry; a request behind it starts again at the header.
+
+The reader still holds at most one closed image. In the active segment
+only the verified prefix is stable: the reader keeps its position, not
+the bytes, and reads ahead from there up to the file length it sees on
+each request. A roll starts a new read of the closed image. A truncation,
+snapshot install or reseal drops the corresponding position with the
+image. No index is written to the log or allocated per entry.

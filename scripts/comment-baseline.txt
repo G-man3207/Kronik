@@ -148,7 +148,7 @@
 53 a764045e3949146e64c0 crates/kronik-log/src/lib.rs
 3 4dc1faf65134c123b4f4 crates/kronik-log/src/native_lifecycle.rs
 8 61b4b82a6c4c3451e856 crates/kronik-log/src/readset.rs
-14 c3fa22307234cdf1d041 crates/kronik-log/src/replica.rs
+11 88425cc8fe766589bc13 crates/kronik-log/src/replica.rs
 23 756c8db69f8337a8b337 crates/kronik-log/src/replica/tests.rs
 44 f6e796d2ffb359574587 crates/kronik-log/src/tests.rs
 2 66aacfa1e49e3e9ed105 crates/kronik-otel/build.rs

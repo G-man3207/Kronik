@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use kronik_core::env::{BoxFuture, Env, OpenMode};
+use kronik_core::env::{BoxFuture, Env, File, OpenMode};
 use kronik_core::ids::Lsn;
 use kronik_proto::Record;
 use tokio::sync::mpsc;
@@ -390,13 +390,46 @@ impl Replica {
 
 /// Reads envelopes back from disk for a follower that is behind what a
 /// leader keeps in memory.
+/// Remembers one verified prefix. Appends may extend it; after changing
+/// existing entries call [`Self::forget`] or [`Self::forget_segment`].
 pub struct EnvelopeReader {
     env: Env,
     dir: PathBuf,
-    /// The segment read last and its image, if it was a closed one. A
-    /// privacy reseal rewrites that file in place; [`Self::forget_segment`]
-    /// drops the image, because the reader does not watch the file.
-    cached: Option<(Lsn, Arc<Vec<u8>>)>,
+    cached: Option<EnvelopeSegment>,
+}
+
+struct EnvelopeSegment {
+    start: Lsn,
+    closed_image: Option<Vec<u8>>,
+    next: Lsn,
+    offset: usize,
+}
+
+struct ActiveWindow {
+    file: Arc<dyn File>,
+    base: usize,
+    length: usize,
+}
+
+impl ActiveWindow {
+    async fn read_through(&self, image: &mut Vec<u8>, end: usize) -> Result<(), LogError> {
+        let held = image.len();
+        if end <= held || held == self.length {
+            return Ok(());
+        }
+        let chunk = held.clamp(16 << 10, 1 << 20);
+        let size = (end - held).max(chunk).min(self.length - held);
+        let more = self.file.read_at((self.base + held) as u64, size).await?;
+        if more.len() != size {
+            return Err(corrupt("short read of an active segment"));
+        }
+        if held == 0 {
+            *image = more;
+        } else {
+            image.extend_from_slice(&more);
+        }
+        Ok(())
+    }
 }
 
 impl EnvelopeReader {
@@ -408,20 +441,17 @@ impl EnvelopeReader {
         }
     }
 
-    /// Forgets what it read: the log's segments were cut or replaced.
+    /// Discard the verified prefix after a truncation or snapshot install,
+    /// even if the new entries have the same LSNs as the old ones.
     pub fn forget(&mut self) {
         self.cached = None;
     }
 
-    /// Drops one cached closed segment, the one a privacy reseal rewrote
-    /// in place. A segment it did not cache is left unread.
+    /// Drops the image and verified position of the segment a privacy
+    /// reseal rewrote in place. A segment it did not cache is left unread.
     pub fn forget_segment(&mut self, start: Lsn) {
-        if self
-            .cached
-            .as_ref()
-            .is_some_and(|(cached, _)| *cached == start)
-        {
-            self.cached = None;
+        if self.cached.as_ref().is_some_and(|s| s.start == start) {
+            self.forget();
         }
     }
 
@@ -452,46 +482,81 @@ impl EnvelopeReader {
         let Some(start) = starts.iter().rev().find(|s| **s <= from).copied() else {
             return Ok(None);
         };
-        let last_segment = starts.last() == Some(&start);
-        let image = match &self.cached {
-            // The active segment grows: read it again.
-            Some((s, image)) if *s == start && !last_segment => image.clone(),
-            _ => {
-                let image =
-                    Arc::new(read_file(&self.env, self.dir.join(segment_name(start))).await?);
-                // Only a closed segment's image is whole: one of the active
-                // segment lacks what the segment gains before it closes.
-                self.cached = (!last_segment).then(|| (start, image.clone()));
-                image
+        let closed = starts.last() != Some(&start);
+        let cached = self
+            .cached
+            .take()
+            .filter(|s| s.start == start && s.closed_image.is_some() == closed);
+        let resume = cached
+            .as_ref()
+            .filter(|s| s.next <= from)
+            .map(|s| (s.next, s.offset));
+        let path = || self.dir.join(segment_name(start));
+        let (mut image, active) = if closed {
+            let image = match cached.and_then(|s| s.closed_image) {
+                Some(image) => image,
+                None => read_file(&self.env, path()).await?,
+            };
+            (image, None)
+        } else {
+            let file = self.env.fs.open(path(), OpenMode::Read).await?;
+            let base = resume.map_or(0, |(_, offset)| offset);
+            let length = (file.len().await? as usize)
+                .checked_sub(base)
+                .ok_or_else(|| corrupt(format!("segment {start} ends before offset {base}")))?;
+            let window = ActiveWindow { file, base, length };
+            let mut image = Vec::new();
+            if resume.is_none() {
+                window.read_through(&mut image, 1).await?;
+                if let Some(len) = crate::encoded_header_len(&image) {
+                    window.read_through(&mut image, len).await?;
+                }
+            }
+            (image, Some(window))
+        };
+        let (base, length) = active
+            .as_ref()
+            .map_or((0, image.len()), |w| (w.base, w.length));
+        let (mut expected, mut off) = match resume {
+            Some((lsn, offset)) => (lsn, offset - base),
+            None => {
+                let header = parse_header(&image)
+                    .filter(|header| header.start_lsn == start)
+                    .ok_or_else(|| corrupt(format!("segment {start} has no valid header")))?;
+                (start, header.len)
             }
         };
-        let header = parse_header(&image)
-            .ok_or_else(|| corrupt(format!("segment {start} has no header")))?;
-        let mut off = header.len;
-        let mut expected = header.start_lsn;
         let mut begin = None;
         let mut count = 0u64;
-        let mut end = off;
-        while off < image.len() && expected <= upto {
-            let Some(e) = parse_entry(&image, off) else {
-                return Err(corrupt(format!(
-                    "segment {start} is invalid at offset {off}"
-                )));
+        while off < length && expected <= upto {
+            let invalid = || {
+                corrupt(format!(
+                    "segment {start} is invalid at offset {}",
+                    base + off
+                ))
             };
+            if let Some(window) = &active {
+                if image.len() - off < crate::ENVELOPE_LEN {
+                    window
+                        .read_through(&mut image, off + crate::ENVELOPE_LEN)
+                        .await?;
+                }
+                let end = crate::entry_end(&image, off).ok_or_else(invalid)?;
+                if end > image.len() {
+                    window.read_through(&mut image, end).await?;
+                }
+            }
+            let e = parse_entry(&image, off).ok_or_else(invalid)?;
             if e.kind == FOOTER_KIND {
                 // Nothing is appended after a footer. One that is not the
                 // last byte is not this segment's close.
-                if e.end != image.len() {
-                    return Err(corrupt(format!(
-                        "segment {start} is invalid at offset {off}"
-                    )));
+                if e.end != length {
+                    return Err(invalid());
                 }
                 break;
             }
             if e.lsn != expected {
-                return Err(corrupt(format!(
-                    "segment {start} is invalid at offset {off}"
-                )));
+                return Err(invalid());
             }
             if e.lsn >= from {
                 let b = *begin.get_or_insert(off);
@@ -499,26 +564,21 @@ impl EnvelopeReader {
                     break;
                 }
                 count += 1;
-                end = e.end;
-                if end - b >= max_bytes {
-                    break;
-                }
             }
             expected += 1;
             off = e.end;
+            if begin.is_some_and(|b| off - b >= max_bytes) {
+                break;
+            }
         }
-        match begin {
-            None => Ok(None),
-            Some(_) if count == 0 => Ok(Some((Bytes::new(), 0))),
-            Some(b) => Ok(Some((
-                Bytes::copy_from_slice(
-                    image
-                        .get(b..end)
-                        .ok_or_else(|| corrupt("envelope range is past the segment"))?,
-                ),
-                count,
-            ))),
-        }
+        let result = begin.map(|b| (Bytes::copy_from_slice(&image[b..off]), count));
+        self.cached = Some(EnvelopeSegment {
+            start,
+            closed_image: closed.then_some(image),
+            next: expected,
+            offset: base + off,
+        });
+        Ok(result)
     }
 }
 

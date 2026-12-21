@@ -26,6 +26,10 @@ until the v1.0 compatibility promise takes effect.
   An independent input to the callee now sees the same writes as in
   production, avoiding a false behavior diff when the caller commits last.
 
+- **A lagging follower costs its leader less work during catch-up
+  (#2376).** The leader no longer checks the same log prefix again for
+  every consecutive batch it sends.
+
 - **Restarting with many pending timers uses less memory (#2377).** The
   scheduler restores deadlines without loading all the messages at once.
   It reads each message when its timer fires.

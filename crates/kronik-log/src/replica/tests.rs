@@ -320,6 +320,118 @@ async fn a_follower_holds_the_leaders_entries_byte_for_byte() {
     assert_eq!(replica.next_lsn(), 1);
 }
 
+#[tokio::test]
+async fn consecutive_raft_windows_check_each_envelope_once() {
+    use kronik_core::env::test_fs::{FsCall, Then, hooked};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut env = Env::real(tokio::runtime::Handle::current());
+    let c = cfg(dir.path(), 1);
+    let (mut replica, _) = Replica::open(&env, c.clone()).await.unwrap();
+    let mut entries = Vec::new();
+    let mut windows = Vec::new();
+    for first in (1..=8192).step_by(512) {
+        let begin = entries.len();
+        for lsn in first..first + 512 {
+            encode_entry(lsn, &policy(lsn as u32), &mut entries);
+        }
+        windows.push((first, begin..entries.len()));
+    }
+    let entries = Bytes::from(entries);
+    replica.append(1, entries.clone()).await.unwrap();
+    let read = Arc::new(AtomicUsize::new(0));
+    let bytes = read.clone();
+    env.fs = hooked(env.fs, move |call| {
+        if let FsCall::ReadAt { len, .. } = call {
+            bytes.fetch_add(*len, Ordering::Relaxed);
+        }
+        Then::Forward
+    });
+
+    for closed in [false, true] {
+        if closed {
+            replica.append_record(&policy(8193)).await.unwrap();
+        }
+        let size = std::fs::metadata(c.dir.join(segment_name(1)))
+            .unwrap()
+            .len();
+        let mut reader = EnvelopeReader::new(env.clone(), c.dir.clone());
+        read.store(0, Ordering::Relaxed);
+        crate::PARSED_ENTRIES.set(0);
+        for (first, range) in &windows {
+            let (got, count) = reader
+                .read(*first, first + 511, 8 << 20, true)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(count, 512);
+            assert_eq!(got, &entries[range.clone()]);
+        }
+        assert_eq!(crate::PARSED_ENTRIES.get(), 8192);
+        let fetched = read.load(Ordering::Relaxed) as u64;
+        assert!(fetched <= 2 * size, "read {fetched} bytes from {size}");
+    }
+}
+
+#[tokio::test]
+async fn a_reader_resumes_at_the_byte_cap_and_follows_active_appends() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = Env::real(tokio::runtime::Handle::current());
+    let c = cfg(dir.path(), 1 << 20);
+    let (mut replica, _) = Replica::open(&env, c.clone()).await.unwrap();
+    let mut reader = EnvelopeReader::new(env, c.dir);
+    let (_, first) = replica.append_record(&policy(1)).await.unwrap();
+    let (_, second) = replica.append_record(&policy(2)).await.unwrap();
+    let cap = first.len() + second.len() - 1;
+    let got = reader.read(1, 2, cap, true).await.unwrap().unwrap();
+    assert_eq!(got, (first.clone(), 1));
+    let large = Record::Policy(pb::Policy {
+        rules_toml: "x".repeat(64 << 10),
+        ..Default::default()
+    });
+    let (_, third) = replica.append_record(&large).await.unwrap();
+    let got = reader.read(2, 3, 0, false).await.unwrap().unwrap();
+    assert_eq!(got, (Bytes::new(), 0));
+    let got = reader.read(2, 3, cap, true).await.unwrap().unwrap();
+    assert_eq!(got, (second, 1));
+    let got = reader.read(3, 3, cap, true).await.unwrap().unwrap();
+    assert_eq!(got, (third, 1));
+    let got = reader.read(1, 3, first.len(), true).await.unwrap().unwrap();
+    assert_eq!(got, (first, 1));
+}
+
+#[tokio::test]
+async fn an_active_resume_checks_skipped_entries_and_forgets_a_cut_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = Env::real(tokio::runtime::Handle::current());
+    let c = cfg(dir.path(), 1 << 20);
+    let (mut replica, _) = Replica::open(&env, c.clone()).await.unwrap();
+    let path = c.dir.join(segment_name(1));
+    let mut reader = EnvelopeReader::new(env, c.dir);
+    for n in 1..=3 {
+        replica.append_record(&policy(n)).await.unwrap();
+    }
+    let (_, count) = reader.read(1, 1, 1024, true).await.unwrap().unwrap();
+    assert_eq!(count, 1);
+    let mut image = std::fs::read(&path).unwrap();
+    flip_payload(&mut image, 2);
+    std::fs::write(&path, image).unwrap();
+    assert!(matches!(
+        reader.read(3, 3, 1024, true).await,
+        Err(LogError::Corrupt(_))
+    ));
+
+    let (_, count) = reader.read(1, 1, 1024, true).await.unwrap().unwrap();
+    assert_eq!(count, 1);
+    replica.truncate(1).await.unwrap();
+    reader.forget();
+    replica.append_record(&policy(100_000)).await.unwrap();
+    let (_, new) = replica.append_record(&policy(2)).await.unwrap();
+    let got = reader.read(2, 2, 1024, true).await.unwrap().unwrap();
+    assert_eq!(got, (new, 1));
+}
+
 /// A reader that read a segment while it was the active one serves what the
 /// segment gained before it closed (#1171): the image of that read lacks it.
 #[tokio::test]
