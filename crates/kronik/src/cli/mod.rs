@@ -584,7 +584,12 @@ pub enum SecretCommand {
     },
     /// List secrets: names, versions and version hashes, never values.
     List,
-    /// Delete every version of a secret.
+    /// Disable every version of a built-in secret without erasing its
+    /// encrypted values.
+    ///
+    /// Kronik keeps the values in keys/secrets.db so it can still redact
+    /// them from history and other output. See
+    /// https://github.com/G-man3207/Kronik/blob/main/docs/guides/operations.md#secret-retention
     Delete {
         /// The secret's name.
         name: String,
@@ -2349,6 +2354,26 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(", "),
         );
+    }
+
+    #[test]
+    fn secret_delete_help_and_reference_distinguish_disabling_from_erasure() {
+        let help = crate::Cli::command()
+            .try_get_matches_from(["kronik", "secret", "delete", "--help"])
+            .unwrap_err();
+        let reference = repo_doc("docs/reference/cli.md");
+        let delete = section(&reference, "kronik secret delete");
+        for text in [flat(&help.to_string()), flat(delete)] {
+            assert!(
+                text.contains("every version of a built-in secret"),
+                "{text}"
+            );
+            assert!(
+                text.contains("without erasing its encrypted values"),
+                "{text}"
+            );
+            assert!(text.contains("operations.md#secret-retention"), "{text}");
+        }
     }
 
     /// #1521: the daemon registers each webhook once per source, as

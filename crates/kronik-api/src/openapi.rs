@@ -719,7 +719,7 @@ pub const OPERATIONS: &[Operation] = &[
     Operation {
         method: "DELETE",
         path: "/v1/secrets/{name}",
-        summary: "Delete every version of a secret",
+        summary: "Disable every version of a built-in secret without erasing its encrypted values",
         query: &[],
         request: Some(schema::<SecretDeleteRequest>),
         answer: Answer::Json(schema::<SecretDeleteResponse>),
