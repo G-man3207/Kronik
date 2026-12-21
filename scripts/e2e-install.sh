@@ -60,9 +60,21 @@ for _ in $(seq 1 50); do
     sleep 0.1
 done
 
+mkdir "$work/upgrade"
+fixture="$PWD/tests/compatibility/v0.4.0"
+python3 -c 'import json, sys; print(json.load(sys.stdin)["dummy_master_key"])' \
+    <"$fixture/manifest.json" >"$work/upgrade/master.key"
+awk -v dir="$work/upgrade" '
+    /^### / { node = ($0 == "### Single node") }
+    node && /^```sh$/ { step++; shell = 1; next }
+    /^```$/ { shell = 0 }
+    node && shell { print > (dir "/" step ".sh") }
+' docs/guides/operations.md
+
 docker run --rm --name "$name" --network host \
     -e RUNSC="${RUNSC:-0}" -e PORT="$port" \
     -v "$release:/release:ro" -v "$work/bad:/bad:ro" -v "$work/unsigned:/unsigned:ro" \
+    -v "$work/upgrade:/upgrade:ro" -v "$fixture/data:/fixture:ro" \
     ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b bash -euo pipefail -c '
 apt-get update -qq >/dev/null
 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates bzip2 >/dev/null
@@ -104,5 +116,29 @@ if [ "$RUNSC" = 1 ]; then
     cat /tmp/doctor.txt
     grep -q -E "^  pass  runsc +/usr/local/bin/runsc release-" /tmp/doctor.txt
 fi
+echo "== 5. single-node upgrade from the operations guide"
+(
+    cd /release
+    export KRONIK_BASE_URL=file:///release
+    live=/usr/local/bin/kronik
+    old=$(stat -c %i "$live")
+    . /upgrade/1.sh
+    candidate=$(stat -c %i "$stage/kronik")
+    test "$candidate" != "$old"
+    test "$(stat -c %i "$live")" = "$old"
+    cp -R /fixture /history
+    mkdir /etc/kronik
+    printf "[server]\ndata_dir = \"/history\"\n[keys]\nmaster_key_file = \"/etc/kronik/master.key\"\n" > /etc/kronik/kronik.toml
+    if . /upgrade/2.sh >/tmp/refusal 2>&1; then
+        echo "FAIL: upgrade without the master key"; exit 1
+    fi
+    grep MASTER_KEY_MISSING /tmp/refusal
+    test "$(stat -c %i "$live")" = "$old"
+    install -m 600 /upgrade/master.key /etc/kronik/master.key
+    . /upgrade/2.sh
+    test -s /history/upgrade/*.json
+    test "$(stat -c %i "$live")" = "$candidate"
+    test "$(stat -c %i "$stage/kronik.previous")" = "$old"
+)
 echo "PASS: install.sh"
 '

@@ -3788,9 +3788,9 @@ a member on the old binary could be elected to it:
 1. `kronik node drain <member> --reason "..."`: a drained member is given no
    shard, so it refuses none while its binary changes (see [Maintenance of
    one member](#maintenance-of-one-member)).
-2. Install the new binary and run `sudo kronik upgrade check --window 6h
-   --config /etc/kronik/kronik.toml` on that member. Go on only if it
-   passes for every shard.
+2. Stage, check and switch the binary on that member as in steps 1 and 2
+   of [Single node](#single-node). The check must pass for every shard
+   before you replace the service executable.
 3. Restart the member, and end its drain with `kronik node drain <member>
    --end --reason "..."` once it follows every shard.
 4. `kronik cluster status` shows who leads each shard. A shard that comes to
@@ -3814,21 +3814,57 @@ The new binary must check data written by another engine before it can
 serve it. Without a passing check, startup stops with `ENGINE_VERSION_MISMATCH`
 before serving anything. No data is lost, but on data from v0.3.0 or older
 the database tables have already changed (see [Upgrading from v0.3.0 or
-older](#upgrading-from-v030-or-older)). To upgrade a single node:
+older](#upgrading-from-v030-or-older)).
 
-1. Install the new binary (`install.sh` replaces `/usr/local/bin/kronik`;
-   the running daemon keeps the old one).
-2. Check it against the data directory, with the old daemon still running:
+Keep a [backup](https://github.com/G-man3207/Kronik/wiki/Upgrade#procedure)
+that the new release cannot write to. Check `systemctl cat kronik.service`
+for the executable and configuration it actually uses. The steps below
+assume the default paths and a regular file at `/usr/local/bin/kronik`.
+Run them in order in one root shell, stopping on any failure.
 
-   ```sh
-   sudo kronik upgrade check --window 6h --config /etc/kronik/kronik.toml
-   ```
+**1. Stage the signed release.** Get the standalone `install.sh` from the
+[exact release you trust](https://github.com/G-man3207/Kronik/wiki/Installing)
+and run it from its directory. Leave the old daemon running. Without
+`KRONIK_INSTALL_DIR` the installer would replace the executable systemd
+uses on the next restart, even if the check then failed.
 
-3. Only if the check passes, restart: `sudo systemctl restart kronik`.
-   The first start writes an `EngineUpgrade` record to the log and compiles
-   every deployed component again for the new engine, so it takes longer
-   than usual. The old engine's compiled code stays in `<data-dir>/code/`
-   (`*.<old engine>.cwasm`); delete those files once the new binary runs.
+```sh
+bin=/usr/local/bin
+conf=/etc/kronik/kronik.toml
+stage=$(mktemp -d "$bin/.kronik-upgrade.XXXXXXXX") &&
+  echo "Upgrade directory: $stage" &&
+  KRONIK_INSTALL_DIR="$stage" KRONIK_INSTALL_RUNSC=no sh ./install.sh &&
+  "$stage/kronik" --version
+```
+
+**2. Check and switch.** Confirm the version. Use the service's data
+directory and [key source](#the-master-key): if the unit overrides the
+configuration, add the matching `--data-dir` or `--master-key-file` to the
+check (for `LoadCredential=`, use the source file). Supply any environment
+key or KMS credentials to the check as well. Choose a window that covers
+real traffic. Do not use `--dry-run`: the start needs the report.
+
+```sh
+"$stage/kronik" upgrade check --window 6h --config "$conf" &&
+  ln "$bin/kronik" "$stage/kronik.previous" &&
+  cp -a "$stage/kronik-licenses" "$bin/" &&
+  mv -fT "$stage/kronik" "$bin/kronik"
+```
+
+If the check fails or is interrupted, **stop**. The service path still
+names the old binary, even after a reboot. Otherwise the commands keep
+the old binary at `$stage/kronik.previous` and rename the checked file
+over the service executable on the same filesystem. Do not run the
+installer again.
+
+**3. Restart only after the switch succeeds.** Run `systemctl restart
+kronik.service`. Once the API answers, check that `engine` in
+`curl -fsS --unix-socket /run/kronik/api.sock http://localhost/v1/health`
+matches the candidate's `--version`. The first start writes an
+`EngineUpgrade` record to the log and compiles every deployed component
+again for the new engine, so it takes longer than usual. The old engine's
+compiled code stays in `<data-dir>/code/` (`*.<old engine>.cwasm`); delete
+those files once the new binary runs.
 
 The check replays the last `--window` of logical time with the new engine
 and the same code. It reads the data directory, its privacy keystore and
