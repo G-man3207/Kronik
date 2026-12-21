@@ -71,6 +71,7 @@ import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlencode
 
 sys.dont_write_bytecode = True
 from kronikd import Daemon, Violation, artifact  # noqa: E402
@@ -250,6 +251,42 @@ class Turns:
         new.sort(key=lambda t: t["lsn"])
         known.extend(new)
         return new
+
+
+def verify_dead_letters(daemon: Daemon, expected: dict[str, tuple[str, str]], cycle: int) -> int:
+    """Count the complete listing only if it matches all unsafe failures so far."""
+    seen = set()
+    path = "/v1/dead-letters"
+    while True:
+        try:
+            status, body = daemon.api("GET", path)
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            raise Violation(f"cycle {cycle}: {path}: invalid JSON: {e}") from e
+        if status != 200:
+            raise Violation(f"cycle {cycle}: {path}: HTTP {status} {body}")
+        if not isinstance(body, dict) or not isinstance(body.get("dead_letters"), list):
+            raise Violation(f"cycle {cycle}: {path}: malformed dead-letter listing")
+        page = body["dead_letters"]
+        for letter in page:
+            if not isinstance(letter, dict) or not isinstance(letter.get("id"), str):
+                raise Violation(f"cycle {cycle}: malformed dead letter: {letter}")
+            turn_id = letter["id"]
+            if turn_id in seen:
+                raise Violation(f"cycle {cycle}: duplicate dead letter {turn_id}")
+            if expected.get(turn_id) != (letter.get("actor"), letter.get("error_code")):
+                raise Violation(f"cycle {cycle}: unexpected dead letter: {letter}")
+            seen.add(turn_id)
+        after = body.get("next")
+        if after is None:
+            break
+        if not page or after != page[-1]["id"]:
+            raise Violation(f"cycle {cycle}: {path}: invalid dead-letter cursor {after!r}")
+        path = "/v1/dead-letters?" + urlencode({"after": after})
+
+    if len(seen) != len(expected):
+        missing = next(turn_id for turn_id in expected if turn_id not in seen)
+        raise Violation(f"cycle {cycle}: missing dead letter {missing} for {expected[missing][0]}")
+    return len(seen)
 
 
 def digest(data):
@@ -452,7 +489,7 @@ def main():
     counters = [f"/counter/c{i}/increment" for i in range(4)]
     notes = [f"/notes/n{i}" for i in range(4)]
     actors = [f"counter/c{i}" for i in range(4)] + [f"notes/n{i}" for i in range(4)] + ["counter/probe"]
-    explained = set()  # actors whose dead letter an unknown unsafe outcome explains
+    expected_letters = {}
     durable_time = 0
     recoveries = []
     report = {"cycles": 0, "acknowledged": 0, "retried_keys": 0, "rebuild_checks": 0, "unsafe_sent": 0,
@@ -592,18 +629,15 @@ def main():
                     continue
                 if len(turns.by[f"counter/{actor}"]) > 1:
                     raise Violation(f"cycle {cycle}: {actor}'s one message gave several turns")
-                outcome = turns.by[f"counter/{actor}"][0]["outcome"]
+                turn = turns.by[f"counter/{actor}"][0]
+                outcome = turn["outcome"]
                 if outcome["kind"] == "committed":
                     continue
                 if kind == "unsafe" and outcome.get("error_code") == "EFFECT_OUTCOME_UNKNOWN":
-                    explained.add(f"counter/{actor}")
-                    report["unsafe_dead_letters"] += 1
+                    expected_letters[turn["turn_id"]] = (f"counter/{actor}", outcome["error_code"])
                     continue
                 raise Violation(f"cycle {cycle}: {actor} ended {outcome}")
-            _, body = daemon.api("GET", "/v1/dead-letters")
-            for dl in body.get("dead_letters", []):
-                if dl["actor"] not in explained or dl["error_code"] != "EFFECT_OUTCOME_UNKNOWN":
-                    raise Violation(f"cycle {cycle}: a dead letter no unsafe outcome explains: {dl}")
+            report["unsafe_dead_letters"] = verify_dead_letters(daemon, expected_letters, cycle)
 
             if args.verify_every and cycle % args.verify_every == 0:
                 rebuild_check(daemon, data)
