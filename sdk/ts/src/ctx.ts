@@ -13,7 +13,7 @@ import type { ActorRef, Output } from 'kronik:actor/types@0.1.1';
 import { accept, type AcceptOptions, type FrameLike, sendNowFailure, toWitFrame } from './connections.ts';
 import { Blobs, readBlob } from './blobs.ts';
 import { hostError } from './errors.ts';
-import { BlobRef, FetchResponse, type FetchRequest, json, Message, type OutgoingMessage, own, Secret, text, toJson, toWitMessage, toWitRequest } from './http.ts';
+import { BlobRef, FetchResponse, type FetchRequest, json, logText, Message, type OutgoingMessage, own, Secret, text, toJson, toWitMessage, toWitRequest } from './http.ts';
 import { hasOrderBy, SqlRows, toSql, type SqlParam } from './sql.ts';
 
 const encoder = new TextEncoder();
@@ -56,7 +56,10 @@ export class State {
     stateSet(key, typeof value === 'string' ? encoder.encode(value) : value);
   }
 
-  /** Sets `key` to `value` as JSON, tagged with the turn's default subject. */
+  /**
+   * Sets `key` to `value` as JSON, tagged with the turn's default subject.
+   * A top-level `undefined` throws before the write. Use `null` to store JSON null.
+   */
   setJson(key: string, value: unknown): void {
     stateSet(key, encoder.encode(toJson(value)));
   }
@@ -256,7 +259,7 @@ export class Log {
     emit(
       level,
       message,
-      Object.entries(fields).map(([k, v]) => [k, typeof v === 'string' ? v : toJson(v, 'null')]),
+      Object.entries(fields).map(([k, v]) => [k, logText(v)]),
     );
   }
 
@@ -356,7 +359,7 @@ export class Ctx {
     return accept(options);
   }
 
-  /** An HTTP response with `value` as a JSON body. */
+  /** An HTTP response with `value` as a JSON body. A top-level `undefined` throws; use `status` for no body. */
   json(status: number, value: unknown): Output {
     const body = encoder.encode(toJson(value));
     return { tag: 'http', val: { status, headers: [{ name: 'content-type', value: 'application/json' }], body: { tag: 'inline', val: body } } };

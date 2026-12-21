@@ -32,6 +32,23 @@ const sum = (b: Uint8Array) => {
 };
 const bytes = (b: Uint8Array) => new Uint8Array(b);
 
+test('missing JSON fails before a file title is written or returned', async (t) => {
+  const host = await TestHost.start({ dir: fixture });
+  t.after(() => host.close());
+  const save = (body: unknown) => host.http('POST', '/files/a/title', { body });
+  assert.equal((await save({ title: 'Original' })).json(), 'Original');
+  for (const body of [{}, { custom: true }]) {
+    const preview = await host.http('POST', '/files/a/title?preview=1', { body });
+    for (const response of [preview, await save(body)]) {
+      assert.equal(response.status, 400);
+      assert.deepEqual(response.json(), { error: 'json' });
+    }
+    assert.equal(await host.stateJson('files/a', 'title'), 'Original');
+  }
+  assert.equal((await save({ title: null })).json(), null);
+  assert.equal(await host.stateJson('files/a', 'title'), null);
+});
+
 test('an actor reads, answers, writes and sends blobs', async (t) => {
   const host = await TestHost.start({ dir: fixture });
   t.after(() => host.close());

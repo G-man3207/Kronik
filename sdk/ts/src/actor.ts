@@ -7,7 +7,7 @@ import { type Closed, closedOf, IncomingFrame, OpenRequest, refusal, toOpenReply
 import { readBlob } from './blobs.ts';
 import { Ctx } from './ctx.ts';
 import { Rejected } from './errors.ts';
-import { Message, Request, toJson } from './http.ts';
+import { logText, Message, Request } from './http.ts';
 
 /** A timer this actor scheduled, arriving as an input. */
 export interface Timer {
@@ -90,7 +90,7 @@ const consoleLevels: Array<[string, Level]> = [
 ];
 for (const [method, level] of consoleLevels) {
   (console as unknown as Record<string, unknown>)[method] = (...args: unknown[]) => {
-    emit(level, args.map((a) => (typeof a === 'string' ? a : (toJson(a, 'null') ?? String(a)))).join(' '), []);
+    emit(level, args.map(logText).join(' '), []);
   };
 }
 

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { explainTopic, hostError, KronikError } from '../src/errors.ts';
-import { BlobRef, encodeBody, FetchResponse, json, Message, own, Request, Secret, toJson, toWitMessage, toWitRequest } from '../src/http.ts';
+import { BlobRef, encodeBody, FetchResponse, json, logText, Message, own, Request, Secret, toJson, toWitMessage, toWitRequest } from '../src/http.ts';
 import { fromSql, hasOrderBy, SqlRows, toSql } from '../src/sql.ts';
 import { accept, closedOf, Frame, IncomingFrame, OpenRequest, OutcomeUnknown, refusal, sendNowFailure, toOpenReply, toWitFrame } from '../src/connections.ts';
 
@@ -87,6 +87,15 @@ test('ORDER BY detection skips literals, identifiers and comments', () => {
   for (const s of withoutOrderBy) assert.ok(!hasOrderBy(s), s);
 });
 
+test('JSON requires a top-level value but allows nested optional properties', () => {
+  const bigintThenMissing = [1n, undefined];
+  for (const value of [undefined, { toJSON: () => undefined }, { toJSON: () => bigintThenMissing.shift() }]) {
+    assert.throws(() => toJson(value), (e: unknown) => e instanceof KronikError && e.kind === 'json' && e.topic === 'message');
+  }
+  assert.equal(toJson({ optional: undefined, items: [undefined] }), '{"items":[null]}');
+  assert.equal(logText(undefined), 'undefined');
+});
+
 test('bodies, JSON and requests', () => {
   assert.equal(encodeBody('hi').contentType, 'text/plain; charset=utf-8');
   assert.equal(encodeBody({ a: 1n }).contentType, 'application/json');
@@ -101,7 +110,7 @@ test('bodies, JSON and requests', () => {
   }
   assert.throws(() => encodeBody({ x: NaN }), KronikError);
   assert.throws(() => Frame.json(Infinity), KronikError);
-  assert.equal(toJson({ x: NaN, big: 5n }, 'null'), '{"x":null,"big":5}');
+  assert.equal(logText({ x: NaN, big: 5n }), '{"x":null,"big":5}');
   const inherited = Object.assign(Object.create({ hidden: NaN }), { n: null });
   assert.equal(toJson(inherited), '{"n":null}');
   assert.equal(toJson({ at: new Date(0), n: null, v: { toJSON: () => 1 } }), '{"at":"1970-01-01T00:00:00.000Z","n":null,"v":1}');
@@ -319,7 +328,7 @@ test('messages carry blobs both ways (M26)', () => {
       { hash: b.hash, size: 1048577n },
     ],
   });
-  assert.deepEqual(toWitMessage({ name: 'tick' }).blobs, []);
+  assert.deepEqual(toWitMessage({ name: 'tick' }), { name: 'tick', contentType: '', body: new Uint8Array(), blobs: [] });
   const incoming = new Message({ name: 'shared', contentType: 'text/plain', body: new Uint8Array(), blobs: [{ hash: a.hash, size: 5n }] });
   assert.equal(incoming.blobs.length, 1);
   assert.ok(incoming.blobs[0] instanceof BlobRef);

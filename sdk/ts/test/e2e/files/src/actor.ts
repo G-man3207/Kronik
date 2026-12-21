@@ -77,6 +77,18 @@ export default actor({
   capabilities: ['http:store.test'],
   async http(req, ctx) {
     switch (req.param('op')) {
+      case 'title': {
+        const { title, custom } = req.json<{ title?: string | null; custom?: boolean }>();
+        const value = custom ? { toJSON: () => title } : title;
+        try {
+          if (req.queryParam('preview')) return ctx.json(200, value);
+          ctx.state.setJson('title', value);
+        } catch (e) {
+          if (!(e instanceof KronikError)) throw e;
+          return ctx.json(400, { error: e.kind });
+        }
+        return ctx.json(200, ctx.state.getJson('title'));
+      }
       case 'info': {
         const blob = req.blob;
         return ctx.json(200, {
