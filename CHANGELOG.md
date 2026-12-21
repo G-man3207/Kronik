@@ -6,6 +6,11 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **`kronik fleet enroll` identifies local client key failures (#2243).**
+  If a dry run succeeds but enrollment cannot read or create the key, check
+  for symbolic links in the data directory path. The [operations guide](docs/guides/operations.md#fleet)
+  shows how to inspect the paths the service sees.
+
 - **`kronik build --dir` uses the Rust project's Cargo target directory
   (#2219).** When a project set `build.target-dir` in `.cargo/config.toml`,
   building from outside it could copy an older component into `dist/` or

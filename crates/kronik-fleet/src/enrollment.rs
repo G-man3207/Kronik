@@ -25,6 +25,8 @@ const MAX_PEM_BYTES: usize = 262_144;
 pub enum FleetError {
     #[error("invalid fleet configuration: {0}")]
     Invalid(&'static str),
+    #[error("cannot {0} the local fleet client key ({1})")]
+    ClientKey(&'static str, std::io::ErrorKind),
     #[error("fleet controller unavailable; enrollment outcome may be unknown")]
     Unavailable,
     #[error("fleet controller rejected the request")]
@@ -226,10 +228,10 @@ impl ControllerClient {
                 env.fs
                     .write_secure_new(self.key_path.clone(), Bytes::from_owner(pem))
                     .await
-                    .map_err(|_| FleetError::Persistence)?;
+                    .map_err(|error| FleetError::ClientKey("create", error.kind()))?;
                 return Ok(key);
             }
-            Err(_) => return Err(FleetError::Invalid("protected local client key file")),
+            Err(error) => return Err(FleetError::ClientKey("read", error.kind())),
         };
         let text =
             std::str::from_utf8(&material).map_err(|_| FleetError::Invalid("local key PEM"))?;

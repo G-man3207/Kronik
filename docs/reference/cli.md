@@ -3866,8 +3866,10 @@ durably creates its owned
 private leaf key and CSR; normal bootstrap does not require a manually supplied
 client certificate. The trusted issuer's returned certificate must match that
 exact request and CSR. No private key is sent to the controller or generated
-production root introduced. Dry-run creates no key, certificate, durable grant or
-remote enrollment and consumes no one-time credential.
+production root introduced. Dry-run reads the configured CA and checks the plan,
+but does not test the [local client key path](../guides/operations.md#fleet),
+create credentials or a durable grant, consume a one-time credential or contact
+the controller.
 
 Initial enrollment requires exactly one explicit credential source; the daemon
 rejects a missing credential with `BAD_REQUEST`. Prefer `--token-file` or

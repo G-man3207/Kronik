@@ -1112,6 +1112,40 @@ cluster = "payments"
 scopes = ["read", "fork", "propose"]
 ```
 
+**If the dry run works but enrollment cannot read or create the local
+client key**, check the daemon's paths before contacting the controller.
+`fleet enroll --dry-run` reads `ca_file` and checks the plan. It does not
+test the client key path, create credentials, consume a one-time token or
+contact the controller.
+
+Kronik refuses symbolic links **anywhere** in `ca_file` and in the paths to
+`<data_dir>/keys/fleet/client.key` and `bearer`, including in `data_dir`
+itself. The same private-file rules as for the CA apply to both local files.
+The daemon creates `fleet/` if missing; to write there it must own that
+directory and nobody else may have access (`0700`).
+
+With systemd, inspect the paths in the running service's mount namespace.
+Substitute the configured paths below. `namei -ln` shows owners and modes
+without following links or printing file contents. A missing `fleet/` or
+`client.key` is normal before the first enrollment.
+
+```sh
+pid=$(systemctl show kronik.service -p MainPID --value)
+ps -p "$pid" -o euid=
+sudo nsenter --target "$pid" --mount -- namei -ln \
+  /etc/kronik/fleet-controller-ca.pem /var/lib/kronik/keys/fleet/client.key
+```
+
+For example, with `DynamicUser=yes` and `StateDirectory=kronik`,
+`/var/lib/kronik` can be a link. If the service sees the same private state
+directory at `/var/lib/private/kronik` without links, set `[server] data_dir`
+to that real path and restart. Verify the directory and owner first. Keep
+the service isolation and private modes; do not copy the keys. On an initial
+local key failure the controller received nothing: retry with the same
+one-time token. A controller refusal instead says the controller rejected
+the request. Follow the [retry instruction](../reference/cli.md#kronik-fleet-enroll)
+in the error.
+
 On a [cluster](#a-cluster) the member that leads shard 0 holds the
 enrollment and its outbound connection. Give every member the same `[fleet]`
 table, and its own private copy of `ca_file`: a member that starts to lead

@@ -134,7 +134,16 @@ fn enrollment_error(error: FleetError, spent: bool) -> ApiError {
     } else {
         "retry with the same one-time token"
     };
-    ApiError::new(code, format!("fleet enrollment failed: {error}; {retry}"))
+    let failure = ApiError::new(code, format!("fleet enrollment failed: {error}; {retry}"));
+    if matches!(error, FleetError::ClientKey(..)) {
+        failure.with_hint(
+            "Check <data_dir>/keys/fleet/client.key as seen by the daemon. No component, \
+             including data_dir, may be a symlink. The daemon must own the private fleet \
+             directory (0700) and key (0600).",
+        )
+    } else {
+        failure
+    }
 }
 fn next_epoch(record: Option<&EnrollmentRecord>) -> Result<u64, ApiError> {
     record
@@ -2494,6 +2503,59 @@ mod tests {
                 .headers
                 .contains(&("authorization".to_owned(), "Bearer once".to_owned()))
         );
+    }
+
+    #[tokio::test]
+    async fn a_symlink_in_the_data_path_stops_enrollment_before_contacting_the_controller() {
+        let (dir, fleet, network, _) = setup().await;
+        network.reply.store(true, Ordering::SeqCst);
+        let alias = dir.path().join("state");
+        std::os::unix::fs::symlink(dir.path(), &alias).unwrap();
+        let mut config = fleet.config.clone();
+        config.controller.client_key_file = alias.join("keys/fleet/client.key");
+        let linked = Fleet::open(
+            fleet.node.clone(),
+            fleet.tokens.clone(),
+            config,
+            alias.join("keys/fleet/bearer"),
+            fleet.startup_original.clone(),
+        )
+        .await
+        .unwrap();
+        let preview = linked
+            .enroll("unix:uid=0", request(None, true), authority(&linked))
+            .await
+            .unwrap();
+        assert!(preview.dry_run && preview.plan.is_some());
+        assert!(!dir.path().join("keys/fleet").exists());
+
+        let token = "unused-credential";
+        let error = linked
+            .enroll(
+                "unix:uid=0",
+                request(Some(token), false),
+                authority(&linked),
+            )
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.code, ErrorCode::BadRequest);
+        assert!(error.message.contains("read the local fleet client key"));
+        assert!(error.message.contains("retry with the same one-time token"));
+        assert!(!error.to_json().to_string().contains(token));
+        let hint = error.hint.unwrap();
+        assert!(hint.contains("data_dir") && hint.contains("symlink"));
+        assert!(linked.status().unwrap().state.is_none());
+        assert!(!dir.path().join("keys/fleet").exists());
+        assert!(network.requests.lock().unwrap().is_empty());
+
+        let enrolled = fleet
+            .enroll("unix:uid=0", request(Some(token), false), authority(&fleet))
+            .await
+            .unwrap();
+        assert_eq!(enrolled.state.unwrap().phase, EnrollmentPhase::Active);
+        assert!(fleet.config.controller.client_key_file.is_file());
+        assert_eq!(network.requests.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

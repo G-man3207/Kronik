@@ -217,6 +217,8 @@ It stops with this code too when another user could have written the API tokens 
 
 `kronik doctor` reports this code for a malformed `[ship] endpoint`. Use an HTTP or HTTPS URL with brackets around an IPv6 address, such as `https://[::1]` or `http://[::1]:9000`. A valid endpoint that cannot be reached gives `UNAVAILABLE`.
 
+If `kronik fleet enroll` cannot read or create the local client key, check `<data_dir>/keys/fleet/client.key` as seen by the service. Neither this path nor `ca_file` may contain a symbolic link, even in a parent directory. Use the real path and check private ownership and permissions. A dry run checks the CA and plan, not access to the client key.
+
 `kronik cluster join` refuses an address that still belongs to a member. For a lost or rolled-back disk, fence that member and run `kronik cluster leave --lost <MEMBER_ID> --reason <REASON>` on shard 0's leader first. Do not restart the old disk. Join from an empty directory for a fresh id.
 
 The message names the field or value that is wrong. Fix it and send the request again, or start the daemon again; the same input always gives the same error.
