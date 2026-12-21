@@ -48,8 +48,9 @@ personal data unless your token has `pii:read`.
 
 - `list_actors` lists actors as `kind/key`, with their number of turns and
   their last turn id.
-- `inspect_actor` with `{"actor": "kind/key"}` gives an actor's state:
-  key-value entries and SQL tables.
+- `inspect_actor` with `{"actor": "kind/key"}` gives key-value entries in
+  `state`. If the actor uses SQL, `sql.tables` lists table names and row
+  counts. Otherwise `sql` is `null`.
 - The resource `kronik://config` shows the deployments (which code runs for
   each kind), the grants (which effects each kind may make, against which
   targets), the limits and the policy rules in force.

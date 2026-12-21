@@ -73,7 +73,7 @@ const TOOLS: &[Spec] = &[
             result(json!({
                 "actor": {"type": "object"},
                 "state": {"type": "array", "items": {"type": "object", "description": "{key, text, base64, subject, lsn}"}},
-                "sql": {"type": "object", "description": "{tables: [{name, rows}]}"}
+                "sql": {"type": ["object", "null"], "description": "{tables: [{name, rows}]} or null if the actor has no SQL state."}
             }))
         },
     },
