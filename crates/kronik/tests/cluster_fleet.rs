@@ -177,6 +177,61 @@ impl Drop for Controller {
     }
 }
 
+#[test]
+fn fleet_summarizes_enrollment_but_json_keeps_the_complete_record() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let mut controller = Controller::new(dir);
+    let command = common::Daemon::command(
+        env!("CARGO_BIN_EXE_kronik"),
+        dir,
+        Some(&controller.section()),
+    );
+    let daemon = common::Daemon::spawn(dir, command);
+    let fleet = |args: &[&str]| {
+        let out = common::command()
+            .arg("--socket")
+            .arg(daemon.socket())
+            .arg("fleet")
+            .args(args)
+            .output()
+            .unwrap();
+        let out = common::Out::from(out);
+        assert_eq!(out.code, 0, "{out:?}");
+        out
+    };
+    let url = controller.url();
+    let preview = fleet(&["--json", "enroll", &url, "--reason", REASON, "--dry-run"]).json();
+    controller.admit("one-time", &preview["plan"]);
+    let enrolled = fleet(&["enroll", &url, "--token", "one-time", "--reason", REASON]);
+    let status = fleet(&["status"]);
+    assert_eq!(enrolled.stdout, status.stdout);
+    assert_eq!(
+        status.stdout,
+        format!(
+            "Fleet enrollment: active (epoch 1)\n  Controller    {url}\n  Scopes        read, operate\nLocal admission: allowed\n"
+        )
+    );
+    let json = fleet(&["--json", "status"]).json();
+    assert_eq!(json, daemon.api("GET", "/v1/fleet", Value::Null));
+    for key in ["csr_der", "client_cert_der"] {
+        assert!(json["state"][key][0].is_number(), "{key}");
+    }
+
+    let preview = fleet(&["revoke", "--reason", REASON, "--dry-run"]);
+    assert_eq!(
+        preview.stdout,
+        format!("Dry run: revoke; nothing changed\n{}", status.stdout)
+    );
+    let revoked = fleet(&["revoke", "--reason", REASON]);
+    assert!(
+        revoked
+            .stdout
+            .starts_with("Fleet enrollment: revoked (epoch 1)\n")
+    );
+    assert!(revoked.stdout.ends_with("Local admission: blocked\n"));
+}
+
 fn increment() -> Value {
     json!({"name": "increment", "reason": REASON})
 }

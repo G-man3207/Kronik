@@ -3889,6 +3889,9 @@ The daemon decides whether recovery matches its existing durable request;
 omission cannot create a new grant, consume another credential or fall back to
 permissive enrollment.
 
+A dry run shows the proposed controller and scopes separately from the current
+enrollment. Use `kronik --json fleet enroll ...` for the full API response.
+
 A failed enrollment's message says which retry fits. "Retry with the same
 one-time token" means the daemon failed before it recorded the request, for
 example on an unreadable `ca_file`: the token was not sent, so keep it and run
@@ -3916,8 +3919,16 @@ kronik fleet enroll https://controller.example.com:7443 \
 Reads `GET /v1/fleet`, showing the daemon's actual enrollment status. This is
 an ordinary API request, not an offline configuration inspection. `--socket`
 still selects a reachable local Unix API when the controller is unavailable.
-Human output renders the API response as indented JSON; `--json` prints the
-response unchanged, without inventing an installation identity.
+The summary distinguishes a missing `[fleet]` section from a configured
+daemon that has not enrolled. When there is an enrollment, it shows the
+phase, epoch, controller and scopes. Local admission tells you whether
+the daemon allows fleet requests, **not** whether the controller is connected.
+If admission failed, the summary includes the error and recovery hint when
+available.
+
+Scripts should use `--json` with `fleet enroll`, `fleet status` and
+`fleet revoke` for the complete [FleetStatus](json.md#fleetstatus) response,
+including the certificate and signing request bytes omitted from the summary.
 
 On a cluster, ask the member that leads shard 0. After another member has
 taken shard 0, the enrollment is `active` there with `admitting: false` and
@@ -3926,6 +3937,7 @@ that enrolled: see [`[fleet]`](../guides/operations.md#fleet) for the recovery.
 
 ```sh
 kronik fleet status
+kronik --json fleet status
 ```
 
 ## kronik fleet revoke
@@ -3936,6 +3948,8 @@ Revokes enrollment using the ordinary `POST /v1/fleet/revoke` API. It remains
 available through the daemon's Unix socket and has no alternate privileged
 offline path. The daemon checks the API caller's authorization, records the
 reason and enforces dry-run semantics.
+A dry run shows the unchanged enrollment. After revocation the summary
+shows `revoked` at the same epoch with local admission blocked.
 
 ```sh
 kronik fleet revoke --reason "revoke the owned fixture's enrollment" --dry-run

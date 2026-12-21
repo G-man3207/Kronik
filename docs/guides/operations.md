@@ -1078,7 +1078,7 @@ Outbound enrollment with a fleet controller (M29, [ADR
 `kronik fleet enroll` uses this section and refuses a `<URL>` argument other
 than `url`. The controller cannot replace the CA, identity or scopes in a
 reply: they are pinned here and in the durable enrollment plan. While the
-table is absent, `kronik fleet status` answers `configured: false` and
+table is absent, `kronik --json fleet status` answers `configured: false` and
 `kronik fleet enroll` and `kronik fleet revoke` answer `UNAVAILABLE`. M29 is
 not accepted yet, so these keys may still change.
 
@@ -1096,7 +1096,7 @@ run the command with a one-time credential. The enrollment itself is durable
 in the log; changing a pinned value after it is active does not silently
 re-enroll the node, so revoke first and then enroll with the new values.
 Until the node is enrolled again it admits no fleet request, and it says so:
-`kronik fleet status` reports `admitting: false` with
+`kronik --json fleet status` reports `admitting: false` with
 `admission_error: "BAD_REQUEST"` and a `recovery_hint`, and the daemon logs
 one warning at start that names the parts of the plan that differ
 (`controller_url`, `identity`, `scopes` or `ca_sha256`). Restoring the
@@ -1163,7 +1163,7 @@ member takes shard 0:
   to another shard after that shard's leader knows the new leader of shard 0
   is refused before it is queued.
 - The new leader opens no connection and admits no fleet request. `kronik
-  fleet status` there shows the enrollment as `active` with
+  --json fleet status` there shows the enrollment as `active` with
   `admitting: false`, `admission_error: "UNAVAILABLE"` and a `recovery_hint`.
   The local API and CLI work as before.
 
@@ -1179,7 +1179,7 @@ kronik fleet status
 kronik fleet revoke --reason "shard 0 moved to this member"
 kronik fleet enroll https://controller.example.com:7443 \
   --token-file /run/secrets/fleet-enrollment --reason "shard 0 moved to this member"
-kronik fleet status   # admitting: true, the next epoch
+kronik fleet status   # Local admission: allowed, at the next epoch
 ```
 
 The revocation ends the former member's bearer on the whole cluster. If that
