@@ -185,6 +185,25 @@ fn explain_needs_no_daemon() {
 }
 
 #[test]
+fn fork_create_help_explains_when_values_are_masked() {
+    let o: Out = common::command()
+        .args(["fork", "create", "--help"])
+        .output()
+        .unwrap()
+        .into();
+    assert_eq!(o.code, 0, "{o:?}");
+    let help = o.stdout.split_whitespace().collect::<Vec<_>>().join(" ");
+    for want in [
+        "--no-pii",
+        "subject-tagged values as pseudonyms",
+        "even when privacy mode is off",
+        "automatic for tokens without pii:read",
+    ] {
+        assert!(help.contains(want), "{want}: {o:?}");
+    }
+}
+
+#[test]
 fn version_flag_prints_kronik_wasmtime_and_engine_versions() {
     let output = Command::new(KRONIK).arg("--version").output().unwrap();
     assert!(
@@ -1122,8 +1141,6 @@ fn m3_commands_against_a_daemon() {
         &d.run(&["proposals", "show", "p-000000000000"]),
         "PROPOSAL_NOT_FOUND",
     );
-    // A fork without personal data is recorded as one; privacy mode (M8)
-    // gives the flag its effect.
     let o = d.run(&[
         "--json", "fork", "create", "--at", "now", "--no-pii", "--reason", "x",
     ]);

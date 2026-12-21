@@ -41,9 +41,10 @@ is self-contained for the `kronik-policy` implementer.
   answered from production's recording (§3.5), or by a stub rule, or
   `FailClosed`. `[fork] live_allowlist` (hosts) may allow replay-safe GETs to
   listed hosts; empty by default, and nothing else ever leaves.
-- **`--no-pii`**: the fork reads no subject keys (privacy mode, M8);
-  until then the flag is recorded and values with a subject are redacted
-  in the diff anyway (§5.4).
+- **`--no-pii`**: the fork's actors read pseudonyms in place of
+  subject-tagged values, whether recorded plain or sealed
+  ([M8 privacy](m8-privacy.md) §9). The diff redacts subject-tagged
+  values with or without the flag (§5.4).
 
 ## 3. Replay
 
@@ -910,9 +911,9 @@ differs from it:
   authority than the URL (`HTTP_HOST_REFUSED`, #2058), is denied in the
   same words, ahead of stub rules, simulators and the live allowlist
   (#1508). A recorded effect is still answered from its recording.
-- **`--no-pii`** is accepted on fork create and propose and recorded in
-  `options.no_pii` and `BranchCreated.no_pii`; until privacy mode (M8)
-  nothing is sealed, so it changes no value.
+- **`fork create` and `propose`** record the effective setting in
+  `options.no_pii` and `BranchCreated.no_pii`. For tokens without
+  `pii:read` it is always true, even if the caller did not request masking.
 - **Codes**: unknown proposals answer `PROPOSAL_NOT_FOUND`, unknown epochs
   `DEPLOYMENT_NOT_FOUND`.
 - **Preview inputs (M11)**: a preview fork's requests run under causal

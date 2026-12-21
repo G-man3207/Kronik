@@ -387,7 +387,7 @@
 16 7df09f31440cdcc3c88e crates/kronik/tests/blobs_cli.rs
 3 cba10deec4ab8a984290 crates/kronik/tests/blobs_kill.rs
 2 79ba4e20ee1739f24405 crates/kronik/tests/blobs_streaming.rs
-57 39379e88a52f65f653ed crates/kronik/tests/cli.rs
+55 1e8e56d6bb7d800c9e19 crates/kronik/tests/cli.rs
 7 5a05135e35fecb2c3737 crates/kronik/tests/cluster_blobs.rs
 10 1be422c255592ae3cb95 crates/kronik/tests/cluster_nonroot.rs
 13 9f0aa8267cbf70528d1d crates/kronik/tests/cluster_rejoin_empty.rs
