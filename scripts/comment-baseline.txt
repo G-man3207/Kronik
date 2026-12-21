@@ -269,7 +269,7 @@
 33 0bd90e8cf3ea4fbc696f crates/kronik-sched/src/snapshots/retention_tests.rs
 6 64471157f6f9d7e21404 crates/kronik-sched/src/timers.rs
 6 be18b9c9c4f54065f152 crates/kronik-sched/src/upgrade.rs
-19 cc0c4a8ec8745929297e crates/kronik-sched/tests/blob_erasure.rs
+18 c960fdcecf7256869099 crates/kronik-sched/tests/blob_erasure.rs
 8 ece13a2d1d943ea55245 crates/kronik-sched/tests/blob_gc.rs
 29 3257b8bf20f81215fda0 crates/kronik-sched/tests/blob_holds.rs
 20 ad53e3727c570e486204 crates/kronik-sched/tests/blobs.rs
@@ -308,7 +308,7 @@
 5 66e0e6b7624974b08075 crates/kronik-sim/src/exec.rs
 10 9301fbb7e205c75b42c7 crates/kronik-sim/src/fs.rs
 6 f3b4e9f0bd5038401c8d crates/kronik-sim/src/lib.rs
-109 153fa42da00b31f2b1a5 crates/kronik-sim/src/scenario.rs
+106 1e46f9de26081156c4d3 crates/kronik-sim/src/scenario.rs
 76 4c7a3ab6f1fea9e0b1f4 crates/kronik-sim/src/scenario/blobs.rs
 33 e47b0f80e596f6fde512 crates/kronik-sim/src/scenario/connections.rs
 51 fbe047c2c95a1204dab9 crates/kronik-sim/src/scenario/secrets.rs

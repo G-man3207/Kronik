@@ -6,6 +6,17 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **An erased blob's file stays deleted when a writer of its subject ends
+  after the erasure (#2406).** A guest's writer, an upload or an effect
+  response of a subject that began before the subject's erasure and
+  finished just after it still named its blob. When its bytes were those of
+  a blob the erasure had just deleted, the file came back under the same
+  name: `privacy erase` answered with the erased blob's file on disk, and
+  `privacy status` reported the erasure pending until something deleted it
+  again. The store now checks the erasure under the lock that the erasure's
+  deletion takes, and such a writer names no file: its finish answers
+  `erased`, and an upload `SUBJECT_ERASED`.
+
 - **A cluster promote under steady traffic says why it cannot catch up
   (#2406).** Each catch-up round rebuilds the proposal's window on every
   member, so it ends about as far behind as it takes, often more than the

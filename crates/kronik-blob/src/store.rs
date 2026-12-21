@@ -103,6 +103,10 @@ pub trait KeyAccess: Send + Sync {
     fn identity_key(&self, subject: &str, version: u32) -> KeyAnswer;
 }
 
+/// Whether a subject is erased through a key version
+/// ([`BlobStore::guard_erasures`]).
+pub type ErasedThrough = Arc<dyn Fn(&str, u32) -> bool + Send + Sync>;
+
 /// No keys at all: plain blobs only.
 pub struct NoKeys;
 
@@ -165,6 +169,8 @@ pub struct BlobStore {
     undeleted: Mutex<BTreeMap<PathBuf, WriterRegistration>>,
     /// The harness's mutation ([`StoreConfig::mutation`]).
     pub(crate) mutation: Option<Mutation>,
+    /// What [`BlobStore::guard_erasures`] set.
+    erasures: Mutex<Option<ErasedThrough>>,
 }
 
 fn shard_dirs(root: &Path) -> impl Iterator<Item = PathBuf> + '_ {
@@ -222,7 +228,29 @@ impl BlobStore {
             writers: Arc::new(Writers::default()),
             undeleted: Mutex::new(BTreeMap::new()),
             mutation: cfg.mutation,
+            erasures: Mutex::new(None),
         })
+    }
+
+    /// From now on, a writer's blob of a subject that `erased` says is
+    /// erased through the blob's key version is refused: its finish names
+    /// no file, claims none, and answers [`BlobError::Erased`] (M26 §9.3).
+    /// It is asked under the claim lock that [`BlobStore::delete_erased`]
+    /// takes, so a writer that began before an erasure never names a file
+    /// again after the erasure deleted it (#2406). The node that runs on the
+    /// store sets it at start.
+    pub fn guard_erasures(&self, erased: ErasedThrough) {
+        *lock(&self.erasures) = Some(erased);
+    }
+
+    /// Whether `meta` is a subject's blob erased through its key version
+    /// ([`BlobStore::guard_erasures`]).
+    fn erased(&self, meta: &BlobMeta) -> bool {
+        let Some(subject) = &meta.subject else {
+            return false;
+        };
+        let erased = lock(&self.erasures).clone();
+        erased.is_some_and(|erased| erased(subject, meta.key_version))
     }
 
     pub fn env(&self) -> &Env {
@@ -493,6 +521,8 @@ impl BlobStore {
     /// directory's claim lock (ADR 0117 §6, ADR 0120 §5). Without one, names
     /// `part` as the object and adds it to `lease`; with no `part`, claims
     /// nothing and answers false. True when an existing object was claimed.
+    /// A writer's blob (`writer`) that [`BlobStore::guard_erasures`] says is
+    /// erased is neither claimed nor named: [`BlobError::Erased`].
     async fn install_or_claim(
         &self,
         space: &Space,
@@ -500,6 +530,7 @@ impl BlobStore {
         sealed: bool,
         part: Option<&Path>,
         lease: &Lease,
+        writer: bool,
     ) -> Result<bool, BlobError> {
         let object = self.object_path(space, &meta.id);
         let dir_path = object
@@ -509,6 +540,9 @@ impl BlobStore {
         let dir = self.dir(&dir_path);
         let fs = &self.env.fs;
         let _claim = dir.claim.lock().await;
+        if writer && self.erased(meta) {
+            return Err(BlobError::Erased);
+        }
         let claimable = match fs.open(object.clone(), OpenMode::Read).await {
             Ok(file) => existing_matches(&*file, meta, sealed).await?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => false,
@@ -593,7 +627,10 @@ impl BlobStore {
         {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return if self.install_or_claim(to, meta, false, None, lease).await? {
+                return if self
+                    .install_or_claim(to, meta, false, None, lease, false)
+                    .await?
+                {
                     Ok(())
                 } else {
                     Err(BlobError::NotFound(meta.id))
@@ -651,7 +688,7 @@ impl BlobStore {
                 .sync_data()
                 .await
                 .map_err(|e| BlobError::io("syncing a blob", e))?;
-            self.install_or_claim(to, meta, header.sealed, Some(&part), lease)
+            self.install_or_claim(to, meta, header.sealed, Some(&part), lease, false)
                 .await
         }
         .await;
@@ -684,7 +721,7 @@ impl BlobStore {
         self.prepare(&Space::Main).await?;
         let Some(part) = part else {
             return self
-                .install_or_claim(&Space::Main, meta, false, None, lease)
+                .install_or_claim(&Space::Main, meta, false, None, lease, false)
                 .await;
         };
         self.check_reserve()?;
@@ -708,7 +745,7 @@ impl BlobStore {
             return Err(corrupt("the file is not the blob its name says".into()));
         }
         drop(file);
-        self.install_or_claim(&Space::Main, meta, header.sealed, Some(part), lease)
+        self.install_or_claim(&Space::Main, meta, header.sealed, Some(part), lease, false)
             .await
             .map(|_claimed| true)
     }
@@ -1031,7 +1068,7 @@ impl BlobWriter {
             .ok_or_else(|| BlobError::Invalid("a finished writer".into()))?;
         let claimed = self
             .store
-            .install_or_claim(&self.space, &meta, sealed, Some(&part), &self.lease)
+            .install_or_claim(&self.space, &meta, sealed, Some(&part), &self.lease, true)
             .await?;
         self.part = None;
         if claimed {

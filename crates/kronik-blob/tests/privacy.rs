@@ -185,6 +185,76 @@ async fn erased_blobs_files_go_and_a_read_says_erased() {
     );
 }
 
+/// §9.3, #2406: writers of a subject that began before its erasure and
+/// finish after it name no file and claim none. One finishes over the
+/// erased blob's file before the erasure's deletion, the other after it
+/// under the same name: both answer `Erased`, the file stays deleted and
+/// neither leaves a part file. A newer key version of the subject and
+/// another subject are written as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_writer_finishing_after_its_subjects_erasure_names_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path()).await;
+    let keys = TestKeys::default();
+    let erased = Arc::new(AtomicBool::new(false));
+    let flag = erased.clone();
+    store.guard_erasures(Arc::new(move |subject, version| {
+        subject == "user:1" && version <= 1 && flag.load(Ordering::Relaxed)
+    }));
+    let data = content(5, FRAME_SIZE + 10);
+    let stored = put(&store, Some(keys.plain("user:1")), &data, usize::MAX).await;
+    let mut writers = Vec::new();
+    for _ in 0..2 {
+        let mut w = store
+            .writer(
+                Space::Main,
+                Some(keys.plain("user:1")),
+                u64::MAX,
+                store.leases().take("test"),
+            )
+            .await
+            .unwrap();
+        w.write(&data).await.unwrap();
+        writers.push(w);
+    }
+    let (naming, claiming) = (writers.pop().unwrap(), writers.pop().unwrap());
+    erased.store(true, Ordering::Relaxed);
+    assert_eq!(claiming.finish().await.unwrap_err(), BlobError::Erased);
+    assert_eq!(
+        store
+            .delete_erased(&Space::Main, &[stored.id])
+            .await
+            .unwrap()
+            .0,
+        1
+    );
+    assert_eq!(naming.finish().await.unwrap_err(), BlobError::Erased);
+    assert!(!object(dir.path(), &stored).exists());
+    for _ in 0..200 {
+        if store.live_writers().is_empty() {
+            break;
+        }
+        store
+            .env()
+            .clock
+            .sleep(std::time::Duration::from_millis(10))
+            .await;
+    }
+    assert!(store.live_writers().is_empty());
+    assert_eq!(tmp_files(dir.path()), 0);
+
+    let newer = put(
+        &store,
+        Some(keys.keys("user:1", 2, false)),
+        &data,
+        usize::MAX,
+    )
+    .await;
+    let other = put(&store, Some(keys.plain("user:2")), &data, usize::MAX).await;
+    assert!(object(dir.path(), &newer).exists());
+    assert!(object(dir.path(), &other).exists());
+}
+
 /// What a pass over main's space keeps: nothing but `kept`; `erased` names
 /// the erased subjects.
 struct TestRoots {

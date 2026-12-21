@@ -1257,6 +1257,16 @@ impl Node {
             .bind_node(Arc::downgrade(&node))
             .map_err(|error| StartError::Corrupt(error.to_string()))?;
         node.hub.bind(Arc::downgrade(&node), last);
+        if let Some(blobs) = &node.blobs {
+            let me = Arc::downgrade(&node);
+            blobs.guard_erasures(Arc::new(move |subject: &str, version: u32| {
+                me.upgrade().is_some_and(|n| {
+                    lock(&n.erasure_marks)
+                        .erased_through(subject)
+                        .is_some_and(|through| version <= through)
+                })
+            }));
+        }
         let mut startup = NativeStartupGuard(Some(node.clone()));
         if let Some(runtime) = &node.secret_runtime {
             runtime

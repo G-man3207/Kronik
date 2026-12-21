@@ -1953,6 +1953,17 @@ impl World {
     }
 }
 
+/// The SQL condition on a `blob_pins` row `p` of a saved call outcome that
+/// a retention pass prunes below `floor` (`prune_blob_pins`): a rebuild
+/// keeps it, so it is not compared, and it keeps no blob (M26 §5.4).
+fn pruned_call_pins(p: &str, floor: Lsn) -> String {
+    format!(
+        "{p}.source = {} AND {p}.lsn < {floor} \
+         AND NOT EXISTS (SELECT 1 FROM open_turns o WHERE o.lsn < {p}.lsn)",
+        kronik_store::db::blob_source::DELIVERY
+    )
+}
+
 /// The derived state a rebuild from the log must reproduce: the state hash
 /// (the tables a snapshot hashes) and the open turns and recorded effects
 /// of unfinished turns, which the next start re-runs.
@@ -1989,25 +2000,15 @@ fn derived_state(store: &Store, blob_floor: Lsn) -> Result<String, String> {
         } else {
             cols
         };
-        // The pins of saved call outcomes a retention pass prunes below the
-        // floor (`prune_blob_pins`), which a rebuild keeps: not compared,
-        // and they keep no row of the index either.
-        let pruned = |p: &str| {
-            format!(
-                "{p}.source = {} AND {p}.lsn < {blob_floor} \
-                 AND NOT EXISTS (SELECT 1 FROM open_turns o WHERE o.lsn < {p}.lsn)",
-                kronik_store::db::blob_source::DELIVERY
-            )
-        };
         let only = if table == "blobs" {
             format!(
                 " WHERE erased = 0 AND (last_ref_lsn >= {blob_floor} \
                  OR EXISTS (SELECT 1 FROM blob_pins p WHERE p.hash = blobs.hash AND NOT ({})) \
                  OR EXISTS (SELECT 1 FROM blob_refs h WHERE h.hash = blobs.hash))",
-                pruned("p")
+                pruned_call_pins("p", blob_floor)
             )
         } else if table == "blob_pins" && blob_floor > 1 {
-            format!(" WHERE NOT ({})", pruned("blob_pins"))
+            format!(" WHERE NOT ({})", pruned_call_pins("blob_pins", blob_floor))
         } else {
             String::new()
         };
