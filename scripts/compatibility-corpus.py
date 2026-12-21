@@ -45,6 +45,7 @@ REPORTED_VERSION = {"v0.1.0": "kronik 0.1.0-dev"}
 # case, stays exactly as it was.
 BLOBS_AND_CONNECTIONS = (5, 0)
 SCENARIOS = ["counter", "notes", "blobs", "connections"]
+NOTES = ("released alpha", "released beta")
 BLOB_THRESHOLD = 64 << 10
 # The size of each blob of the scenario: above the threshold, at most 300 KB
 # and so far below a corpus file's 2 MiB.
@@ -595,6 +596,15 @@ def check_observations(manifest):
     return extended
 
 
+def check_actors(daemon, observations):
+    for name in ("counter", "notes", "sink"):
+        released = observations[name]
+        actor = f"{released['actor']['kind']}/{released['actor']['key']}"
+        now = checked_api(daemon, "GET", f"/v1/actors/{actor}")
+        if not agrees(released, now):
+            raise Violation(f"candidate changed {actor}: expected {released}, got {now}")
+
+
 def check_blobs(daemon, observed):
     """The candidate reads every blob of the corpus back byte for byte, holds
     it live and whole, keeps it for every reason the producer's node did,
@@ -754,7 +764,7 @@ def producer(args):
         stable_lsn = checked_api(daemon, "GET", "/v1/health")["applied_lsn"]
         for _ in range(5):
             message(daemon, "counter/a", "increment")
-        for text in ("released alpha", "released beta"):
+        for text in NOTES:
             message(daemon, "notes/a", "add", text)
         signature = message(daemon, "counter/a", "hmac", "compat-key\nrecorded data")["reply"]["text"]
         message(daemon, "counter/a", "forward", "sink")
@@ -819,8 +829,8 @@ def compare_integrity_hashes(manifest, after, candidate_revision):
     """The durable-path half of the compatibility contract (I16): log_hash is
     the producer's path and must not change across revisions; state_hash is
     the daemon's internal projection, which legitimately gains milestone
-    bookkeeping (M22/M23/M28) at an engine boundary -- M6's upgrade check and
-    the identity replays are the semantic comparators across revisions. When
+    bookkeeping (M22/M23/M28) at an engine boundary. The upgrade check,
+    identity replays and live actor reads compare behavior across revisions. When
     the candidate revision differs from the producer's, a state_hash change is
     recorded as an explicit delta instead of failing; a log_hash change, or a
     state_hash change at the same revision, still fails."""
@@ -890,6 +900,7 @@ def verify(args):
         after = checked_api(daemon, "GET", f"/v1/integrity?through={manifest['integrity']['applied_lsn']}")
         if after.get("through_lsn") != manifest["integrity"]["applied_lsn"]:
             raise Violation("candidate did not confirm the requested historical integrity bound; use a candidate supporting through_lsn")
+        state_hash_delta = compare_integrity_hashes(manifest, after, args.revision)
         checked_api(daemon, "POST", "/v1/forks", {"at": manifest["stable_lsn"], "name": "released-identity", "reason": REASON})
         replays = {}
         for mode in ("isolated", "continuous"):
@@ -900,16 +911,15 @@ def verify(args):
             if extended:
                 check_replay_coverage(checked_api(daemon, "GET", "/v1/forks/released-identity/diff"), observations)
             replays[mode] = summary
+        check_actors(daemon, observations)
+        notes = message(daemon, "notes/a", "list")["reply"]["text"]
+        if notes != "".join(f"{text} [-]\n" for text in NOTES):
+            raise Violation(f"candidate changed the contents of notes/a: {notes!r}")
         if message(daemon, "counter/a", "hmac", "compat-key\nrecorded data")["reply"]["text"] != observations["hmac"]:
             raise Violation("candidate changed actual historical key-backed effect result")
         if extended:
             check_blobs(daemon, observations["blobs"])
             check_connections(daemon, args.port, observations["connections"])
-        # The durable path (log hash, replays, keyed effects) is the contract
-        # per I16; the internal state projection legitimately gains milestone
-        # bookkeeping (M22/M23/M28) across a producer-revision boundary, and
-        # M6's upgrade check above is the semantic comparator across revisions.
-        state_hash_delta = compare_integrity_hashes(manifest, after, args.revision)
         result = {"format": "kronik.compatibility-proof/v1", "release": manifest["release"],
                   "producer_revision": manifest["producer_revision"], "candidate_revision": args.revision,
                   "candidate_binary_sha256": digest(binary), "manifest_sha256": digest(manifest_file),

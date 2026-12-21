@@ -511,7 +511,7 @@
 1 0b8e8202a91d4db311bc scripts/cluster-secrets.py
 19 67ddc8590069b3ed007f scripts/cluster-sim.sh
 3 d98abf0f7d241f0a784c scripts/cluster-slow-call.py
-48 87d5b5e3c0277b661d6c scripts/compatibility-corpus.py
+44 d34f88bfb66ef7871eca scripts/compatibility-corpus.py
 22 60fa7f16a93536f3e12b scripts/dst.sh
 41 4a7513a91228a64252be scripts/e2e-acme-pebble.sh
 4 44be545ce1b446b3b7e5 scripts/e2e-events.py
