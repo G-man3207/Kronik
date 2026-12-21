@@ -2277,6 +2277,11 @@ fn sandbox_echo(prefix: &str, extra: &[&str], memory: u64) -> (PathBuf, Cleanup,
         .keep();
     let cleanup = Cleanup(dir.clone());
     let d = Daemon::start_with(&dir, extra);
+    add_sandbox_echo(&d, memory);
+    (dir, cleanup, d)
+}
+
+fn add_sandbox_echo(d: &Daemon, memory: u64) {
     let image = format!("oci-layout:{}", layout().canonicalize().unwrap().display());
     d.ok(
         "POST",
@@ -2287,7 +2292,6 @@ fn sandbox_echo(prefix: &str, extra: &[&str], memory: u64) -> (PathBuf, Cleanup,
     d.wait_until("echo running", |d| {
         d.foreign("echo")["status"]["state"] == "running"
     });
-    (dir, cleanup, d)
 }
 
 /// `runsc state`'s status of the production sandbox of `name`.
@@ -2302,6 +2306,90 @@ fn sandbox_status(dir: &Path, name: &str) -> String {
         .ok()
         .and_then(|v| v["status"].as_str().map(str::to_owned))
         .unwrap_or_default()
+}
+
+#[test]
+fn a_paused_sandbox_recovers_when_runsc_returns_after_a_checkpoint() {
+    if !should_run() {
+        return;
+    }
+    let dir = tempfile::Builder::new()
+        .prefix("kronik-m14-recovery-")
+        .tempdir_in("/var/tmp")
+        .unwrap()
+        .keep();
+    let _cleanup = Cleanup(dir.clone());
+    let runtime = dir.join("runsc");
+    std::fs::write(
+        &runtime,
+        format!(
+            r#"#!/bin/sh
+set -e
+if [ "$3" = pause ]; then
+    {RUNSC} "$@"
+    rm "$0"
+else
+    exec {RUNSC} "$@"
+fi
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let d = Daemon::start_config(&dir, &[], &format!("runsc_path = {runtime:?}\n"));
+    add_sandbox_echo(&d, 512 << 20);
+    let wasm = base64::engine::general_purpose::STANDARD
+        .encode(std::fs::read(Path::new(ROOT).join("tests/guests/counter.wasm")).unwrap());
+    d.ok(
+        "POST",
+        "/v1/deployments",
+        json!({"wasm_base64": wasm, "reason": "m14 test"}),
+    );
+    d.ok(
+        "POST",
+        "/v1/grants",
+        json!({"kind": "counter", "capability": "foreign:echo", "reason": "m14 test"}),
+    );
+    assert_eq!(d.fetch("GET foreign://echo/healthz"), "200 ok");
+    d.ok("POST", "/v1/snapshots", json!({"reason": "m14 test"}));
+    d.wait_until("a failed removal while runsc is missing", |d| {
+        d.serve_log().contains("removing the paused sandbox failed")
+    });
+    let status = &d.foreign("echo")["status"];
+    assert_eq!(status["state"], "stopping", "{status}");
+    assert_eq!(status["restarts"], 0);
+    assert!(status["last_exit"].is_null() && status["next_start_ms"].is_null());
+    let error = status["error"].as_str().unwrap();
+    assert!(error.contains("runsc resume failed") && error.contains("runsc kill failed"));
+    let log = d.serve_log();
+    for message in ["did not resume", "foreign checkpoint failed"] {
+        let line = log.lines().find(|l| l.contains(message)).expect(message);
+        assert!(line.contains(error), "{line}");
+        assert!(
+            !line.contains("killed") && !line.contains("restart"),
+            "{line}"
+        );
+    }
+    assert_eq!(sandbox_status(&dir, "echo"), "paused");
+    assert_eq!(newest_checkpoint(&d, "echo"), 0);
+    let reply = d.fetch("GET foreign://echo/healthz");
+    assert!(reply.contains("FOREIGN_UNAVAILABLE"), "{reply}");
+
+    std::os::unix::fs::symlink(RUNSC, runtime).unwrap();
+    d.wait_until("echo running again", |d| {
+        d.foreign("echo")["status"]["state"] == "running"
+    });
+    let status = &d.foreign("echo")["status"];
+    assert_eq!(status["starts"], 2, "{status}");
+    assert_eq!(status["restarts"], 1);
+    assert!(status["error"].is_null());
+    assert_eq!(
+        containers(RUNSC, &dir.join("run/runsc"), "-quiet"),
+        [kronik_foreign::container_id("echo")]
+    );
+    assert_eq!(d.fetch("GET foreign://echo/healthz"), "200 ok");
+    d.ok("POST", "/v1/snapshots", json!({"reason": "m14 test"}));
+    assert_ne!(newest_checkpoint(&d, "echo"), 0, "{}", d.serve_log());
 }
 
 /// Review M14-H1: a client that leaves `POST /v1/snapshots` while a sandbox

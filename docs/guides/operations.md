@@ -4430,6 +4430,12 @@ shows as `oom` in `kronik foreign list` and in the daemon log. Sandboxes
 never outlive the daemon: at start, the daemon removes whatever an earlier
 run left behind.
 
+If a gVisor actor cannot resume after a checkpoint, `kronik foreign list`
+shows `stopping` and the result of the attempt to kill it. If `runsc` is
+unavailable, restore it at `[foreign] runsc_path`. The supervisor retries
+forced removal with backoff and starts a replacement only after the old
+sandbox exits. Calls return `FOREIGN_UNAVAILABLE` while it is stopping.
+
 What each started actor costs is in [`/metrics`](#metrics-and-healthz):
 `kronik_foreign_cpu_seconds`, `kronik_foreign_memory_bytes` and
 `kronik_foreign_pids`, by `isolation` and `name`, read from the sandbox's cgroup

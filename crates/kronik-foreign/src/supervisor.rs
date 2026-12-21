@@ -455,6 +455,15 @@ impl Actor {
         self.changed.notify_waiters();
     }
 
+    pub(crate) fn stop_after_checkpoint(&self, env: &Env, error: &str) {
+        self.update(env, |s| {
+            if s.state == State::Running {
+                s.state = State::Stopping;
+                s.error = Some(error.to_owned());
+            }
+        });
+    }
+
     fn stopping(&self) -> bool {
         self.stopping.load(Ordering::Acquire)
     }
@@ -577,7 +586,7 @@ pub(crate) async fn supervise(ctx: Arc<Ctx>, a: Arc<Actor>) {
                     s.state = State::Running;
                     s.error = None;
                 });
-                match watch(&a, &child).await {
+                match watch(&ctx, &a, &child).await {
                     Watch::Stop => {
                         a.update(&env, |s| s.state = State::Stopping);
                         stop_running(&ctx, &a, child).await;
@@ -637,13 +646,28 @@ enum Watch {
     Exited(Option<i32>),
 }
 
-/// Waits for the child to exit or for a stop request. The child's output
-/// is capped as it is written (`Stdio::Log`), so nothing rotates here.
-async fn watch(a: &Actor, child: &Arc<dyn Process>) -> Watch {
-    tokio::select! {
-        biased;
-        () = a.stop.notified() => Watch::Stop,
-        r = child.wait() => Watch::Exited(r.ok().flatten()),
+/// A failed checkpoint resume puts this run in `stopping`. Keep watching
+/// the same child while forcing the sandbox down, even across a runsc outage.
+async fn watch(ctx: &Ctx, a: &Actor, child: &Arc<dyn Process>) -> Watch {
+    let mut exit = child.wait();
+    let mut attempts = 0;
+    loop {
+        let changed = a.changed.notified();
+        let stopping = lock(&a.status).state == State::Stopping;
+        tokio::select! {
+            biased;
+            () = a.stop.notified() => return Watch::Stop,
+            r = &mut exit => return Watch::Exited(r.ok().flatten()),
+            () = changed => continue,
+            () = async { ctx.env.clock.sleep(backoff(attempts + 1)).await }, if stopping => {}
+        }
+        attempts += 1;
+        let id = container_id(a.name());
+        let delete = a.runtime.delete(&id, &ctx.paths.log(a.name()));
+        let result = run_quick(&ctx.env, delete, COMMAND_TIMEOUT).await;
+        if !matches!(result, Ok(Some(0))) {
+            tracing::warn!(foreign = a.name(), error = %quick_failure(result), "removing the paused sandbox failed; retrying");
+        }
     }
 }
 
@@ -753,7 +777,7 @@ fn oom_kills(dir: &Path) -> u64 {
 }
 
 /// How a short runtime command that did not exit 0 ended, for a message.
-fn quick_failure(r: std::io::Result<Option<i32>>) -> String {
+pub(crate) fn quick_failure(r: std::io::Result<Option<i32>>) -> String {
     r.map_or_else(|e| e.to_string(), |code| describe_exit(Ok(code)))
 }
 
