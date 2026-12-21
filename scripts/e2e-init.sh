@@ -12,21 +12,45 @@
 # needs npm (Node.js 22.20 or later) and network access to npm; Rust needs
 # rustup and crates.io; Python needs python3 3.11 or later.
 set -euo pipefail
+
+selection="${E2E_INIT_LANGS-ts rust}"
+read -ra langs <<<"${selection//[[:space:]]/ }"
+if (( ${#langs[@]} == 0 )); then
+    echo "error: E2E_INIT_LANGS must name at least one of ts rust python go" >&2
+    exit 2
+fi
+for lang in "${langs[@]}"; do
+    case "$lang" in
+        ts|rust|python|go) ;;
+        *) echo "error: unknown language in E2E_INIT_LANGS: $lang" >&2; exit 2 ;;
+    esac
+done
+has() { [[ " ${langs[*]} " == *" $1 "* ]]; }
+
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 . scripts/lib.sh
+scripts="$PWD/scripts"
 
 bin="$(realpath "${KRONIK_BIN:-${CARGO_TARGET_DIR:-target}/release/kronik}")"
 dir="${1:-/var/tmp/kronik-e2e-init}"
 acceptance_workdir "$dir"
 CDPATH='' cd -P -- "$dir/"
 
-langs="${E2E_INIT_LANGS:-ts rust}"
 tools="${KRONIK_SDK_TOOLS:-$HOME/.cache/kronik/sdk-tools}"
-has() { [[ " $langs " == *" $1 "* ]]; }
 
 if has ts; then
 "$bin" init --lang ts shop-ts
-(cd shop-ts && npm install --no-audit --no-fund && KRONIK_BIN="$bin" npm test && "$bin" build)
+(
+    cd shop-ts
+    npm install --no-audit --no-fund
+    KRONIK_BIN="$bin" NODE_OPTIONS="${NODE_OPTIONS:-} --test-reporter=tap" npm test |
+        awk '{ print } /^ok [0-9]+ - every key counts on its own$/ { passed = 1 }
+            END { exit !passed }' || {
+            echo "error: the generated TypeScript actor test did not pass" >&2
+            exit 1
+        }
+    "$bin" build
+)
 # --json (docs/reference/json.md): unchanged inputs keep the component.
 (cd shop-ts && "$bin" --json build) | python3 -c '
 import json, sys
@@ -64,7 +88,7 @@ assert c["next"][-2:] == ["kronik build", "kronik deploy dist/shop-rs.wasm --rea
 
     mv shop-rs/src/lib.rs.bak shop-rs/src/lib.rs
     rm shop-rs/.cargo/config.toml
-    (cd shop-rs && KRONIK_BIN="$bin" cargo test && "$bin" build)
+    (cd shop-rs && KRONIK_BIN="$bin" "$scripts/cargo-test-ran.sh" && "$bin" build)
     cmp "$dist" "shop-rs/target/$artifact"
 )
 fi
@@ -77,7 +101,7 @@ assert c["kind"] == "shop-py" and c["lang"] == "python" and "pyproject.toml" in 
 assert c["next"][1].endswith("install-sdk-tools.sh  # once: the pinned toolchains"), c
 assert c["next"][2] == "python3 -m unittest discover -s tests", c
 '
-(cd shop-py && KRONIK_BIN="$bin" KRONIK_SDK_TOOLS="$tools" python3 -m unittest discover -s tests &&
+(cd shop-py && KRONIK_BIN="$bin" KRONIK_SDK_TOOLS="$tools" "$scripts/unittest-ran.sh" -s tests &&
     KRONIK_SDK_TOOLS="$tools" "$bin" build && test -s dist/shop-py.wasm)
 fi
 
@@ -88,8 +112,9 @@ c = json.load(sys.stdin)
 assert c["kind"] == "shop-go" and c["lang"] == "go" and "go.mod" in c["files"], c
 assert c["next"][2] == "go test ./test", c
 '
-(cd shop-go && KRONIK_BIN="$bin" KRONIK_SDK_TOOLS="$tools" PATH="$tools/bin:$PATH" GOTOOLCHAIN=local go test ./test &&
+(cd shop-go && KRONIK_BIN="$bin" KRONIK_SDK_TOOLS="$tools" PATH="$tools/bin:$PATH" GOTOOLCHAIN=local \
+    "$scripts/go-test-ran.sh" -count=1 ./test &&
     KRONIK_SDK_TOOLS="$tools" "$bin" build && test -s dist/shop-go.wasm)
 fi
 
-echo "PASS: kronik init, the projects' tests and kronik build, for $langs (in $dir)"
+echo "PASS: kronik init, the projects' tests and kronik build, for ${langs[*]} (in $dir)"
