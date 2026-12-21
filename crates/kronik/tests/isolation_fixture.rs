@@ -20,6 +20,8 @@
 
 #[path = "../src/cli/http.rs"]
 pub(crate) mod cli_http;
+#[path = "../src/cli/render/shell.rs"]
+mod cli_shell;
 #[path = "../src/config.rs"]
 mod config;
 #[path = "../src/init.rs"]
@@ -28,6 +30,7 @@ mod init;
 mod proof_guard;
 mod cli {
     pub(crate) use crate::cli_http as http;
+    pub(crate) use crate::cli_shell::shell_quote;
     pub fn report_error(_: bool, error: &kronik_core::error::ApiError) -> std::process::ExitCode {
         eprintln!("{error:?}");
         std::process::ExitCode::FAILURE

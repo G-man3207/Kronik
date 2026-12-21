@@ -26,6 +26,10 @@ until the v1.0 compatibility promise takes effect.
   can no longer make the main or wildcard certificate check pass. A missing
   certificate warns; an unreadable one fails with `CERTIFICATE_INVALID`.
 
+- **`serve --init` shows how to check the same installation again
+  (#2281).** The `kronik doctor` command under `Next` names the verified
+  configuration file and includes `--rootless` for the nonroot service.
+
 - **The gateway orders an ACME certificate for new names on restart
   (#2270).** Adding or replacing a name in `[tls] domains` no longer
   leaves it without a matching certificate until the old one is due for

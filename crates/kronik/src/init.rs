@@ -1305,11 +1305,11 @@ pub fn run(
     selected_key: Option<&Path>,
     json: bool,
 ) -> std::process::ExitCode {
+    let config_path = config_path.unwrap_or(Path::new(DEFAULT_PATH));
     match InitHost::production(selected_key).and_then(|host| {
         if !args.dry_run {
             reject_hidden_executable(&host.exe)?;
         }
-        let config_path = config_path.unwrap_or(Path::new(DEFAULT_PATH));
         // Before the steps: an install that fails because of it prints no
         // plan. On stderr, so that stdout stays one object with --json.
         if let Some(warning) = hidden_configuration(config_path) {
@@ -1326,7 +1326,8 @@ pub fn run(
             }
             if !out.dry_run {
                 println!(
-                    "Kronik runs as kronik.service. Next:\n  kronik doctor\n  journalctl -u kronik -f"
+                    "Kronik runs as kronik.service. Next:\n  {}\n  journalctl -u kronik -f",
+                    doctor_command(out.mode, config_path)
                 );
                 print_warnings(&out.warnings);
                 if !args.domain.is_empty() {
@@ -1348,6 +1349,15 @@ pub fn run(
             crate::cli::report_error(json, &api)
         }
     }
+}
+
+fn doctor_command(mode: Mode, config: &Path) -> String {
+    let rootless = match mode {
+        Mode::Root => "",
+        Mode::Rootless => " --rootless",
+    };
+    let config = crate::cli::shell_quote(&config.to_string_lossy());
+    format!("kronik doctor{rootless} --config {config}")
 }
 
 /// What `serve --init` says at the end about the warnings of `kronik doctor`:
@@ -2619,6 +2629,24 @@ mod tests {
             said,
             ["kept", "created", "updated", "deleted", "checked", "ran"]
         );
+    }
+
+    #[test]
+    fn the_next_doctor_command_checks_the_installation_just_verified() {
+        use super::*;
+        for (mode, command) in [
+            (Mode::Root, "kronik doctor"),
+            (Mode::Rootless, "kronik doctor --rootless"),
+        ] {
+            assert_eq!(
+                doctor_command(mode, Path::new(DEFAULT_PATH)),
+                format!("{command} --config {DEFAULT_PATH}")
+            );
+            assert_eq!(
+                doctor_command(mode, Path::new("/etc/kronik/second $site.toml")),
+                format!("{command} --config '/etc/kronik/second $site.toml'")
+            );
+        }
     }
 
     /// Which service `--init` installs by default is `DEFAULT_MODE` and
