@@ -498,7 +498,8 @@ def reject_stale(root, proposal, previous_sha):
     deployments = operator(root, "deployments", "list")
     assert before["status"] == "evaluated"
     env = dict(os.environ, GITHUB_SHA=previous_sha, INPUT_COMMAND="promote",
-               INPUT_PROPOSAL=proposal, INPUT_ENVIRONMENT="kronik-production")
+               INPUT_PROPOSAL=proposal, INPUT_DIFF_HASH=state(root)["proof"]["diff_hash"],
+               INPUT_ENVIRONMENT="kronik-production")
     result = run("python3", ROOT / "action/kronik_action.py", env=env, check=False)
     assert result.returncode != 0, "the actual stale-head promotion must fail"
     assert operator(root, "proposal", "status", proposal) == before

@@ -53,15 +53,21 @@ call is bounded by `timeout` (default 45m, longer than a 30-minute replay)
 plus a margin.
 
 After the merge, a `verify` job (no environment, the `read,propose` token)
-proposes main's components and outputs `proposal-id`; the reviewers of the
-`kronik-production` environment approve the `promote` job (`needs: verify`)
-with that summary in front of them, so the approval stands for that
-proposal. `promote` promotes exactly that id: for `require_approval` it
+proposes main's components and outputs `proposal-id` and `diff-hash`.
+The `kronik-production` reviewers see the full diff hash in the summary.
+Pass both outputs to `promote` as `proposal` and `diff-hash`. A nonempty
+proposal requires a full hash, even for `allow` or an existing approval.
+If the diff changed while the job waited, run verification again and
+review the new diff. A completed promotion can itself change the diff
+during catch-up; repeating that job makes no further change.
+For `require_approval` without an existing approval, `promote`
 first requires an `approved` entry for its environment in GitHub's
 `GET /repos/{repo}/actions/runs/{run_id}/approvals` (`actions: read`) and
 approves with a reason naming the reviewers (on a re-run, only an approval
 whose comment names the proposal id counts); without one it fails and prints
-the `kronik approve` command for a person. It promotes nothing when the branch's head is no longer the run's commit
+the `kronik approve` command for a person. Both commands use `--diff-hash`
+so that the daemon rejects a change even after the job's check.
+It promotes nothing when the branch's head is no longer the run's commit
 (`contents: read`): with a notice (status `skipped`) when a newer push run of
 the workflow for the head is queued, running or finished with success
 (`actions: read`), else it fails: a newer run that failed or was cancelled
