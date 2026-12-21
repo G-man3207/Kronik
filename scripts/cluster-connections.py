@@ -33,8 +33,9 @@ test fails when
 - `kronik connections list` does not show every connection, or an operator's
   close does not reach its client;
 - a connection is still open after `kill -9` of the leader of shard 0, its
-  room does not get one close with the cause `restart`, or clients cannot
-  connect and chat again; or
+  room does not get one close with the cause `restart`, a reconnected SSE
+  stream misses or changes any of the last 100 messages (including one
+  posted while disconnected), or clients cannot chat again; or
 - a call from a counter of any shard to the foreign actor is not answered,
   also on the new leader of shard 0.
 
@@ -48,11 +49,13 @@ import subprocess
 import sys
 import threading
 import time
-
-import cluster_member
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 
+import cluster_member
 from m24_ws import Closed, EventStream, WebSocket
+
+HISTORY_LIMIT = 100
 
 
 def ssh(host, cmd, check=True):
@@ -120,10 +123,15 @@ def post(gateway, path, body, wait):
         time.sleep(0.5)
 
 
+def message(seq, user, text):
+    return json.dumps({"type": "message", "seq": seq, "user": user, "text": text},
+                      separators=(",", ":"))
+
+
 class Client:
     """A WebSocket and an SSE stream of one room; the frames each got."""
 
-    def __init__(self, gateway, room, wait):
+    def __init__(self, gateway, room, wait, last_event_id=None):
         self.gateway, self.room = gateway, room
         self.ws_frames, self.events, self.closed, self.sent = [], [], None, 0
         host, port = gateway.rsplit(":", 1)
@@ -131,7 +139,8 @@ class Client:
         while True:
             try:
                 self.ws = WebSocket(host, int(port), f"/room/{room}/ws?user={room}", timeout=30)
-                self.sse = EventStream(host, int(port), f"/room/{room}/events", timeout=wait)
+                self.sse = EventStream(host, int(port), f"/room/{room}/events",
+                                       last_event_id=last_event_id, timeout=wait)
                 if self.sse.status != 200:
                     raise ConnectionError(f"SSE answered {self.sse.status}")
                 break
@@ -169,9 +178,8 @@ class Client:
         self.send(f"say {n}")
         self.send(f"echo e{n}")
         self.send(f"now-to {self.conn} n{n}")
-        said = json.dumps({"type": "message", "seq": self.sent + 1, "user": self.room,
-                           "text": str(n)}, separators=(",", ":"))
         self.sent += 1
+        said = message(self.sent, self.room, str(n))
         return [said, f"e{n}", f"n{n}", "now ok"], said
 
 
@@ -214,11 +222,12 @@ def main():
         raise SystemExit(f"shard 0 has no leader among {sorted(ms)} now; try again shortly")
     run = f"c{int(time.time()) % 1000000}"
     rooms, failures = [f"{run}-{i:03}" for i in range(a.rooms)], []
+    history = {r: deque(maxlen=HISTORY_LIMIT) for r in rooms}
     pool = ThreadPoolExecutor(16)
     print(f"run {run}: member {lead} leads shard 0", flush=True)
 
-    def connect(member, names):
-        return list(pool.map(lambda r: Client(ms[member]["gateway"], r, a.wait), names))
+    def connect(member, last_event_id=None):
+        return list(pool.map(lambda r: Client(ms[member]["gateway"], r, a.wait, last_event_id), rooms))
 
     def rounds(what, clients, numbers, pause, lost=()):
         """Every client chats a round per number; the frames come back. Of a
@@ -231,6 +240,11 @@ def main():
                 frames, event = c.chat(n)
                 want[c][0].extend(frames)
                 want[c][1].append(event)
+                history[c.room].append(event)
+        check(what, want, lost)
+
+    def check(what, want, lost=()):
+        clients = want.keys()
         deadline = time.time() + a.wait
         def settled(c):
             return len(c.ws_frames) >= len(want[c][0]) and len(c.events) >= len(want[c][1])
@@ -239,6 +253,7 @@ def main():
         bad = unknown = 0
         for c in clients:
             frames = list(c.ws_frames)
+            received = len(c.events)
             if c.shard in lost and unknown_once(frames, want[c][0]):
                 frames, unknown = want[c][0], unknown + 1
             if c.closed or (frames, c.events) != want[c]:
@@ -249,7 +264,7 @@ def main():
                                  "frames part": parted(c.ws_frames, want[c][0]),
                                  "events part": parted(c.events, want[c][1])})
             c.ws_frames.clear()
-            c.events.clear()
+            del c.events[:received]
         print(f"{what}: {len(clients) - bad} of {len(clients)} clients got every frame in order, "
               f"of {len({c.shard for c in clients})} shards"
               + (f", {unknown} with a send-now whose outcome is unknown" if unknown else ""), flush=True)
@@ -286,7 +301,7 @@ def main():
                 return ids
             after = f"--after {page['next']}"
 
-    clients = connect(lead, rooms)
+    clients = connect(lead)
     rounds("chat", clients, range(1), 0.1)
     foreign("foreign calls", lead)
     stopped = []
@@ -354,22 +369,16 @@ def main():
         print("closed: " + ", ".join(f"{len(i)} {c}" for c, i in sorted(causes.items())), flush=True)
         if left or len(causes.get("restart", [])) != 2 * len(clients) - 1:
             failures.append({"left open": len(left), "causes": {c: len(i) for c, i in causes.items()}})
-        # A room that has no connection left still takes messages; its next
-        # SSE client gets them all from the room's history.
-        last = {}
+        last = a.rounds + 2
         for r in rooms:
             got = post(ms[lead]["gateway"], f"/room/{r}/say", "back", a.wait)
-            if got[0] != 200:
-                raise SystemExit(f"room {r} on the new leader: {got}")
-            last[r] = int(got[1])
-        again = connect(lead, rooms)
+            if got[0] != 200 or got[1] != str(last):
+                raise SystemExit(f"room {r} on the new leader: expected sequence {last}, got {got}")
+            history[r].append(message(last, "http", "back"))
+        again = connect(lead, last - HISTORY_LIMIT if last > HISTORY_LIMIT else None)
         for c in again:
-            c.sent = last[c.room]
-        deadline = time.time() + a.wait
-        while time.time() < deadline and any(len(c.events) < c.sent for c in again):
-            time.sleep(0.1)
-        for c in again:
-            c.events.clear()
+            c.sent = last
+        check("recovered history", {c: ([], list(history[c.room])) for c in again})
         rounds("chat on the new gateway", again, range(2), 0.1)
         foreign("foreign calls on the new leader", lead)
         for c in again:
