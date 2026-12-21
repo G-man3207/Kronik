@@ -24,6 +24,12 @@ shards. Then
 2. `--rounds` times over, a subject is erased while the leader of shard 0 is
    killed with `kill -9`, and another while one of the other members is; the
    erasure is made again on the new leader, and the member started again.
+   A kill counts as an interruption only when the erasure command had
+   started on the leader and had not answered when the kill was sent, the
+   kill succeeded, the member's daemon process is gone, and the command had
+   not succeeded by then (on the leader it fails as its daemon dies).
+   Otherwise the subject is erased all the same and a new one is tried,
+   after a shorter wait, up to `--attempts` times.
 
 The test fails when
 
@@ -34,8 +40,10 @@ The test fails when
   snapshot, or a key of it in its keystore, or `kronik privacy status` still
   counts a pending erasure;
 - a value of a subject that is never erased is not what was written, at any
-  time; or
-- a value that an erased subject gets since is not kept.
+  time;
+- a value that an erased subject gets since is not kept; or
+- a round's erasure was never interrupted, or no erasure was interrupted by
+  the death of the leader of shard 0 or by that of another member.
 
 Stopped members are started again at the end, also when the test fails.
 """
@@ -53,6 +61,7 @@ from concurrent.futures import ThreadPoolExecutor
 import cluster_member
 
 DATA = "/var/lib/kronik"
+GONE_WITHIN_TENTHS_OF_S = 100
 
 # The rows and keys of a subject in a member's databases: its keystore, and
 # the state and the snapshots of each shard.
@@ -231,8 +240,43 @@ class Test:
             if found.strip():
                 self.failures.append({what: n, "files": found.split()[:5]})
 
-    def kill(self, n):
-        ssh(self.ms[n]["host"], "systemctl kill -s KILL kronik", check=False)
+    def daemon(self, n):
+        """The main PID of the member's service, or None when it has none."""
+        pid = ssh(self.ms[n]["host"], "systemctl show -p MainPID --value kronik", check=False).strip()
+        return pid if pid.isdigit() and pid != "0" else None
+
+    def interrupted(self, subject, victim, delay):
+        """Erases `subject` on the leader and kills `victim` once the command
+        has run there for `delay` s, at least 20 ms: "interrupted" when the
+        victim's daemon died while the erasure had no answer, else why not."""
+        before = self.daemon(victim)
+        erase = subprocess.Popen(
+            cluster_member.argv(self.ms[self.lead]["host"],
+                                f"echo started && exec kronik privacy erase {subject} {self.why} --json"),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            if erase.stdout.readline().strip() != "started":
+                return "the erasure did not start"
+            if before is None:
+                return "the member had no daemon"
+            time.sleep(max(delay, 0.02))
+            if erase.poll() is not None:
+                return "the erasure answered before the kill"
+            if subprocess.run(
+                    cluster_member.argv(self.ms[victim]["host"], "systemctl kill -s KILL --kill-whom=main kronik"),
+                    capture_output=True, timeout=60).returncode != 0:
+                return "the kill failed"
+            if subprocess.run(
+                    cluster_member.argv(self.ms[victim]["host"],
+                                        f"for i in $(seq {GONE_WITHIN_TENTHS_OF_S}); do "
+                                        f"test -e /proc/{before} || exit 0; sleep 0.1; done; exit 1"),
+                    capture_output=True, timeout=60).returncode != 0:
+                return "the daemon's process did not go"
+            if erase.poll() == 0:
+                return "the erasure succeeded while the daemon died"
+            return "interrupted"
+        finally:
+            erase.communicate(timeout=180)
 
     def start(self, n):
         ssh(self.ms[n]["host"], "systemctl start kronik", check=False)
@@ -257,6 +301,7 @@ def main():
     ap.add_argument("--hosts", nargs="+", required=True, help="the members: SSH targets, or docker:CONTAINER")
     ap.add_argument("--actors", type=int, default=48, help="counter actors")
     ap.add_argument("--rounds", type=int, default=2, help="erasures with a member killed")
+    ap.add_argument("--attempts", type=int, default=6, help="tries to interrupt each such erasure")
     ap.add_argument("--wait", type=float, default=120.0, help="for a new leader and each answer, s")
     a = ap.parse_args()
     t = Test(a)
@@ -292,33 +337,41 @@ def main():
     t.note(first, t.keys[:4])
     t.check("a value of the erased subject since")
 
+    interruptions = {"leader of shard 0": 0, "another member": 0}
     for i in range(2 * a.rounds):
-        subject = f"user:{t.run}-{i}"
-        keys = t.keys[2 * third:]
-        t.note(subject, keys)
-        victim = t.lead if i % 2 == 0 else next(n for n in sorted(t.ms) if n != t.lead)
-        try:
-            with ThreadPoolExecutor(2) as pool:
-                erase = pool.submit(t.cli, f"kronik privacy erase {subject} {t.why} --json", False)
-                time.sleep(random.uniform(0.05, 0.6))
-                pool.submit(t.kill, victim).result()
-                answer = erase.result()
-            print(f"erasure {i}, member {victim} killed: {answer}", flush=True)
-            time.sleep(3)
-            t.find_leader([n for n in sorted(t.ms) if status(t.ms[n]["host"])])
-            again = t.cli(f"kronik privacy erase {subject} {t.why} --json")
-        finally:
-            t.start(victim)
-        t.caught_up()
-        t.check(f"after erasure {i}", gone=[subject])
-        t.erased(subject, again["key_version"], sorted(t.ms))
-        for key in keys:
-            del t.have[key]
+        role = "leader of shard 0" if i % 2 == 0 else "another member"
+        for attempt in range(a.attempts):
+            subject = f"user:{t.run}-{i}-{attempt}"
+            keys = t.keys[2 * third:]
+            t.note(subject, keys)
+            victim = t.lead if i % 2 == 0 else next(n for n in sorted(t.ms) if n != t.lead)
+            try:
+                outcome = t.interrupted(subject, victim, random.uniform(0.05, 0.6) / 2 ** attempt)
+                hit = outcome == "interrupted"
+                print(f"erasure {i}, attempt {attempt}, member {victim} ({role}): {outcome}", flush=True)
+                time.sleep(3)
+                t.find_leader([n for n in sorted(t.ms) if status(t.ms[n]["host"])])
+                again = t.cli(f"kronik privacy erase {subject} {t.why} --json")
+            finally:
+                t.start(victim)
+            t.caught_up()
+            t.check(f"after erasure {i}", gone=[subject])
+            t.erased(subject, again["key_version"], sorted(t.ms))
+            for key in keys:
+                del t.have[key]
+            if hit:
+                interruptions[role] += 1
+                break
+        else:
+            t.failures.append({"erasure": i, "never interrupted by killing": role,
+                               "attempts": a.attempts})
+    t.failures += [{"no erasure interrupted by killing": role}
+                   for role, n in interruptions.items() if not n]
 
     t.check("at the end")
     t.leaks(t.values, "a value in a file of member, at the end")
-    print(json.dumps({"run": t.run, "actors": len(t.keys), "failures": t.failures[:20],
-                      "failed": len(t.failures)}, indent=1))
+    print(json.dumps({"run": t.run, "actors": len(t.keys), "interruptions": interruptions,
+                      "failures": t.failures[:20], "failed": len(t.failures)}, indent=1))
     sys.exit(1 if t.failures else 0)
 
 
