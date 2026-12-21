@@ -378,7 +378,10 @@ interface http-client {
   a template such as `Bearer {}`; the host puts the secret's current value
   in place of `{}` on the wire. It needs the capability `secret:<name>`. The
   value never enters guest memory or the log, which records the secret's
-  name and version hash.
+  name, version hash and header template. Replay uses the recorded secret
+  version with each header's own template from the fork. Changing only
+  that template makes an otherwise identical request an approximate match
+  if the header is part of the HTTP fingerprint.
 - **Idempotency key.** Every request carries `Idempotency-Key:
   hex(blake3(causal key + ordinal))`, the same when the turn runs again; a
   guest's own `Idempotency-Key` header is replaced.
