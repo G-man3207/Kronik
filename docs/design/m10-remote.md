@@ -52,6 +52,10 @@ posted as code and hint with the daemon's address redacted. Every `kronik`
 call is bounded by `timeout` (default 45m, longer than a 30-minute replay)
 plus a margin.
 
+`Kronik proposal` and the comment report the evaluation, not later
+approvals. Requiring a Kronik approval before merge takes a separate
+GitHub App check ([ADR 0227](../adr/0227-pre-merge-approval.md)).
+
 After the merge, a `verify` job (no environment, the `read,propose` token)
 proposes main's components and outputs `proposal-id` and `diff-hash`.
 The `kronik-production` reviewers see the full diff hash in the summary.
