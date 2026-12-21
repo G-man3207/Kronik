@@ -697,7 +697,9 @@ back, still marks its letter resent when it completes: the Dead letters list
 on screen is reloaded and shows the new turn, and the letter, if it is the
 one open, shows that turn instead of Resend; when focus was inside it, focus
 moves to its section. A reload that fails then is shown as its own failure,
-not as the resend's. A dry run is still cancelled with the view.
+not as the resend's. Opening a dead letter replaces the previous form.
+If its dry run is still pending, the UI clears its Working… message and
+ignores the result or error without moving focus from the new selection.
 
 Paging the actor list or the dead-letter list replaces that section. Only
 the latest filter, page or reload fills it: an answer to an earlier one that
