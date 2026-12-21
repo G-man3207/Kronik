@@ -722,9 +722,9 @@ status line how many entries it loaded, such as "Loaded 50 actors." or
 "Loaded 1 dead letters.". The first load of a view says that the view loaded
 instead, and the reload after a resend leaves the status line saying that
 the resend completed. When keyboard focus was inside the section, focus
-moves to the section, as older turns already do. Choosing a row still moves
-focus to that row's detail, and opening a view still moves focus to the view
-heading. The page title names the view and, when the view shows one
+moves to the section. Choosing a row moves focus to its detail unless you
+move to another control while the actor's turns load. Opening a view moves
+focus to the view heading. The page title names the view and, when it shows one
 proposal, turn or dead letter, its id, such as "Kronik · Proposals ·
 p-0123456789ab" or "Kronik · Turn & causal tree · main:12", so browser tabs,
 history entries and screen-reader window announcements tell them apart. Each
@@ -769,8 +769,10 @@ older page only when another entry follows the one on screen: the API's
 `next` is null on the last page, also when the list's length is a multiple
 of the page. If the list changes between requests and the next page is
 empty, the entries stay on screen with a note that no further entries
-follow. In actor history, choosing Older turns moves focus back to the
-history section. The status line announces how many turns were loaded
+follow. In actor history, paging or retrying a load returns focus to the
+history section unless you moved it elsewhere while waiting. For example,
+you can keep typing in **Actor kind** when the turns appear.
+The status line announces how many turns were loaded
 or, if the older page was empty, "No further turns." Next on the actor
 list or the dead-letter list says "No further actors." or "No further dead
 letters." in that case.

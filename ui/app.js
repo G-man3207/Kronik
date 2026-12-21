@@ -115,7 +115,7 @@
 
   function button(label, action, attrs = {}) {
     const control = element("button", label, { type: "button", ...attrs });
-    control.addEventListener("click", () => perform(action));
+    control.addEventListener("click", () => perform(() => action(control)));
     return control;
   }
 
@@ -523,11 +523,12 @@
     // What the status line said before a load said the turns are loading, for a filter that ends the load.
     let statusBefore = "";
     let loads = 0;
-    async function loadActor(actor, before) {
+    async function loadActor(control, actor, before) {
       const current = ++selection;
       // A load in flight replaced the line already: what it said before that one is kept.
       if (selected.getAttribute("aria-busy") !== "true") statusBefore = $("status").textContent;
       selected.replaceChildren(heading(selected, `Actor history: ${actor.kind}/${actor.key}`));
+      const expectedFocus = control.isConnected ? control : document.body;
       selected.append(element("p", "Loading turns…"));
       selected.setAttribute("aria-busy", "true");
       $("status").textContent = "Loading turns…";
@@ -542,7 +543,7 @@
         if (current !== selection) return;
         selected.replaceChildren(...shown);
         notice(selected, `Could not load ${before === undefined ? "the turns" : "older turns"} of ${actor.kind}/${actor.key}.`);
-        selected.append(button("Retry loading turns", () => loadActor(actor, before), { id: "history-retry" }));
+        selected.append(button("Retry loading turns", (control) => loadActor(control, actor, before), { id: "history-retry" }));
         selected.setAttribute("aria-busy", "false");
         failure = error.message;
         throw error;
@@ -560,12 +561,12 @@
           ["Input", (turn) => `${turn.input.type}: ${turn.input.summary}`], ["Outcome", (turn) => turn.outcome],
           ["Writes / SQL changes / fuel", (turn) => `${turn.writes.length} / ${turn.sql_changes} / ${turn.fuel_used}`], ["Effects", (turn) => turn.effects],
         ], data.turns);
-        if (before !== undefined) selected.append(button("Newest turns", () => loadActor(actor), { id: "history-newest" }));
-        if (data.next !== null && data.next !== undefined) selected.append(button("Older turns", () => loadActor(actor, data.next), { id: "history-next" }));
+        if (before !== undefined) selected.append(button("Newest turns", (control) => loadActor(control, actor), { id: "history-newest" }));
+        if (data.next !== null && data.next !== undefined) selected.append(button("Older turns", (control) => loadActor(control, actor, data.next), { id: "history-next" }));
       }
       shown = [...selected.childNodes];
       selected.setAttribute("tabindex", "-1");
-      selected.focus();
+      if (document.activeElement === expectedFocus) selected.focus();
       // A load that succeeds ends the failure of the load before it, and only that one: an error of something else stays on screen, as one that says a mutation may have been sent.
       if (failure && failure === $("error").textContent) {
         $("error").hidden = true;
@@ -595,7 +596,7 @@
       const restore = keepSectionFocus(actors);
       actors.replaceChildren(heading(actors, "Actors"));
       table(actors, "Actors in kind/key order", [
-        ["Actor", (actor) => button(`${actor.kind}/${actor.key}`, () => loadActor(actor), { "data-testid": "actor-open" })],
+        ["Actor", (actor) => button(`${actor.kind}/${actor.key}`, (control) => loadActor(control, actor), { "data-testid": "actor-open" })],
         ["Schema", (actor) => actor.schema_version], ["Turns", (actor) => actor.turns], ["Last turn", (actor) => turnLink(actor.last_turn_id)],
       ], data.actors);
       if (after) actors.append(button("First actors", () => loadActors(filter), { id: "actors-first" }));
