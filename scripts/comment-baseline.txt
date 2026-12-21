@@ -547,7 +547,7 @@
 3 f274e8a4dee1f6ecbc0d scripts/promote-compatibility-corpus.py
 35 ea6112df796d91a6aebd scripts/proof-rootless.sh
 27 d6b2f1b32d11e340d063 scripts/release.sh
-2 5367e839917ec83f2809 scripts/runbook-drills.py
+1 b3934963cba36ad77d9a scripts/runbook-drills.py
 21 3affd13c8efc32e5e9a2 scripts/s3.sh
 4 5d8a0f2d857339d53e21 scripts/set-version.py
 21 8077f0bcc560a0e3fb89 scripts/test-ui-approve-diff.cjs

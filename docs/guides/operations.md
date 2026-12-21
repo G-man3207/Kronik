@@ -3143,11 +3143,21 @@ remote copies on its next round.
 
 `kronik snapshot list` shows them, newest first. `kronik integrity` prints
 the applied LSN, the state hash and a hash of the log, which is how a
-restore is compared with the node it came from. The restored node's first
-start records one `restore` audit event after the source's last record, so
-on it run `kronik integrity --through <the source's applied LSN>`: the state
-hash and log hash then equal the source's, and `kronik audit show --from
-<that LSN + 1>` shows the `restore` line.
+restore is compared with the node it came from. A client does not inherit
+`serve --config`. In a [restore drill](https://github.com/G-man3207/Kronik/wiki/Restore#procedure),
+use the recovered node's `server.api_socket` even if both daemons run on
+the same machine. With `source_lsn` set to the source's recorded applied
+LSN, run these checks before sending any traffic to the recovered node:
+
+```sh
+kronik --socket /owned/recovery/api.sock --json integrity --through "${source_lsn:?}"
+kronik --socket /owned/recovery/api.sock --json audit show --from "$((source_lsn + 1))"
+```
+
+Compare the current state hash and the log hash through that LSN with the
+source's. The first start records a `restore` audit event after the
+source's last record. Check that line too: the source itself would give
+you matching hashes.
 
 After each snapshot the daemon applies retention. It keeps the newest
 `snapshots_kept` snapshots (48 by default), the window's base (the newest
