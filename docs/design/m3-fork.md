@@ -655,8 +655,12 @@ This section is the contract for `kronik-policy`.
   1. Catch-up: continuous replay continues from `verified_through_lsn` to
      HEAD in rounds until the gap is at most `promote.max_gap` (2 s of
      logical time between HEAD's last root input and
-     `verified_through_lsn`'s). New root inputs keep arriving meanwhile;
-     main is not paused. Not converged within `promote.catch_up_timeout`
+     `verified_through_lsn`'s). On one shard, the gap check reads no log
+     records when the applied head hasn't advanced. Otherwise it checks
+     only turns after the verified point, newest LSN first, stopping at
+     the first completed root. No pending root means a zero gap.
+     New root inputs keep arriving meanwhile; main is not paused.
+     Not converged within `promote.catch_up_timeout`
      (5 min), or the fork point is outside retention: `PROPOSAL_STALE`.
      [On several shards](../adr/0220-cluster-proposals.md) catch-up
      validates the stored cuts and recomputes from the same start through

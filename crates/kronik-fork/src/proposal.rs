@@ -2357,13 +2357,11 @@ impl Proposals {
                 self.catch_up(id, live, head, options, dry_run, authority.clone())
                     .await?;
             }
-            let now = self.node.applied_lsn();
-            let pending = self.index(live.index.to_lsn, now, true).await?;
+            let pending = self
+                .pending_root_time(live.index.to_lsn, self.node.applied_lsn())
+                .await?;
             let verified_time = live.index.roots.last().map_or(0, |r| r.logical_time_ms);
-            let gap = pending
-                .roots
-                .last()
-                .map_or(0, |r| r.logical_time_ms.saturating_sub(verified_time));
+            let gap = pending.map_or(0, |time| time.saturating_sub(verified_time));
             if gap <= self.max_gap.as_millis() as u64 {
                 return Ok(true);
             }
@@ -2371,6 +2369,40 @@ impl Proposals {
                 return Ok(false);
             }
         }
+    }
+
+    async fn pending_root_time(
+        &self,
+        verified: Lsn,
+        mut through: Lsn,
+    ) -> Result<Option<u64>, ApiError> {
+        let mut log = self.node.reader().position_reader();
+        while through > verified {
+            let Some(turn) = self
+                .node
+                .store()
+                .db()
+                .latest_turn_at(through)
+                .map_err(internal)?
+                .filter(|t| t.lsn > verified)
+            else {
+                break;
+            };
+            let c = log.read(turn.lsn, turn.pos).await.map_err(internal)?;
+            if c.lsn != turn.lsn {
+                return Err(internal(format!(
+                    "expected turn at lsn {}, read {}",
+                    turn.lsn, c.lsn
+                )));
+            }
+            if let Record::TurnRecord(t) = c.record
+                && kronik_core::causal::is_root_input(&t)
+            {
+                return Ok(Some(t.logical_time_ms));
+            }
+            through = turn.lsn - 1;
+        }
+        Ok(None)
     }
 
     /// One catch-up round: replay the root inputs in `(to_lsn, head]`,
