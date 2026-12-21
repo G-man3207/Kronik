@@ -537,6 +537,29 @@ async fn follower_drops_a_silent_leader() {
     );
 }
 
+/// A group opened again reports the term and voters it saved before its
+/// first tick or message: a restarted member's status does not show every
+/// member as joining a group of no voters in term 0 meanwhile (#2406).
+#[tokio::test]
+async fn a_reopened_group_reports_its_saved_state_before_its_first_step() {
+    let env = Env::real(tokio::runtime::Handle::current());
+    let dir = tempfile::tempdir().unwrap();
+    let saved = Persistent {
+        term: 3,
+        configs: vec![(0, Membership::voters(1..=3))],
+        ..Persistent::default()
+    };
+    wire::save_state(&env, &dir.path().join("raft.state"), &saved)
+        .await
+        .unwrap();
+    let group = open(&env, &Arc::default(), dir.path(), 1, 0, None).await;
+    let status = group.status();
+    assert_eq!(
+        (status.term, status.role, status.membership),
+        (3, Some(Role::Follower), Membership::voters(1..=3))
+    );
+}
+
 /// #1828: even when the learner wrote the promotion, losing its reply
 /// cannot strand the old voter. Exercise each owner of the leader's log.
 #[tokio::test]

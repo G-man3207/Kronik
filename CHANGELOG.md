@@ -15,6 +15,13 @@ until the v1.0 compatibility promise takes effect.
   copy of the log. The leader's watermark is now written privately beside
   the file and renamed over it.
 
+- **A member that has just started no longer shows every member as joining
+  (#2406).** Until each of its shards' groups handled a first tick or
+  message, `kronik cluster status` on a member that had just started showed
+  every shard in term 0 with no voters and nothing committed, and so every
+  member, itself included, as `JOINING`. It now shows the term, voters and
+  indexes the member saved from its first answer.
+
 - **Steady load no longer starves snapshots, and so retention (#2406).** A
   snapshot copied `state.db` and each actor database under the apply lock one
   at a time and started again when an apply had moved the applied LSN in

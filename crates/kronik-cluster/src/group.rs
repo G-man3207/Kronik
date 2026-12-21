@@ -350,6 +350,7 @@ impl Group {
             dropped: BTreeMap::new(),
             fenced: Vec::new(),
         };
+        *lock(&shared.status) = driver.status();
         env.spawn("raft-group", Box::pin(driver.run(rx)));
         Ok(Group {
             id: cfg.id,
