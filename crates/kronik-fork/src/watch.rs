@@ -8,6 +8,7 @@
 //! `GuardTriggered` record holding exactly what was evaluated.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound::{Excluded, Unbounded};
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -30,7 +31,7 @@ use crate::proposal::{Proposals, internal, write_atomic};
 pub const INTERVAL: Duration = Duration::from_secs(5);
 
 /// The longest `--for`: 24 hours. Both windows are read from the log and
-/// the samples after the deployment are kept in memory.
+/// counts by duration after the deployment are kept in memory.
 pub const MAX_FOR_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// How the `reason` of a guard's alert starts when its `when` could not be
@@ -165,6 +166,33 @@ fn failed_turn(outcome: Option<&pb::Outcome>) -> bool {
     }
 }
 
+#[derive(Default)]
+struct LatencyRank {
+    us: u64,
+    below: u64,
+    at_or_below: u64,
+}
+
+impl LatencyRank {
+    fn update(&mut self, sample: u64, rank: u64, counts: &BTreeMap<u64, u64>) {
+        self.below += u64::from(sample < self.us);
+        self.at_or_below += u64::from(sample <= self.us);
+        if rank <= self.below
+            && let Some((&previous, &count)) = counts.range(..self.us).next_back()
+        {
+            self.us = previous;
+            self.at_or_below = self.below;
+            self.below -= count;
+        } else if rank > self.at_or_below
+            && let Some((&next, &count)) = counts.range((Excluded(self.us), Unbounded)).next()
+        {
+            self.us = next;
+            self.below = self.at_or_below;
+            self.at_or_below += count;
+        }
+    }
+}
+
 /// One window's turns while they are counted.
 #[derive(Default)]
 struct Side {
@@ -174,7 +202,10 @@ struct Side {
     failed: u64,
     /// Measured durations only: 0 means none (records from before M11,
     /// turns that never ran).
-    durations: Vec<u64>,
+    durations: BTreeMap<u64, u64>,
+    samples: u64,
+    p50: LatencyRank,
+    p99: LatencyRank,
 }
 
 impl Side {
@@ -186,13 +217,16 @@ impl Side {
         self.turns += 1;
         self.failed += u64::from(failed);
         if duration_us > 0 {
-            self.durations.push(duration_us);
+            *self.durations.entry(duration_us).or_default() += 1;
+            self.samples += 1;
+            let n = self.samples;
+            self.p50.update(duration_us, n.div_ceil(2), &self.durations);
+            self.p99.update(duration_us, n - n / 100, &self.durations);
         }
     }
 
     fn window(&self, from_time_ms: u64, to_time_ms: u64) -> pb::GuardWindow {
         let turns = self.turns;
-        let p = crate::diff::percentiles(self.durations.clone());
         pb::GuardWindow {
             from_lsn: self.from_lsn,
             to_lsn: self.to_lsn,
@@ -205,8 +239,8 @@ impl Side {
             } else {
                 self.failed as f64 / turns as f64
             },
-            latency_p50_us: p.p50,
-            latency_p99_us: p.p99,
+            latency_p50_us: self.p50.us,
+            latency_p99_us: self.p99.us,
         }
     }
 }
@@ -228,9 +262,7 @@ struct Scan {
     next: Lsn,
     kinds: BTreeSet<String>,
     before: Side,
-    /// The window before the deployment once the scan is past it: it is
-    /// final then, so its percentiles are computed once and its samples
-    /// dropped.
+    /// The final window before the deployment, kept in place of its duration counts.
     before_window: Option<pb::GuardWindow>,
     after: Side,
     /// The highest logical time of any turn read.
@@ -1070,6 +1102,59 @@ mod tests {
         });
         scan.add(&w, "watch w-1:", 20, switch);
         assert_eq!(scan.end, Some(20));
+    }
+
+    #[test]
+    fn watch_percentiles_match_a_full_sort_after_each_batch() {
+        const BATCH: u64 = 7;
+        let mut side = Side::default();
+        let mut measured = Vec::new();
+        for tick in 1..=100 {
+            for i in 1..=BATCH {
+                let lsn = (tick - 1) * BATCH + i;
+                let us = match lsn % 101 {
+                    0 => u64::MAX,
+                    1..=30 => 42,
+                    _ => lsn * 79 % 503 + 1,
+                };
+                side.add(lsn, false, us);
+                measured.push(us);
+            }
+            let expected = crate::diff::percentiles(measured.clone());
+            let w = side.window(0, 1);
+            assert_eq!(
+                (w.latency_p50_us, w.latency_p99_us),
+                (expected.p50, expected.p99),
+                "tick {tick}"
+            );
+            assert_eq!(side.window(0, 1), w);
+            assert_eq!(side.samples, tick * BATCH);
+        }
+    }
+
+    #[test]
+    fn the_latency_guard_tracks_the_nearest_rank_across_the_threshold() {
+        let rules = RuleSet::defaults();
+        let mut before = Side::default();
+        let mut after = Side::default();
+        for lsn in 1..=10 {
+            before.add(lsn, false, 10_000);
+        }
+        for lsn in 11..=108 {
+            after.add(lsn, false, 70_000);
+        }
+        for (us, alert) in [(70_001, true), (0, true), (70_000, false), (70_001, true)] {
+            after.add(after.to_lsn + 1, false, us);
+            let evaluation = rules.evaluate_guards(&json!({
+                "before": window_json(&before.window(0, 1)),
+                "after": window_json(&after.window(1, 2)),
+            }));
+            assert!(evaluation.errors.is_empty());
+            assert_eq!(
+                evaluation.fired.iter().any(|g| g.name == "latency-p99-up"),
+                alert
+            );
+        }
     }
 
     /// Review W-M3: turns without a duration count as turns, not as 0 µs.

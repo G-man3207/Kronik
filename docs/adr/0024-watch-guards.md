@@ -111,3 +111,23 @@ have the whole log.
 A warning would not prevent an automatic rollback. Supporting such a watch
 requires both windows across all shards, including evidence of which
 committed positions they cover. A missing shard is not an empty window.
+
+## Amendment 2026-12-21: maintain exact latency ranks during the scan (#2264)
+
+Sorting all measured turns again at each evaluation made even an idle
+watch hold up `stop`. An approximate histogram could change which side
+of a guard threshold a deployment falls on.
+
+Count occurrences by duration in one ordered map per window. For each of
+p50 and p99 keep the duration and the counts strictly below it and at or
+below it. With `n` measurements the one-based ranks are `ceil(n / 2)` and
+`n - floor(n / 100)`. Each insertion advances a rank by zero or one and
+adds at most one measurement below the current duration. So if the rank
+leaves the current group of equal durations, it moves to the previous or
+next distinct duration, never farther.
+
+The scan updates both ranks before taking the lock shared with `stop`.
+An update costs logarithmic time in the number of distinct durations;
+reading either percentile takes constant time. The map uses more space
+than a vector when every duration is distinct, but repeated measurements
+of the same duration share a count.
