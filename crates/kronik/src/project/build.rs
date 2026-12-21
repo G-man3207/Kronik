@@ -240,12 +240,7 @@ fn typescript(dir: &Path, force: bool, entry: Option<&str>) -> Result<Built, Fai
             Failure::new("@kronik/sdk is not installed")
                 .hint(format!("run: (cd {} && npm install)", dir.display()))
         })?;
-    // The SDK's WIT decides the world. Its bytes, not the world read from
-    // them, go into the inputs, so that a build with unchanged inputs needs
-    // neither the file's world nor Node.js; a missing file is reported after
-    // the toolchain checks, when the build needs it.
     let wit = sdk.join("wit/kronik-actor.wit");
-    let wit_hash = blake3::hash(&std::fs::read(&wit).unwrap_or_default()).to_hex();
     let mut versions = Vec::new();
     for package in [
         "@bytecodealliance/jco",
@@ -263,28 +258,6 @@ fn typescript(dir: &Path, force: bool, entry: Option<&str>) -> Result<Built, Fai
     }
     eprintln!("building {name} (TypeScript, {})", versions.join(", "));
 
-    // Everything the component is made from: the project, the SDK if it
-    // lives outside it, the toolchain versions and the flags.
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(
-        format!(
-            "kronik build ts\0{KRONIK_VERSION}\0{wit_hash}\0{}\0{}\0{entry}\0",
-            versions.join(","),
-            DISABLED_FEATURES.join(",")
-        )
-        .as_bytes(),
-    );
-    hash_tree(&mut hasher, dir, dir)?;
-    if !sdk.starts_with(dir) {
-        hash_tree(&mut hasher, &sdk, &sdk)?;
-    }
-    let input = hasher.finalize().to_hex().to_string();
-
-    let out = dir.join("dist").join(format!("{name}.wasm"));
-    if let Some(kept) = cached(&out, &input, force)? {
-        return Ok(kept);
-    }
-
     check_node()?;
     let world = sdk_world(&wit).map_err(|f| {
         f.hint(format!(
@@ -292,22 +265,56 @@ fn typescript(dir: &Path, force: bool, entry: Option<&str>) -> Result<Built, Fai
             dir.display()
         ))
     })?;
-    step("tsc --noEmit", || {
-        tool(
-            Command::new(modules.join(".bin/tsc"))
-                .args(["--noEmit", "-p", "tsconfig.json"])
-                .current_dir(dir),
+    let mut tsc = Command::new(modules.join(".bin/tsc"));
+    tsc.args(["--noEmit", "-p", "tsconfig.json"])
+        .current_dir(dir);
+    step("tsc --noEmit", || tool(&mut tsc).map(drop))?;
+    let config = tool(tsc.arg("--showConfig"))?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(
+        format!(
+            "kronik build ts\0{KRONIK_VERSION}\0{}\0{}\0{entry}\0",
+            versions.join(","),
+            DISABLED_FEATURES.join(",")
         )
-        .map(drop)
-    })?;
+        .as_bytes(),
+    );
+    hasher.update(blake3::hash(&std::fs::read(&wit)?).as_bytes());
+    hasher.update(&config.stdout);
+    hash_tree(&mut hasher, dir, dir)?;
+    if !sdk.starts_with(dir) {
+        hash_tree(&mut hasher, &sdk, &sdk)?;
+    }
+
+    let out = dir.join("dist").join(format!("{name}.wasm"));
+    let previous = if force {
+        None
+    } else {
+        std::fs::read(&out).ok()
+    };
+    let expected = previous
+        .as_deref()
+        .and_then(|bytes| custom_section(bytes, INPUT_SECTION))
+        .filter(|key| key.len() == 64 && key.iter().all(u8::is_ascii_hexdigit))
+        .and_then(|key| String::from_utf8(key).ok())
+        .unwrap_or_default();
     let work = dir.join(".kronik");
     std::fs::write(work.join("entry.ts"), ts_entry(&entry, world))?;
-    let built = work.join(format!("{name}.wasm"));
+    let build = tempfile::tempdir_in(&work)?;
+    let plugin = build.path().join("cache.mjs");
+    std::fs::write(&plugin, include_str!("cache.mjs"))?;
+    let input = build.path().join("input");
+    let built = build.path().join("component.wasm");
     step("jco componentize", || {
         tool(
             Command::new(modules.join(".bin/jco"))
                 .arg("componentize")
                 .arg(work.join("entry.ts"))
+                .arg("--bundle-config")
+                .arg(&plugin)
+                .env("KRONIK_BUILD_OPTIONS", hasher.finalize().to_hex().as_str())
+                .env("KRONIK_BUILD_INPUT", &input)
+                .env("KRONIK_BUILD_PREVIOUS", &expected)
                 .arg("--wit")
                 .arg(&wit)
                 .args(["--world-name", world, "--disable"])
@@ -318,6 +325,12 @@ fn typescript(dir: &Path, force: bool, entry: Option<&str>) -> Result<Built, Fai
         )
         .map(drop)
     })?;
+    let input = std::fs::read_to_string(input)?;
+    if let Some(previous) = previous
+        && input == expected
+    {
+        return keep(&out, &previous, "sha256", &input);
+    }
     finish(out, std::fs::read(&built)?, &input)
 }
 
@@ -491,19 +504,23 @@ pub(super) fn cached(out: &Path, input: &str, force: bool) -> Result<Option<Buil
         Ok(previous)
             if custom_section(&previous, INPUT_SECTION).as_deref() == Some(input.as_bytes()) =>
         {
-            eprintln!(
-                "  inputs unchanged since the last build (input b3:{}), kept the component",
-                &input[..12]
-            );
-            check_imports(&previous)?;
-            summary(out, &previous);
-            Ok(Some(Built {
-                path: out.to_path_buf(),
-                cached: true,
-            }))
+            keep(out, &previous, "b3", input).map(Some)
         }
         _ => Ok(None),
     }
+}
+
+fn keep(out: &Path, previous: &[u8], algorithm: &str, input: &str) -> Result<Built, Failure> {
+    eprintln!(
+        "  inputs unchanged since the last build (input {algorithm}:{}), kept the component",
+        &input[..12]
+    );
+    check_imports(previous)?;
+    summary(out, previous);
+    Ok(Built {
+        path: out.to_path_buf(),
+        cached: true,
+    })
 }
 
 /// Checks the new component `bytes`, records `input` in it and writes it

@@ -369,7 +369,7 @@
 2 de2678cbf46e2b319c2e crates/kronik/src/main.rs
 4 34d48157b5d0e5294416 crates/kronik/src/mcp.rs
 4 44edde6e2f6dcd0e1d67 crates/kronik/src/otel.rs
-20 3e075d5848e0b7c8c516 crates/kronik/src/project/build.rs
+14 dfc7680be1af65ff4351 crates/kronik/src/project/build.rs
 3 7a41a8aaa77b27d6002f crates/kronik/src/project/build_sdk.rs
 1 cf45f0072b18a454c2fd crates/kronik/src/project/embed.rs
 2 13a52e2c829b1a7dd3a1 crates/kronik/src/project/init.rs
