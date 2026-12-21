@@ -743,6 +743,11 @@ of an actor's turns once a filter, another actor or another page of turns
 has replaced it. A failure of the latest load is still shown, and focus
 moves to it.
 
+In **Turn & causal tree**, the selected turn is level 1. Each child is one
+level deeper than its parent. The level numbers continue where indentation
+stops, so you can follow a long chain on a narrow screen. Press Tab to
+move between turn links.
+
 Choosing a dead letter puts its id in the address, for example
 `#deadletters/main%3A52` for `main:52`. You can bookmark the address or
 use Back and Forward to revisit a selection. On opening the link or

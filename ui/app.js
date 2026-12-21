@@ -618,12 +618,12 @@
     await loadActors();
   }
 
-  function traceTree(nodes) {
+  function traceTree(nodes, level = 1) {
     const list = element("ul");
     for (const node of nodes) {
-      const item = element("li");
+      const item = element("li", `Level ${level} · `);
       item.append(turnLink(node.turn_id), document.createTextNode(` · ${node.actor} · ${node.input.type}: ${node.input.summary} · ${text(node.outcome.kind)}${node.outcome.error_code ? ` (${node.outcome.error_code})` : ""}${node.outcome.message ? ` — ${node.outcome.message}` : ""}`));
-      if (node.children.length) item.append(traceTree(node.children));
+      if (node.children.length) item.append(traceTree(node.children, level + 1));
       list.append(item);
     }
     return list;

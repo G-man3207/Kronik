@@ -16,6 +16,10 @@ until the v1.0 compatibility promise takes effect.
   the command you run. Without it, `$KRONIK_URL` can send the real change
   to a different daemon than the dry run.
 
+- **Admin UI: deep causal trees fit on narrow screens (#2287).** Each
+  turn shows its level, so you can follow the chain and tab to its links
+  without scrolling sideways.
+
 - **Admin UI: loading actor history respects keyboard focus (#2286).**
   If you move to **Actor kind** and start typing while turns load, you can
   keep typing there when they appear.
