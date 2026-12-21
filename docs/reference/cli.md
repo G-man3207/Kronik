@@ -286,7 +286,7 @@ $ curl -s http://127.0.0.1:9464/healthz
 | `kronik_foreign_pids` | gauge | Processes and threads of a started foreign actor's sandbox, by isolation and name. |
 | `kronik_cluster_member_load` | gauge | Log records that the shards a cluster member leads committed in the last 60 seconds, by member, as this member's replicas saw them. |
 
-`kronik serve --init [--root | --rootless] [--domain <NAME>]... [--acme-email <EMAIL>] [--master-key-file <PATH>] [--dry-run] [--json]`
+`kronik serve --init [--root | --rootless] [--config <PATH>] [--domain <NAME>]... [--acme-email <EMAIL>] [--master-key-file <PATH>] [--dry-run] [--json]`
 sets a host up, as root (M6, M21). By default, since 0.7.0, it installs the
 nonroot service (M21, [ADR 0062](../adr/0062-non-root-systemd-units.md)):
 it writes the configuration file, creates the `kronik` group and user with their
@@ -320,6 +320,9 @@ file for both the key step and the nonroot unit's credential; the root service
 reads `[keys] master_key_file` from the configuration, so with `--root` the
 flag must name the file the configuration already names (otherwise the key
 step and the daemon would use two different keys, and `--init` refuses it).
+For either service, `--init` resolves a relative `--config` against the
+current working directory and uses the absolute path in the plan, the unit
+and the checks after startup.
 Both units name the directories that the configuration puts outside their
 own (`/run/kronik`, `/var/log/kronik` and the data directory): another data
 directory with `ReadWritePaths=`, and the directory of `server.api_socket`

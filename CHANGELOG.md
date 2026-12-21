@@ -37,6 +37,11 @@ until the v1.0 compatibility promise takes effect.
   can no longer make the main or wildcard certificate check pass. A missing
   certificate warns; an unreadable one fails with `CERTIFICATE_INVALID`.
 
+- **`serve --init` gives systemd the absolute configuration path
+  (#2282).** With a relative `--config`, both the root and nonroot services
+  now start and clean up using the file you named instead of looking for it
+  from `/`.
+
 - **`serve --init` shows how to check the same installation again
   (#2281).** The `kronik doctor` command under `Next` names the verified
   configuration file and includes `--rootless` for the nonroot service.
