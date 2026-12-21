@@ -98,8 +98,11 @@ reviewer, prevents self-review, disallows administrator bypass and
 allows only branch `main`; these properties were read back from GitHub.
 The main event must be authored by a genuinely distinct installed App bot,
 then actually approved by that human. No dispatch/PAT approval substitutes
-for either step. Fork PRs are skipped; an actual prior-head promotion attempt
-must fail without changing the evaluated proposal or deployments.
+for either step. Fork PRs are skipped. Before promotion, the same pinned
+Action must refuse the push commit's parent. Its error must name the proposal
+and say that `main` moved from the parent to the push commit. A GitHub API or
+CLI failure does not count. The evaluated proposal and deployments must stay
+unchanged.
 
 Local smoke, with the exact public binary already installed:
 
