@@ -1496,7 +1496,7 @@ fn admit_data_directory(
 /// The refusal of an installation of the other kind (ADR 0063).
 fn refused_conversion(reason: &str) -> anyhow::Error {
     ApiError::new(ErrorCode::RootlessUnavailable, format!("{reason}: the data's numeric owners would change under a running history"))
-        .with_hint("Keep the installation (`kronik serve --init --root` reruns a root one, `kronik serve --init --rootless` a nonroot one), or re-initialize: ship the data (or take a snapshot), run `kronik serve --init --root` or `--init --rootless` against an empty data directory, then `kronik restore` into it. See the operations guide.")
+        .with_hint("Keep a root installation with `kronik serve --init --root` or a nonroot one with `kronik serve --init --rootless`. To switch, follow “Moving between the two installations” in the operations guide. Stop the old service and keep its data and key. Protect the shipped backup and set `[ship] enabled = false` before `--init`: it starts the new service. Run `systemctl disable --now kronik.service`, set its data aside and create an empty directory owned by the new service. Run `kronik restore` there, start the unit and check `kronik integrity` before resuming shipping.")
         .into()
 }
 
@@ -1998,9 +1998,22 @@ mod tests {
             assert_eq!(error.code, ErrorCode::RootlessUnavailable);
             assert!(error.message.starts_with(reason), "{}", error.message);
             let hint = error.hint.as_deref().unwrap_or_default();
-            assert!(hint.contains("--init --root"), "{hint}");
-            assert!(hint.contains("--init --rootless"), "{hint}");
-            assert!(hint.contains("kronik restore"), "{hint}");
+            for advice in [hint, error.code.explain()] {
+                assert!(advice.contains("--init --root`"), "{advice}");
+                assert!(advice.contains("--init --rootless`"), "{advice}");
+                let (before, after) = advice.split_once("kronik restore").expect("restore step");
+                let (prepare, init) = before
+                    .split_once("[ship] enabled = false")
+                    .expect("shipping off");
+                assert!(prepare.contains("backup"), "{advice}");
+                let (_, stop) = init.split_once("--init").expect("bootstrap");
+                assert!(
+                    stop.contains("systemctl disable --now kronik.service"),
+                    "{advice}"
+                );
+                assert!(stop.contains("empty directory"), "{advice}");
+                assert!(after.contains("kronik integrity"), "{advice}");
+            }
         }
         // For the nonroot service an owner that is neither root nor the
         // service is not guessed at; the root service never asked (v0.4.0).
