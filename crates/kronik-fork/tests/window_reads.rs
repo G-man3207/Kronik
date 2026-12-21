@@ -8,8 +8,9 @@ mod common;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use common::{Proc, ShiftedClock, guest, propose_request, tempdir};
+use common::{Proc, ShiftedClock, audit, guest, propose_request, tempdir, wait_until};
 use kronik_core::env::test_fs::{FsCall, Then, hooked};
 use kronik_core::ids::Lsn;
 use kronik_fork::ProductionIndex;
@@ -28,34 +29,43 @@ fn start(
     hits: Arc<Mutex<Vec<u64>>>,
     armed: Arc<AtomicBool>,
 ) -> Proc {
+    // Real files, with the starts of the main log segments opened
+    // while `armed` recorded in `hits`.
+    start_hooked(dir, offset, false, move |call| {
+        if let FsCall::Open(path, _) = call
+            && armed.load(Ordering::SeqCst)
+            && path
+                .parent()
+                .is_some_and(|dir| dir.ends_with("branches/main/log"))
+            && let Some(start) = seg_start(path)
+        {
+            hits.lock().unwrap().push(start);
+        }
+        Then::Forward
+    })
+}
+
+fn start_hooked(
+    dir: &Path,
+    offset: Arc<AtomicU64>,
+    test_hold_after_call: bool,
+    hook: impl Fn(&FsCall) -> Then + Send + Sync + 'static,
+) -> Proc {
     Proc::start_env(
         dir,
         NodeConfig {
             concurrency: 8,
             storage: Some(StorageConfig::new(dir.to_path_buf())),
             segment_max_bytes: Some(1),
+            test_hold_after_call,
             ..NodeConfig::default()
         },
         move |env| {
-            let clock = Arc::new(ShiftedClock {
+            env.clock = Arc::new(ShiftedClock {
                 inner: env.clock.clone(),
                 offset_ms: offset,
             });
-            env.clock = clock;
-            // Real files, with the starts of the main log segments opened
-            // while `armed` recorded in `hits`.
-            env.fs = hooked(env.fs.clone(), move |call| {
-                if let FsCall::Open(path, _) = call
-                    && armed.load(Ordering::SeqCst)
-                    && path
-                        .parent()
-                        .is_some_and(|dir| dir.ends_with("branches/main/log"))
-                    && let Some(start) = seg_start(path)
-                {
-                    hits.lock().unwrap().push(start);
-                }
-                Then::Forward
-            });
+            env.fs = hooked(env.fs.clone(), hook);
         },
     )
 }
@@ -138,6 +148,173 @@ fn a_default_propose_does_not_read_the_retained_span() {
         "propose read {old_read} of {} retained segments ({distinct:?}), not the window",
         old.len()
     );
+}
+
+#[derive(Default)]
+struct PromotionReads {
+    pause_at: Lsn,
+    paused: bool,
+    resume: Arc<tokio::sync::Notify>,
+    probe: Vec<Lsn>,
+    writing_fork: bool,
+}
+
+impl PromotionReads {
+    fn observe(&mut self, call: &FsCall) -> Then {
+        let FsCall::ReadAt { path, .. } = call else {
+            return Then::Forward;
+        };
+        let Some(start) = seg_start(path) else {
+            return Then::Forward;
+        };
+        if self.writing_fork {
+            return Then::Forward;
+        }
+        let main = path.parent().unwrap().ends_with("branches/main/log");
+        if !self.paused {
+            if !main || start != self.pause_at {
+                return Then::Forward;
+            }
+            self.paused = true;
+        } else if main {
+            self.probe.push(start);
+            return Then::Forward;
+        } else {
+            self.writing_fork = true;
+        }
+        let resume = self.resume.clone();
+        Then::Wait(Box::pin(async move {
+            resume.notified().await;
+            Ok(())
+        }))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Tail {
+    Empty,
+    NonRoots,
+    WithinGap,
+    BeyondGap,
+    Timeout,
+}
+
+#[test]
+fn promotion_probes_only_the_unverified_tail() {
+    for snapshot in [false, true] {
+        for tail in [
+            Tail::Empty,
+            Tail::NonRoots,
+            Tail::WithinGap,
+            Tail::BeyondGap,
+            Tail::Timeout,
+        ] {
+            check_promotion_reads(snapshot, tail);
+        }
+    }
+}
+
+fn check_promotion_reads(snapshot: bool, tail: Tail) {
+    let dir = tempdir();
+    let offset = Arc::new(AtomicU64::new(0));
+    let reads = Arc::new(Mutex::new(PromotionReads::default()));
+    let track = reads.clone();
+    let p = start_hooked(dir.path(), offset.clone(), true, move |call| {
+        track.lock().unwrap().observe(call)
+    });
+    p.http("old", "increment", "");
+    if snapshot {
+        p.rt.block_on(p.node.snapshot("manual", p.owner())).unwrap();
+    }
+    let fork = p.node.applied_lsn();
+    p.http("verified", "increment", "");
+    let timeout = if matches!(tail, Tail::Timeout) {
+        Duration::ZERO
+    } else {
+        Duration::from_secs(60)
+    };
+    let props = Arc::new(
+        Proposals::open(p.node.clone(), dir.path().to_path_buf())
+            .unwrap()
+            .with_promote(Duration::from_secs(3600), timeout),
+    );
+    let wasm = std::fs::read(guest("counter-step2")).unwrap();
+    let (prop, _) =
+        p.rt.block_on(props.propose(
+            ProposeRequest {
+                at: Some(fork),
+                ..propose_request(vec![wasm])
+            },
+            p.owner(),
+        ))
+        .unwrap();
+    let backlog = p.http("backlog", "increment", "").turn_id.lsn;
+    reads.lock().unwrap().pause_at = backlog;
+    let owner = p.owner();
+    let promote =
+        p.rt.spawn(async move { props.promote(&prop.id, audit(), false, owner).await });
+    wait_until("catch-up reading its last segment", || {
+        reads.lock().unwrap().paused
+    });
+    if matches!(tail, Tail::WithinGap | Tail::BeyondGap | Tail::Timeout) {
+        p.http("near", "increment", "");
+    }
+    offset.store(2 * 3_600_000, Ordering::SeqCst);
+    match tail {
+        Tail::NonRoots | Tail::WithinGap => {
+            p.http_detached("caller", "call", "counter/child increment");
+            p.wait_kv("counter/child", "n");
+        }
+        Tail::BeyondGap | Tail::Timeout => {
+            p.http("far", "increment", "");
+        }
+        Tail::Empty => {}
+    }
+    let head = p.node.applied_lsn();
+    {
+        let mut trace = reads.lock().unwrap();
+        trace.probe.clear();
+        trace.resume.notify_one();
+    }
+    wait_until("saving the fork after catch-up or timing out", || {
+        reads.lock().unwrap().writing_fork || promote.is_finished()
+    });
+    if matches!(tail, Tail::WithinGap) {
+        p.http("after-probe", "increment", "");
+    }
+    reads.lock().unwrap().resume.notify_one();
+    let result = p.rt.block_on(promote).unwrap();
+    let trace = reads.lock().unwrap();
+    if head > backlog {
+        assert!(trace.probe.contains(&head), "{tail:?}: {:?}", trace.probe);
+    }
+    assert!(
+        trace.probe.iter().all(|&lsn| lsn > backlog && lsn <= head),
+        "snapshot={snapshot}, {tail:?}: read {:?} outside ({backlog}, {head}]",
+        trace.probe
+    );
+    if matches!(tail, Tail::Timeout) {
+        assert_eq!(
+            result.unwrap_err().code,
+            kronik_core::error::ErrorCode::ProposalStale
+        );
+        assert!(!trace.writing_fork);
+        return;
+    }
+    let promoted = result.unwrap();
+    assert!(trace.writing_fork);
+    let verified = if matches!(tail, Tail::BeyondGap) {
+        head
+    } else {
+        backlog
+    };
+    assert_eq!(promoted.verified_through_lsn, verified, "{tail:?}");
+    let unverified = if matches!(tail, Tail::WithinGap) {
+        2
+    } else {
+        0
+    };
+    assert_eq!(promoted.unverified_inputs, unverified, "{tail:?}");
 }
 
 #[test]
