@@ -6,6 +6,12 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **TypeScript projects use patched build dependencies.** New projects
+  from `kronik init --lang ts` use `minimatch` 11.0.20. To update an
+  existing project, run `npm pkg set overrides.minimatch=11.0.20` and
+  `npm update @bytecodealliance/weval`. This also removes the affected
+  `tar` dependency from the build tools. Commit both npm files.
+
 - **Slow shards no longer fill the sender's memory with waiting messages
   (#2262).** Each outbox reads one batch at a time from the durable mailbox,
   including after a restart. Sending actors do not wait for the other shard.

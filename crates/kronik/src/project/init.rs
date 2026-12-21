@@ -16,7 +16,7 @@ pub const COMPONENTIZE_JS: &str = "0.23.0";
 pub const TYPESCRIPT: &str = "7.0.2";
 /// jco's standard library pins minimatch 10.2.6, which GHSA-g3hv-75wg-m249
 /// covers: a new project overrides it, as the SDK's own package.json does.
-pub const MINIMATCH: &str = "11.0.8";
+pub const MINIMATCH: &str = "11.0.20";
 /// The Rust toolchain the SDK is built and tested with.
 pub const RUST: &str = "1.99.1";
 /// The checksums of the Go SDK's one dependency, for a new project's go.sum.
