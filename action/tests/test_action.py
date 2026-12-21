@@ -379,17 +379,25 @@ class ProposeTest(ActionTest):
         cases = [
             (scenario("allow"), "success", 0, "allow", "evaluated"),
             (scenario("require_approval"), "neutral", 0, "require_approval", "evaluated"),
+            (scenario("require_approval", "approved"), "neutral", 0, "require_approval", "approved"),
             (scenario("deny", "rejected"), "failure", 1, "deny", "rejected"),
             (scenario(wait_error="PROPOSAL_RUNNING"), "failure", 1, "error", "failed"),
         ]
         for scen, conclusion, code, outcome, status in cases:
-            with self.subTest(outcome=outcome):
-                p, _ = self.run_action("propose", scen)
+            with self.subTest(outcome=outcome, status=status):
+                p, calls = self.run_action("propose", scen)
                 self.assertEqual(p.returncode, code, p.stdout + p.stderr)
                 check = self.gh.check_runs[-1]
                 self.assertEqual(check["conclusion"], conclusion)
                 self.assertEqual(check["status"], "completed")
                 self.assertEqual(check["head_sha"], HEAD_SHA, "the PR's head, not the merge commit")
+                if outcome == "require_approval":
+                    commands = self.subcommands(calls)
+                    self.assertNotIn("approve", commands)
+                    self.assertNotIn("promote", commands)
+                    for text in (check["output"]["summary"], self.gh.comments[0]["body"]):
+                        self.assertIn(f"Status `{status}`", text)
+                        self.assertIn("policy outcome `require_approval`", text)
                 self.assertEqual(self.outputs(), {"proposal-id": "p-1", "diff-hash": "" if outcome == "error" else DIFF_HASH,
                                                   "outcome": outcome, "status": status})
         self.assertIn("PROPOSAL_RUNNING", self.gh.check_runs[-1]["output"]["summary"])
