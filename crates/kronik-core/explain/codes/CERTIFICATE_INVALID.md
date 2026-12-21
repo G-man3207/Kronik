@@ -6,7 +6,7 @@ Typical causes:
 - `cert_file` was replaced without `key_file`, or the reverse, so the key is not the certificate's.
 - `cert_file` does not start with the certificate the key belongs to: in a chain, the server's certificate comes first.
 - The certificate's not-after date has passed.
-- ACME renewal failed, so the cache still holds an expired certificate.
+- The certificate cached for `[tls] acme_directory` is unreadable or has expired. Certificates cached for other ACME servers do not count.
 
 To fix it, replace the files or let the gateway renew, then check again:
 

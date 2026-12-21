@@ -1211,6 +1211,21 @@ fn certificate_check(source: &str, chain: &[u8], key: &[u8]) -> Check {
     }
 }
 
+fn cached_certificate(config: &Config, file: &str) -> Option<Check> {
+    let root = config.server.data_dir.join("tls/acme");
+    let path = kronik_gateway::tls::acme_cache_dir(&root, &config.tls.acme_directory).join(file);
+    match std::fs::read(&path) {
+        Ok(pem) => Some(certificate_check(&path.display().to_string(), &pem, &pem)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => Some(failed(
+            "tls",
+            format!("{}: {e}", path.display()),
+            ErrorCode::CertificateInvalid,
+            "check the path and permissions of the configured CA's certificate cache",
+        )),
+    }
+}
+
 fn tls(config: &Config) -> Check {
     match config.tls.mode {
         TlsMode::Off => check(
@@ -1241,23 +1256,17 @@ fn tls(config: &Config) -> Check {
                 ),
             }
         }
-        TlsMode::Acme => {
-            let cached = std::fs::read_dir(config.server.data_dir.join("tls/acme"))
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|entry| entry.path().join("certificate.pem"))
-                .find_map(|path| std::fs::read(&path).ok().map(|pem| (path, pem)));
-            match cached {
-                Some((path, pem)) => certificate_check(&path.display().to_string(), &pem, &pem),
-                None => check(
-                    "tls",
-                    Status::Warn,
-                    format!("no ACME certificate yet for {}", config.tls.domains.join(", ")),
-                )
-                .hint("the gateway gets one when it starts: the names must point at this host, port 443 open"),
-            }
-        }
+        TlsMode::Acme => cached_certificate(config, "certificate.pem").unwrap_or_else(|| {
+            check(
+                "tls",
+                Status::Warn,
+                format!(
+                    "no ACME certificate yet for {} in the configured CA's cache",
+                    config.tls.domains.join(", ")
+                ),
+            )
+            .hint("the gateway gets one when it starts: the names must point at this host, port 443 open")
+        }),
     }
 }
 
@@ -1297,24 +1306,18 @@ fn dns01_hook(config: &Config) -> Option<Check> {
 fn wildcard_certificate(config: &Config) -> Option<Check> {
     config.tls.dns01_hook.as_ref()?;
     let domain = config.gateway.preview_domain.as_deref()?;
-    let name = format!("wildcard.{domain}.pem");
-    let cached = std::fs::read_dir(config.server.data_dir.join("tls/acme"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path().join(&name))
-        .find_map(|path| std::fs::read(&path).ok().map(|pem| (path, pem)));
-    let mut c = match cached {
-        Some((path, pem)) => certificate_check(&path.display().to_string(), &pem, &pem),
-        None => check(
+    if let Some(mut c) = cached_certificate(config, &format!("wildcard.{domain}.pem")) {
+        c.name = "dns01_hook";
+        return Some(c);
+    }
+    Some(
+        check(
             "dns01_hook",
             Status::Warn,
-            format!("no wildcard certificate yet for *.{domain}"),
+            format!("no wildcard certificate yet for *.{domain} in the configured CA's cache"),
         )
         .hint("the gateway orders one when it starts; see the DNS-01 hook's output in the log"),
-    };
-    c.name = "dns01_hook";
-    Some(c)
+    )
 }
 
 /// `host:port` of an `https://` or `http://` endpoint. Anything else is not
@@ -2107,30 +2110,65 @@ mod tests {
     }
 
     #[test]
-    fn doctor_checks_the_wildcard_certificate_expiry() {
+    fn doctor_checks_both_certificates_only_in_the_configured_ca_cache() {
+        use kronik_gateway::tls::acme_cache_dir;
+
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::default();
         config.server.data_dir = dir.path().to_path_buf();
+        config.tls.mode = TlsMode::Acme;
+        config.tls.domains = vec!["app.example".into()];
         config.gateway.preview_domain = Some("p.example".into());
         assert!(wildcard_certificate(&config).is_none());
         config.tls.dns01_hook = Some(dir.path().join("hook"));
-        assert_eq!(wildcard_certificate(&config).unwrap().status, Status::Warn);
-        let ca = dir.path().join("tls/acme/ca");
-        std::fs::create_dir_all(&ca).unwrap();
+
+        let root = dir.path().join("tls/acme");
+        let staging = "https://staging.example/directory";
+        let stage = acme_cache_dir(&root, staging);
+        let production = acme_cache_dir(&root, &config.tls.acme_directory);
+        std::fs::create_dir_all(&stage).unwrap();
         let key = rcgen::KeyPair::generate().unwrap();
-        let mut expired = rcgen::CertificateParams::new(vec!["*.p.example".into()]).unwrap();
-        expired.not_before = rcgen::date_time_ymd(2019, 1, 1);
-        expired.not_after = rcgen::date_time_ymd(2020, 1, 1);
-        let pem = expired.self_signed(&key).unwrap().pem() + &key.serialize_pem();
-        std::fs::write(ca.join("wildcard.p.example.pem"), pem).unwrap();
-        let c = wildcard_certificate(&config).unwrap();
-        assert_eq!(
-            (c.name, c.status, c.code),
-            ("dns01_hook", Status::Fail, Some("CERTIFICATE_INVALID")),
-            "{}",
-            c.message
-        );
-        assert_i12(&c, "CERTIFICATE_INVALID");
+        let mut cert =
+            rcgen::CertificateParams::new(vec!["app.example".into(), "*.p.example".into()])
+                .unwrap();
+        let valid = cert.self_signed(&key).unwrap().pem() + &key.serialize_pem();
+        let files = ["certificate.pem", "wildcard.p.example.pem"];
+        for file in files {
+            std::fs::write(stage.join(file), &valid).unwrap();
+        }
+        let checks = |config: &Config| [tls(config), wildcard_certificate(config).unwrap()];
+        for c in checks(&config) {
+            assert_eq!(c.status, Status::Warn, "{c:?}");
+            assert!(c.message.contains("configured CA"), "{c:?}");
+        }
+
+        std::fs::create_dir_all(&production).unwrap();
+        cert.not_before = rcgen::date_time_ymd(2019, 1, 1);
+        cert.not_after = rcgen::date_time_ymd(2020, 1, 1);
+        let expired = cert.self_signed(&key).unwrap().pem() + &key.serialize_pem();
+        std::fs::write(production.join(files[0]), &expired).unwrap();
+        assert_eq!(wildcard_certificate(&config).unwrap().status, Status::Warn);
+        std::fs::write(production.join(files[1]), &expired).unwrap();
+        for (c, name) in checks(&config).iter().zip(["tls", "dns01_hook"]) {
+            assert_eq!(c.name, name);
+            assert!(c.message.contains("expired"), "{c:?}");
+            assert_i12(c, "CERTIFICATE_INVALID");
+        }
+
+        config.tls.acme_directory = staging.into();
+        for c in checks(&config) {
+            assert_eq!(c.status, Status::Pass, "{c:?}");
+        }
+    }
+
+    #[test]
+    fn an_unreadable_acme_certificate_is_not_a_cache_miss() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.server.data_dir = dir.path().to_path_buf();
+        config.tls.mode = TlsMode::Acme;
+        std::fs::write(dir.path().join("tls"), "not a directory").unwrap();
+        assert_i12(&tls(&config), "CERTIFICATE_INVALID");
     }
 
     /// I12: a failure the printer and `--json` both show has a catalog code
