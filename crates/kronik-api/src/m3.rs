@@ -387,6 +387,7 @@ impl Api {
         };
         Ok(ApiResponse {
             status: 200,
+            turn_id: None,
             content_type: if md {
                 "text/markdown; charset=utf-8"
             } else {
@@ -595,7 +596,7 @@ impl Api {
                 "the fork turn has no recorded outcome",
             )
         })?;
-        let tr = crate::turn_response(Some(kronik_sched::TurnResult {
+        let tr = crate::turn_response(Some(&kronik_sched::TurnResult {
             turn_id: kronik_core::ids::TurnId::new(name.to_owned(), t.lsn),
             outcome: o.clone(),
             scrubbed_with: None,

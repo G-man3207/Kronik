@@ -1472,7 +1472,16 @@ fn operation(op: &Operation, g: &mut SchemaGenerator, error: &Schema) -> Value {
             }
         }),
     );
-    Value::Object(out)
+    let mut operation = Value::Object(out);
+    if op.path == "/v1/dead-letters/{id}/resend" {
+        operation["responses"]["default"]["headers"] = json!({
+            "Kronik-Turn-Id": {
+                "description": "The resend ran but its reply is unavailable. Do not resend.",
+                "schema": {"type": "string"}
+            }
+        });
+    }
+    operation
 }
 
 /// The OpenAPI 3.1 document of `/v1`.

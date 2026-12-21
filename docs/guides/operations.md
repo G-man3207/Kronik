@@ -644,6 +644,13 @@ on the form. A real approve, promote or resend that succeeds leaves its
 form done: the button stays disabled, the note under it says what was done,
 and focus moves to the result's heading, so the next Enter does not send it
 again. After a refusal, you can retry if the action is still available.
+
+If a resend ran but its reply could not be returned, the API includes
+`Kronik-Turn-Id` on the error response. The UI announces the new turn and
+the reply problem, marks the letter resent in the list and removes the
+form. Do not resend. Inspect the new turn or check `kronik history` if the
+reply is too large to display.
+
 A resend that succeeds also reloads the Dead letters list,
 which then shows its new turn. When that reload fails, its error is shown and
 takes focus, and the resend stays done: its result, its note and the status

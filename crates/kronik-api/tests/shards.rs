@@ -136,6 +136,7 @@ impl ApiShards for Leaderless {
             ApiResponse {
                 status: e.code.http_status(),
                 content_type: "application/json",
+                turn_id: None,
                 body: e.to_json().to_string().into_bytes(),
             }
         })
@@ -1430,8 +1431,7 @@ async fn a_resend_on_another_shard_over_the_output_limit_says_its_turn_has_run()
     let (s, v) = settled(&api, "GET", "/v1/dead-letters", Value::Null).await;
     assert_eq!(s, 200, "{v}");
     let resend = format!("/v1/dead-letters/{dead}/resend");
-    let answer = call(&api, "POST", &resend, json!({"reason": "retry"})).await;
-    let turn = common::ran_over_output_limit(answer);
+    let turn = common::resend_over_output_limit(&api, &resend).await;
     assert!(turn.starts_with("main:1:"), "{turn}");
     let (s, history) = call(&local1, "GET", "/v1/actors/counter/b/history", Value::Null).await;
     assert_eq!(s, 200, "{history}");

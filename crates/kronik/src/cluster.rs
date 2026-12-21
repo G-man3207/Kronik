@@ -2846,6 +2846,7 @@ fn api_error(e: &ApiError) -> kronik_api::ApiResponse {
     kronik_api::ApiResponse {
         status: e.code.http_status(),
         content_type: "application/json",
+        turn_id: None,
         body: e.to_json().to_string().into_bytes(),
     }
 }
@@ -2950,6 +2951,11 @@ fn api_answer(
             } else {
                 "application/json"
             },
+            turn_id: r
+                .headers
+                .into_iter()
+                .find(|h| h.name == kronik_gateway::TURN_ID_HEADER)
+                .map(|h| h.value),
             body: r.body,
         },
         _ => invalid(),
@@ -4170,12 +4176,19 @@ async fn serve_read(running: &Running, shard: &str, body: Bytes) -> anyhow::Resu
 }
 
 fn wire_response(res: kronik_api::ApiResponse) -> WireResponse {
+    let mut headers = vec![WireHeader {
+        name: "content-type".into(),
+        value: res.content_type.into(),
+    }];
+    if let Some(turn) = res.turn_id {
+        headers.push(WireHeader {
+            name: kronik_gateway::TURN_ID_HEADER.into(),
+            value: turn,
+        });
+    }
     WireResponse {
         status: u32::from(res.status),
-        headers: vec![WireHeader {
-            name: "content-type".into(),
-            value: res.content_type.into(),
-        }],
+        headers,
         body: res.body,
     }
 }
@@ -8387,6 +8400,14 @@ mod tests {
         let e: ApiError = serde_json::from_slice(&res.body).unwrap();
         assert_eq!(e.code, ErrorCode::Unavailable);
         assert_eq!(e.message, "node stopped");
+
+        let mut response = api_error(&ApiError::new(ErrorCode::Internal, "reply too large"));
+        response.turn_id = Some("main:3:7".into());
+        let wire = Bytes::from(wire_response(response).encode_to_vec());
+        let res = resend_answer(3, false, Ok((200, wire)));
+        let http = kronik_api::server::api_response(res);
+        assert_eq!(http.status(), 500);
+        assert_eq!(http.headers()["kronik-turn-id"], "main:3:7");
 
         let res = resend_answer(3, false, Err(Unanswered::TooLarge("oversized".into())));
         assert_eq!(res.status, 413);

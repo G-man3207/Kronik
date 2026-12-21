@@ -105,6 +105,17 @@ pub fn response(
     resp
 }
 
+/// Translate a service answer for the API and admin listeners.
+pub fn api_response(answer: crate::ApiResponse) -> hyper::Response<Body> {
+    let mut resp = response(answer.status, answer.content_type, answer.body);
+    if let Some(turn) = answer.turn_id
+        && let Ok(value) = hyper::header::HeaderValue::try_from(turn)
+    {
+        resp.headers_mut().insert("kronik-turn-id", value);
+    }
+    resp
+}
+
 /// The error JSON with its catalog status.
 pub fn error_response(e: &ApiError) -> hyper::Response<Body> {
     response(
@@ -548,7 +559,7 @@ async fn serve_connection<S>(
             let r = api
                 .handle_admitted(ApiRequest { body, ..req }, captured)
                 .await;
-            Ok(response(r.status, r.content_type, r.body))
+            Ok(api_response(r))
         }
     });
     let mut builder = http1::Builder::new();

@@ -809,6 +809,8 @@ To fix it, report the bug with the message, the request and the daemon log. Retr
 
 A `kronik send` or `kronik dead-letters resend` answers this code after its turn has run when the turn's answer is larger than a JSON response may be, 128 MiB. The API sends a reply as base64 and, when it is text, as text too, so a reply of about 96 MiB, or about 55 MiB of text, reaches it under a `message_bytes` limit raised that far. The message names the turn: do not send it again, which would run it again. `kronik history` shows the turn; `GET /v1/turns/<id>` cannot show its reply either.
 
+For a resend the API also returns the recorded turn in `Kronik-Turn-Id`. The admin UI marks the letter resent and shows the reply error.
+
 ## KEYSTORE_INCOMPLETE
 
 HTTP status 409, milestone M8. A sealed value's subject key is not in the keystore.
@@ -1367,6 +1369,8 @@ On a healthy node a read that removes secret values answers this code only right
 While the scrub inventory itself cannot be certified, records that carry operator free text (approvals, audit events, control operations, secret mutations) are refused with this code instead of being written with fields the node could not verify; fixed system receipts (restore, retention gaps, key source, fleet recovery) still record, with their reason withheld, and so does `kronik secret restore`, which repairs that state.
 
 Check `kronik doctor`, the configured backend and access to the required retained versions. Read-only operations can be retried after coverage is restored; a destroyed old version cannot be replaced with the backend's current value. If a mutation reply says it is already committed, wait for inventory availability and inspect its history before explicitly submitting another mutation; do not automatically repeat SET, DELETE, LINK, UNLINK or REFRESH. Metadata-only health and key status remain available, and turns that need no linked secret do not wait for provider recovery.
+
+If the API could not scrub a resend's reply after the turn ran, `Kronik-Turn-Id` identifies the recorded turn. Do not resend. Inspect that turn once the inventory is available.
 
 This is not `KEY_SOURCE_UNAVAILABLE`: that code concerns loading the master seed. Do not switch master-key sources or create a fallback key to work around missing secret coverage.
 

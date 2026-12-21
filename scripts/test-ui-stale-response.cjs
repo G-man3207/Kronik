@@ -147,7 +147,7 @@ async function main() {
     req.on('end', () => {
       const url = new URL(req.url, 'http://127.0.0.1');
       const send = (reply) => {
-        res.writeHead(reply.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.writeHead(reply.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...reply.headers });
         res.end(reply.raw ?? JSON.stringify(reply.body));
       };
       const entry = held.get(`${req.method} ${url.pathname}${url.search}`);
@@ -666,6 +666,41 @@ async function main() {
       assert.deepEqual(await evaluate(RESEND), { result: ['Resend dead letter result', resent.get(letter)], explanation: 'This input has been resent. Select its new turn to inspect the outcome.', disabled: true }, `the failed reload changed the result of the resend of ${letter}`);
       assert.deepEqual(await violations(), [], `WCAG violations with the result of the resend of ${letter} and the error of its reload`);
     }
+    for (const [index, status, code, message, turn] of [
+      [24, 500, 'INTERNAL', 'The reply exceeds the output limit.', 'main:802'],
+      [25, 503, 'SECRET_UNAVAILABLE', 'Secret inventory unavailable.', 'main:1:803'],
+    ]) {
+      const letter = `dl${pad(index)}`;
+      await openLetter(letter);
+      post = hold(`POST /v1/dead-letters/${letter}/resend`, { status, headers: { 'Kronik-Turn-Id': turn }, body: { error: { code, message } } });
+      await resendNow();
+      await post.arrived;
+      resent.set(letter, turn);
+      const reads = listAuth.length;
+      await release(post, `/${letter}/resend`);
+      assert.deepEqual(await evaluate(REPORT), {
+        error: `${code}\n${message}`, hidden: false, focus: 'error',
+        status: `Resend dead letter completed as ${turn}. Reply unavailable.`,
+      });
+      assert.equal(listAuth.length, reads, 'the reply error must not depend on a second scrubbing-sensitive read');
+      assert.equal((await evaluate(READ('deadletter-list'))).rows[index][4], turn);
+      const detail = await evaluate(DETAIL);
+      assert.equal(detail.resent, turn);
+      assert.equal(detail.form, false);
+      assert.deepEqual(await violations(), [], `WCAG violations for the unavailable reply of ${letter}`);
+      await reopen(letter);
+      assert.equal((await evaluate(DETAIL)).form, false);
+    }
+    await openLetter('dl026');
+    post = hold('POST /v1/dead-letters/dl026/resend', { status: 503, body: { error: { code: 'SECRET_UNAVAILABLE', message: 'Secret inventory unavailable.' } } });
+    await resendNow();
+    await post.arrived;
+    await release(post, '/dl026/resend');
+    assert.equal((await evaluate(REPORT)).status, 'Operation failed. See the error above.');
+    assert.equal((await evaluate(READ('deadletter-list'))).rows[26][4], '—');
+    assert.equal((await evaluate(RESEND)).disabled, false);
+    await resendNow();
+    await shown('deadletter-list', (x) => x.rows?.[26]?.[4] === resent.get('dl026') && x.busy === 'false', 'retry after a refusal');
     const replacedPage = failing('GET /v1/dead-letters?limit=50&after=dl049', 'a dead-letter page another replaced');
     await press(`document.getElementById('deadletters-next')`);
     await replacedPage.arrived;
