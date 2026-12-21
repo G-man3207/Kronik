@@ -57,8 +57,8 @@ repository root says how to report a vulnerability.
   `http:<host>` or `http:*.<suffix>` for outgoing HTTP (an IPv6 literal may
   be written with brackets; the grant and the denial use the host without
   them, and a port is not part of the capability; a fetch URL beyond
-  loopback may not name a port, and its cleartext `http` form carries no
-  secret header — `HTTP_PORT_REFUSED` and `SECRET_CLEARTEXT_REFUSED` say
+  loopback must use the scheme's default port, and its cleartext `http` form
+  carries no secret header — `HTTP_PORT_REFUSED` and `SECRET_CLEARTEXT_REFUSED` say
   so; a `Host` header naming another host or port than the URL is refused
   with `HTTP_HOST_REFUSED`, so a proxy at the granted host cannot route the
   request to one that is not granted), `secret:<name>` to

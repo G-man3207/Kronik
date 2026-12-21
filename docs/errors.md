@@ -64,7 +64,7 @@ entries are defined in [Concepts](concepts/glossary.md).
 | [`GATEWAY_TIMEOUT`](#gateway_timeout) | 504 | M1 | The turn outlived the gateway timeout |
 | [`HOST_REDACTION_FAILURE`](#host_redaction_failure) | 500 | M28 | The host could not safely disclose a recorded effect result |
 | [`HTTP_HOST_REFUSED`](#http_host_refused) | 403 | M2 | The fetch's Host header names another host or port than its URL |
-| [`HTTP_PORT_REFUSED`](#http_port_refused) | 403 | M2 | The fetch URL names a port, which no capability covers |
+| [`HTTP_PORT_REFUSED`](#http_port_refused) | 403 | M2 | The fetch URL uses a non-default port outside loopback |
 | [`IDEMPOTENCY_IN_FLIGHT`](#idempotency_in_flight) | 409 | M1 | The original request with this key is still running |
 | [`IDEMPOTENCY_KEY_REUSED`](#idempotency_key_reused) | 422 | M1 | The key was already used for a different request |
 | [`IMAGE_INVALID`](#image_invalid) | 400 | M7 | The image cannot be used |
@@ -726,11 +726,11 @@ See also: [`CAPABILITY_NOT_GRANTED`](#capability_not_granted), [`HTTP_PORT_REFUS
 
 ## HTTP_PORT_REFUSED
 
-HTTP status 403, milestone M2. The fetch URL names a port, which no capability covers.
+HTTP status 403, milestone M2. The fetch URL uses a non-default port outside loopback.
 
 Default hint: Fetch the scheme's default port by omitting `:port`; ports are not part of the capability.
 
-The fetch URL names an explicit port, for example `https://api.example.com:8443`. An `http:` capability names only a host — a grant that itself spells a port is refused, because ports are not part of it — so no grant can cover another port of that host: it may be a different service than the one the operator intended. The guest gets `denied`, and the attempt is recorded in the turn. A fork denies such a fetch the same way when it has no recording of it, a `GET` to a host in `[fork] live_allowlist` included, and connects nowhere.
+An `http:` grant names a host, never a port. Outside loopback (`localhost`, `127.0.0.1`, `[::1]`), a fetch may use only the scheme's default port (80 for HTTP, 443 for HTTPS). For example, `http:api.example.com` allows `https://api.example.com:443` but not `https://api.example.com:8443`, which may reach a different service. The guest gets `denied`, and the attempt is recorded in the turn. A fork denies such a fetch the same way when it has no recording of it, a `GET` to a host in `[fork] live_allowlist` included, and connects nowhere.
 
 To fix it, fetch the scheme's default port by omitting `:port` from the URL. If the service has to stay on another port, give it a host name of its own that answers on the scheme's default port (for example a reverse proxy in front of it), fetch that name, and grant it as usual.
 

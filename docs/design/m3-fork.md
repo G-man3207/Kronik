@@ -904,7 +904,7 @@ differs from it:
   brackets (`::1` is `http://[::1]/`). The hosts in force are recorded in
   `options.live_allowlist` in that spelling.
 - **The fetch gate's refusals (#269).** An HTTP effect without a recording
-  that production's gate refuses before any socket opens, an explicit port
+  that production's gate refuses before any socket opens, a non-default port
   beyond loopback (`HTTP_PORT_REFUSED`), a secret header over cleartext
   `http` (`SECRET_CLEARTEXT_REFUSED`) or a `Host` header naming another
   authority than the URL (`HTTP_HOST_REFUSED`, #2058), is denied in the
