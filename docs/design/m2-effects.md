@@ -422,11 +422,13 @@ count as an exhausted `UNAVAILABLE` re-run.
   steps back, which holds logical time still at its high-water mark until
   the wall clock catches up, delays no timer; one that steps forward fires
   the timers logical time passes. At start, and when a rebase switch
-  replaces the queued messages and timers (m13-rebase §4), a timer that
-  was due when a queued message was released fires before that message is
-  queued, as in the process that queued both (#1429, #1653, #1654). A
-  turn releases its messages and compensations when it commits, and its
-  record keeps that logical time (`released_logical_time_ms`, read just
+  replaces the queued messages and timers (m13-rebase §4), the node queues
+  each receiver's overdue timers before the first message to that receiver
+  released at or after their due time. A message to another actor cannot
+  move a timer ahead of an earlier message, even when turns commit out of
+  logical time order (#1429, #1653, #1654, #2386). A turn releases its
+  messages and compensations when it commits, and its record keeps that
+  logical time (`released_logical_time_ms`, read just
   before the append). So a timer that came due while the sending turn ran
   stays ahead of that turn's messages. Older records and turns a fork
   recomputes have no release time, so the node uses the message's sent time.

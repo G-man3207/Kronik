@@ -8,7 +8,7 @@
 //! still for the length of the step, but delays no timer (#40); one that
 //! steps forward fires the timers logical time passes.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::time::Duration;
 
 use kronik_core::ids::ActorRef;
@@ -32,6 +32,11 @@ pub(crate) struct Wheel {
     firing: BTreeSet<(ActorRef, u64)>,
 }
 
+#[derive(Default)]
+pub(crate) struct Overdue {
+    by_actor: HashMap<ActorRef, VecDeque<(u64, u64)>>,
+}
+
 impl Wheel {
     /// Adds a timer due at logical time `due`. Its monotonic deadline is
     /// `now` plus the delay left: `due` less the logical time now.
@@ -45,7 +50,6 @@ impl Wheel {
     }
 
     /// The due time of a timer still on the wheel, not one only firing.
-    #[cfg(test)]
     pub(crate) fn due(&self, actor: &ActorRef, id: u64) -> Option<u64> {
         self.by_id.get(&(actor.clone(), id)).map(|(due, _)| *due)
     }
@@ -93,31 +97,50 @@ impl Wheel {
                 ready.insert((*due, actor.clone(), *id));
             }
         }
-        self.take(ready)
-    }
-
-    /// Timers due at logical time `by` or earlier, by due time alone, moved
-    /// to the firing set as [`Wheel::take_due`] moves them. A start fires
-    /// them ahead of a queued message released at `by` (#1429, #1653).
-    pub fn take_due_by(&mut self, by: u64) -> Vec<(ActorRef, u64, u64)> {
-        let ready = self
-            .due
-            .iter()
-            .take_while(|(due, _, _)| *due <= by)
-            .cloned()
-            .collect();
-        self.take(ready)
-    }
-
-    fn take(&mut self, ready: BTreeSet<(u64, ActorRef, u64)>) -> Vec<(ActorRef, u64, u64)> {
         let mut out = Vec::new();
         for (due, actor, id) in ready {
-            if self.firing.contains(&(actor.clone(), id)) {
-                continue;
+            if self.take(&actor, id) {
+                out.push((actor, id, due));
             }
-            self.remove(&actor, id);
-            self.firing.insert((actor.clone(), id));
-            out.push((actor, id, due));
+        }
+        out
+    }
+
+    fn take(&mut self, actor: &ActorRef, id: u64) -> bool {
+        if !self.firing.insert((actor.clone(), id)) {
+            return false;
+        }
+        self.remove(actor, id);
+        true
+    }
+
+    /// Pending deadlines in each receiver's queue order, for mailbox recovery.
+    pub fn overdue(&self, by: u64) -> Overdue {
+        let mut overdue = Overdue::default();
+        for (due, actor, id) in self.due.iter().take_while(|(due, _, _)| *due <= by) {
+            overdue
+                .by_actor
+                .entry(actor.clone())
+                .or_default()
+                .push_back((*due, *id));
+        }
+        overdue
+    }
+
+    /// Takes only this receiver's timers still due by the message's release.
+    pub fn take_due_by(
+        &mut self,
+        overdue: &mut Overdue,
+        actor: &ActorRef,
+        by: u64,
+    ) -> Vec<(ActorRef, u64, u64)> {
+        let mut out = Vec::new();
+        if let Some(timers) = overdue.by_actor.get_mut(actor) {
+            while let Some((due, id)) = timers.pop_front_if(|(due, _)| *due <= by) {
+                if self.due(actor, id) == Some(due) && self.take(actor, id) {
+                    out.push((actor.clone(), id, due));
+                }
+            }
         }
         out
     }
@@ -234,15 +257,21 @@ mod tests {
         w.add(a.clone(), 1, 50, at(100, 0));
         w.add(a.clone(), 2, 20, at(100, 0));
         w.add(a.clone(), 3, 500, at(100, 0));
-        assert!(w.take_due_by(10).is_empty());
+        let b = ActorRef::parse("t/b").unwrap();
+        w.add(b.clone(), 1, 20, at(100, 0));
+        w.add(a.clone(), 4, 30, at(100, 0));
+        let mut overdue = w.overdue(100);
+        w.add(a.clone(), 4, 600, at(100, 0));
+        assert!(w.take_due_by(&mut overdue, &a, 10).is_empty());
         assert_eq!(
-            w.take_due_by(60),
+            w.take_due_by(&mut overdue, &a, 50),
             vec![(a.clone(), 2, 20), (a.clone(), 1, 50)]
         );
-        assert!(w.take_due_by(60).is_empty());
+        assert!(w.take_due_by(&mut overdue, &a, 500).is_empty());
         // The rest is the timer loop's.
-        assert!(w.take_due(at(100, 0)).is_empty());
+        assert_eq!(w.take_due(at(100, 0)), vec![(b, 1, 20)]);
         assert_eq!(w.due(&a, 3), Some(500));
+        assert_eq!(w.due(&a, 4), Some(600));
     }
 
     /// Cancel while the fire is queued leaves nothing for a later take.

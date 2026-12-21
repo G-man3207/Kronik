@@ -28,7 +28,7 @@ use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
 use crate::effects::{Gate, TurnFx, TurnSpec};
 use crate::erasure::Born;
 use crate::host::{KvView, SqlHandle, SqlTurn};
-use crate::timers::Wheel;
+use crate::timers::{Overdue, Wheel};
 use crate::{Mutation, NodeConfig, TurnResult};
 
 mod audit_records;
@@ -108,6 +108,19 @@ fn release_time(row: &kronik_store::db::MailboxRow) -> u64 {
         Some(pb::input::Kind::Message(m)) => m.sent_logical_time_ms,
         _ => 0,
     })
+}
+
+fn overdue_for_mailbox(
+    wheel: &Wheel,
+    mailbox: &[kronik_store::db::MailboxRow],
+    now: u64,
+) -> Overdue {
+    mailbox
+        .iter()
+        .map(release_time)
+        .max()
+        .map(|latest| wheel.overdue(latest.min(now)))
+        .unwrap_or_default()
 }
 
 /// Fixed host lifecycle producers, never deserialized operator authority.
@@ -1448,6 +1461,7 @@ impl Node {
                 node.wake_outbox(cluster.link.clone(), shard);
             }
         }
+        let mut overdue = overdue_for_mailbox(&lock(&node.wheel), &mailbox, now.logical_ms);
         for row in mailbox {
             if rerun_messages.contains(&row.message_id) {
                 continue;
@@ -1459,7 +1473,7 @@ impl Node {
             // turn's messages, which go out at its commit (#1653). A record
             // from before the release time is ordered by the sent time.
             // Later timers are the timer loop's.
-            let due = lock(&node.wheel).take_due_by(release_time(&row).min(now.logical_ms));
+            let due = lock(&node.wheel).take_due_by(&mut overdue, &row.to, release_time(&row));
             for (actor, id, due_ms) in due {
                 node.fire_timer(actor, id, due_ms);
             }
@@ -2550,8 +2564,9 @@ impl Node {
                 rows.insert((t.actor.clone(), t.timer_id), t);
             }
             let mut order = Vec::new();
+            let mut overdue = overdue_for_mailbox(&w, &mailbox, now.logical_ms);
             for row in mailbox {
-                let due = w.take_due_by(release_time(&row).min(now.logical_ms));
+                let due = w.take_due_by(&mut overdue, &row.to, release_time(&row));
                 order.extend(due.into_iter().map(Restored::Timer));
                 order.push(Restored::Message(Box::new(row)));
             }
