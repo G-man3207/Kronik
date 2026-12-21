@@ -394,7 +394,8 @@ async fn a_send_or_resend_over_the_output_limit_says_its_turn_has_run() {
     assert_ne!(v["outcome"]["kind"], "committed", "{v}");
     let dead = v["turn_id"].as_str().unwrap().to_owned();
     common::room_for_big_replies(&api).await;
-    let resent = common::ran_over_output_limit(resend(&api, &dead, false).await);
+    let resend_path = format!("/v1/dead-letters/{dead}/resend");
+    let resent = common::resend_over_output_limit(&api, &resend_path).await;
     let sent =
         common::ran_over_output_limit(common::call(&api, "POST", path, big(over, false)).await);
 

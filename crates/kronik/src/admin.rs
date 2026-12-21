@@ -289,7 +289,7 @@ async fn browser_request(
     })?;
     req.bearer = None;
     let result = api.handle_admitted(req, captured).await;
-    Ok(response(result.status, result.content_type, result.body))
+    Ok(kronik_api::server::api_response(result))
 }
 
 fn secure(

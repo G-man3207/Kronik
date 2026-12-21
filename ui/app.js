@@ -271,6 +271,7 @@
         if ((response.status === 401 || response.status === 403) && version === authVersion) clearAuth();
         const error = new Error(`The API returned an invalid JSON response (HTTP ${response.status}).`);
         if (response.ok) error.unanswered = `its answer (HTTP ${response.status}) could not be read`;
+        else error.turnId = response.headers.get("Kronik-Turn-Id");
         throw error;
       }
     }
@@ -283,6 +284,7 @@
       // The stable code too, for a view that acts on one answer (#1187).
       const error = new Error(lines.filter(Boolean).join("\n"));
       error.code = failure?.code;
+      error.turnId = response.headers.get("Kronik-Turn-Id");
       throw error;
     }
     return data;
@@ -382,9 +384,6 @@
     if (navRunning === 0) revealMutations();
   }
 
-  // No answer is not "was not sent": the server may have made the change. The
-  // page says so, and `refresh` names the view that shows whether it ran. An
-  // HTTP error is a recorded failure (#1909).
   function lostAnswer(label, refresh, why) {
     const note = `${label} may have been sent. ${refresh}`;
     return {
@@ -463,6 +462,14 @@
           }
         } catch (error) {
           if (body.dry_run && retired) return;
+          if (!body.dry_run && error.turnId && options.onReplyError) {
+            completed = true;
+            const status = `${label} completed as ${error.turnId}. Reply unavailable.`;
+            if (form.isConnected) report(error, status);
+            else keepMutation({ status, error });
+            options.onReplyError(error.turnId);
+            return;
+          }
           // A real request without an answer may have changed production, so
           // its form is not offered again until the view is refreshed: a
           // second resend would repeat its effects. A dry run changed nothing
@@ -929,6 +936,12 @@
     const selected = section(content, "Resend", "deadletter-detail");
     selected.setAttribute("tabindex", "-1");
     let selectedLetter = null;
+    const recorded = new Map();
+    function resentLink(letter) {
+      const link = turnLink(letter.resent_as || recorded.get(letter.id));
+      link.id = `resent-${letter.id}`;
+      return link;
+    }
     let retireDryRun;
     let loads = 0;
     function page(after) {
@@ -970,7 +983,7 @@
       if (end) return noFurther(listing, "deadletters-next", "Failed inputs and uncertain outcomes");
       const restore = keepSectionFocus(listing);
       listing.replaceChildren(heading(listing, "Dead letters"));
-      table(listing, "Failed inputs and uncertain outcomes", [["ID", (letter) => button(letter.id, () => choose(letter), { "data-testid": "deadletter-open" })], ["Actor", (letter) => letter.actor], ["Input", (letter) => `${letter.input.type}: ${letter.input.summary}`], ["Error", (letter) => `${letter.error_code}: ${letter.message}`], ["Resent as", (letter) => turnLink(letter.resent_as)]], data.dead_letters);
+      table(listing, "Failed inputs and uncertain outcomes", [["ID", (letter) => button(letter.id, () => choose(letter), { "data-testid": "deadletter-open" })], ["Actor", (letter) => letter.actor], ["Input", (letter) => `${letter.input.type}: ${letter.input.summary}`], ["Error", (letter) => `${letter.error_code}: ${letter.message}`], ["Resent as", resentLink]], data.dead_letters);
       if (after) listing.append(button("First dead letters", () => load(), { id: "deadletters-first" }));
       if (data.next) listing.append(button("Next dead letters", () => load(data.next), { id: "deadletters-next" }));
       restore();
@@ -995,6 +1008,7 @@
     function select(letter, focus = true) {
       retireDryRun?.();
       retireDryRun = null;
+      if (recorded.has(letter.id)) letter.resent_as = recorded.get(letter.id);
       selectedLetter = letter;
       setTitle("deadletters", letter.id);
       selected.replaceChildren(heading(selected, `Dead letter ${letter.id}`), fields(letter));
@@ -1003,22 +1017,33 @@
       } else {
         retireDryRun = mutation(selected, "resend", "Resend dead letter", "operate", `/v1/dead-letters/${encodeURIComponent(letter.id)}/resend`, "Resend the original input as a new root input. A real resend may perform production effects.", async (data, away) => {
           if (data?.turn_id) letter.resent_as = data.turn_id;
-          await markResent(letter, away);
-        }, `Resend ${letter.id}: production effects may run`, { done: "This input has been resent. Select its new turn to inspect the outcome.", refresh: "Refresh the Dead letters view to see whether the letter is marked resent." });
+          await markResent(letter, { replaceForm: away, reload: true });
+        }, `Resend ${letter.id}: production effects may run`, {
+          done: "This input has been resent. Select its new turn to inspect the outcome.",
+          refresh: "Refresh the Dead letters view to see whether the letter is marked resent.",
+          onReplyError(turn) {
+            letter.resent_as = turn;
+            markResent(letter, { replaceForm: true, reload: false });
+          },
+        });
       }
       if (focus) selected.focus();
     }
     // A resend whose form was replaced shows its letter, open again here, as
     // resent instead of offering Resend. Focus inside the letter moves to its
     // section; focus elsewhere stays. A view since left is not updated.
-    markResent = async (letter, away) => {
+    markResent = (letter, { replaceForm, reload }) => {
       if (signal.aborted) return;
-      if (away && letter.resent_as && selectedLetter?.id === letter.id) {
-        const restore = keepSectionFocus(selected);
-        select(letter, false);
-        restore();
+      if (letter.resent_as) {
+        recorded.set(letter.id, letter.resent_as);
+        $(`resent-${letter.id}`)?.replaceWith(resentLink(letter));
+        if (replaceForm && selectedLetter?.id === letter.id) {
+          const restore = keepSectionFocus(selected);
+          select(selectedLetter, false);
+          restore();
+        }
       }
-      await load(undefined, true);
+      if (reload) return load(undefined, true);
     };
     if (!requestedId) selected.append(element("p", "Select a dead letter to review and resend it."));
     await load();

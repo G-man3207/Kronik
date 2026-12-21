@@ -177,6 +177,8 @@ pub struct ApiResponse {
     pub status: u16,
     /// `application/json`, or `text/markdown` for Markdown diffs.
     pub content_type: &'static str,
+    /// The recorded turn of a resend whose reply could not be returned.
+    pub turn_id: Option<String>,
     pub body: Vec<u8>,
 }
 
@@ -236,6 +238,7 @@ fn ok<T: Serialize>(v: &T) -> Result<ApiResponse> {
     Ok(ApiResponse {
         status: 200,
         content_type: "application/json",
+        turn_id: None,
         body: output_scrub::bounded_json(v)?,
     })
 }
@@ -419,7 +422,7 @@ fn answer_too_large(turn: &str) -> ApiError {
     ))
 }
 
-fn turn_response(r: Option<TurnResult>) -> Result<TurnResponse> {
+fn turn_response(r: Option<&TurnResult>) -> Result<TurnResponse> {
     let Some(r) = r else {
         return Ok(TurnResponse {
             dry_run: true,
@@ -1167,11 +1170,18 @@ impl Api {
             let lsn = api.turn_id(id)?;
             let authority = api.node.forwarded_operator(token)?;
             let t = api.node.resend(lsn, audit, dry_run, authority).await?;
-            let response = turn_response(t)?;
-            ok(&response).map_err(|e| match (e.code, &response.turn_id) {
-                (ErrorCode::PayloadTooLarge, Some(turn)) => answer_too_large(turn),
-                _ => e,
-            })
+            let response = match Self::resend_response(t) {
+                Ok(response) => response,
+                Err(answer) => return Ok(answer),
+            };
+            let answer = ok(&response).unwrap_or_else(|e| {
+                let error = match (e.code, &response.turn_id) {
+                    (ErrorCode::PayloadTooLarge, Some(turn)) => answer_too_large(turn),
+                    _ => e,
+                };
+                Self::reply_error(error, response.turn_id)
+            });
+            Ok(answer)
         }
         .await;
         Self::answer(result)
@@ -1523,11 +1533,11 @@ impl Api {
     /// scrub.
     async fn turn_answer(
         &self,
-        mut response: TurnResponse,
+        response: &mut TurnResponse,
         before: Option<SecretInventory>,
     ) -> Result<ApiResponse> {
         let Some(turn) = response.turn_id.clone().filter(|_| !response.dry_run) else {
-            return ok(&response);
+            return ok(response);
         };
         let has_run = || {
             ApiError::new(
@@ -1539,7 +1549,7 @@ impl Api {
             ))
         };
         let scrub = match (self.node.native_secret_snapshot(), before) {
-            (Ok(snapshot), _) => self.scrub_certified(&snapshot, &mut response),
+            (Ok(snapshot), _) => self.scrub_certified(&snapshot, response),
             (Err(_), Some(values)) => {
                 response.scrub_free(&kronik_sched::effects::secret_patterns(&values))
             }
@@ -1550,13 +1560,11 @@ impl Api {
                 None => return Err(has_run()),
             },
         };
-        scrub
-            .and_then(|()| ok(&response))
-            .map_err(|e| match e.code {
-                ErrorCode::SecretUnavailable => has_run(),
-                ErrorCode::PayloadTooLarge => answer_too_large(&turn),
-                _ => e,
-            })
+        scrub.and_then(|()| ok(response)).map_err(|e| match e.code {
+            ErrorCode::SecretUnavailable => has_run(),
+            ErrorCode::PayloadTooLarge => answer_too_large(&turn),
+            _ => e,
+        })
     }
 
     /// The caller's `Audit`, its reason scrubbed of every stored secret
@@ -1715,6 +1723,7 @@ impl Api {
             Err(error) => ApiResponse {
                 status: error.code.http_status(),
                 content_type: "application/json",
+                turn_id: None,
                 body: error.to_json().to_string().into_bytes(),
             },
         }
@@ -1866,6 +1875,7 @@ impl Api {
         Ok(ApiResponse {
             status: 200,
             content_type: "application/json",
+            turn_id: None,
             body: DOCUMENT.clone(),
         })
     }
@@ -1999,11 +2009,13 @@ impl Api {
         let msg = send_message(r.name, r.content_type, r.subject, body);
         let audit = self.audit(req, r.reason).await;
         let before = self.node.secret_values().ok();
-        let t = self
-            .node
-            .send(actor, msg, audit, r.dry_run, req.authority.clone())
-            .await?;
-        self.turn_answer(turn_response(t)?, before).await
+        let mut response = turn_response(
+            self.node
+                .send(actor, msg, audit, r.dry_run, req.authority.clone())
+                .await?
+                .as_ref(),
+        )?;
+        self.turn_answer(&mut response, before).await
     }
 
     fn actor_view(&self, a: &kronik_store::db::ActorRow) -> Actor {
@@ -3078,10 +3090,21 @@ impl Api {
         })
     }
 
+    fn reply_error(error: ApiError, turn_id: Option<String>) -> ApiResponse {
+        let mut answer = Self::answer(Err(error));
+        answer.turn_id = turn_id;
+        answer
+    }
+
+    fn resend_response(t: Option<TurnResult>) -> Result<TurnResponse, ApiResponse> {
+        turn_response(t.as_ref())
+            .map_err(|e| Self::reply_error(e, t.map(|r| r.turn_id.to_string())))
+    }
+
     async fn resend(&self, req: &AuthorizedRequest, id: &str) -> Result<ApiResponse> {
         // A dead letter of another shard is resent by that shard's node
         // (M16), with the audit made here.
-        if let Some(shards) = &self.shards
+        let (mut response, before) = if let Some(shards) = &self.shards
             && TurnId::parse(id).is_some_and(|t| t.shard != self.node.shard())
         {
             let shard = self.cluster_turn_id(shards.count(), id)?.shard;
@@ -3099,23 +3122,29 @@ impl Api {
             }
             // Shard 0 holds the cluster's only secret store: the shard's
             // node answers unscrubbed, and this scrubs it.
-            return self
-                .turn_answer(
-                    serde_json::from_slice(&answer.body).map_err(internal)?,
-                    before,
-                )
-                .await;
-        }
-        let lsn = self.turn_id(id)?;
-        let r: ResendRequest = json(&req.body)?;
-        reason(&r.reason)?;
-        let audit = self.audit(req, r.reason).await;
-        let before = self.node.secret_values().ok();
-        let t = self
-            .node
-            .resend(lsn, audit, r.dry_run, req.authority.clone())
-            .await?;
-        self.turn_answer(turn_response(t)?, before).await
+            (
+                serde_json::from_slice(&answer.body).map_err(internal)?,
+                before,
+            )
+        } else {
+            let lsn = self.turn_id(id)?;
+            let r: ResendRequest = json(&req.body)?;
+            reason(&r.reason)?;
+            let audit = self.audit(req, r.reason).await;
+            let before = self.node.secret_values().ok();
+            let t = self
+                .node
+                .resend(lsn, audit, r.dry_run, req.authority.clone())
+                .await?;
+            match Self::resend_response(t) {
+                Ok(response) => (response, before),
+                Err(answer) => return Ok(answer),
+            }
+        };
+        Ok(self
+            .turn_answer(&mut response, before)
+            .await
+            .unwrap_or_else(|e| Self::reply_error(e, response.turn_id)))
     }
 }
 
@@ -3223,13 +3252,13 @@ mod tests {
             scrubbed_with: None,
         };
         let erased = pb::sealable::Value::Sealed(kronik_privacy::sealer::erased_value(3));
-        let Err(e) = turn_response(Some(reply(erased))) else {
+        let Err(e) = turn_response(Some(&reply(erased))) else {
             panic!("an erased reply was answered");
         };
         assert_eq!(e.code, ErrorCode::SubjectErased);
         assert!(e.message.contains("turn main:5"), "{}", e.message);
         let plain = pb::sealable::Value::Plain(b"ok".to_vec());
-        assert!(turn_response(Some(reply(plain))).is_ok());
+        assert!(turn_response(Some(&reply(plain))).is_ok());
     }
 
     /// A turn that answered an operator's message with a blob was refused
@@ -3262,7 +3291,7 @@ mod tests {
                 ..Default::default()
             })
         };
-        let answered = turn_response(Some(turn(http(Some(pb::Body {
+        let answered = turn_response(Some(&turn(http(Some(pb::Body {
             value: Some(pb::body::Value::Blob(blob(3))),
         })))))
         .unwrap();
@@ -3281,13 +3310,13 @@ mod tests {
             blobs: vec![blob(1), blob(2)],
             ..Default::default()
         });
-        let reply = turn_response(Some(turn(message))).unwrap().reply.unwrap();
+        let reply = turn_response(Some(&turn(message))).unwrap().reply.unwrap();
         assert_eq!(reply.body.text.as_deref(), Some("ok"));
         assert_eq!(
             reply.blobs,
             vec![BlobReference::from(&blob(1)), BlobReference::from(&blob(2))]
         );
-        let Err(e) = turn_response(Some(turn(http(None)))) else {
+        let Err(e) = turn_response(Some(&turn(http(None)))) else {
             panic!("an HTTP answer without a body was shown");
         };
         assert_eq!(e.code, ErrorCode::Internal);

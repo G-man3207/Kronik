@@ -31,22 +31,35 @@ pub fn wasm(name: &str) -> String {
 
 /// The status and the JSON answer.
 pub async fn call(api: &Api, method: &str, path: &str, body: Value) -> (u16, Value) {
-    let (path, query) = path.split_once('?').unwrap_or((path, ""));
-    let r = api
-        .handle(ApiRequest {
-            method: method.into(),
-            path: path.into(),
-            query: query.into(),
-            body: if body.is_null() {
-                vec![]
-            } else {
-                body.to_string().into_bytes()
-            },
-            token_id: "unix:uid=0".into(),
-            bearer: None,
-        })
-        .await;
+    let r = response(api, method, path, body).await;
     (r.status, serde_json::from_slice(&r.body).unwrap())
+}
+
+async fn response(api: &Api, method: &str, path: &str, body: Value) -> kronik_api::ApiResponse {
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    api.handle(ApiRequest {
+        method: method.into(),
+        path: path.into(),
+        query: query.into(),
+        body: if body.is_null() {
+            vec![]
+        } else {
+            body.to_string().into_bytes()
+        },
+        token_id: "unix:uid=0".into(),
+        bearer: None,
+    })
+    .await
+}
+
+pub async fn resend_over_output_limit(api: &Api, path: &str) -> String {
+    let refused = response(api, "POST", path, serde_json::json!({"reason": ""})).await;
+    assert_eq!(refused.status, 400);
+    assert_eq!(refused.turn_id, None);
+    let r = response(api, "POST", path, serde_json::json!({"reason": "retry"})).await;
+    let turn = ran_over_output_limit((r.status, serde_json::from_slice(&r.body).unwrap()));
+    assert_eq!(r.turn_id.as_deref(), Some(turn.as_str()));
+    turn
 }
 
 /// A caller with `read` only: no `pii:read`, no `operate`.

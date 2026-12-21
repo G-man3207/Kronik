@@ -623,4 +623,4 @@
 2 8f3b1aa02037eece6574 tools/loadgen/src/main.rs
 5 40ab23146719ee0d9b61 tools/loadgen/src/ws.rs
 1 0f1f98c4bc6f3f420be7 ui/app.css
-108 4ba48bc8412903829728 ui/app.js
+105 1d4a771c27807be36da5 ui/app.js

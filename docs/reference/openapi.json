@@ -13066,7 +13066,15 @@
                 }
               }
             },
-            "description": "An error: the stable error JSON."
+            "description": "An error: the stable error JSON.",
+            "headers": {
+              "Kronik-Turn-Id": {
+                "description": "The resend ran but its reply is unavailable. Do not resend.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "security": [
