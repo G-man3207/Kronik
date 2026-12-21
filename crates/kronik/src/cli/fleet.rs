@@ -1,12 +1,15 @@
 //! Ordinary authenticated fleet API commands; enrollment credentials never become API bearers.
 
+use std::fmt::Write as _;
 use std::io::{self, Read as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use kronik_core::error::{ApiError, ErrorCode};
+use serde::Deserialize;
 use serde_json::json;
 
+use super::render::field;
 use super::{Ctx, Error, Mutation, reason};
 
 #[derive(Debug, clap::Subcommand)]
@@ -75,8 +78,7 @@ pub(super) fn fleet(ctx: &Ctx, command: FleetCommand) -> Result<ExitCode, Error>
             }))?
         }
     };
-    render(ctx, &body)?;
-    Ok(ExitCode::SUCCESS)
+    ctx.show(&body, render)
 }
 
 fn bad(message: &str) -> ApiError {
@@ -98,22 +100,129 @@ fn credential(bytes: Vec<u8>) -> Result<String, ApiError> {
     Ok(token.to_owned())
 }
 
-pub(super) fn render(ctx: &Ctx, body: &[u8]) -> Result<(), Error> {
-    if ctx.json {
-        ctx.print_raw(body);
-    } else {
-        let value: serde_json::Value = ctx.decode(body)?;
-        let text = serde_json::to_string_pretty(&value)
-            .map_err(|_| ApiError::new(ErrorCode::Internal, "cannot render the API response"))?;
-        ctx.print(&format!("{text}\n"));
+#[derive(Deserialize)]
+struct FleetView {
+    configured: bool,
+    dry_run: bool,
+    admitting: bool,
+    admission_error: Option<String>,
+    recovery_hint: Option<String>,
+    state: Option<Enrollment>,
+    plan: Option<Plan>,
+}
+
+#[derive(Deserialize)]
+struct Enrollment {
+    phase: String,
+    epoch: u64,
+    plan: Plan,
+}
+
+#[derive(Deserialize)]
+struct Plan {
+    controller_url: String,
+    scopes: Vec<String>,
+}
+
+fn render_plan(out: &mut String, plan: Plan) {
+    field(out, "Controller", &[plan.controller_url], "");
+    field(out, "Scopes", &[plan.scopes.join(", ")], "");
+}
+
+fn render(r: FleetView) -> String {
+    let mut out = String::new();
+    if r.dry_run {
+        if let Some(plan) = r.plan {
+            out.push_str("Dry run: enroll; nothing changed\n");
+            render_plan(&mut out, plan);
+        } else {
+            out.push_str("Dry run: revoke; nothing changed\n");
+        }
     }
-    Ok(())
+    if let Some(state) = r.state {
+        let _ = writeln!(
+            out,
+            "Fleet enrollment: {} (epoch {})",
+            state.phase, state.epoch
+        );
+        render_plan(&mut out, state.plan);
+    } else if r.configured {
+        out.push_str("Fleet: configured but not enrolled\n");
+    } else {
+        out.push_str("Fleet: not configured\n");
+    }
+    let admission = if r.admitting { "allowed" } else { "blocked" };
+    let _ = writeln!(out, "Local admission: {admission}");
+    field(&mut out, "Error", r.admission_error.as_slice(), "");
+    field(&mut out, "Recovery", r.recovery_hint.as_slice(), "");
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::Parser as _;
+
+    #[test]
+    fn no_record_distinguishes_missing_configuration_from_no_enrollment() {
+        for (configured, expected) in [
+            (false, "not configured"),
+            (true, "configured but not enrolled"),
+        ] {
+            let status = json!({"configured": configured, "dry_run": false, "admitting": false});
+            let text = render(serde_json::from_value(status).unwrap());
+            assert_eq!(
+                text,
+                format!("Fleet: {expected}\nLocal admission: blocked\n")
+            );
+        }
+    }
+
+    #[test]
+    fn an_enrollment_preview_keeps_the_current_plan_and_recovery_separate() {
+        let status = json!({
+            "configured": true, "dry_run": true, "admitting": false,
+            "plan": {"controller_url": "https://new.example.com", "scopes": ["operate"]},
+            "state": {
+                "phase": "active", "epoch": 7,
+                "plan": {"controller_url": "https://old.example.com", "scopes": ["read"]}
+            },
+            "admission_error": "BAD_REQUEST",
+            "recovery_hint": "Restore the previous plan and restart."
+        });
+        let text = render(serde_json::from_value(status).unwrap());
+        assert_eq!(
+            text,
+            concat!(
+                "Dry run: enroll; nothing changed\n",
+                "  Controller    https://new.example.com\n",
+                "  Scopes        operate\n",
+                "Fleet enrollment: active (epoch 7)\n",
+                "  Controller    https://old.example.com\n",
+                "  Scopes        read\n",
+                "Local admission: blocked\n",
+                "  Error         BAD_REQUEST\n",
+                "  Recovery      Restore the previous plan and restart.\n",
+            )
+        );
+    }
+
+    #[test]
+    fn an_unfinished_request_is_not_an_active_enrollment() {
+        for phase in ["pending", "requested"] {
+            let status = json!({
+                "configured": true, "dry_run": false, "admitting": false,
+                "state": {
+                    "phase": phase, "epoch": 3, "csr_der": [48, 130, 255],
+                    "plan": {"controller_url": "https://controller.example.com", "scopes": ["read"]}
+                }
+            });
+            let text = render(serde_json::from_value(status).unwrap());
+            assert!(text.contains(&format!("Fleet enrollment: {phase} (epoch 3)")));
+            assert!(text.contains("Local admission: blocked"));
+            assert!(!text.contains("255"));
+        }
+    }
 
     #[test]
     fn enrollment_token_is_not_the_api_bearer() {

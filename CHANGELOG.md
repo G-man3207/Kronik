@@ -16,6 +16,11 @@ until the v1.0 compatibility promise takes effect.
   building from outside it could copy an older component into `dist/` or
   report a missing file after a successful build.
 
+- **Fleet commands summarize enrollment (#2244).** `kronik fleet enroll`,
+  `status` and `revoke` show the enrollment and local admission instead of
+  printing certificate and signing request bytes. Use `--json` in scripts
+  for the unchanged API response.
+
 - **Acceptance scripts preserve unrelated work directories (#2234).**
   `e2e-init.sh`, `e2e-m1.sh`, `acceptance-m1.sh` and `e2e-webhook-relay.sh`
   now refuse to delete a directory they did not create. If a previous

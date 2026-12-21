@@ -143,7 +143,14 @@ pub(super) fn events(ctx: &Ctx, command: EventsCommand) -> Result<ExitCode, Erro
             )?
         }
     };
-    super::fleet::render(ctx, &body)?;
+    if ctx.json {
+        ctx.print_raw(&body);
+    } else {
+        let value: serde_json::Value = ctx.decode(&body)?;
+        let text = serde_json::to_string_pretty(&value)
+            .map_err(|_| ApiError::new(ErrorCode::Internal, "cannot render the API response"))?;
+        ctx.print(&format!("{text}\n"));
+    }
     Ok(ExitCode::SUCCESS)
 }
 
