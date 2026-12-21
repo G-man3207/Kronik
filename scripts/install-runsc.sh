@@ -5,6 +5,7 @@ set -eu
 RUNSC_RELEASE=20261019.0
 RUNSC_URL="https://storage.googleapis.com/gvisor/releases/release/$RUNSC_RELEASE"
 RUNSC_DIR=/usr/local/bin
+RUNSC_VERSION="runsc version release-$RUNSC_RELEASE"
 say() { printf '%s\n' "$*"; }
 fail() { printf 'error: %s\n' "$*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || fail "$1 is needed; install it and run this again"; }
@@ -21,6 +22,16 @@ runsc_sha512() {
         aarch64/gvisor.tar.bz2) echo 6b14b582cd3185169df54275eed8721d94c9b40e6cb1533d0d0c46573271c6d2d03db586ea1caac46a45e805797f00b115bead9fb93636a1ffa69f2430958977 ;;
         *) fail "no pinned checksum for $1/$2" ;;
     esac
+}
+runsc_installed() {
+    for binary in runsc gvisor-bin/checkpointgofer gvisor-bin/gvisor-proc-umounter \
+        gvisor-bin/gvisor-sentry-prewarmer gvisor-bin/gvisor_sentry \
+        gvisor-bin/runsc-fd-parking gvisor-bin/runsc-metric-server; do
+        file="$RUNSC_DIR/$binary"
+        [ -f "$file" ] && [ -s "$file" ] && [ -x "$file" ] || return 1
+    done
+    version=$("$RUNSC_DIR/runsc" --version 2>/dev/null) || return 1
+    [ "$(printf '%s\n' "$version" | head -n 1)" = "$RUNSC_VERSION" ]
 }
 install_runsc() {
     if [ "$(id -u)" != 0 ]; then
@@ -46,26 +57,25 @@ install_runsc() {
     printf '%s  %s\n' "$(runsc_sha512 "$arch" "$archive")" "$tmp/$archive" | sha512sum -c - >/dev/null ||
         fail "the SHA-512 of $archive is not the pinned one"
     tar "$unpack" -xf "$tmp/$archive" -C "$RUNSC_DIR"
-    say "Installed $("$RUNSC_DIR/runsc" --version | head -n 1) to $RUNSC_DIR/runsc"
+    runsc_installed || fail "incomplete or unusable gVisor release-$RUNSC_RELEASE in $RUNSC_DIR"
+    say "Installed $RUNSC_VERSION to $RUNSC_DIR/runsc"
 }
-installed_runsc="$( (runsc --version 2>/dev/null || true) | head -n 1)"
-case "$installed_runsc" in
-    *"release-$RUNSC_RELEASE"*) say "runsc release-$RUNSC_RELEASE is already installed" ;;
-    *)
-        answer="${KRONIK_INSTALL_RUNSC:-ask}"
-        if [ "$answer" = ask ]; then
-            answer=no
-            if (: </dev/tty) 2>/dev/null; then
-                printf 'Install gVisor runsc release-%s for foreign actors? [y/N] ' "$RUNSC_RELEASE" >/dev/tty
-                read -r reply </dev/tty || reply=""
-                case "$reply" in y | Y | yes | YES) answer=yes ;; esac
-            fi
-        fi
-        case "$answer" in
-            yes) install_runsc ;;
-            no) say "Skipping runsc; foreign actors need it (install it later with KRONIK_INSTALL_RUNSC=yes)" ;;
-            *) fail "KRONIK_INSTALL_RUNSC must be yes, no or ask, not $answer" ;;
-        esac
-        ;;
+if runsc_installed; then
+    say "runsc release-$RUNSC_RELEASE is already installed"
+    exit 0
+fi
+answer="${KRONIK_INSTALL_RUNSC:-ask}"
+if [ "$answer" = ask ]; then
+    answer=no
+    if (: </dev/tty) 2>/dev/null; then
+        printf 'Install gVisor runsc release-%s for foreign actors? [y/N] ' "$RUNSC_RELEASE" >/dev/tty
+        read -r reply </dev/tty || reply=""
+        case "$reply" in y | Y | yes | YES) answer=yes ;; esac
+    fi
+fi
+case "$answer" in
+    yes) install_runsc ;;
+    no) say "Skipping runsc; foreign actors need it (install it later with KRONIK_INSTALL_RUNSC=yes)" ;;
+    *) fail "KRONIK_INSTALL_RUNSC must be yes, no or ask, not $answer" ;;
 esac
 )
