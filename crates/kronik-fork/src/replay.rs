@@ -4,6 +4,8 @@
 //! approximate and synthetic matching; no live effects, I7).
 
 pub mod cluster;
+#[cfg(test)]
+mod settle_tests;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -428,6 +430,9 @@ enum Queued {
     Delivered(Box<Record>),
 }
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct RunPosition(Lsn);
+
 struct Runner {
     setup: Arc<ReplaySetup>,
     store: Arc<Store>,
@@ -457,7 +462,7 @@ struct Runner {
     /// not one the fork may leave out.
     base: Lsn,
     /// The production turns the fork has run (their LSNs).
-    ran: Mutex<std::collections::BTreeSet<Lsn>>,
+    ran: Mutex<std::collections::BTreeSet<RunPosition>>,
     /// Calls served their recorded timeout, by call message id: where
     /// their compensation runs if the callee's turn releases it (#30).
     timed_out: Mutex<HashMap<String, TimedOutCall>>,
@@ -1162,22 +1167,24 @@ impl Runner {
     ) {
         let at = order.first().copied().unwrap_or(0);
         if let Some((lsn, _)) = prod {
-            lock(&self.ran).insert(lsn);
+            lock(&self.ran).insert(RunPosition(lsn));
         }
         if !erased {
             lock(&self.taint).verified_turn(record, at);
             return;
         }
-        let ran = lock(&self.ran).clone();
-        let mut taint = lock(&self.taint);
-        taint.unverified_turn(Some(record), prod.map(|(_, t)| t), at);
         // Below it: what production ran that the store does not hold and the
         // fork has not run (a migration or a callee that committed first is
         // in the store already, or ran in the fork).
-        for (lsn, below) in self.setup.index.below(key) {
-            if lsn > self.base && !ran.contains(&lsn) {
-                taint.missing_turn(below, lsn);
-            }
+        let mut missing = self.setup.index.below(key);
+        if !missing.is_empty() {
+            let ran = lock(&self.ran);
+            missing.retain(|(lsn, _)| *lsn > self.base && !ran.contains(&RunPosition(*lsn)));
+        }
+        let mut taint = lock(&self.taint);
+        taint.unverified_turn(Some(record), prod.map(|(_, t)| t), at);
+        for (lsn, below) in missing {
+            taint.missing_turn(below, lsn);
         }
     }
 
