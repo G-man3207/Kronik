@@ -601,9 +601,9 @@ def code_of(c, kind):
 
 
 def check_epoch(c, a, failures, report):
-    lead = c.ms[c.leaders()[0]]["host"]
-    for name in ["counter", "counter-step2", "notes", "notes-tally"]:
-        put(lead, f"/root/cluster-m16-{name}.wasm", (GUESTS / f"{name}.wasm").read_bytes())
+    for m in c.ms.values():
+        for name in ["counter", "counter-step2", "notes", "notes-tally"]:
+            put(m["host"], f"/root/cluster-m16-{name}.wasm", (GUESTS / f"{name}.wasm").read_bytes())
     if code_of(c, "notes") is None:
         c.cli(f"deploy /root/cluster-m16-notes.wasm {REASON}")
     run = f"e{int(time.time()) % 1000000}"
