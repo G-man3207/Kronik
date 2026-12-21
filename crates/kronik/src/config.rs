@@ -129,10 +129,10 @@ pub struct Blobs {
     /// Below this much free disk no new blob is written: a multiple of
     /// `[log] disk_reserve` (`"2x"`) or a size.
     pub disk_reserve: DiskThreshold,
-    /// How long a lease lives without renewal.
+    /// How long a lease lives without renewal. Must be positive.
     pub lease_ttl: Dur,
-    /// The collector's pass, besides the one after every retention pass;
-    /// `"0s"` runs it only on `kronik blobs gc`.
+    /// The collector's interval, besides the pass after every retention
+    /// pass and on `kronik blobs gc`. `"0s"` disables only the timer.
     pub gc_interval: Dur,
 }
 
@@ -1289,6 +1289,9 @@ impl Config {
                     .into(),
             );
         }
+        if self.blobs.lease_ttl.0.is_zero() {
+            return Err("[blobs] lease_ttl must be more than zero, such as \"5m\"".into());
+        }
         if self.fork.preview_ttl.0.is_zero() {
             return Err("[fork] preview_ttl must be more than zero, such as \"24h\"".into());
         }
@@ -1708,6 +1711,17 @@ gc_interval = "1h"
         );
         assert!(parse("[blobs]\nunknown = 1\n").is_err());
         assert!(parse("[blobs]\nenabled = true\n").is_err());
+    }
+
+    #[test]
+    fn blob_lease_ttl_must_be_positive_but_gc_interval_can_be_zero() {
+        for ttl in ["0s", "0ms"] {
+            let error = parse(&format!("[blobs]\nlease_ttl = \"{ttl}\"\n")).unwrap_err();
+            assert!(error.message.contains("[blobs] lease_ttl"), "{error}");
+        }
+        let config = parse("[blobs]\nlease_ttl = \"1ms\"\ngc_interval = \"0s\"\n").unwrap();
+        assert_eq!(config.blobs.lease_ttl.0, Duration::from_millis(1));
+        assert_eq!(config.blobs.gc_interval.0, Duration::ZERO);
     }
 
     #[test]

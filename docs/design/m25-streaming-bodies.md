@@ -819,8 +819,8 @@ turn permits.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `[blobs] disk_reserve` | `"2x"` | A multiple of `[log] disk_reserve`, or a size. Below it, bodies that would become blobs are refused with 503 `BLOB_STORE_FULL`, and blob writes in turns wait (§4.7) |
-| `[blobs] gc_interval` | `"1h"` | The collector's pass (M26 §6); `"0s"` runs it only on `kronik blobs gc` |
-| `[blobs] lease_ttl` | `"5m"` | How long a lease lives without renewal |
+| `[blobs] gc_interval` | `"1h"` | The collector's interval (M26 §6); `"0s"` leaves only passes after retention and on `kronik blobs gc` |
+| `[blobs] lease_ttl` | `"5m"` | How long a lease lives without renewal. Must be greater than zero |
 | `[gateway] upload_min_rate` | `"8KiB"` | Once `upload_rate_grace` (`"30s"`) has passed, a body read as it arrives must average this per second over the last `upload_rate_window` (`"30s"`), else 408 `UPLOAD_TOO_SLOW` (review I-1); `"0B"` turns it off |
 | `[fork] preview_blob_bytes` | `"256MiB"` | What a preview's blob space holds: its uploads and its turns' blobs; past it an upload is 409 `PREVIEW_FULL`, a turn's write `quota-exceeded` (review M-1) |
 
