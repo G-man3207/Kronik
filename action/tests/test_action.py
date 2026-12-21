@@ -32,6 +32,7 @@ ROOT = ACTION.parent
 SCRIPT = ACTION / "kronik_action.py"
 FAKE = Path(__file__).resolve().parent / "fake_kronik.py"
 WORKFLOW = ROOT / "docs" / "examples" / "kronik-ci.yml"
+SOURCE_WORKFLOW = WORKFLOW.with_name("kronik-ci-source.yml")
 REPO = "owner/actors"
 HEAD_SHA = "a" * 40
 MERGE_SHA = "b" * 40
@@ -43,9 +44,22 @@ BOT = "github-actions[bot]"
 KRONIK_URL = "https://kronik.example:8443"
 
 
+class GitHubServer(ThreadingHTTPServer):
+    requests: list[dict]
+    check_runs: list[dict]
+    comments: list[dict]
+    approvals: list[dict] | dict | int
+    runs: list[dict] | int
+    head: str
+    main_head: str
+    deny: bool
+
+
 class FakeGitHub(BaseHTTPRequestHandler):
     """Comments, check runs, the head and the run's approvals of one pull
     request (#7), kept in the server."""
+
+    server: GitHubServer
 
     def log_message(self, *args):
         pass
@@ -57,6 +71,7 @@ class FakeGitHub(BaseHTTPRequestHandler):
         url = urllib.parse.urlsplit(self.path)
         query = urllib.parse.parse_qs(url.query)
         s.requests.append({"method": self.command, "path": url.path, "auth": self.headers.get("Authorization"), "body": body})
+        out: dict | list
         status, out = 404, {"message": "Not Found"}
         if s.deny:
             status, out = 403, {"message": "Resource not accessible by integration"}
@@ -82,6 +97,7 @@ class FakeGitHub(BaseHTTPRequestHandler):
                 if c["id"] == cid:
                     c["body"], status, out = body["body"], 200, c
         elif self.command == "POST" and url.path == f"/repos/{REPO}/check-runs":
+            assert isinstance(body, dict)
             s.check_runs.append(body)
             status, out = 201, {"id": len(s.check_runs)}
         data = json.dumps(out).encode()
@@ -146,7 +162,7 @@ class ActionTest(unittest.TestCase):
         (self.work / "dist" / "a.wasm").write_bytes(b"\0asm")
         (self.work / "dist" / "sub" / "b.wasm").write_bytes(b"\0asm")
         (self.work / "dist" / "notes.txt").write_text("not a component")
-        self.gh = ThreadingHTTPServer(("127.0.0.1", 0), FakeGitHub)
+        self.gh = GitHubServer(("127.0.0.1", 0), FakeGitHub)
         self.gh.requests, self.gh.comments, self.gh.check_runs, self.gh.deny = [], [], [], False
         self.gh.head, self.gh.approvals, self.gh.main_head, self.gh.runs = HEAD_SHA, [], MERGE_SHA, []
         threading.Thread(target=self.gh.serve_forever, daemon=True).start()
@@ -969,8 +985,9 @@ class LintTest(unittest.TestCase):
         # checks action.yml and the inputs the workflow gives it too.
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / ".github" / "workflows").mkdir(parents=True)
-            text = re.sub(r"G-man3207/Kronik/action@[0-9a-f]{40}", "./action", WORKFLOW.read_text())
-            (Path(tmp) / ".github" / "workflows" / "kronik.yml").write_text(text)
+            for workflow in (WORKFLOW, SOURCE_WORKFLOW):
+                text = re.sub(r"G-man3207/Kronik/action@[0-9a-f]{40}", "./action", workflow.read_text())
+                (Path(tmp) / ".github" / "workflows" / workflow.name).write_text(text)
             shutil.copytree(ACTION, Path(tmp) / "action")
             # actionlint looks for the project (and ./action) from a Git root.
             subprocess.run(["git", "init", "-q", tmp], check=True)
@@ -978,7 +995,7 @@ class LintTest(unittest.TestCase):
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
 
     def test_workflow_pins_every_action(self):
-        text = WORKFLOW.read_text()
+        text = WORKFLOW.read_text() + "\n" + SOURCE_WORKFLOW.read_text()
         uses = re.findall(r"^\s*(?:- )?uses:\s*(\S+)", text, re.M)
         self.assertGreater(len(uses), 0)
         for ref in uses:
@@ -1025,6 +1042,29 @@ class LintTest(unittest.TestCase):
             self.assertEqual(action["outputs"][name]["value"], "${{ steps.kronik.outputs.%s }}" % name)
         self.assertNotIn("KRONIK_TOKEN", json.dumps(action))
 
+    def test_source_promotion_uses_both_verified_outputs(self):
+        if yaml is None:
+            self.skipTest("PyYAML is not installed; skipping the YAML structure checks")
+        jobs = load(SOURCE_WORKFLOW)["jobs"]
+        verify, promote = jobs["verify"], jobs["promote"]
+        self.assertNotIn("environment", verify)
+        self.assertEqual(promote["needs"], "verify")
+        self.assertEqual(promote["environment"], "kronik-production")
+        (propose,) = [step for step in verify["steps"] if step.get("id") == "propose"]
+        (deploy,) = promote["steps"]
+        self.assertEqual(propose["with"]["command"], "propose")
+        self.assertEqual(deploy["with"]["command"], "promote")
+        self.assertEqual(deploy["uses"], propose["uses"])
+        self.assertRegex(deploy["uses"], r"^G-man3207/Kronik/action@[0-9a-f]{40}$")
+        pin = deploy["uses"].split("@")[1]
+        subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", pin, "HEAD"], check=True)
+        metadata = yaml.safe_load(subprocess.check_output(["git", "-C", str(ROOT), "show", f"{pin}:action/action.yml"]))
+        for output, name in (("proposal-id", "proposal"), ("diff-hash", "diff-hash")):
+            self.assertIn(output, metadata["outputs"])
+            self.assertIn(name, metadata["inputs"])
+            self.assertEqual(verify["outputs"][output], "${{ steps.propose.outputs." + output + " }}")
+            self.assertEqual(deploy["with"][name], "${{ needs.verify.outputs." + output + " }}")
+
     @unittest.skipIf(yaml is None, "PyYAML is not installed; skipping the YAML structure checks")
     def test_workflow(self):
         wf = load(WORKFLOW)
@@ -1064,7 +1104,8 @@ class LintTest(unittest.TestCase):
     @unittest.skipIf(shutil.which("shellcheck") is None, "shellcheck is not installed; skipping it")
     def test_shellcheck_run_blocks(self):
         steps = load(ACTION / "action.yml")["runs"]["steps"]
-        steps += [s for job in load(WORKFLOW)["jobs"].values() for s in job["steps"]]
+        for workflow in (WORKFLOW, SOURCE_WORKFLOW):
+            steps += [s for job in load(workflow)["jobs"].values() for s in job["steps"]]
         for step in steps:
             if "run" in step:
                 script = re.sub(r"\$\{\{.*?\}\}", "x", step["run"])

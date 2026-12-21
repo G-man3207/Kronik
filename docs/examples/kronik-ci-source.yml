@@ -1,0 +1,59 @@
+name: Kronik verified promotion
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on:
+      group: kronik
+      labels: linux
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      checks: write
+    outputs:
+      proposal-id: ${{ steps.propose.outputs.proposal-id }}
+      diff-hash: ${{ steps.propose.outputs.diff-hash }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: kronik build
+      - id: propose
+        uses: G-man3207/Kronik/action@e53969f4fb53e6d8388ffdda2e9abc8faabd6978
+        env:
+          KRONIK_URL: ${{ secrets.KRONIK_URL }}
+          KRONIK_TOKEN: ${{ secrets.KRONIK_TOKEN }}
+        with:
+          command: propose
+          components: dist
+
+  promote:
+    needs: verify
+    if: needs.verify.outputs.proposal-id != ''
+    runs-on:
+      group: kronik
+      labels: linux
+    timeout-minutes: 30
+    environment: kronik-production
+    concurrency:
+      group: kronik-production
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: G-man3207/Kronik/action@e53969f4fb53e6d8388ffdda2e9abc8faabd6978
+        env:
+          KRONIK_URL: ${{ secrets.KRONIK_URL }}
+          KRONIK_TOKEN: ${{ secrets.KRONIK_TOKEN }}
+        with:
+          command: promote
+          proposal: ${{ needs.verify.outputs.proposal-id }}
+          diff-hash: ${{ needs.verify.outputs.diff-hash }}
+          environment: kronik-production
