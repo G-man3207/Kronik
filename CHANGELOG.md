@@ -11,6 +11,11 @@ until the v1.0 compatibility promise takes effect.
   for symbolic links in the data directory path. The [operations guide](docs/guides/operations.md#fleet)
   shows how to inspect the paths the service sees.
 
+- **`kronik doctor` checks only the configured ACME server's cache
+  (#2271).** After a switch from staging to production, a staging certificate
+  can no longer make the main or wildcard certificate check pass. A missing
+  certificate warns; an unreadable one fails with `CERTIFICATE_INVALID`.
+
 - **The gateway orders an ACME certificate for new names on restart
   (#2270).** Adding or replacing a name in `[tls] domains` no longer
   leaves it without a matching certificate until the old one is due for

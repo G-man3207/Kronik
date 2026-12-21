@@ -485,10 +485,10 @@ fn time_until_renewal(validity: Validity, now: SystemTime) -> Duration {
         .clamp(CHECK_SOONEST, CHECK_LATEST)
 }
 
-/// The cache for this CA directory.
-fn cache_dir(acme: &Acme) -> PathBuf {
-    let hash = blake3::hash(acme.directory.as_bytes()).to_hex();
-    acme.cache_dir.join(&hash.as_str()[..16])
+/// The account and certificate cache for the CA's directory URL under `root`.
+pub fn acme_cache_dir(root: &Path, directory: &str) -> PathBuf {
+    let hash = blake3::hash(directory.as_bytes()).to_hex();
+    root.join(&hash.as_str()[..16])
 }
 
 /// Only a missing entry is a cache miss. In particular, never create a new
@@ -520,7 +520,7 @@ async fn ensure_certificate(
     cert: &Cert,
     now: SystemTime,
 ) -> Result<Validity, String> {
-    let dir = cache_dir(acme);
+    let dir = acme_cache_dir(&acme.cache_dir, &acme.directory);
     let cert_path = dir.join(cert.file());
     if let Some(pem) = read_cache(&cert_path).await?
         && let Ok((key, validity)) = parse_chain(&pem, &pem)
@@ -883,7 +883,7 @@ mod tests {
     async fn a_domain_change_orders_now_and_keeps_only_a_useful_certificate() {
         let root = tempfile::tempdir().unwrap();
         let mut acme = offline_acme(root.path());
-        let path = cache_dir(&acme).join(Cert::Main.file());
+        let path = acme_cache_dir(&acme.cache_dir, &acme.directory).join(Cert::Main.file());
         let pem = cached_certificate((2026, 1, 1), (2026, 4, 1));
         write_cache(&path, pem.clone()).await.unwrap();
         for (domains, installed) in [
@@ -915,7 +915,7 @@ mod tests {
         };
         // The last third of 14 days begins 4 days 16 hours before it ends.
         assert_eq!(validity.renew_at(), begins + 9 * DAY + 8 * HOUR);
-        let path = cache_dir(&acme).join(Cert::Main.file());
+        let path = acme_cache_dir(&acme.cache_dir, &acme.directory).join(Cert::Main.file());
         let pem = cached_certificate((2026, 1, 1), (2026, 1, 15));
         write_cache(&path, pem.clone()).await.unwrap();
         let resolver = Resolver::default();

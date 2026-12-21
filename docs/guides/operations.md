@@ -1607,9 +1607,13 @@ file only after registration succeeds. Other read or decoding errors stop
 the order: check the path and permissions in the log and restore the
 account file from a trusted backup if needed.
 
-`kronik doctor` fails with `CERTIFICATE_INVALID` when the certificate
-(from the files or the cache) has expired, cannot be read or does not
-match its key, and warns 30 days before.
+`kronik doctor` checks the main and preview wildcard certificates only
+in the cache for the configured `acme_directory`. After a switch from
+staging to production, it warns for each certificate that production
+has not issued yet, even if a valid staging certificate is still cached.
+It fails with `CERTIFICATE_INVALID` when a certificate (from the files
+or the cache) has expired, cannot be read or does not match its key,
+and warns 30 days before expiry.
 
 ### Preview forks: a wildcard certificate by DNS-01
 
