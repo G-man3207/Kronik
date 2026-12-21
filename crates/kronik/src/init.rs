@@ -479,8 +479,9 @@ live_allowlist = []
 preview_ttl = "24h"                   # how long a preview fork lives
 preview_blob_bytes = "256MiB"         # what a preview's blob space holds
 
-# The model simulator for forks (M12): off unless configured, and only for
-# targets that allow it (`kronik stubs set`). It never sees personal data.
+# Omit this table to prevent model calls. For targets with model = true
+# at the fork point, replay can POST request data and recorded examples
+# to this endpoint even when live_allowlist is empty.
 # [simulators.model]
 # endpoint = "http://127.0.0.1:11434/v1/chat/completions"  # OpenAI-compatible
 # model = "llama3.1"

@@ -284,8 +284,9 @@ const TOOLS: &[Spec] = &[
         scope: "fork",
         description: "Fork main at a point in its history. Only a GET without secret \
             headers to a host in `[fork] live_allowlist` whose grant is `replay-safe` \
-            leaves a local fork. Multi-shard replay uses recordings only. A token without \
-            the pii:read scope always gets a fork without personal data.",
+            can reach the guest's HTTP service. The model simulator can separately POST \
+            request data and examples to its provider. Multi-shard replay uses recordings only. \
+            A token without the pii:read scope always gets a fork without personal data.",
         mutates: true,
         dry_run: true,
         destructive: false,
@@ -312,8 +313,9 @@ const TOOLS: &[Spec] = &[
         scope: "fork",
         description: "Run one message against a fork's code and state, and get its outcome, \
             reply and effects. A successful call can return a turn that did not commit: check \
-            `outcome.kind`. Effects are answered from recordings or denied (only a GET without \
-            secrets to a host the operator allowlisted goes out), and main is untouched. \
+            `outcome.kind`. Only allowlisted replay-safe GETs without secret headers \
+            can reach the guest's HTTP service. Even with an empty allowlist, the model \
+            simulator can POST request data and examples to its provider. Main is untouched. \
             Messages into a fork have no dry run and are refused on a multi-shard replay fork. \
             A fork made without no_pii needs the pii:read \
             scope; in a no_pii fork, the values of a turn that used SQL read [sql].",
@@ -355,7 +357,9 @@ const TOOLS: &[Spec] = &[
             rollback switch them as one. A component whose code already runs is skipped and \
             listed in `proposal.unchanged`. Review `proposal.cluster.windows` on a cluster: the \
             scalar LSNs describe shard 0 only. Tell the reviewer about any shortened window \
-            and any `proposal.warnings`. Multi-shard replay uses recordings, never live GETs. \
+            and any `proposal.warnings`. Multi-shard replay uses recordings only. On one shard, \
+            the model simulator can POST request data and examples to its provider even with \
+            an empty live allowlist, except in a dry run. \
             Returns the proposal with its diff summary and policy outcome, and in `next` the exact \
             commands that follow: a human runs `kronik approve` when the policy requires approval. \
             Without pii:read, turns that ran on pseudonyms are counted in `summary.pii_masked` \

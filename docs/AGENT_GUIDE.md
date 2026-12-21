@@ -36,11 +36,17 @@ personal data unless your token has `pii:read`.
 - A failed call returns `{"error": {"code", "message", "hint", "docs"}}`. The
   `code` is stable. Read the `hint` first: it usually holds the exact next
   step. `explain` with the code as `topic` gives the full explanation.
-- Forks make no live effects but one. An effect in a fork is answered from
-  the recordings, or denied. The exception is a GET without secret headers
-  to a host in `[fork] live_allowlist` whose grant's effective delivery
-  class is `replay-safe`, which goes out live. So nothing you do in a fork
-  charges a card or sends a mail.
+- **Guest requests.** Only an unrecorded GET without secret headers can
+  reach the original HTTP service from a fork. The host must be in
+  `[fork] live_allowlist` and the grant's effective delivery class must be
+  `replay-safe`.
+- **Model requests.** An empty allowlist does not block the model simulator.
+  If the daemon has `[simulators.model]` and the target had `model = true`
+  at the fork point, single-shard replay or `send_to_fork` can POST an
+  unmatched request's method, URL, filtered headers and text body, plus
+  eligible recorded examples, to the model provider. The answer counts as
+  `synthetic`, not `live`. If no provider may receive data, ask the operator
+  to confirm the daemon runs without `[simulators.model]` before proceeding.
 
 ## The golden path
 

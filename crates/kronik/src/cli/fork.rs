@@ -131,7 +131,8 @@ pub struct ReplayOptionArgs {
     /// Simulators for this replay only: TARGET=RULES (the TOML file
     /// `kronik stubs set` takes). Replaces main's configuration of TARGET
     /// as of the fork point and is recorded in the diff's options.
-    /// Repeatable, one per target.
+    /// Use `model = false` to prevent model provider calls for this
+    /// target. An override cannot enable the model. Repeatable, one per target.
     #[arg(long = "simulators", value_name = "TARGET=FILE")]
     simulators: Vec<String>,
 }

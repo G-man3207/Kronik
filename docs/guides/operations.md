@@ -1041,20 +1041,37 @@ the script for the real clouds, are described in the design's §9.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `live_allowlist` | `[]` | Hosts that forks may call live: an effect with no recording that is a `GET` without secret headers to a listed host, whose grant's effective delivery class is `replay-safe`, goes out for real. Anything else never leaves a fork. A host is matched as an `http:` grant names it, in any letter case and with or without an IPv6 literal's brackets. A URL beyond loopback with a non-default port is denied `HTTP_PORT_REFUSED`, as in production |
+| `live_allowlist` | `[]` | Hosts a guest may call live from a fork. Only an unrecorded `GET` without secret headers qualifies, and the grant's effective delivery class must be `replay-safe`. This list does not control [model simulator calls](#simulatorsmodel). A host is matched as an `http:` grant names it, in any letter case and with or without an IPv6 literal's brackets. A URL beyond loopback with a non-default port is denied `HTTP_PORT_REFUSED`, as in production |
 | `preview_ttl` | `"24h"` | How long a preview fork lives unless `kronik preview create --ttl` says otherwise; see [previews](#previews) |
 | `preview_blob_bytes` | `"256MiB"` | What a preview's blob space holds, in bytes of blob files on disk (each file's 512-byte header and frame overhead included): its uploads and the blobs its turns write, which no collector sweeps while it lives (the space is deleted with the preview). Past it an upload is `409 PREVIEW_FULL` and a turn's write answers `quota-exceeded`. `"0B"`: no cap |
 
 ### [simulators.model]
 
-The model simulator (M12, [ADR 0015](../adr/0015-model-simulator.md)): off
-when the table is absent, and even then it answers only for targets whose
-`kronik stubs set` file has `model = true`. It never sees personal data: a
-turn that touched a subject's data, or used a secret in any way (a
-`crypto.*` call, computed, served from its recording or denied, or a
-`secret.reveal`), fails closed instead. Answers are cached
-per proposal (`branches/<id>/simulator-cache.json`), so a proposal's diff
-stays the same when it is replayed again.
+**To prevent model calls, omit `[simulators.model]` from `kronik.toml`**
+and restart the daemon if it was configured. Keep `[fork] live_allowlist`
+empty as well to prevent live guest GETs. These are independent settings.
+
+The model simulator (M12, [ADR 0015](../adr/0015-model-simulator.md)) needs
+both this table and `model = true` in the target's `kronik stubs set` rules
+at the fork point. `kronik simulators list` shows the daemon's model and
+main's **current** rules. Changing a rule on main does not revoke an older
+fork's permission. A [replay override](../reference/cli.md#kronik-replay)
+can disable the model for a target, never enable it without that permission.
+
+On one shard, if an eligible fetch reaches the model and has no cached
+answer, Kronik sends a **POST to `endpoint`**, not the guest request to
+its original service. The prompt includes the target and route, the
+prepared method and URL, text headers other than credential headers, and
+the text body. It can include recorded requests to the same target and
+their response status, `content-type` and text body. Each body is limited
+to 4,096 characters. `max_examples = 0` omits examples, not the request.
+
+Kronik declines requests with secret headers or from turns that have
+seen subject data, used a secret or run SQL. It excludes tagged and sealed
+values from examples. Untagged text can still contain personal data;
+choose a provider you trust with it. The model's answers are synthetic
+and cached per proposal (`branches/<id>/simulator-cache.json`). Previews,
+multi-shard replay and dry runs do not call the model.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -1062,7 +1079,7 @@ stays the same when it is replayed again.
 | `model` | required | The model name sent with each request |
 | `api_key_env` | none | The environment variable holding the API key (sent as a bearer token); the key never appears in the file or the log. `kronik serve` refuses to start when the variable is unset |
 | `timeout` | `"20s"` | How long one call may take; a timeout is a refusal (the effect fails closed) |
-| `max_examples` | `5` | Recorded exchanges with the target (without personal data or secrets) sent as examples |
+| `max_examples` | `5` | Maximum number of eligible recorded exchanges with the target sent as examples |
 | `examples_under_privacy` | `false` | Send recorded examples even while privacy mode is or was on in the replayed window. Off: no examples then, because a turn's state reads are not recorded and it may have copied personal data into an untagged request |
 
 ### [promote]

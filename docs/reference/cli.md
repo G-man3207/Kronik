@@ -1312,9 +1312,11 @@ With `--fork`, the message goes to the actor in a fork instead (M3): it
 runs under the fork's code, on the fork's state from the fork point on.
 A multi-shard replay fork refuses manual messages; use `kronik replay`
 to run the recorded traffic instead.
-A live effect leaves only as a GET without secret headers to a host in
-`[fork] live_allowlist` whose grant's effective delivery class is
-`replay-safe`. The output lists the turn's effects, with the version of
+Only a GET without secret headers to a host in `[fork] live_allowlist`
+whose grant's effective delivery class is `replay-safe` can reach the
+guest's HTTP service. Separately, the [model simulator](#kronik-replay)
+can POST request data and examples to its provider.
+The output lists the turn's effects, with the version of
 each secret they used in a `SECRETS` column when there is one (as in
 `kronik history`). A message into a fork has no dry run. The reply shows
 secret values as `[secret:NAME]`, and while the node cannot load its secret
@@ -2173,12 +2175,12 @@ kronik keys enroll --config /etc/kronik/kronik.toml --json
 `kronik fork create --at <LSN|now|TIME> [--name <NAME>] [--no-pii] --reason <REASON> [--dry-run]`
 
 Creates a fork (M3): a branch of the history from an LSN, with main's state
-at that point and a log of its own from there on. A fork makes no live
-effects (I7) but one: a fetch without a stub is denied, except a GET
+at that point and a log of its own from there on. Only an unrecorded GET
 without secret headers to a host in `[fork] live_allowlist` whose grant's
-effective delivery class is `replay-safe`, which goes out live. `--at` is
-an LSN, `now`, or a logical time in RFC 3339, which means the last turn at
-or before it. The name is generated without
+effective delivery class is `replay-safe` can reach the guest's HTTP
+service (I7). This does not block [model simulator calls](#kronik-replay).
+`--at` is an LSN, `now`, or a logical time in RFC 3339, which means the
+last turn at or before it. The name is generated without
 `--name`. `--no-pii` makes a fork without access to personal data, and a
 token without `pii:read` always gets one: the flag is recorded on the
 fork, and in every privacy mode its actors read each value tagged with a
@@ -2276,8 +2278,8 @@ a new cluster fork or proposal. Older v1 windows included those replies
 in their history check. If such a window reports a different history
 after a snapshot, create a new fork or proposal and review its diff.
 
-`--stub` gives canned answers to effects that have no recording, which
-otherwise fail closed. The file is TOML with `[[stub]]` tables, or a JSON
+`--stub` gives canned answers to effects that have no recording, before
+any live GET or model call. The file is TOML with `[[stub]]` tables, or a JSON
 array, of rules: `method` (any when absent), `url_prefix`, and either a
 response (`status`, 200 by default; `headers`, as `[name, value]` pairs;
 `body`) or an `error`: `network`, `timeout`, `too-large` or `denied`. The
@@ -2291,6 +2293,21 @@ FILE (the rules file of `kronik stubs set`: stub rules, a contract,
 of TARGET as of the fork point, which is what a fork uses otherwise (I5),
 and the diff records it in `options.simulator_overrides`. The flag repeats,
 one per target.
+
+**Model calls.** Even with `[fork] live_allowlist = []`, single-shard
+replay can POST to the [model provider](../guides/operations.md#simulatorsmodel).
+It needs both `[simulators.model]` on the daemon and `model = true` for
+the target on main at the fork point. On a cache miss the provider can
+receive the unmatched request's method, URL, filtered headers and text
+body, plus eligible recorded request and response examples. This does
+not execute the guest request against its target. The diff counts model
+answers, including cached ones, in `summary.synthetic_by.model`, not
+`summary.live`.
+
+To prevent provider calls, run the daemon without `[simulators.model]`.
+For one replay or proposal, pass `--simulators TARGET=FILE` with
+`model = false` for each opted-in target. Keep any other rules you need
+in each file. An override can turn the model off, never grant permission.
 
 **Effect matching.** Replay grades each external effect against production's
 effect at the same causal key and operation ordinal; the exact and
@@ -2468,7 +2485,9 @@ files included (stubbed effects count as synthetic). A denied
 proposal gets the status `rejected`. With `--dry-run` the replay runs and
 the policy is evaluated, but nothing is kept. On one shard, a dry run can
 still send replay-safe GETs to hosts in `[fork] live_allowlist`. The **Grounding**
-line reports those calls as `live`. When the window reaches
+line reports those calls as `live`. A dry run never calls the model
+provider; if it needs an uncached model answer it fails with `UNAVAILABLE`.
+When the window reaches
 back before the oldest point the log and snapshots still hold (see
 [snapshots and retention](../guides/operations.md#snapshots-and-retention)),
 the replay starts at the oldest usable snapshot and the output says so in a
@@ -3290,7 +3309,7 @@ URL spells it: `http://[::1]/` on `http:::1`), `contract = "<file>.json"` (an Op
 3 document in JSON, at most 1 MiB, path relative to the rules file),
 `neighbor = true` (reuse the most similar recorded request to the same
 route) and `model = true` (allow the model simulator, see
-`[simulators.model]` in [operations](../guides/operations.md)). Unknown keys
+[model provider calls](../guides/operations.md#simulatorsmodel)). Unknown keys
 are an error; an empty file clears the target. See
 [the M12 design](../design/m12-simulators.md).
 
@@ -3317,10 +3336,11 @@ effect items say `grounding: synthetic` with `simulator` `stub`,
 `contract`, `neighbor`, `model` or `fail-closed`,
 `grounding[*].synthetic_by` and `summary.synthetic_by` count them, and
 `kronik trace` shows the label on fork turns. A fork uses the target's
-configuration as of its fork point (I5): configuration set later applies to
-forks and proposals created after it, or to a replay that carries it with
-`--simulators TARGET=FILE` (the same rules file). A policy rule can forbid
-synthetic answers per target, for example:
+configuration as of its fork point (I5). Clearing the target on main does
+not revoke model access for an earlier fork point. To disable it there,
+use a [replay override](#kronik-replay). Policy evaluates the resulting
+diff after replay. A rule can forbid synthetic answers per target, for
+example:
 
 ```toml
 [[rule]]

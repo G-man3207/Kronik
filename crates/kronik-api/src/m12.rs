@@ -126,7 +126,7 @@ pub fn simulator_infos() -> Vec<SimulatorInfo> {
         s(
             "model",
             "synthetic",
-            "A configured model's answer from recorded examples; never sees personal data; cached per proposal. Off by default.",
+            "Can POST request data and examples to the provider independently of the live allowlist. Opt-in per target; cached per proposal.",
         ),
         s(
             "fail-closed",

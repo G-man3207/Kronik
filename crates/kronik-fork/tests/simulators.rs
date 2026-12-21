@@ -379,7 +379,7 @@ fn simulator_configuration_is_taken_at_the_fork_point() {
 /// restart, while the fake model answers differently on every call.
 #[test]
 fn model_answers_are_cached_per_proposal() {
-    let (addr, _hits) = server();
+    let (addr, hits) = server();
     let (model_addr, seen) = model_server();
     let dir = tempdir();
     let p = Proc::start(dir.path());
@@ -397,9 +397,25 @@ fn model_answers_are_cached_per_proposal() {
 
     let first = replay(&p, &props, "try");
     let d: Value = serde_json::from_slice(&first).unwrap();
+    assert_eq!(d["options"]["live_allowlist"], json!([]));
+    assert_eq!(d["summary"]["live"], 0);
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 3);
     assert_eq!(d["summary"]["synthetic_by"], json!({"model": 3}), "{d}");
     assert!(all_synthetic_by(&d, "model"), "{d}");
-    let calls = seen.lock().unwrap().len();
+    let calls = {
+        let requests = seen.lock().unwrap();
+        for body in requests.iter() {
+            let post: Value = serde_json::from_slice(body).unwrap();
+            let prompt: Value =
+                serde_json::from_str(post["messages"][1]["content"].as_str().unwrap()).unwrap();
+            assert_eq!(prompt["request"]["method"], "GET");
+            let url = prompt["request"]["url"].as_str().unwrap();
+            assert!(url.ends_with("/extra"), "{url}");
+            assert_eq!(prompt["examples"][0]["request"]["body"], "amount=10");
+            assert_eq!(prompt["examples"][0]["response"]["status"], 200);
+        }
+        requests.len()
+    };
     assert_eq!(
         calls, 3,
         "one call per distinct request, shared by both modes"
