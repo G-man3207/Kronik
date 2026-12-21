@@ -548,7 +548,8 @@ impl TestHost {
     /// Sends the message `name` to `actor` (`"kind/key"`) as the operator
     /// and returns the API's answer: `outcome`, `reply` and `turn_id`.
     pub fn send(&mut self, actor: &str, name: &str, body: &str) -> Result<Value> {
-        let path = format!("/v1/actors/{actor}/messages");
+        let mut path = actor_path(actor)?;
+        path.push_str("/messages");
         let (status, answer) = self.api(
             "POST",
             &path,
@@ -629,7 +630,7 @@ impl TestHost {
 
     /// The key-value state of `actor` (`"kind/key"`), sorted by key.
     pub fn state(&mut self, actor: &str) -> Result<Vec<(String, Vec<u8>)>> {
-        let (status, answer) = self.api("GET", &format!("/v1/actors/{actor}"), None)?;
+        let (status, answer) = self.api("GET", &actor_path(actor)?, None)?;
         let answer = api_ok(status, answer)?;
         let empty = Vec::new();
         answer["state"]
@@ -696,6 +697,33 @@ fn seed_args() -> Vec<std::ffi::OsString> {
         Some(seed) => vec!["--seed".into(), seed],
         None => Vec::new(),
     }
+}
+
+fn actor_path(actor: &str) -> Result<String> {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let (kind, key) = actor
+        .split_once('/')
+        .filter(|(kind, key)| !kind.is_empty() && !key.is_empty())
+        .ok_or_else(|| {
+            TestError(format!(
+                "{actor:?} is not an actor: expected kind/key (see `kronik explain actor`)"
+            ))
+        })?;
+    let mut path = String::with_capacity("/v1/actors/".len() + actor.len());
+    path.push_str("/v1/actors");
+    for segment in [kind, key] {
+        path.push('/');
+        for b in segment.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+                path.push(char::from(b));
+            } else {
+                path.push('%');
+                path.push(char::from(HEX[usize::from(b >> 4)]));
+                path.push(char::from(HEX[usize::from(b & 15)]));
+            }
+        }
+    }
+    Ok(path)
 }
 
 fn api_ok(status: u16, answer: Value) -> Result<Value> {

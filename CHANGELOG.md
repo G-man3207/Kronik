@@ -275,6 +275,11 @@ until the v1.0 compatibility promise takes effect.
   `Transfer-Encoding`, `TE`, `Trailer`, `Upgrade`, every `Proxy-*` header,
   and `Content-Length`, which it sets again from the body it read.
 
+- **SDK testkits use literal actor keys for `send` and `state` (#2289).**
+  In Rust, TypeScript, Python and Go, pass `kind/key` without URL encoding.
+  `counter/a%41` no longer addresses `counter/aA`, and `?` in a key no
+  longer starts a query. Raw `api` calls still take URL paths.
+
 - **Testkits: an API request can carry a query (#2140).** The test host's
   `api` operation passed `path` to the API as it was, so
   `host.api("GET", "/v1/audit?limit=10")` asked for a route called

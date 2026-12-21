@@ -26,6 +26,7 @@ import json
 import os
 import subprocess
 from dataclasses import dataclass
+from urllib.parse import quote
 
 
 def _wire_body(body):
@@ -163,6 +164,13 @@ class TestHostError(Exception):
     """A request the test host refused, or the test host exited."""
 
 
+def _actor_path(actor):
+    kind, _, key = actor.partition("/")
+    if not kind or not key:
+        raise TestHostError(f"{actor!r} is not an actor: expected kind/key (see `kronik explain actor`)")
+    return f"/v1/actors/{quote(kind, safe='')}/{quote(key, safe='')}"
+
+
 class TestHost:
     """An in-memory node running the components under test."""
 
@@ -285,7 +293,7 @@ class TestHost:
 
     def send(self, actor, name, body=""):
         """Sends the message `name` to `actor` ("kind/key") as the operator; returns the API's answer (`outcome`, `reply`, `turn_id`)."""
-        return self._api("POST", f"/v1/actors/{actor}/messages", {"name": name, "text": body, "reason": "test"})
+        return self._api("POST", f"{_actor_path(actor)}/messages", {"name": name, "text": body, "reason": "test"})
 
     def advance(self, ms):
         """Moves the clock forward and runs the timers that came due; returns the new time in ms since the Unix epoch."""
@@ -321,7 +329,7 @@ class TestHost:
 
     def state(self, actor):
         """The key-value state of `actor` ("kind/key") as a dict of bytes."""
-        answer = self._api("GET", f"/v1/actors/{actor}")
+        answer = self._api("GET", _actor_path(actor))
         return {e["key"]: base64.b64decode(e["base64"]) for e in answer["state"]}
 
     def state_json(self, actor, key):

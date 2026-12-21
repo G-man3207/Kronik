@@ -235,6 +235,14 @@ function bytesOf(wire: WireBody): Uint8Array {
   return new Uint8Array();
 }
 
+function actorPath(actor: string): string {
+  const slash = actor.indexOf('/');
+  if (slash <= 0 || slash === actor.length - 1) {
+    throw new TypeError(`${JSON.stringify(actor)} is not an actor: expected kind/key (see \`kronik explain actor\`)`);
+  }
+  return `/v1/actors/${encodeURIComponent(actor.slice(0, slash))}/${encodeURIComponent(actor.slice(slash + 1))}`;
+}
+
 /** The `error` of an API answer, read without trusting its shape. */
 function apiError(status: number, body: unknown): Error {
   const error = typeof body === 'object' && body !== null && 'error' in body ? body.error : undefined;
@@ -366,7 +374,7 @@ export class TestHost {
 
   /** Sends the message `name` to `actor` (`"kind/key"`) as the operator; returns the API's answer (`outcome`, `reply`, `turn_id`). */
   async send(actor: string, name: string, body = ''): Promise<unknown> {
-    return this.#api('POST', `/v1/actors/${actor}/messages`, { name, text: body, reason: 'test' });
+    return this.#api('POST', `${actorPath(actor)}/messages`, { name, text: body, reason: 'test' });
   }
 
   /** Moves the clock forward and runs the timers that came due; returns the new time in ms since the Unix epoch. */
@@ -406,7 +414,7 @@ export class TestHost {
   /** The key-value state of `actor` (`"kind/key"`). */
   async state(actor: string): Promise<Map<string, Uint8Array>> {
     // GET /v1/actors/<kind>/<key> lists the state as { key, base64 } entries.
-    const answer = (await this.#api('GET', `/v1/actors/${actor}`)) as { state: Array<{ key: string; base64: string }> };
+    const answer = (await this.#api('GET', actorPath(actor))) as { state: Array<{ key: string; base64: string }> };
     return new Map(answer.state.map((e) => [e.key, new Uint8Array(Buffer.from(e.base64, 'base64'))]));
   }
 

@@ -102,6 +102,12 @@ run the API requests of `sdk/testdata/testhost-api.json` and check their
 answers, so a field of the `api` operation that one testkit cannot send
 fails that testkit's tests.
 
+Pass the literal `kind/key` to `send` and `state` in all four SDKs. For
+example, `counter/a%41` and `counter/aA` name different actors. The
+testkit escapes each path segment for you. With `api`, supply the path
+yourself: `/v1/actors/counter/a%2541` for the first actor, or
+`/v1/actors/counter/a%3Fx` for `counter/a?x`.
+
 ## 5. Acceptance
 
 | Criterion | How |
