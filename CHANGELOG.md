@@ -76,6 +76,11 @@ until the v1.0 compatibility promise takes effect.
   (#2290).** If `TestHost.api` rejects a body containing a `BigInt` or a
   circular reference, you can catch the error and keep using the same host.
 
+- **SQL rows use the first column with a given name in every SDK
+  (#2388).** TypeScript and Python previously kept the last. Go now
+  writes each name only once in JSON. Use distinct aliases or read by
+  position if you need both values. See [SQL](docs/reference/wit.md#sql).
+
 - **The TypeScript SDK rejects missing JSON values (#2288).** If the
   top-level value is `undefined` or its `toJSON()` returns `undefined`,
   `ctx.state.setJson` and `ctx.json` throw a `KronikError` of kind `json`

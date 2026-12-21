@@ -815,3 +815,15 @@ the value. A fork replays the same check.
 Rewriting the DDL with the marker and running it again was not chosen: a
 marker in a default, a view or an index expression changes what the schema
 does. Issue #2134.
+
+## Amendment (2026-12-21): duplicate result names in the SDKs
+
+For `SELECT 1 AS id, 2 AS id`, Rust and Go read `1` by name, TypeScript
+and Python read `2`, and Go wrote both keys into JSON (#2388). All four
+now take the first exact match, including a NULL, as the two explicit
+getters already did. Go writes each name once, in first occurrence order.
+
+Rejecting the query in the host would also break actors that read both
+columns by position. The host still returns all columns and still denies
+unstable names (§4). Only actors rebuilt with the updated SDKs pick up
+the new mapping.

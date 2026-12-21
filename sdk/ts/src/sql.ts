@@ -19,7 +19,7 @@ export type SqlParam = null | undefined | boolean | number | bigint | string | U
  */
 export type SqlResult = null | number | bigint | string | Uint8Array;
 
-/** One row: column name to value. */
+/** The first value for each exact column name. `SqlRows.raw` keeps every position. */
 export type Row = Record<string, SqlResult>;
 
 /** The rows of a query. */
@@ -54,7 +54,11 @@ export class SqlRows {
 
 function toRow(columns: string[], values: SqlValue[]): Row {
   const row: Row = {};
-  for (let i = 0; i < columns.length; i++) row[columns[i]] = fromSql(values[i]);
+  for (let i = 0; i < columns.length; i++) {
+    const name = columns[i];
+    if (Object.hasOwn(row, name)) continue;
+    Object.defineProperty(row, name, { value: fromSql(values[i]), enumerable: true, writable: true, configurable: true });
+  }
   return row;
 }
 

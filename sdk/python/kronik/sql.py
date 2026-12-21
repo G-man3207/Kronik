@@ -12,7 +12,7 @@ def from_sql(value):
 
 
 class SqlRows:
-    """The rows of a query: `columns` and `raw`, the values as the host returned them."""
+    """Dicts use the first column with each exact name. `columns` and `raw` keep all positions."""
 
     def __init__(self, rows):
         self.columns = rows.columns
@@ -21,13 +21,20 @@ class SqlRows:
     def __len__(self):
         return len(self.raw)
 
+    def _row(self, values):
+        row = {}
+        for name, value in zip(self.columns, values):
+            if name not in row:
+                row[name] = from_sql(value)
+        return row
+
     def rows(self):
         """The rows as dicts (column name to value), in the order the query returned them."""
-        return [dict(zip(self.columns, map(from_sql, values))) for values in self.raw]
+        return [self._row(values) for values in self.raw]
 
     def first(self):
         """The first row as a dict, or None."""
-        return dict(zip(self.columns, map(from_sql, self.raw[0]))) if self.raw else None
+        return self._row(self.raw[0]) if self.raw else None
 
 
 def to_sql(param, sql):
