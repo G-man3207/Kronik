@@ -569,7 +569,9 @@ ADR 0171 records the decisions; this is how they run.
    charge lasts until its next turn, as a delivery on this shard does
    (ADR 0119). A crash on either side, a lost answer or a leader change
    leaves the rows; they go again and are answered as delivered. The
-   cluster port reads at most 64 MiB of a `/run` body (§7), so a batch
+   receiver keeps each such receipt across compaction and restart. It
+   cannot tell when the sender has recorded `OutboxDelivered` (#2259).
+   The cluster port reads at most 64 MiB of a `/run` body (§7), so a batch
    holds at most 16 MiB of messages unless it holds one: a message that
    would take the messages before it past that starts the next batch
    (#1646). A message that alone is larger than the port takes is not

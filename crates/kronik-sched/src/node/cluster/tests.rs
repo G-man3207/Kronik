@@ -509,15 +509,14 @@ async fn a_message_behind_a_migration_in_doubt_did_not_run_here() {
     did_not_run_here(&shard.lose_with_a_record_in_doubt("counter/a").await);
 }
 
-/// Shard 1's leader behind the cluster port, which refuses a `/run` body
-/// over 64 MiB with `PAYLOAD_TOO_LARGE`, as `kronik`'s link does, and runs
-/// the rest. It keeps the message ids of each batch it was given, and
-/// fails the test when one comes again: it answers nothing that is worth
-/// another try.
+/// Shard 1's cluster port. With a receiver it delivers the jobs and can
+/// lose the answer. Otherwise it checks request size and batch order.
 #[derive(Default)]
 struct Port {
     batches: std::sync::Mutex<Vec<Vec<String>>>,
     barrier: AtomicU64,
+    receiver: Option<Arc<Node>>,
+    lose_reply: Mutex<Option<oneshot::Sender<usize>>>,
 }
 
 impl ClusterLink for Port {
@@ -538,6 +537,23 @@ impl ClusterLink for Port {
         _shard: u32,
         jobs: Vec<RemoteJob>,
     ) -> BoxFuture<'static, Result<Vec<RemoteDone>, ApiError>> {
+        if let Some(receiver) = self.receiver.clone() {
+            let lost = lock(&self.lose_reply).take();
+            return Box::pin(async move {
+                let answers = receiver.run_remote(jobs).await;
+                let bytes = answers.iter().map(RemoteDone::encoded_len).sum::<usize>();
+                if let Some(sent) = lost {
+                    sent.send(bytes).unwrap();
+                    if bytes <= 64 << 20 {
+                        return std::future::pending().await;
+                    }
+                }
+                if bytes > 64 << 20 {
+                    return Err(ApiError::new(ErrorCode::PayloadTooLarge, "member answer"));
+                }
+                Ok(answers)
+            });
+        }
         // `/run`'s body: each job's tag, length and bytes.
         let body: usize = jobs
             .iter()
@@ -887,6 +903,157 @@ async fn a_burst_for_another_shard_goes_in_batches_the_port_takes() {
     read.await.unwrap();
     sent.retain(|id| id != "huge");
     assert_eq!(delivered, sent);
+}
+
+#[test]
+fn lost_acknowledgement_after_commit_survives_receiver_compaction() {
+    redeliver_after_compaction(0);
+}
+
+#[test]
+fn oversized_member_answer_survives_receiver_compaction() {
+    redeliver_after_compaction(64);
+}
+
+fn redeliver_after_compaction(big_replies: u32) {
+    let source = tempfile::tempdir().unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let start = |lose_reply| async {
+        let receiver = start_local(
+            env(),
+            dest.path(),
+            NodeConfig {
+                shard: 1,
+                segment_max_bytes: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let link = Arc::new(Port {
+            receiver: Some(receiver.clone()),
+            lose_reply: Mutex::new(lose_reply),
+            ..Default::default()
+        });
+        let sender = start_local(
+            env(),
+            source.path(),
+            NodeConfig {
+                cluster: Some(Cluster {
+                    link,
+                    code: crate::shared_code(source.path(), 2).unwrap(),
+                    permits: Arc::new(Semaphore::new(2)),
+                    snapshots: Arc::new(Semaphore::new(1)),
+                    keystore: Arc::default(),
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        (sender, receiver)
+    };
+    let turns = |node: &Node| {
+        let db = node.store().db();
+        assert_eq!(db.kv_get("counter", "sink", "n").unwrap().unwrap(), b"1");
+        db.actor("counter", "sink").unwrap().unwrap().turns
+    };
+    let count = u64::from(big_replies) + 1;
+    runtime().block_on(async {
+        let (tx, rx) = oneshot::channel();
+        let (sender, receiver) = start(Some(tx)).await;
+        let owner = || receiver.local_operator_authority().unwrap();
+        receiver
+            .deploy(&std::fs::read(COUNTER).unwrap(), audit(), false, owner())
+            .await
+            .unwrap();
+        let key = causal::root("outbox".into());
+        let messages = (0..=big_replies)
+            .map(|ordinal| {
+                let (name, body) = if ordinal == 0 {
+                    ("increment", "")
+                } else {
+                    ("big", "1048576")
+                };
+                pb::OutboundMessage {
+                    to: Some(ActorRef::parse("counter/sink").unwrap().to_pb()),
+                    msg: Some(pb::Message {
+                        name: name.into(),
+                        body: Some(pb::Sealable::new_plain(None, body)),
+                        ..Default::default()
+                    }),
+                    ordinal,
+                    message_id: causal::message_id(&key, ordinal),
+                }
+            })
+            .collect();
+        sender
+            .commit(Record::TurnRecord(pb::TurnRecord {
+                actor: Some(ActorRef::parse("counter/source").unwrap().to_pb()),
+                execution_id: "send".into(),
+                causal_key: Some(key),
+                engine_version: kronik_runtime::ENGINE_VERSION.into(),
+                input: Some(operator_message("send", "")),
+                outcome: Some(pb::Outcome {
+                    kind: pb::OutcomeKind::Committed as i32,
+                    ..Default::default()
+                }),
+                messages,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        let rows = sender.store().db().mailbox().unwrap();
+        for row in rows {
+            sender.enqueue_mailbox(row);
+        }
+        let bytes = answer(rx).await.unwrap();
+        assert_eq!(bytes > 64 << 20, big_replies != 0, "reply: {bytes} bytes");
+        assert_eq!(turns(&receiver), count);
+        let delivered = receiver.applied_lsn();
+        receiver.snapshot("manual", owner()).await.unwrap();
+        let mut storage = receiver.storage_config().unwrap().clone();
+        storage.history = Duration::ZERO;
+        for _ in 0..2 {
+            let mark = receiver.store().db().time_hwm().unwrap();
+            while receiver.store().db().time_hwm().unwrap() <= mark {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                receiver
+                    .send(
+                        ActorRef::parse("counter/tick").unwrap(),
+                        pb::Message {
+                            name: "increment".into(),
+                            ..Default::default()
+                        },
+                        audit(),
+                        false,
+                        owner(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        let first = receiver.compact(&storage).unwrap();
+        assert!(first > delivered, "first {first}, delivered {delivered}");
+        assert_eq!(sender.store().db().mailbox().unwrap().len() as u64, count);
+        if big_replies != 0 {
+            receiver.snapshot("manual", owner()).await.unwrap();
+        }
+    });
+    if big_replies != 0 {
+        crate::snapshots::discard_state(dest.path(), "main").unwrap();
+    }
+    runtime().block_on(async {
+        let (sender, receiver) = start(None).await;
+        until(|| sender.store().db().mailbox().unwrap().is_empty()).await;
+        assert_eq!(turns(&receiver), count);
+    });
 }
 
 struct CompileJobs {

@@ -1738,6 +1738,12 @@ cluster. A cluster of more than one shard refuses state rebases and
 `--shards 1` supports both on one replicated log, for durability and
 failover without more throughput.
 
+Budget for one receipt (message ID and turn position) in the receiving
+shard's state and snapshots per cross-shard message. History retention
+does not remove these receipts: if a reply is lost or exceeds the 64 MiB
+member limit, the sender can retry even after the turn leaves history.
+Receipts already deleted before upgrading cannot be recovered by the upgrade.
+
 Each member needs:
 
 - the same engine as the other members, except while its binary changes
