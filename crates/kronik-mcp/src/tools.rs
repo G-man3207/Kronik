@@ -81,11 +81,12 @@ const TOOLS: &[Spec] = &[
         name: "query_history",
         title: "Query an actor's history",
         scope: "read",
-        description: "An actor's turns: turn id, LSN, logical time, code hash, input, outcome \
-            with its error code, state writes, messages sent, SQL changes, effects, the \
+        description: "An actor's turns: turn id, LSN, logical time, code hash, input, outcome, \
+            state writes, messages sent, SQL changes, effects, the \
             blob references the turn carries (`blobs`, each with its hash and size), and \
-            fuel. An effect that used a secret lists it in `secrets` (name, version and the \
-            first 8 hex characters of the version hash, never a value), so a rotation shows \
+            fuel. To find turns that did not commit, check `outcome.kind` for more than \
+            just `failed`. An effect that used a secret lists it in `secrets` (name, version \
+            and the first 8 hex characters of the version hash, never a value), so a rotation shows \
             as a new version. A connection turn's `connection_ops` are its sends and closes \
             on WebSocket and SSE connections, with the frames' fates; `connection` limits \
             the history to one connection's turns. To page, pass the previous result's \
@@ -106,7 +107,7 @@ const TOOLS: &[Spec] = &[
         },
         output: || {
             result(json!({
-                "turns": {"type": "array", "items": {"type": "object"}},
+                "turns": {"type": "array", "items": turn_summary()},
                 "next": {"type": ["integer", "null"], "description": "Pass as `before` for the next page; null at the end."}
             }))
         },
@@ -119,7 +120,8 @@ const TOOLS: &[Spec] = &[
             the root down to it (`ancestors`), and every turn it caused (`descendants`, a tree, \
             at most 1000 turns). Of a tree of more than 2000 other turns it reads those nearest \
             the turn and the root input; `truncated_by` names each bound that cut the answer. \
-            Each turn carries its `blobs`: the hash and size of every blob \
+            Each turn has its own `outcome.kind`, as in query_history, and carries its \
+            `blobs`: the hash and size of every blob \
             reference its input, effects, messages, holds and reply carry. Turn ids come from \
             query_history, trace results and a diff's `samples`; fork turns have ids such as \
             `try:7` or `p-7h3k2a9c1d0e:r12.0`.",
@@ -134,11 +136,11 @@ const TOOLS: &[Spec] = &[
         },
         output: || {
             result(json!({
-                "turn": {"type": "object", "description": "{turn_id, lsn, logical_time_ms, code_hash, input, outcome, ...}"},
+                "turn": turn_summary(),
                 "actor": {"type": "string", "description": "kind/key"},
                 "root": {"type": ["object", "null"], "description": "{lsn, root_id, input}; null when outside the log"},
-                "ancestors": {"type": "array", "items": {"type": "object"}, "description": "From the root input down to the turn's parent."},
-                "descendants": {"type": "array", "items": {"type": "object"}, "description": "{turn_id, actor, input, outcome, children}"},
+                "ancestors": {"type": "array", "items": {"type": "object"}, "description": "From the root input down to the turn's parent. Each has the same fields as `turn`."},
+                "descendants": {"type": "array", "items": {"type": "object"}, "description": "{turn_id, actor, input, outcome, children}; `outcome` has the same fields as `turn.outcome`."},
                 "truncated": {"type": "boolean"}
             }))
         },
@@ -309,7 +311,8 @@ const TOOLS: &[Spec] = &[
         title: "Send a message into a fork",
         scope: "fork",
         description: "Run one message against a fork's code and state, and get its outcome, \
-            reply and effects. Effects are answered from recordings or denied (only a GET without \
+            reply and effects. A successful call can return a turn that did not commit: check \
+            `outcome.kind`. Effects are answered from recordings or denied (only a GET without \
             secrets to a host the operator allowlisted goes out), and main is untouched. \
             Messages into a fork have no dry run and are refused on a multi-shard replay fork. \
             A fork made without no_pii needs the pii:read \
@@ -335,7 +338,7 @@ const TOOLS: &[Spec] = &[
             result(json!({
                 "fork": {"type": "string"},
                 "turn_id": {"type": "string"},
-                "outcome": {"type": "object", "description": "{kind: committed | failed, error_code, message}"},
+                "outcome": outcome_property(),
                 "reply": {"type": ["object", "null"], "description": "{name, content_type, text/base64 or blob:{hash,size}, optional blobs:[{hash,size}]}; blob identities do not grant reads"},
                 "effects": {"type": "array", "items": {"type": "object", "description": "{ordinal, kind, target, status, delivery, error, secrets, grounding}; secrets, when the effect used any: [{name, version, version_hash}], never a value"}}
             }))
@@ -536,6 +539,26 @@ const TOOLS: &[Spec] = &[
 /// The `actor` argument.
 fn actor_property() -> Value {
     json!({"type": "string", "pattern": "^[^/]+/.+$", "description": "The actor as `kind/key`."})
+}
+
+fn outcome_property() -> Value {
+    json!({
+        "type": "object",
+        "description": "Check `kind`: only `committed` means local changes took effect. \
+            `rejected` means the actor rejected the input, `failed` a turn failure and `trap` \
+            a Wasm or host trap. `fuel_exhausted` and `memory_limit` indicate resource limits. \
+            With `effect_outcome_unknown`, check with the target before retrying: the effect \
+            may have happened. `unspecified` means a missing or unrecognized outcome. \
+            `error_code` and `message` may be null."
+    })
+}
+
+fn turn_summary() -> Value {
+    json!({
+        "type": "object",
+        "description": "{turn_id, lsn, logical_time_ms, code_hash, input, outcome, ...}",
+        "properties": {"outcome": outcome_property()}
+    })
 }
 
 /// An input schema: an object with these properties.
@@ -993,6 +1016,35 @@ mod tests {
 
     fn args(value: Value) -> Args {
         Args(value.as_object().unwrap().clone())
+    }
+
+    #[test]
+    fn guide_and_tools_describe_every_turn_outcome() {
+        let schema: Value = serde_json::from_str(kronik_api::openapi::TURN_SCHEMA).unwrap();
+        let kinds = schema["$defs"]["TurnOutcome"]["properties"]["kind"]["enum"]
+            .as_array()
+            .unwrap();
+        let guide = kronik_core::explain::lookup("agent").unwrap().text;
+        for kind in kinds {
+            let row = format!("| `{}` |", kind.as_str().unwrap());
+            assert!(guide.contains(&row), "guide misses {kind}");
+        }
+        let tools = list();
+        for (name, path) in [
+            ("query_history", "/turns/items/properties/outcome"),
+            ("trace_turn", "/turn/properties/outcome"),
+            ("send_to_fork", "/outcome"),
+        ] {
+            let tool = tools.iter().find(|t| t.name == name).unwrap();
+            let outcome = tool.output_schema.as_ref().unwrap()["properties"]
+                .pointer(path)
+                .unwrap();
+            let description = outcome["description"].as_str().unwrap();
+            for kind in kinds {
+                let label = format!("`{}`", kind.as_str().unwrap());
+                assert!(description.contains(&label), "{name} misses {label}");
+            }
+        }
     }
 
     #[test]

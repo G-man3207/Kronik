@@ -433,6 +433,18 @@ async fn over_streamable_http(daemon: &Daemon) {
         "{sent}"
     );
     assert_eq!(sent["reply"]["text"], "2", "{sent}");
+    let rejected = call(
+        &client,
+        "send_to_fork",
+        json!({"fork": "mcp-fork", "actor": "counter/a", "name": "reject", "reason": "mcp test"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rejected["outcome"]["kind"], "rejected", "{rejected}");
+    assert_eq!(
+        rejected["outcome"]["error_code"], "TURN_FAILED",
+        "{rejected}"
+    );
     let main = api_get(&daemon.socket(), "/v1/actors/counter/a/history?limit=10");
     assert_eq!(main["turns"].as_array().unwrap().len(), 1, "{main}");
     let no_fork = call(

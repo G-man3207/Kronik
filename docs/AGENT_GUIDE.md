@@ -59,8 +59,7 @@ personal data unless your token has `pii:read`.
 
 - `query_history` with `{"actor": "kind/key", "limit": 20}` gives turns,
   newest first. Each turn has its input (HTTP request, message, timer, or a
-  connection's open, incoming frame or close),
-  its outcome (`committed` or `failed`, with an error code), the state it
+  connection's open, incoming frame or close), its `outcome`, the state it
   wrote, the messages it sent, and its effects: kind, target, status and
   delivery. An effect that used a secret also lists it in `secrets`, with
   the secret's name, its version and the first 8 hex characters of its
@@ -85,6 +84,26 @@ personal data unless your token has `pii:read`.
   `inspect_blob` call takes. The API's turn JSON shows a body that is a blob
   as its reference too. "Large bodies and blobs" below says what you must
   know about them.
+
+Check `outcome.kind` in `query_history`, `trace_turn` and `send_to_fork`.
+A successful tool call does not mean the turn committed. Filtering only
+for `failed` misses other ways a turn can end:
+
+| `outcome.kind` | What it means |
+| --- | --- |
+| `committed` | The turn's local changes took effect. |
+| `rejected` | The actor rejected the input. |
+| `failed` | The turn failed, for example because the handler returned an error. |
+| `trap` | The Wasm code or the host trapped. |
+| `fuel_exhausted` | The turn used up its CPU budget. |
+| `memory_limit` | The turn hit its memory limit and could not continue. |
+| `effect_outcome_unknown` | The turn did not commit, but an external effect may have happened. Check with the target before resending: a second request could charge a customer twice. |
+| `unspecified` | The recorded outcome is missing or unrecognized. Do not assume a commit. |
+
+For example, `{"kind":"rejected","error_code":"TURN_FAILED","message":"deliberate rejection"}`
+is an `outcome` for a rejected input, not a `failed` turn. `error_code`
+and `message` can be null. Also check `effects[].status`: even a
+`committed` turn can have handled an `outcome_unknown` effect.
 
 ### 3. Make the change
 
