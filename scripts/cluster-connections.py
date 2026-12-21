@@ -45,25 +45,17 @@ A stopped member is started again at the end, also when the test fails.
 import argparse
 import http.client
 import json
-import subprocess
 import sys
 import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 
-import cluster_member
+from cluster_member import ssh, stopped
 from m24_ws import Closed, EventStream, WebSocket
 
 HISTORY_LIMIT = 100
-
-
-def ssh(host, cmd, check=True):
-    r = subprocess.run(cluster_member.argv(host, cmd),
-                       capture_output=True, text=True, timeout=180)
-    if check and r.returncode != 0:
-        raise SystemExit(f"ssh {host} {cmd!r} failed: {r.stdout.strip()} {r.stderr.strip()}")
-    return r.stdout
 
 
 def leader(host):
@@ -76,17 +68,6 @@ def leader(host):
 def shard_leaders(host):
     status = json.loads(ssh(host, "kronik cluster status"))
     return {s["shard_id"]: (s["leader_member_id"], s["local"]["term"]) for s in status["shards"]}
-
-
-def require_stopped(host):
-    state = ssh(host, "systemctl show -p ActiveState --value kronik").strip()
-    if state not in ("inactive", "failed"):
-        raise SystemExit(f"{host}: expected kronik to be stopped, got {state!r}")
-
-
-def kill_and_stop(host):
-    ssh(host, "systemctl kill -s KILL kronik && systemctl stop kronik")
-    require_stopped(host)
 
 
 def wait_for_successors(ms, lead, victim, lost, wait):
@@ -304,8 +285,7 @@ def main():
     clients = connect(lead)
     rounds("chat", clients, range(1), 0.1)
     foreign("foreign calls", lead)
-    stopped = []
-    try:
+    with ExitStack() as outage:
         # A member that leads other shards fails while every client chats.
         leaders = shard_leaders(ms[lead]["host"])
         shards = {c.shard for c in clients if c.shard}
@@ -321,35 +301,30 @@ def main():
 
         def across_stop():
             yield 1
-            stopped.append(victim)
-            kill_and_stop(host)
+            outage.enter_context(stopped(host))
             yield from range(2, a.rounds)
 
         rounds(f"member {victim} failed", clients, across_stop(), 0.25, lost)
         wait_for_successors(ms, lead, victim, lost, a.wait)
         rounds("chat on the new shard leaders", clients, [a.rounds], 0.1)
-        require_stopped(host)
-        ssh(host, "systemctl start kronik")
-        stopped.remove(victim)
 
-        seen = {c["id"] for c in listed(lead, "open") if c["state"] == "open"}
-        missing = [c.room for c in clients if c.conn not in seen]
-        print(f"listed: {len(seen)} open connections, {len(missing)} missing", flush=True)
-        if missing or len(seen) != 2 * len(clients):
-            failures.append({"not listed": missing, "open": len(seen)})
-        target = next((c for c in clients if c.shard), clients[0])
-        cli(lead, f"connections close {target.conn} --code 4001 --message bye --reason test")
-        deadline = time.time() + a.wait
-        while time.time() < deadline and not target.closed:
-            time.sleep(0.1)
-        if getattr(target.closed, "code", None) != 4001:
-            failures.append({"an operator's close of": target.conn, "seen": str(target.closed)})
+    seen = {c["id"] for c in listed(lead, "open") if c["state"] == "open"}
+    missing = [c.room for c in clients if c.conn not in seen]
+    print(f"listed: {len(seen)} open connections, {len(missing)} missing", flush=True)
+    if missing or len(seen) != 2 * len(clients):
+        failures.append({"not listed": missing, "open": len(seen)})
+    target = next((c for c in clients if c.shard), clients[0])
+    cli(lead, f"connections close {target.conn} --code 4001 --message bye --reason test")
+    deadline = time.time() + a.wait
+    while time.time() < deadline and not target.closed:
+        time.sleep(0.1)
+    if getattr(target.closed, "code", None) != 4001:
+        failures.append({"an operator's close of": target.conn, "seen": str(target.closed)})
 
-        # The gateway fails: its connections end, and clients come back.
-        time.sleep(10)
-        old = lead
-        stopped.append(old)
-        kill_and_stop(ms[old]["host"])
+    # The gateway fails: its connections end, and clients come back.
+    time.sleep(10)
+    old = lead
+    with stopped(ms[old]["host"]):
         killed, live = time.time(), [n for n in sorted(ms) if n != old]
         while lead == old and time.time() - killed < a.wait:
             time.sleep(0.5)
@@ -383,9 +358,6 @@ def main():
         foreign("foreign calls on the new leader", lead)
         for c in again:
             c.ws.close()
-    finally:
-        for n in stopped:
-            ssh(ms[n]["host"], "systemctl start kronik")
     print(json.dumps({"run": run, "rooms": len(rooms), "failures": failures[:20],
                       "failed": len(failures)}, indent=1))
     sys.exit(1 if failures else 0)

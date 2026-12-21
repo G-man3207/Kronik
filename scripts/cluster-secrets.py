@@ -33,19 +33,10 @@ import hmac
 import http.client
 import json
 import secrets
-import subprocess
 import sys
 import time
 
-import cluster_member
-
-
-def ssh(host, cmd, check=True, stdin=None):
-    r = subprocess.run(cluster_member.argv(host, cmd), input=stdin,
-                       capture_output=True, text=True, timeout=180)
-    if check and r.returncode != 0:
-        raise SystemExit(f"ssh {host} {cmd!r} failed: {r.stdout.strip()} {r.stderr.strip()}")
-    return r.stdout
+from cluster_member import ssh, stopped
 
 
 def status(host):
@@ -136,9 +127,7 @@ def main():
         if any(v in seen for v in values):
             failures.append({"a value in the state or history of": actor})
 
-    old = host
-    try:
-        ssh(old, "systemctl kill -s KILL kronik; systemctl stop kronik", check=False)
+    with stopped(host):
         killed, live = time.time(), [n for n in sorted(ms) if n != lead]
         new = None
         while new not in live and time.time() - killed < a.wait:
@@ -151,8 +140,6 @@ def main():
         use("version 2 after the failover")
         put()
         use("version 3 on the new leader")
-    finally:
-        ssh(old, "systemctl start kronik", check=False)
 
     ssh(host, f"kronik secret delete {name} {why}")
     live, gateways = sorted(ms), [ms[n]["gateway"] for n in sorted(ms)]

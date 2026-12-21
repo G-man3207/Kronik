@@ -108,6 +108,12 @@ directory, move it aside or remove it after saving any results you need.
 
 ## Robustness and performance
 
+The failover, secrets, retention, connections and M16 failover drills require
+`SIGKILL` to reach the member's main process. An already stopped service
+does not count as a crash. After stopping the service, the drills check
+that it is `inactive` or `failed` immediately and again at the end of the
+outage. They restart it even on error and fail if it does not become active.
+
 | Script | Purpose |
 | --- | --- |
 | `chaos.py` | The crash test: `kill -9` under load |

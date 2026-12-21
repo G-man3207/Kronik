@@ -256,12 +256,6 @@ class Cluster:
                 raise SystemExit("shard 0 has no leader")
             time.sleep(1)
 
-    def kill(self, node):
-        ssh(self.ms[node]["host"], "systemctl kill -s KILL kronik; systemctl stop kronik", check=False)
-
-    def start(self, node):
-        ssh(self.ms[node]["host"], "systemctl reset-failed kronik; systemctl start kronik", check=False)
-
     def settle(self, wait, live=None):
         """Waits until the members in `live` (all) each see every shard led by
         one of them, and the leaders see their shards fully replicated."""
@@ -529,11 +523,10 @@ def check_failover(c, a, up, failures, report):
                         raise SystemExit(f"the held fetches {ids} did not all arrive")
                     time.sleep(0.1)
                 killed = time.time()
-                c.kill(victim)
-                print(f"member {victim}, which led shards {sorted(shards)}, killed with "
-                      f"{a.held} turns waiting for their fetches", flush=True)
-                time.sleep(a.down)
-                c.start(victim)
+                with cluster_member.stopped(c.ms[victim]["host"]):
+                    print(f"member {victim}, which led shards {sorted(shards)}, killed with "
+                          f"{a.held} turns waiting for their fetches", flush=True)
+                    time.sleep(a.down)
                 wrong = c.settle(a.wait)
                 failures += [{"cluster": w} for w in wrong[:10]]
                 held += [(key, hid, f, killed) for key, hid, f in zip(keys, ids, futures)]

@@ -78,7 +78,7 @@ class RoomFailover(unittest.TestCase):
                 out = None
             elif line.startswith("systemctl show"):
                 return subprocess.CompletedProcess(cmd, 0, next(states) if member == 2 else "inactive")
-            elif line == "systemctl start kronik":
+            elif line.startswith("systemctl start"):
                 self.trace.append(("start", member))
                 down.remove(member)
                 out = None
@@ -98,7 +98,7 @@ class RoomFailover(unittest.TestCase):
         argv = ["cluster-connections.py", "--hosts", "m1", "m2", "m3", "--rooms", "1",
                 "--rounds", str(rounds), "--wait", "2"]
         with (mock.patch.object(sys, "argv", argv), mock.patch.object(connections, "Client", connect),
-              mock.patch.object(connections.subprocess, "run", command),
+              mock.patch.object(subprocess, "run", command),
               mock.patch.object(connections, "post", post),
               mock.patch.object(connections, "time") as clock,
               contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()),
