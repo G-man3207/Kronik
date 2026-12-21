@@ -331,6 +331,20 @@ def compare(members, start, last, read):
     return times
 
 
+def sampled_proposal(leader, last):
+    args = f"propose counter-step2.wasm --window 1h --mode both --sample 50% --threads 3 {REASON}"
+    p = leader.command(args)["proposal"]
+    diff = leader.command(f"diff show {p['id']}")
+    require(diff["base"]["cluster"] == p["cluster"] and diff["summary"] == p["summary"], p)
+    summary = diff["summary"]
+    require(0 < summary["replayed"] < summary["root_inputs"], summary)
+    require(summary["inter_shard_messages_changed"] == 2, summary)
+    require(p["policy"]["outcome"] == "require_approval" and not p["policy"]["errors"], p)
+    for shard, (w, hi) in enumerate(zip(p["cluster"]["windows"], last, strict=True)):
+        require(w["shard"] == shard and w["verified_through_lsn"] == w["to_lsn"] >= hi, w)
+    print("sampled proposal", summary, p["policy"]["outcome"])
+
+
 def catch_up(leader, marker):
     p = leader.command(f"propose counter-fail-get.wasm --at {marker} --mode both --threads 3 {REASON}")["proposal"]
     require(p["policy"]["outcome"] == "allow", p)
@@ -391,6 +405,7 @@ def main():
         require({k: state(leader, k) for k in SHARDS} == expected, "wrong production state")
         require(balanced(members), "leadership changed during recording")
         times = compare(members, start, last, read)
+        sampled_proposal(leader, last)
         require(history(leader) == turns, "replay changed production history")
         catch_up(leader, marker)
         require({k: state(leader, k) for k in SHARDS} == expected, "production state changed")

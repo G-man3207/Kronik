@@ -2373,7 +2373,9 @@ body keys and effect URLs' user info and queries as `[redacted]`
   and `end_shortened` flags. A `base.shards` warning instead identifies a
   saved **partial** replay. A single-shard diff has neither marker.
 - **Cross-shard**: sends across shard boundaries that changed
-  (`summary.inter_shard_messages_changed`).
+  (`summary.inter_shard_messages_changed`). In `--mode both`, the count
+  includes changes outside the isolated sample found by continuous replay.
+  A send that changed in both passes counts once.
 - **Causes**: the origins, the first turns whose outcome differs although
   their input is the same as production's, and their consequences further
   down the same causal trees.
