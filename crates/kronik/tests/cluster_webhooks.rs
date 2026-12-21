@@ -211,6 +211,12 @@ fn a_webhook_delivers_the_events_of_every_shard() {
     let native = events(&daemon, "source=actor-native&limit=256");
     let native = native["events"].as_array().unwrap().clone();
     assert!(!native.is_empty(), "shard 0 has no events");
+    assert!(
+        native.iter().any(|e| e["record_kind"] == 52
+            && e["data"]["kind"] == "cluster_member"
+            && e["data"]["action"] == "cluster.init"),
+        "shard 0 lists no event of the cluster's init: {native:?}"
+    );
     daemon.wait_until("the webhook POSTs the events of both shards", |_| {
         let bodies = bodies.lock().unwrap();
         let posted = |e: &Value| bodies.iter().any(|b| b["id"] == e["id"] && b == e);
@@ -271,18 +277,6 @@ fn a_webhook_delivers_the_events_of_every_shard() {
         let bodies = bodies.lock().unwrap();
         bodies.iter().filter(|b| b["id"] == letter["id"]).count() >= 2
     });
-}
-
-/// `s` with each byte other than an unreserved one percent-encoded.
-fn query_escape(s: &str) -> String {
-    s.bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                char::from(b).to_string()
-            }
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
 }
 
 /// A member's directory under `root`: its configuration, keys and data.
@@ -567,7 +561,10 @@ fn a_record_over_64_mib_on_another_members_shard_reaches_the_feed_and_the_webhoo
         }
         let page = events(first, &format!("source=actor-1&limit=256{cursor}"));
         listed.extend(page["events"].as_array().unwrap().iter().cloned());
-        cursor = format!("&cursor={}", query_escape(&page["cursor"].to_string()));
+        cursor = format!(
+            "&cursor={}",
+            common::query_escape(&page["cursor"].to_string())
+        );
     }
     let sends: Vec<Value> = listed
         .iter()
@@ -853,7 +850,10 @@ impl Trio {
             if page["more"] != true {
                 return listed;
             }
-            cursor = format!("&cursor={}", query_escape(&page["cursor"].to_string()));
+            cursor = format!(
+                "&cursor={}",
+                common::query_escape(&page["cursor"].to_string())
+            );
         }
     }
 

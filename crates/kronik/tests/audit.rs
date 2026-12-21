@@ -5,6 +5,8 @@
 //! Also: a reseal changes no exported line (review M2), a torn line is
 //! truncated at start (review M7), a restore from an older ship point is
 //! told apart by hash (review H4), and an injected conflict is reported.
+//! M30.1: every exported line, a dead letter and a guard's rollback are
+//! events of `GET /v1/events` that match the published event schema.
 
 // Test helpers outside #[test] functions may unwrap.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
@@ -13,6 +15,7 @@ use std::collections::BTreeSet;
 use std::io::{Read as _, Write as _};
 use std::net::TcpStream;
 use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -41,6 +44,12 @@ const STEP2: &str = concat!(
 );
 /// A chat room with WebSocket routes (M24).
 const ROOM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/guests/room.wasm");
+/// The counter whose `get` fails.
+const FAIL_GET: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../tests/guests/counter-fail-get.wasm"
+);
+const EVENTS_SCHEMA: &str = include_str!("../../../docs/reference/events.schema.json");
 
 /// The needles: none may appear in any exported line.
 const SECRET: &str = "s3cr3t-needle-91ab";
@@ -267,6 +276,47 @@ impl Drop for Daemon {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+/// Every event of the node's `GET /v1/events`, each checked against
+/// `docs/reference/events.schema.json`.
+fn published_events(d: &Daemon) -> Vec<Value> {
+    let url = "file:///kronik/docs/reference/events.schema.json";
+    let mut schemas = boon::Schemas::new();
+    let mut compiler = boon::Compiler::new();
+    compiler.set_default_draft(boon::Draft::V2020_12);
+    compiler
+        .add_resource(url, serde_json::from_str(EVENTS_SCHEMA).unwrap())
+        .unwrap();
+    let schema = compiler
+        .compile(url, &mut schemas)
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    let (mut events, mut cursor) = (Vec::new(), String::new());
+    loop {
+        let mut socket = UnixStream::connect(&d.socket).unwrap();
+        write!(
+            socket,
+            "GET /v1/events?source=actor-native&limit=256{cursor} HTTP/1.1\r\n\
+             Host: localhost\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let answer = common::read_answer(socket);
+        let page: Value = serde_json::from_slice(&answer.body).unwrap();
+        assert_eq!(answer.status, 200, "{page}");
+        for event in page["events"].as_array().unwrap() {
+            if let Err(e) = schemas.validate(event, schema) {
+                panic!("an event does not match the published schema:\n{e:#}\n{event}");
+            }
+            events.push(event.clone());
+        }
+        if page["more"] != true {
+            return events;
+        }
+        cursor = format!(
+            "&cursor={}",
+            common::query_escape(&page["cursor"].to_string())
+        );
     }
 }
 
@@ -1205,6 +1255,125 @@ fn every_mutation_reaches_the_file_sink_and_verify_reports_it_complete() {
     assert_eq!(code, 0, "{report}");
     assert_eq!(report["complete"], true, "{report}");
     assert_eq!(report["expected"], want.len(), "{report}");
+
+    let events = published_events(&d);
+    for line in &lines {
+        assert!(
+            events
+                .iter()
+                .any(|e| e["data"]["action"] == line.action.as_str()
+                    && e["data"]["record_hash"] == line.record_hash.as_str()),
+            "the line {} at {:?} is not a published event",
+            line.action,
+            line.lsn
+        );
+    }
+    let kinds: BTreeSet<(u64, &str, &str)> = events
+        .iter()
+        .map(|e| {
+            (
+                e["record_kind"].as_u64().unwrap(),
+                e["data"]["kind"].as_str().unwrap(),
+                e["data"]["action"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    for wanted in [
+        (3, "deadletter", "created"),
+        (4, "deployment", "deploy"),
+        (4, "deployment", "promote"),
+        (4, "deployment", "rollback"),
+        (8, "approval", "request_approval"),
+        (8, "approval", "approve"),
+        (40, "audit_event", "proposal.create"),
+    ] {
+        assert!(kinds.contains(&wanted), "no {wanted:?} event in {kinds:?}");
+    }
+}
+
+/// A guard that rolls a promote back after its errors is a published
+/// `guard_triggered` event, next to the rollback it made.
+#[test]
+fn a_guard_rollback_is_a_published_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let d = Daemon::start(dir.path(), &data, "");
+    let reason = json!("guard event test");
+    let ok = |method: &str, path: &str, mut body: Value| {
+        body["reason"] = reason.clone();
+        let (status, v) = d.api(method, path, &body);
+        assert_eq!(status, 200, "{method} {path}: {v}\n{}", d.log());
+        v
+    };
+    ok(
+        "POST",
+        "/v1/deployments",
+        json!({"wasm_base64": b64(COUNTER)}),
+    );
+    ok(
+        "PUT",
+        "/v1/policy",
+        json!({"rules_toml": "[[rule]]\nname = \"quiet\"\nwhen = \"false\"\naction = \"allow\"\n"}),
+    );
+    for _ in 0..20 {
+        ok(
+            "POST",
+            "/v1/actors/counter/a/messages",
+            json!({"name": "increment", "text": ""}),
+        );
+    }
+    let proposal = ok(
+        "POST",
+        "/v1/proposals",
+        json!({"wasm_base64": [b64(FAIL_GET)], "threads": 2}),
+    );
+    let id = proposal["proposal"]["id"].as_str().unwrap();
+    let epoch =
+        ok("POST", &format!("/v1/proposals/{id}/promote"), json!({}))["deployment"]["epoch"]
+            .as_u64()
+            .unwrap();
+    for _ in 0..25 {
+        d.api(
+            "POST",
+            "/v1/actors/counter/a/messages",
+            &json!({"name": "get", "text": "", "reason": reason}),
+        );
+    }
+    let watch = ok(
+        "POST",
+        &format!("/v1/deployments/{epoch}/watch"),
+        json!({"for_ms": 60_000, "async": true}),
+    );
+    let watch = watch["watch"]["id"].as_str().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let (_, w) = d
+            .try_api("GET", &format!("/v1/watches/{watch}"), None, None)
+            .unwrap();
+        if w["status"] != "watching" {
+            assert_eq!(w["status"], "rolled_back", "{w}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "{w}\n{}", d.log());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    d.settled();
+
+    let events = published_events(&d);
+    let guard = events
+        .iter()
+        .find(|e| e["record_kind"] == 17)
+        .unwrap_or_else(|| panic!("no guard event in {events:#?}"));
+    assert_eq!(guard["data"]["kind"], "guard_triggered", "{guard}");
+    assert_eq!(guard["data"]["action"], "watch.guard", "{guard}");
+    let rollback = events
+        .iter()
+        .find(|e| e["record_kind"] == 4 && e["data"]["action"] == "rollback")
+        .unwrap_or_else(|| panic!("no rollback event in {events:#?}"));
+    assert!(
+        rollback["data"]["epoch"].as_u64() > Some(epoch),
+        "{rollback}"
+    );
 }
 
 /// The lines a reseal would change, if `record_hash` covered sealed

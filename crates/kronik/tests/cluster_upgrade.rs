@@ -336,6 +336,34 @@ fn a_member_checks_every_shard_and_each_switches_on_its_own_report() {
     let (at, _) = upgrades(&members[0], 1)[0];
     let lsn: u64 = turn.strip_prefix("main:1:").unwrap().parse().unwrap();
     assert!(lsn > at, "{turn} is not after the switch at {at}");
+    for (shard, source) in [(0, "actor-native"), (1, "actor-1")] {
+        let (at, _) = upgrades(&members[0], shard)[0];
+        let page = events(&members[0], source);
+        assert!(
+            page["events"].as_array().unwrap().iter().any(|e| {
+                e["record_kind"] == 13
+                    && e["source"]["lsn"] == at
+                    && e["data"]["kind"] == "engine_upgrade"
+                    && e["data"]["action"] == "engine.upgrade"
+            }),
+            "no engine upgrade event of shard {shard} at {at}: {page}"
+        );
+    }
+}
+
+/// The first page of the member's `GET /v1/events?source=<source>`.
+fn events(member: &Member, source: &str) -> Value {
+    let mut socket = std::os::unix::net::UnixStream::connect(member.dir.join("api.sock")).unwrap();
+    write!(
+        socket,
+        "GET /v1/events?source={source}&limit=256 HTTP/1.1\r\nhost: kronik\r\n\
+         connection: close\r\n\r\n"
+    )
+    .unwrap();
+    let answer = common::read_answer(socket);
+    let page: Value = serde_json::from_slice(&answer.body).unwrap();
+    assert_eq!(answer.status, 200, "{page}");
+    page
 }
 
 /// A turn of `shard` like its first one under a root of its own, recorded
