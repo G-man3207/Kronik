@@ -1053,11 +1053,15 @@ acceptance scripts at the end of the list with the commands below. It does not r
   on a disposable fixture: known key-value and SQL state, a `SIGKILL` and
   restart, a dummy key-backed secret and reader-token rotation (the old token
   must be refused), a snapshot shipped to a same-host `file://` bucket,
-  refusal of a wrong master key, and a restore whose `integrity` state and log
-  hashes and known state match the source through the snapshot's LSN. It
-  writes `WORKDIR/proof.json`, which the job keeps as an artifact. The file
-  target proves the format flow, not off-host availability, cross-node
-  revocation or cluster node loss; the proof records those limits.
+  refusal of a wrong master key, and a restore alongside the running source.
+  With the source as the default, the drill checks the recovered node's
+  state, log through the source's applied LSN, next `restore` audit event,
+  gateway reads and identity replay in both modes. After it stops only the
+  recovered node, the recovery socket must fail while the default still
+  answers for the source. It writes `WORKDIR/proof.json`, which the job
+  keeps as an artifact. The file target proves the format flow, not
+  off-host availability, cross-node revocation or cluster node loss;
+  the proof records those limits.
 - **A lost source and an S3 bucket:** the same job then runs
   `scripts/s3.sh demo/vps-restore.sh WORKDIR`: a node ships to moto's S3
   server, is killed and deleted, and a second directory of the runner
