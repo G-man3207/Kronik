@@ -88,3 +88,14 @@ is nearer. One rule, over the certificate's `notBefore` and `notAfter`,
 decides whether the cached certificate is kept and how long the task sleeps,
 so a certificate with a substantial part of its life left is never
 re-ordered. Certificates of 90 days and more are renewed as before.
+
+## Amendment (2026-12-21): a change of names can require a new order
+
+The main certificate shares one cache file across changes to `[tls] domains`
+(#2270). Check the leaf with rustls's server name verifier rather than keying
+the file by the list: a reorder or a subset needs no new certificate, and a
+new name need not interrupt service for the old ones. If any name is missing,
+order for the whole list immediately. While waiting, install the cached
+certificate only if it covers at least one configured name. Check all names
+before replacing the cache. The preview wildcard keeps its separate file
+named by `preview_domain` ([ADR 0026](0026-dns01-exec-hook.md)).

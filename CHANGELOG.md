@@ -11,6 +11,11 @@ until the v1.0 compatibility promise takes effect.
   for symbolic links in the data directory path. The [operations guide](docs/guides/operations.md#fleet)
   shows how to inspect the paths the service sees.
 
+- **The gateway orders an ACME certificate for new names on restart
+  (#2270).** Adding or replacing a name in `[tls] domains` no longer
+  leaves it without a matching certificate until the old one is due for
+  renewal. See [TLS](docs/guides/operations.md#tls).
+
 - **`kronik build --dir` uses the Rust project's Cargo target directory
   (#2219).** When a project set `build.target-dir` in `.cargo/config.toml`,
   building from outside it could copy an older component into `dist/` or

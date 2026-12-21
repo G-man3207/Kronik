@@ -1075,8 +1075,9 @@ acceptance scripts at the end of the list with the commands below. It does not r
   `scripts/e2e-acme-pebble.sh target/release/kronik` with
   `KRONIK_PEBBLE_CACHE` in the runner's temporary directory. The gateway
   gets a certificate from Pebble by TLS-ALPN-01 and `*.preview.kronik.test`
-  by DNS-01 through the hook, which must not see `KRONIK_MASTER_KEY`, and
-  after a restart it serves both from its cache without a new order
+  by DNS-01 through the hook, which must not see `KRONIK_MASTER_KEY`.
+  Adding a name and restarting gets one certificate for both main names.
+  Restarting with those names in reverse order reuses both cached certificates
   ([ADR 0009](adr/0009-acme-instant-acme.md),
   [ADR 0026](adr/0026-dns01-exec-hook.md)). Pebble is a test CA: this is
   not a run against a public certificate authority.

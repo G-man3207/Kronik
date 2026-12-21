@@ -22,10 +22,11 @@ use instant_acme::{
     NewOrder, OrderStatus, RetryPolicy,
 };
 use kronik_core::env::{Fs as _, real::RealFs};
-use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::client::verify_server_name;
+use rustls::server::{ClientHello, ParsedCertificate, ResolvesServerCert};
 use rustls::sign::{CertifiedKey, SigningKey};
 use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 
 /// The ALPN protocol of TLS-ALPN-01 (RFC 8737).
 pub const ACME_TLS_ALPN: &[u8] = b"acme-tls/1";
@@ -239,6 +240,13 @@ enum Cert {
     Wildcard(Wildcard),
 }
 
+#[derive(PartialEq, Eq)]
+enum Coverage {
+    None,
+    Partial,
+    Full,
+}
+
 impl Cert {
     fn names(&self, acme: &Acme) -> Vec<String> {
         match self {
@@ -253,6 +261,28 @@ impl Cert {
         match self {
             Cert::Main => "certificate.pem".into(),
             Cert::Wildcard(w) => format!("wildcard.{}.pem", w.domain),
+        }
+    }
+
+    fn coverage(&self, acme: &Acme, key: &CertifiedKey) -> Coverage {
+        if matches!(self, Cert::Wildcard(_)) {
+            return Coverage::Full;
+        }
+        let Ok(leaf) = key.end_entity_cert().and_then(ParsedCertificate::try_from) else {
+            return Coverage::None;
+        };
+        let covered = acme
+            .domains
+            .iter()
+            .filter(|domain| {
+                ServerName::try_from(domain.as_str())
+                    .is_ok_and(|name| verify_server_name(&leaf, &name).is_ok())
+            })
+            .count();
+        match covered {
+            0 => Coverage::None,
+            n if n == acme.domains.len() => Coverage::Full,
+            _ => Coverage::Partial,
         }
     }
 
@@ -482,9 +512,8 @@ async fn write_cache(path: &Path, bytes: Vec<u8>) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Installs the cached certificate, or a new one when there is none or its
-/// renewal is due at `now` ([`Validity::renew_at`]); returns what it
-/// installed.
+/// Orders a replacement when the cached certificate is due for renewal
+/// or leaves a configured name uncovered.
 async fn ensure_certificate(
     resolver: &Resolver,
     acme: &Acme,
@@ -496,14 +525,20 @@ async fn ensure_certificate(
     if let Some(pem) = read_cache(&cert_path).await?
         && let Ok((key, validity)) = parse_chain(&pem, &pem)
     {
-        cert.install(resolver, Arc::new(key));
-        if !validity.due_at(now) {
+        let coverage = cert.coverage(acme, &key);
+        if coverage != Coverage::None {
+            cert.install(resolver, Arc::new(key));
+        }
+        if coverage == Coverage::Full && !validity.due_at(now) {
             return Ok(validity);
         }
     }
     let (key_pem, chain_pem) = order(resolver, acme, cert, &dir).await?;
     let bundle = format!("{chain_pem}{key_pem}");
     let (key, validity) = parse_chain(bundle.as_bytes(), key_pem.as_bytes())?;
+    if cert.coverage(acme, &key) != Coverage::Full {
+        return Err("the ACME certificate does not cover all configured domains".into());
+    }
     write_cache(&cert_path, bundle.into_bytes()).await?;
     cert.install(resolver, Arc::new(key));
     tracing::info!(domains = ?cert.names(acme), "ACME: installed a new certificate");
@@ -833,20 +868,46 @@ mod tests {
             )
     }
 
+    fn offline_acme(root: &Path) -> Acme {
+        Acme {
+            domains: vec!["localhost".into()],
+            email: "ops@kronik.test".into(),
+            directory: "https://127.0.0.1:1/dir".into(),
+            cache_dir: root.join("tls/acme"),
+            ca_file: None,
+            wildcard: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_domain_change_orders_now_and_keeps_only_a_useful_certificate() {
+        let root = tempfile::tempdir().unwrap();
+        let mut acme = offline_acme(root.path());
+        let path = cache_dir(&acme).join(Cert::Main.file());
+        let pem = cached_certificate((2026, 1, 1), (2026, 4, 1));
+        write_cache(&path, pem.clone()).await.unwrap();
+        for (domains, installed) in [
+            (vec!["localhost", "new.test"], true),
+            (vec!["new.test"], false),
+        ] {
+            acme.domains = domains.into_iter().map(String::from).collect();
+            let resolver = Resolver::default();
+            let err = ensure_certificate(&resolver, &acme, &Cert::Main, issued())
+                .await
+                .unwrap_err();
+            assert!(err.contains(&acme.directory), "{err}");
+            assert_eq!(resolver.current.read().unwrap().is_some(), installed);
+            assert_eq!(read_cache(&path).await.unwrap().as_ref(), Some(&pem));
+        }
+    }
+
     /// A cached certificate with 7 days left of a 14-day life is installed
     /// and no order is placed until the last third of its life begins; from
     /// there one is. Nothing listens at the CA, so an order fails.
     #[tokio::test]
     async fn a_cached_short_lived_certificate_is_kept_until_its_last_third() {
         let root = tempfile::tempdir().unwrap();
-        let acme = Acme {
-            domains: vec!["kronik.test".into()],
-            email: "ops@kronik.test".into(),
-            directory: "https://127.0.0.1:1/dir".into(),
-            cache_dir: root.path().join("tls/acme"),
-            ca_file: None,
-            wildcard: None,
-        };
+        let acme = offline_acme(root.path());
         let (begins, expires) = (midnight(2026, 1, 1), midnight(2026, 1, 15));
         let validity = Validity {
             not_before: begins,

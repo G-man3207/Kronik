@@ -140,8 +140,9 @@ start_kronik() { # config log file
 # Serves HTTPS on a port with a certificate that chains to the given Pebble
 # root: the gateway answers a request for no route with ROUTE_NOT_FOUND.
 serves() { # port root
-    curl -sS --max-time 5 --cacert "$2" --resolve "kronik.test:$1:127.0.0.1" \
-        "https://kronik.test:$1/" 2>/dev/null | grep -q ROUTE_NOT_FOUND
+    local name=${3:-kronik.test}
+    curl -sS --max-time 5 --cacert "$2" --resolve "$name:$1:127.0.0.1" \
+        "https://$name:$1/" 2>/dev/null | grep -q ROUTE_NOT_FOUND
 }
 
 https_ok() { serves "$https_port" "$work/pebble-root.pem"; }
@@ -185,8 +186,19 @@ cp "$work/dns01-calls" "$work/dns01-calls-1"
 
 kill "$kronik_pid"
 wait "$kronik_pid" 2>/dev/null || true
+sed -i 's/^domains = .*/domains = ["kronik.test", "api.kronik.test"]/' "$work/kronik.toml"
+start_kronik "$work/kronik.toml" "$work/kronik-expanded.log"
+wait_for "the added name" serves "$https_port" "$work/pebble-root.pem" api.kronik.test
+https_ok
+test "$(grep -c "ACME: installed a new certificate" "$work/kronik-expanded.log")" = 1
+echo "ok: adding a name orders one certificate covering both names"
+
+kill "$kronik_pid"
+wait "$kronik_pid" 2>/dev/null || true
+sed -i 's/^domains = .*/domains = ["api.kronik.test", "kronik.test"]/' "$work/kronik.toml"
 start_kronik "$work/kronik.toml" "$work/kronik-2.log"
 wait_for "the restarted gateway" https_ok
+serves "$https_port" "$work/pebble-root.pem" api.kronik.test
 wait_for "the restarted gateway's wildcard certificate" preview_tls_ok
 if grep -q "ACME: installed a new certificate" "$work/kronik-2.log"; then
     echo "error: the restart ordered a new certificate instead of using the cached one" >&2
