@@ -6,6 +6,10 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The admin UI checks promotion receipts (#2389).** If the API does not
+  confirm a real deployment, the UI asks you to refresh the proposal
+  instead of reporting that production changed.
+
 - **A proposal that needs a fresh approval returns to `evaluated`
   (#2387).** After catch-up on a single node, the API no longer reports
   `approved` when promotion requires another review. Earlier approvals

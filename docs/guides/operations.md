@@ -694,6 +694,13 @@ Refresh or a view change. If the form is gone when it settles, the loaded
 page says the action completed, failed, or may have been sent, and a
 failure moves focus to the error.
 
+For a real promotion, the UI reports success only if the receipt says
+`dry_run: false` and gives a positive deployment epoch and LSN. An empty
+response, a dry-run receipt or an invalid deployment receipt means the
+promotion **may have been sent**. Refresh the proposal to check its status
+before deciding whether to promote again. A dry run needs a matching
+dry-run receipt, which can have an LSN of zero.
+
 A connection that closes before the answer, as when a proxy times out while
 a promotion catches up or the daemon restarts, is one whose request may have
 reached the server: the browser reports it like a refused connection, and the

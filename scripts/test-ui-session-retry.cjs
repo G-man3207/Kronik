@@ -102,6 +102,11 @@ function okDiff() {
   };
 }
 
+const invalidPromotion = {
+  recipe: 'lost-answer', hash: '#proposals/p-1', hold: true, outcome: 'invalid',
+  form: 'promote', label: 'Promote proposal', view: 'this proposal', session: okSession, proposal: okProposal,
+};
+
 // reply(n, headers) -> HTTP reply. n is 1-based for that path.
 const cases = [
   { name: 'startup-actors-500', recipe: 'keep-load', session: () => okSession(), actors: (n) => n === 1 ? unavailable() : okActors() },
@@ -139,15 +144,26 @@ const cases = [
   { name: 'forms-hidden-running', recipe: 'hide-forms', hash: '#proposals/p-1', session: () => okSession(), proposal: () => proposal('running') },
   { name: 'forms-hidden-failed', recipe: 'hide-forms', hash: '#proposals/p-1', session: () => okSession(), proposal: () => proposal('failed') },
   { name: 'promote-enter-reason', recipe: 'enter-promote', hash: '#proposals/p-1', session: () => okSession(), proposal: () => okProposal(), promote: () => ({ status: 200, body: { dry_run: true } }) },
-  { name: 'promote-real-control', recipe: 'real-promote', hash: '#proposals/p-1', session: () => okSession(), proposal: () => okProposal(), promote: () => ({ status: 200, body: { dry_run: false, deployment: { epoch: 2, lsn: 3 } } }) },
-  { name: 'promote-dry-held', recipe: 'held-mutation', hash: '#proposals/p-1', hold: true, outcome: 'dry', dry: true, session: () => okSession(), proposal: () => okProposal(), promote: () => ({ status: 200, body: { dry_run: true } }) },
+  { name: 'promote-real-control', recipe: 'real-promote', hash: '#proposals/p-1', session: () => okSession(), proposal: () => okProposal(), promote: () => ({ status: 200, raw: '{"dry_run":false,"deployment":{"epoch":2,"lsn":18446744073709551615}}' }) },
+  { name: 'promote-dry-held', recipe: 'held-mutation', hash: '#proposals/p-1', hold: true, outcome: 'dry', dry: true, session: () => okSession(), proposal: () => okProposal(), promote: () => ({ status: 200, body: { dry_run: true, deployment: { epoch: 2, lsn: 0 } } }) },
   { name: 'promote-real-held', recipe: 'held-mutation', hash: '#proposals/p-1', hold: true, outcome: 'completed', session: () => okSession(), proposal: () => okProposal(), promote: () => ({ status: 200, body: { dry_run: false, deployment: { epoch: 2, lsn: 3 } } }) },
   { name: 'promote-refresh-completed', recipe: 'refresh-mutation', hash: '#proposals/p-1', hold: true, settle: 'during', outcome: 'completed', leave: 'refresh', session: () => okSession(), proposal: () => okProposal(), promote: () => ({ status: 200, body: { dry_run: false, deployment: { epoch: 2, lsn: 3 } } }) },
+  { name: 'promote-refresh-invalid-receipt', recipe: 'refresh-mutation', hash: '#proposals/p-1', hold: true, settle: 'during', outcome: 'invalid', leave: 'refresh', session: okSession, proposal: okProposal, promote: () => ({ status: 200, body: { dry_run: false } }) },
   { name: 'promote-hash-failed', recipe: 'refresh-mutation', hash: '#proposals/p-1', hold: true, settle: 'after', outcome: 'failed', leave: 'hash', session: () => okSession(), proposal: () => okProposal(), actors: () => okActors(), promote: () => fail(500, 'UNAVAILABLE', 'Synthetic promote failure.') },
   { name: 'promote-refresh-lost', recipe: 'refresh-mutation', hash: '#proposals/p-1', hold: true, settle: 'during', outcome: 'lost', leave: 'refresh', session: () => okSession(), proposal: () => okProposal(), promote: () => ({ status: 200, body: { dry_run: false } }) },
   { name: 'promote-dry-refresh', recipe: 'refresh-mutation', hash: '#proposals/p-1', hold: true, settle: 'after', outcome: 'dry', leave: 'refresh', session: () => okSession(), proposal: () => okProposal(), promote: () => ({ status: 200, body: { dry_run: true } }) },
   { name: 'promote-real-failed', recipe: 'real-failed', hash: '#proposals/p-1', code: 'UNAVAILABLE', session: () => okSession(), proposal: () => okProposal(), promote: () => fail(500, 'UNAVAILABLE', 'Synthetic real failure.') },
   { name: 'promote-real-stale', recipe: 'real-failed', hash: '#proposals/p-1', code: 'PROPOSAL_STALE', session: () => okSession(), proposal: (n) => n === 1 ? okProposal() : proposal('stale'), promote: () => fail(409, 'PROPOSAL_STALE', 'The deployed code changed.') },
+  { ...invalidPromotion, name: 'promote-no-content', promote: () => ({ status: 204, raw: '' }) },
+  { ...invalidPromotion, name: 'promote-empty-receipt', promote: () => ({ status: 200, body: {} }) },
+  { ...invalidPromotion, name: 'promote-dry-receipt', promote: () => ({ status: 200, body: { dry_run: true, deployment: { epoch: 2, lsn: 3 } } }) },
+  { ...invalidPromotion, name: 'promote-missing-mode', promote: () => ({ status: 200, body: { deployment: { epoch: 2, lsn: 3 } } }) },
+  { ...invalidPromotion, name: 'promote-zero-epoch', promote: () => ({ status: 200, body: { dry_run: false, deployment: { epoch: 0, lsn: 3 } } }) },
+  { ...invalidPromotion, name: 'promote-zero-lsn', promote: () => ({ status: 200, body: { dry_run: false, deployment: { epoch: 2, lsn: 0 } } }) },
+  { ...invalidPromotion, name: 'promote-string-lsn', promote: () => ({ status: 200, body: { dry_run: false, deployment: { epoch: 2, lsn: '3' } } }) },
+  { ...invalidPromotion, name: 'promote-fractional-epoch', promote: () => ({ status: 200, body: { dry_run: false, deployment: { epoch: 1.5, lsn: 3 } } }) },
+  { ...invalidPromotion, name: 'promote-overflow-lsn', promote: () => ({ status: 200, raw: '{"dry_run":false,"deployment":{"epoch":2,"lsn":18446744073709551616}}' }) },
+  { ...invalidPromotion, name: 'promote-dry-real-receipt', dry: true, promote: () => ({ status: 200, body: { dry_run: false, deployment: { epoch: 2, lsn: 3 } } }) },
   { name: 'promote-unreadable-answer', recipe: 'lost-answer', hash: '#proposals/p-1', hold: true, outcome: 'unreadable', form: 'promote', label: 'Promote proposal', view: 'this proposal', session: () => okSession(), proposal: () => okProposal(), promote: () => invalid(200) },
   { name: 'approve-unreadable-answer', recipe: 'lost-answer', hash: '#proposals/p-1', hold: true, outcome: 'unreadable', form: 'approve', label: 'Approve proposal', view: 'this proposal', session: () => okSession(), proposal: () => okProposal(), promote: () => invalid(200) },
   { name: 'promote-dry-unreadable-answer', recipe: 'lost-answer', hash: '#proposals/p-1', hold: true, outcome: 'unreadable', form: 'promote', dry: true, session: () => okSession(), proposal: () => okProposal(), promote: () => invalid(200) },
@@ -472,6 +488,7 @@ async function run() {
       button.click();
       await waitFor(() => document.getElementById('promote-result').textContent.includes('Promote proposal result'), 'result');
       assert(document.getElementById('status').textContent === 'Promote proposal completed.', 'same-view status');
+      assert(document.getElementById('promote-result').textContent.includes('18446744073709551615'), 'receipt rounded the deployment LSN');
     }
   } else if (recipe === 'refresh-mutation') {
     await waitFor(() => status().includes('OIDC: ' + PRINCIPAL), 'session');
@@ -527,7 +544,7 @@ async function run() {
       else {
         const needle = detail.outcome === 'failed' ? 'UNAVAILABLE' : 'may have been sent';
         await waitFor(() => document.activeElement === errorBox() && errorBox().textContent.includes(needle), 'focused error');
-        if (detail.outcome === 'lost') assertLost('Promote proposal', 'this proposal');
+        if (detail.outcome !== 'failed') assertLost('Promote proposal', 'this proposal');
       }
     }
     // The replaced form's result is no longer busy, also after a dry run that Refresh cancelled.
@@ -549,7 +566,11 @@ async function run() {
     await release();
     if (detail.dry) {
       // A dry run could not have changed anything: it keeps its retry.
-      const message = detail.outcome === 'unreadable' ? 'The API returned an invalid JSON response (HTTP 200).' : 'The API could not be reached. Check the connection and try again.';
+      const message = {
+        unreadable: 'The API returned an invalid JSON response (HTTP 200).',
+        invalid: 'The API returned an invalid promotion receipt.',
+        lost: 'The API could not be reached. Check the connection and try again.',
+      }[detail.outcome];
       await waitFor(() => document.activeElement === errorBox() && errorBox().textContent === message, 'dry run error');
       assert(document.getElementById('status').textContent === 'Operation failed. See the error above.', 'dry run status: ' + document.getElementById('status').textContent);
       assert(!id('button').disabled, 'the dry run cannot be repeated');
@@ -557,6 +578,7 @@ async function run() {
     } else {
       await waitFor(() => document.activeElement === errorBox() && errorBox().textContent.includes('may have been sent'), 'lost answer');
       assertLost(detail.label, detail.view);
+      assert(!id('result').textContent, 'unconfirmed change showed a result');
       assert(id('result').getAttribute('aria-busy') === 'false', 'lost answer left its result busy');
       // A second request could repeat the change: the form waits for a refresh, and its disabled button says why.
       assert(id('button').disabled, 'the form offers the change again');
@@ -689,7 +711,7 @@ function expects(item, seen) {
   }
   if (item.recipe === 'lost-answer') {
     const body = seen.promoteBodies && seen.promoteBodies[0];
-    const settled = item.outcome === 'unreadable' ? seen.promoteReplied && !seen.promoteAborted : seen.promoteAborted;
+    const settled = item.outcome === 'lost' ? seen.promoteAborted : seen.promoteReplied && !seen.promoteAborted;
     return none && seen.promote === 1 && seen.proposal === 1 && seen.pages === 1 && settled
       && body && body.dry_run === Boolean(item.dry) && body.reason === 'Synthetic lost answer'
       && (item.form !== 'approve' || body.diff_hash === 'abc');

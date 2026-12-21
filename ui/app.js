@@ -442,15 +442,16 @@
         result.setAttribute("aria-busy", "true");
         try {
           // The view signal aborts on Refresh. A real POST must finish: the server may already have accepted it.
-          const data = await request(path, { method: "POST", body, signal: body.dry_run ? controller?.signal : null });
+          const data = await request(path, { method: "POST", body, signal: body.dry_run ? controller?.signal : null, reviver: options.reviver });
           if (body.dry_run && retired) return;
+          result.replaceChildren();
+          options.checkReceipt?.(data, body.dry_run);
           if (!body.dry_run && !form.isConnected) {
             keepMutation({ status: `${label} completed.` });
             // A failure to update the view is reported as its own, not as this request's.
             if (onSuccess) await perform(() => onSuccess(data, true));
             return;
           }
-          result.replaceChildren();
           result.append(element("h3", body.dry_run ? "Dry run result — nothing changed" : `${label} result`, { tabindex: "-1" }));
           result.append(fields(data || {}));
           if (data?.turn_id) result.append(turnLink(data.turn_id));
@@ -917,6 +918,20 @@
     mutation(content, "promote", "Promote proposal", "promote", `/v1/proposals/${encodeURIComponent(id)}/promote`, "Promotion catches up to main and atomically switches code. The server enforces policy, approval and freshness; a real promotion changes production.", undefined, `Promote ${proposal.id}: production will change`, {
       done: "This proposal has been promoted.",
       refresh,
+      reviver(key, value, context) {
+        if (key !== "epoch" && key !== "lsn") return value;
+        if (typeof value !== "number" || !context?.source) return value;
+        if (!/^\d{1,20}$/.test(context.source)) return null;
+        if (Number.isSafeInteger(value)) return value;
+        return "rawJSON" in JSON ? BigInt(context.source) : null;
+      },
+      checkReceipt(data, dryRun) {
+        const valid = (n) => (Number.isSafeInteger(n) || typeof n === "bigint")
+          && n >= (dryRun ? 0 : 1) && n < 2n ** 64n;
+        if (data?.dry_run !== dryRun || !valid(data.deployment?.epoch) || !valid(data.deployment?.lsn)) {
+          throw Object.assign(new Error("The API returned an invalid promotion receipt."), { unanswered: "the API did not return a valid deployment receipt" });
+        }
+      },
       onError: (error) => { if (["APPROVAL_REQUIRED", "POLICY_DENIED", "PROPOSAL_STALE"].includes(error.code)) return reloadProposal(); },
     });
     notice(content, "Refresh this proposal after a real mutation to read its current status and any catch-up diff changes.");
