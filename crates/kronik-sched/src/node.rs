@@ -617,6 +617,7 @@ pub struct Node {
     pub(crate) snapshot_lock: Arc<tokio::sync::Mutex<()>>,
     /// File position of the applied head, so export does not walk to find it.
     pub(crate) applied_cut: Arc<records::AppliedCut>,
+    event_offsets: Arc<Mutex<records::EventOffsets>>,
     group_commit_window: Duration,
     fatal: Arc<Fatal>,
     /// Free bytes on the log's file system, refreshed every second while
@@ -1187,6 +1188,7 @@ impl Node {
             gate: crate::gate::TurnGate::default(),
             snapshot_lock: Arc::new(tokio::sync::Mutex::new(())),
             applied_cut: applied_cut.clone(),
+            event_offsets: Arc::default(),
             group_commit_window,
             fatal: fatal.clone(),
             disk_free: AtomicU64::new(disk_free),

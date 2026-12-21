@@ -1827,6 +1827,110 @@ mod tests {
         (data, node, feed, captured.authority().clone())
     }
 
+    #[tokio::test]
+    async fn sequential_event_pages_skip_verified_bytes_and_recover_from_moved_offsets() {
+        use kronik_core::env::test_fs::{FsCall, Then, hooked};
+        use kronik_log::{encode_entry, segment_header, segment_name};
+        use kronik_proto::{Record, log::v1 as pb};
+        use std::sync::{Arc, Mutex};
+
+        let data = tempfile::tempdir().unwrap();
+        let log = data.path().join("branches/main/log");
+        std::fs::create_dir_all(&log).unwrap();
+        let segment = log.join(segment_name(1));
+        let event = Record::AuditEvent(pb::AuditEvent {
+            action: "test.events".into(),
+            target: "original".into(),
+            audit: Some(audit("page")),
+            ..Default::default()
+        });
+        let mut image = segment_header("main", 1);
+        let header = image.len() as u64;
+        let mut offsets = vec![0];
+        for lsn in 1..=1024 {
+            offsets.push(image.len() as u64);
+            encode_entry(lsn, &event, &mut image);
+        }
+        std::fs::write(&segment, image).unwrap();
+        let mut head = segment_header("main", 1025);
+        encode_entry(1025, &event, &mut head);
+        std::fs::write(log.join(segment_name(1025)), head).unwrap();
+
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let mut env = kronik_core::env::Env::real(tokio::runtime::Handle::current());
+        env.fs = hooked(env.fs.clone(), {
+            let (reads, segment) = (reads.clone(), segment.clone());
+            move |call| {
+                if let FsCall::ReadAt { path, offset, len } = call
+                    && path == &segment
+                    && *offset >= header
+                {
+                    reads.lock().unwrap().push((*offset, *len));
+                }
+                Then::Forward
+            }
+        });
+        let node = kronik_sched::start_local(env, data.path(), Default::default())
+            .await
+            .unwrap();
+        published_inventory(&node).await;
+        let identity = Identity {
+            installation: "11".repeat(32),
+            branch: node.branch().to_owned(),
+        };
+        let feed = Arc::new(crate::events::Events::native(identity.clone(), node.clone()).unwrap());
+        let authority = node.local_operator_authority().unwrap();
+        let page = async |cursor: &ResumeCursor, limit| {
+            feed.page(cursor, "actor-native", limit, authority.clone())
+                .await
+                .unwrap()
+                .0
+        };
+        let mut cursor = ResumeCursor::new(identity);
+        let mut next = 1;
+        for limit in [256, 64, 64, 64, 64, 64, 64, 64, 64] {
+            reads.lock().unwrap().clear();
+            let result = page(&cursor, limit).await;
+            assert_eq!(result.events.len(), limit);
+            let start = offsets[next as usize];
+            let reads = std::mem::take(&mut *reads.lock().unwrap());
+            let prefix: usize = reads
+                .iter()
+                .filter(|(offset, _)| *offset < start)
+                .map(|(_, len)| len)
+                .sum();
+            assert_eq!(prefix, 0, "bytes reread before LSN {next}");
+            assert!(reads.iter().any(|&(offset, _)| offset == start));
+            for event in result.events {
+                assert_eq!(event.source, native(next));
+                next += 1;
+            }
+            cursor = result.cursor;
+        }
+
+        let rewritten = kronik_log::rewrite_segment(&segment, |lsn, record| {
+            if lsn == 1
+                && let Record::AuditEvent(event) = record
+            {
+                event.target = "short".into();
+                return Ok(true);
+            }
+            Ok(false)
+        })
+        .unwrap();
+        assert!(rewritten.changed);
+        let moved = page(&cursor, 1).await;
+        assert_eq!(moved.events[0].source, native(next));
+
+        kronik_log::delete_segment(&log, 1).unwrap();
+        let gap = page(&moved.cursor, 1).await;
+        let lost = gap.gap.unwrap();
+        assert_eq!(lost.from, native(next + 1));
+        assert_eq!(lost.through, native(1024));
+        let retained = page(&gap.cursor, 1).await;
+        assert_eq!(retained.events[0].source, native(1025));
+    }
+
     /// #1908: a page of the native source at the head opens only the head's
     /// segment and lists the log directory once, where every page opened
     /// every retained segment and listed the directory twice.

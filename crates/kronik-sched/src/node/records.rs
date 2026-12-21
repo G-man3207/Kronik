@@ -39,6 +39,53 @@ pub struct ShardReader {
     /// Next record's file offset, when the caller has one. A page that
     /// starts there does not CRC-walk the segment prefix.
     resume: Option<ExportResume>,
+    event_offsets: Arc<Mutex<EventOffsets>>,
+    rewrites: u64,
+}
+
+#[derive(Default)]
+pub(super) struct EventOffsets {
+    rewrites: u64,
+    scans: VecDeque<Vec<ExportResume>>,
+}
+
+impl EventOffsets {
+    fn find(&self, lsn: Lsn, rewrites: u64) -> Option<ExportResume> {
+        if rewrites != self.rewrites {
+            return None;
+        }
+        self.scans.iter().rev().find_map(|scan| {
+            let index = usize::try_from(lsn.checked_sub(scan.first()?.lsn)?).ok()?;
+            scan.get(index).copied()
+        })
+    }
+
+    fn keep(&mut self, page: &ShardRecordPage, rewrites: u64) {
+        const SCANS: usize = 16;
+        let Some((_, last)) = page.records.last() else {
+            return;
+        };
+        if rewrites < self.rewrites {
+            return;
+        }
+        if rewrites != self.rewrites {
+            self.scans.clear();
+            self.rewrites = rewrites;
+        }
+        let mut scan = if self.scans.len() == SCANS {
+            self.scans.pop_front().unwrap_or_default()
+        } else {
+            Vec::with_capacity(page.records.len() + 1)
+        };
+        scan.clear();
+        scan.extend(
+            page.records
+                .iter()
+                .map(|(_, record)| ExportResume::at(record)),
+        );
+        scan.push(ExportResume::after(last));
+        self.scans.push_back(scan);
+    }
 }
 
 /// Where the next export read should start. The offset is the caller's,
@@ -182,7 +229,7 @@ impl ShardReader {
         max_records: usize,
         max_encoded_bytes: usize,
     ) -> Result<ShardRecordPage, ApiError> {
-        self.read_page(after, max_records, max_encoded_bytes, false)
+        self.read_page(after, max_records, max_encoded_bytes, false, self.resume)
             .await
     }
 
@@ -194,7 +241,31 @@ impl ShardReader {
         max_records: usize,
         soft_bytes: usize,
     ) -> Result<ShardRecordPage, ApiError> {
-        self.read_page(after, max_records, soft_bytes, true).await
+        self.read_page(after, max_records, soft_bytes, true, self.resume)
+            .await
+    }
+
+    pub const MAX_EVENT_SCAN_RECORDS: usize = 256;
+
+    /// Projection can stop at any record in the scan, including partway
+    /// through its events. Only the next request tells us which offset to use.
+    pub async fn event_page(
+        &self,
+        after: Lsn,
+        soft_bytes: usize,
+    ) -> Result<ShardRecordPage, ApiError> {
+        let resume = lock(&self.event_offsets).find(after.saturating_add(1), self.rewrites);
+        let page = self
+            .read_page(
+                after,
+                Self::MAX_EVENT_SCAN_RECORDS,
+                soft_bytes,
+                true,
+                resume.or(self.resume),
+            )
+            .await?;
+        lock(&self.event_offsets).keep(&page, self.rewrites);
+        Ok(page)
     }
 
     async fn read_page(
@@ -203,6 +274,7 @@ impl ShardReader {
         max_records: usize,
         max_encoded_bytes: usize,
         soft: bool,
+        resume: Option<ExportResume>,
     ) -> Result<ShardRecordPage, ApiError> {
         self.check()?;
         if max_records == 0 || max_encoded_bytes == 0 || max_encoded_bytes > MAX_RECORD_PAGE_BYTES {
@@ -294,7 +366,7 @@ impl ShardReader {
                 .log
                 .capture_listed_readset(&self.starts, start, last)
                 .await?;
-            if let Some(resume) = self.resume
+            if let Some(resume) = resume
                 && resume.lsn == start
             {
                 let anchored = held
@@ -451,6 +523,8 @@ impl Node {
                 epoch,
                 expected_epoch,
                 resume,
+                event_offsets: node.event_offsets.clone(),
+                rewrites: node.segments_rewritten(),
                 point: ShardReadPoint {
                     branch,
                     source: SourcePos::Actor {
