@@ -11,6 +11,12 @@ until the v1.0 compatibility promise takes effect.
   building from outside it could copy an older component into `dist/` or
   report a missing file after a successful build.
 
+- **Acceptance scripts preserve unrelated work directories (#2234).**
+  `e2e-init.sh`, `e2e-m1.sh`, `acceptance-m1.sh` and `e2e-webhook-relay.sh`
+  now refuse to delete a directory they did not create. If a previous
+  version left an unmarked directory, save any results you need and move
+  it aside or choose a new path. See [Scripts](scripts/README.md#milestone-acceptance).
+
 - **`kronik upgrade check` replays dead letters sent to undeployed kinds
   (#2225).** The check no longer reports `STORAGE_CORRUPT` for a delivery
   that failed with `ACTOR_NOT_FOUND` before any code ran. It compares the

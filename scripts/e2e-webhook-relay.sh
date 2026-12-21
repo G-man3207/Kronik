@@ -29,8 +29,7 @@ signing_key="relay-e2e-signing-key"
 pid=""
 target_pid=""
 
-rm -rf "$dir"
-mkdir -p "$dir"
+acceptance_workdir "$dir"
 
 stop() {
     for p in "$pid" "$target_pid"; do

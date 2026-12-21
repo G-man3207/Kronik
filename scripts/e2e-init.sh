@@ -13,12 +13,12 @@
 # rustup and crates.io; Python needs python3 3.11 or later.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
+. scripts/lib.sh
 
 bin="$(realpath "${KRONIK_BIN:-${CARGO_TARGET_DIR:-target}/release/kronik}")"
 dir="${1:-/var/tmp/kronik-e2e-init}"
-rm -rf "$dir"
-mkdir -p "$dir"
-cd "$dir"
+acceptance_workdir "$dir"
+CDPATH='' cd -P -- "$dir/"
 
 langs="${E2E_INIT_LANGS:-ts rust}"
 tools="${KRONIK_SDK_TOOLS:-$HOME/.cache/kronik/sdk-tools}"
