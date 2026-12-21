@@ -294,6 +294,8 @@ fn the_floors_of_an_unreadable_state_db_are_errors() {
 /// state names an earlier erasure. A member with `state.db` reads it alone.
 /// Here the newest snapshot is at 2 and has its own erasure there; the log
 /// after it has a switch at 3 and erasures at 5 and 6, in the next segment.
+/// A segment after those that its writer is creating, with no more than
+/// part of its header yet, holds no record (#2406).
 #[test]
 fn a_member_without_state_db_has_the_floors_of_its_snapshot_and_the_log() {
     let dir = tempfile::tempdir().unwrap();
@@ -348,6 +350,15 @@ fn a_member_without_state_db_has_the_floors_of_its_snapshot_and_the_log() {
     segment(1, &[&marker, &erasure("user:0"), &switch]);
     segment(4, &[&marker, &erasure("user:1"), &erasure("user:2")]);
     assert_eq!(floors(), (Some(5), Some((3, 1))));
+    let created = log.join(kronik_log::segment_name(7));
+    let header = kronik_log::segment_header("main", 7);
+    for part in [&header[..0], &header[..9], &header[..]] {
+        std::fs::write(&created, part).unwrap();
+        assert_eq!(floors(), (Some(5), Some((3, 1))), "{} bytes", part.len());
+    }
+    std::fs::write(&created, b"KRNX").unwrap();
+    assert!(erasure_floor(data, "main").is_err(), "not a header");
+    std::fs::remove_file(&created).unwrap();
     segment(4, &[&marker]);
     assert_eq!(floors(), (Some(2), Some((3, 1))), "no erasure after it");
     segment(1, &[&marker, &erasure("user:0"), &marker]);

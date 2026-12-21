@@ -51,7 +51,12 @@ fails.
   does not report that epoch, a turn ran code of neither side, or a turn of
   the old code of either kind began more than --skew-ms after a turn of the
   new code of either kind, on any shard (logical time, the members' clocks
-  being in sync).
+  being in sync). Each catch-up round of a promote rebuilds the proposal's
+  window (ADR 0220), so the members' `[promote] max_gap` must exceed one
+  round under this load (scripts/cluster-docker.py's kronik.toml sets 30 s),
+  and their `[retention] history` more than the proposal's window of an
+  hour: with less, the window starts at the oldest turn kept, which the
+  load moves past before the promote.
 - `rate`: the grant of `http:<--serve-host>` gets `--rate 2/s`; --calls
   fetches go to counters on shards that every member leads at once. Fails
   when one is not answered, the fetches did not come from every member, or

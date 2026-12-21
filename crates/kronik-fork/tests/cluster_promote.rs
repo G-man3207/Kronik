@@ -26,6 +26,16 @@ const HEALTHY: u8 = 0;
 const LOST: u8 = 1;
 const STEP_DOWN: u8 = 2;
 const STALLED: u8 = 3;
+const REFUSED: u8 = 4;
+const GROWING: u8 = 5;
+
+/// A counter of shard 1.
+fn counter_on_one() -> ActorRef {
+    (0..)
+        .map(|i| ActorRef::new("counter", format!("one{i}")).unwrap())
+        .find(|a| shard_of(a, 2) == 1)
+        .unwrap()
+}
 
 struct Member {
     two: Two,
@@ -71,6 +81,14 @@ impl Coordinator for Member {
 
     fn rpc(&self, member: u64, body: Vec<u8>) -> BoxFuture<'_, Result<Vec<u8>, ReplayError>> {
         Box::pin(async move {
+            let refused =
+                self.fault
+                    .compare_exchange(REFUSED, HEALTHY, Ordering::SeqCst, Ordering::SeqCst);
+            if refused.is_ok() {
+                return Err(ReplayError::Unavailable(format!(
+                    "member {member} refused cluster replay (status 503)"
+                )));
+            }
             let zero = &self.two.zero;
             let work = Work::decode(&body)?;
             assert_eq!(work.member(), member);
@@ -88,18 +106,32 @@ impl Coordinator for Member {
                 privacy: &privacy,
                 committed: &|s| self.committed(s),
             };
-            work.execute(
-                &history,
-                zero.code(),
-                zero.secrets().cloned(),
-                |s| {
-                    if s == 0 { zero } else { &self.two.one }
-                        .blob_store()
-                        .cloned()
-                },
-                &zero.local_operator_authority().unwrap(),
-            )
-            .await
+            let reply = work
+                .execute(
+                    &history,
+                    zero.code(),
+                    zero.secrets().cloned(),
+                    |s| {
+                        if s == 0 { zero } else { &self.two.one }
+                            .blob_store()
+                            .cloned()
+                    },
+                    &zero.local_operator_authority().unwrap(),
+                )
+                .await;
+            if self.fault.load(Ordering::SeqCst) == GROWING {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let authority = zero.local_operator_authority().unwrap();
+                let sent = zero.send(
+                    counter_on_one(),
+                    msg("increment", ""),
+                    audit(),
+                    false,
+                    authority,
+                );
+                assert!(sent.await.unwrap().unwrap().committed());
+            }
+            reply
         })
     }
 }
@@ -346,7 +378,13 @@ async fn an_approval_cannot_bridge_missing_coverage_or_a_stricter_policy_after_r
             .code,
         ErrorCode::ReasonRequired
     );
+    member.fault.store(REFUSED, Ordering::SeqCst);
     let proposed = props.promote(id, audit(), true, owner()).await.unwrap();
+    assert_eq!(
+        member.fault.load(Ordering::SeqCst),
+        HEALTHY,
+        "a refused round ran again"
+    );
     assert_eq!(zero.epoch(), epoch);
     let promoted = props.promote(id, audit(), false, owner()).await.unwrap();
     assert_eq!(promoted.cluster, proposed.cluster);
@@ -371,4 +409,53 @@ async fn an_approval_cannot_bridge_missing_coverage_or_a_stricter_policy_after_r
     assert_eq!(local.verified_through_lsn, verified[1].to_lsn);
     assert_eq!(local.unverified_inputs, 0);
     assert_eq!(open().get(id).await.unwrap().status, "promoted");
+}
+
+/// #2406: each catch-up round rebuilds the window from the proposal's start,
+/// so under steady traffic a round ends about as far behind its heads as it
+/// takes. Once a round ends no closer than the one before, promote fails at
+/// once with the gap and `max_gap`, not after `catch_up_timeout`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn catch_up_that_rebuilds_cannot_bring_within_max_gap_fails_with_the_gap() {
+    let dir = tempdir();
+    let member = Arc::new(Member {
+        two: Two::start(dir.path()).await,
+        data: dir.path().to_path_buf(),
+        fault: AtomicU8::new(HEALTHY),
+    });
+    let zero = &member.two.zero;
+    let owner = || zero.local_operator_authority().unwrap();
+    let wasm = std::fs::read(guest("counter")).unwrap();
+    zero.deploy(&wasm, audit(), false, owner()).await.unwrap();
+    member.two.copy().await;
+    let increment = || {
+        zero.send(
+            counter_on_one(),
+            msg("increment", ""),
+            audit(),
+            false,
+            owner(),
+        )
+    };
+    assert!(increment().await.unwrap().unwrap().committed());
+    let props = Arc::new(
+        Proposals::open(zero.clone(), member.data.clone())
+            .unwrap()
+            .with_cluster(Some(member.clone()))
+            .with_promote(Duration::ZERO, Duration::from_secs(600)),
+    );
+    let request = propose_request(vec![std::fs::read(guest("counter-step2")).unwrap()]);
+    let (meta, _) = props.propose(request, owner()).await.unwrap();
+    assert!(increment().await.unwrap().unwrap().committed());
+    let epoch = zero.epoch();
+    member.fault.store(GROWING, Ordering::SeqCst);
+    let e = props
+        .promote(&meta.id, audit(), false, owner())
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::ProposalStale, "{e}");
+    assert!(e.message.contains("shard 1 is still"), "{e}");
+    assert!(e.message.contains("promote.max_gap is 0ns"), "{e}");
+    assert!(e.hint.unwrap().contains("[promote] max_gap"));
+    assert_eq!(zero.epoch(), epoch);
 }

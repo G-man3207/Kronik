@@ -100,6 +100,9 @@ segment_max_age_s = 5
 
 [secrets]
 refresh = "15s"
+
+[promote]
+max_gap = "30s"
 """
 
 

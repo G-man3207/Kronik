@@ -6,6 +6,19 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A cluster promote under steady traffic says why it cannot catch up
+  (#2406).** Each catch-up round rebuilds the proposal's window on every
+  member, so it ends about as far behind as it takes, often more than the
+  default `[promote] max_gap` of 2 seconds: promote then ran rounds until a
+  member refused one, failing with `UNAVAILABLE: member N refused cluster
+  replay (status 503)` and no reason anywhere, or until `catch_up_timeout`.
+  A round that a member or a shard's leadership could not run now runs
+  again, the member logs its reason at WARN, and once a round ends no
+  closer than the one before, promote fails at once with `PROPOSAL_STALE`
+  naming the shard, its gap and `max_gap`, which must exceed a round under
+  steady traffic. A follower that read its log while creating the next
+  segment no longer reports `STORAGE_CORRUPT`.
+
 - **A member that has led shard 0 copies its snapshots again (#2406).** A
   node writes `secret-coverage.json` with the service's umask, so under the
   root unit's `UMask=0007` a member that had led shard 0 kept it

@@ -1086,7 +1086,7 @@ multi-shard replay and dry runs do not call the model.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `max_gap` | `"2s"` | Promotion first lets the fork's replay catch up with production until it is at most this far behind in logical time on each shard |
+| `max_gap` | `"2s"` | Promotion first lets the fork's replay catch up with production until it is at most this far behind in logical time on each shard. On a cluster each catch-up round rebuilds the window from the proposal's start, so under steady traffic a round ends about as far behind as it took, a few seconds to tens of seconds: give `max_gap` more than that, or promotion fails with `PROPOSAL_STALE` and the gap as soon as a round gets no closer than the one before |
 | `catch_up_timeout` | `"300s"` | If it hasn't caught up by then, promotion fails with `PROPOSAL_STALE` |
 
 ### [rebase]
@@ -2039,6 +2039,17 @@ checks every shard again, even if shard 0 has not moved. Review the new
 diff if approval is required again. If history has expired, the gap did
 not close in time or the proposal is stale, resolve the cause and propose
 again. Never treat missing shard evidence as an empty diff.
+
+Each catch-up round rebuilds the window from the proposal's start through
+the current heads on every shard, so it ends about as far behind the heads
+as it took: on three members and 16 shards under 20 requests per second,
+5 to 10 seconds per round with a few minutes of history, more with a
+longer window. Under steady traffic `[promote] max_gap` must exceed one
+round. A round that ends no closer than the one before fails promotion at
+once with `PROPOSAL_STALE`, naming the shard furthest behind, its gap and
+`max_gap`. A round that a member or a shard's leadership could not run,
+because a leadership moved or a member was copying a snapshot, runs again
+within `catch_up_timeout`; the member logs why it refused at WARN.
 
 One epoch switches the cluster. Each shard's `Deployment` records its
 own verified position and count of root inputs between that position

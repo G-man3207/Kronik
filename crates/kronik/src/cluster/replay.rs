@@ -155,10 +155,17 @@ pub(super) async fn serve(ctx: &Ctx, cluster: &str, from: NodeId, body: Bytes) -
     match result {
         Ok(body) if body.len() <= MAX_BODY => (200, Bytes::from(body)),
         Ok(_) => (413, Bytes::from_static(b"replay result too large")),
-        Err(_) => (
-            503,
-            Bytes::from_static(b"cannot replay this window on this member"),
-        ),
+        Err(e) => {
+            tracing::warn!(
+                leader = from,
+                error = format!("{e:#}"),
+                "cannot replay a cluster replay assignment on this member"
+            );
+            (
+                503,
+                Bytes::from_static(b"cannot replay this window on this member"),
+            )
+        }
     }
 }
 
@@ -230,7 +237,13 @@ async fn execute(
             floors.push(floor);
             Some(store.leases().clone())
         } else {
-            files.push(tokio::time::timeout_at(deadline, ctx.files[shard as usize].lock()).await?);
+            files.push(
+                tokio::time::timeout_at(deadline, ctx.files[shard as usize].lock())
+                    .await
+                    .with_context(|| {
+                        format!("shard {shard}: a snapshot copy or a starting node kept its files")
+                    })?,
+            );
             None
         };
         let store = BlobStore::replay(

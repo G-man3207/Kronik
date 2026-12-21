@@ -1120,7 +1120,9 @@ fn branch_state(
 }
 
 /// Calls `f` with each record of `branch`'s log after `lsn`, through the
-/// last one on disk, also while a node appends to it.
+/// last one on disk, also while a node appends to it or creates its next
+/// segment: a last segment that holds no more than a prefix of its header
+/// holds no record yet.
 fn log_after(
     data: &Path,
     branch: &str,
@@ -1145,6 +1147,9 @@ fn log_after(
         let path = dir.join(kronik_log::segment_name(start));
         let image = std::fs::read(path).map_err(|e| failed(&e))?;
         let last = i + 1 == starts.len();
+        if last && kronik_log::segment_header(branch, start).starts_with(&image) {
+            break;
+        }
         let scanned =
             kronik_log::scan_segment_image(&image, branch, start, lsn + 1, Lsn::MAX, last, |c| {
                 f(c);

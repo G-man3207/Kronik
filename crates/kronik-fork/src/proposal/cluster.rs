@@ -35,6 +35,10 @@ fn replay_failure(error: replay::ReplayError) -> ApiError {
     }
 }
 
+/// How long catch-up waits before it runs a round again that a member or a
+/// shard's leadership could not run.
+const RETRY: Duration = Duration::from_secs(1);
+
 pub(super) struct Run<'a> {
     proposals: &'a Proposals,
     member: &'a dyn Coordinator,
@@ -198,54 +202,104 @@ impl Run<'_> {
         Ok(evidence)
     }
 
+    /// Rounds until every shard is within `promote.max_gap` of its head
+    /// (ADR 0220). A round that a member or a shard's leadership could not
+    /// run (`UNAVAILABLE`) runs again, and `refused` keeps its error. Each
+    /// round rebuilds the window from the proposal's start, so two rounds in
+    /// a row that end no closer show that a rebuild cannot get within
+    /// `max_gap` under this traffic: `PROPOSAL_STALE` names the gap.
     async fn catch_up(
         &self,
         meta: &Proposal,
         saved: &Saved,
         authority: &AuthLease,
         dry_run: bool,
+        refused: &mut Option<ApiError>,
     ) -> Result<(Evidence, Vec<pb::KindVersion>), ApiError> {
         let props = self.proposals;
         let kinds = meta.kind_versions()?;
         let env = props.node.env();
+        let max_gap = props.max_gap.as_millis() as u64;
+        let mut behind = None;
         loop {
             authority.check()?;
-            let window = self.resume(saved, Point::Head).await.map_err(|e| {
-                if e.code == ErrorCode::BadRequest {
-                    stale(e.message)
-                } else {
-                    e
+            let round = match self.round(meta, saved, &kinds, authority, dry_run).await {
+                Err(e) if e.code == ErrorCode::Unavailable => {
+                    tracing::warn!(error = %e.message, "a catch-up round could not run; it runs again");
+                    *refused = Some(e);
+                    env.clock.sleep(RETRY).await;
+                    continue;
                 }
-            })?;
-            if window.end.shortened {
+                round => round?,
+            };
+            let Some((evidence, pinned, gap)) = round else {
                 env.clock.sleep(Duration::from_millis(20)).await;
                 continue;
-            }
-            let pinned = props.pins(meta, &kinds, &window.shards[0])?;
-            props.node.check_pins(&pinned)?;
-            let evidence = self
-                .replay(
-                    meta,
-                    window,
-                    JobSpec {
-                        purpose: Purpose::Promote,
-                        workers: props.workers,
-                        progress: None,
-                        authority,
-                        dry_run,
-                    },
-                )
-                .await?;
-            if evidence.report.diff.base.cluster.as_ref() != Some(&evidence.saved.coverage(true)) {
-                return Err(stale("not every shard was verified through its end"));
-            }
-            let heads = self.heads().await?;
-            let committed = |s: u32| heads.get(s as usize).copied();
-            let history = self.history(&committed);
-            if history.within_gap(&evidence.saved, props.max_gap).await? {
-                return Ok((evidence, pinned));
+            };
+            match gap {
+                Some((_, ms)) if ms <= max_gap => return Ok((evidence, pinned)),
+                Some((shard, ms)) if behind.is_some_and(|before| ms >= before) => {
+                    return Err(stale(format!(
+                        "shard {shard} is still {:?} of root inputs behind its head after \
+                         two catch-up rounds, and promote.max_gap is {:?}",
+                        Duration::from_millis(ms),
+                        props.max_gap
+                    ))
+                    .with_hint(
+                        "Each catch-up round rebuilds the window from the proposal's start, \
+                         so under steady traffic it ends about as far behind as it takes. \
+                         Raise [promote] max_gap in kronik.toml above that, then propose again.",
+                    ));
+                }
+                gap => behind = gap.map(|(_, ms)| ms),
             }
         }
+    }
+
+    /// One catch-up round through the current heads: its evidence, the
+    /// kinds it pins and the gap after it (`Plan::gap`); `None` while the
+    /// heads' cut is not closed.
+    async fn round(
+        &self,
+        meta: &Proposal,
+        saved: &Saved,
+        kinds: &[pb::KindVersion],
+        authority: &AuthLease,
+        dry_run: bool,
+    ) -> Result<Option<(Evidence, Vec<pb::KindVersion>, Option<(u32, u64)>)>, ApiError> {
+        let props = self.proposals;
+        let window = self.resume(saved, Point::Head).await.map_err(|e| {
+            if e.code == ErrorCode::BadRequest {
+                stale(e.message)
+            } else {
+                e
+            }
+        })?;
+        if window.end.shortened {
+            return Ok(None);
+        }
+        let pinned = props.pins(meta, kinds, &window.shards[0])?;
+        props.node.check_pins(&pinned)?;
+        let evidence = self
+            .replay(
+                meta,
+                window,
+                JobSpec {
+                    purpose: Purpose::Promote,
+                    workers: props.workers,
+                    progress: None,
+                    authority,
+                    dry_run,
+                },
+            )
+            .await?;
+        if evidence.report.diff.base.cluster.as_ref() != Some(&evidence.saved.coverage(true)) {
+            return Err(stale("not every shard was verified through its end"));
+        }
+        let heads = self.heads().await?;
+        let committed = |s: u32| heads.get(s as usize).copied();
+        let gap = self.history(&committed).gap(&evidence.saved).await?;
+        Ok(Some((evidence, pinned, gap)))
     }
 }
 
@@ -564,20 +618,24 @@ impl Proposals {
         authority.check()?;
         let topology = self.coordinator()?.topology()?;
         let run = self.cluster_run(&topology, meta.options.no_pii)?;
-        let (mut evidence, pinned) = self
+        let mut refused = None;
+        let caught = self
             .node
             .env()
             .timeout(
                 self.catch_up_timeout,
-                run.catch_up(&meta, saved, &authority, dry_run),
+                run.catch_up(&meta, saved, &authority, dry_run, &mut refused),
             )
-            .await
-            .map_err(|_| {
-                stale(format!(
-                    "catch-up did not converge within {:?}",
-                    self.catch_up_timeout
-                ))
-            })??;
+            .await;
+        let (mut evidence, pinned) = caught.map_err(|_| {
+            let last = refused.map_or_else(String::new, |e: ApiError| {
+                format!("; the last round that could not run: {}", e.message)
+            });
+            stale(format!(
+                "catch-up did not converge within {:?}{last}",
+                self.catch_up_timeout
+            ))
+        })??;
         run.check(&evidence, &authority)?;
         evidence.update(&mut meta)?;
         let id = &meta.id;
