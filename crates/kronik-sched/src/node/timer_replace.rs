@@ -14,7 +14,7 @@ use kronik_core::ids::ActorRef;
 use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
 
-use super::Node;
+use super::{Node, Queued};
 use crate::secrets::recovery::compensation;
 use crate::test_support::{COUNTER, audit, env, run};
 use crate::{NodeConfig, start_local};
@@ -672,7 +672,17 @@ fn queued(node: &Node, actor: &ActorRef) -> Vec<String> {
         .map_or_else(Vec::new, |slot| {
             slot.queue
                 .iter()
-                .map(|job| label(Some(&job.input), Some(&job.causal_key)))
+                .map(|queued| {
+                    let loaded;
+                    let job = match queued {
+                        Queued::Ready(job) => job.as_ref(),
+                        Queued::Mailbox(id) => {
+                            loaded = node.load_mailbox(id).unwrap();
+                            &loaded
+                        }
+                    };
+                    label(Some(&job.input), Some(&job.causal_key))
+                })
                 .collect()
         })
 }
@@ -725,7 +735,13 @@ async fn call_with_queued_inputs(node: &Node, actor: &ActorRef) -> ErrorCode {
         None,
         super::OperationOrigin::Internal,
     );
-    node.enqueue_mailbox(node.store().db().mailbox().unwrap().remove(0));
+    let row = node
+        .store()
+        .db()
+        .mailbox_entries(|_| true)
+        .unwrap()
+        .remove(0);
+    node.enqueue_mailbox(row.to, row.message_id);
     arm(node, actor, 7, 200);
     until(node, "all three inputs queued", || {
         node.queued_jobs(actor) == 3
@@ -953,7 +969,40 @@ async fn a_rebase_reload_restores_a_held_compensation_with_its_original_lsn() {
     let a = ActorRef::parse("counter/a").unwrap();
     assert_eq!(queued(&node, &a), RELEASE_ORDER);
     let actors = super::lock(&node.actors);
-    assert_eq!(actors[&a].queue[3].born, super::Born::Lsn(caller_lsn));
+    let Queued::Mailbox(id) = &actors[&a].queue[3] else {
+        panic!("the compensation should still be in the mailbox");
+    };
+    assert_eq!(
+        node.load_mailbox(id).unwrap().born,
+        super::Born::Lsn(caller_lsn)
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_unreadable_mailbox_head_stops_delivery_before_the_next_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = start_local(env(), dir.path(), NodeConfig::default())
+        .await
+        .unwrap();
+    let drain = node.drain(Duration::from_secs(5)).await.unwrap();
+    let first = node.commit(sending("first", "a", 100, 120)).await.unwrap();
+    node.commit(sending("second", "a", 150, 170)).await.unwrap();
+    node.store()
+        .db()
+        .conn()
+        .execute(
+            "UPDATE mailbox SET input = x'ff' WHERE lsn = ?1",
+            [first as i64],
+        )
+        .unwrap();
+    node.reload_after_rebase().unwrap();
+    drop(drain);
+    until(&node, "mailbox failure", || node.fatal().is_some()).await;
+    assert!(node.fatal().unwrap().contains("mailbox input"));
+    assert_eq!(
+        node.store().db().mailbox_entries(|_| true).unwrap().len(),
+        2
+    );
 }
 
 /// #1749: each HTTP read must see exactly the increments that were queued
@@ -976,7 +1025,12 @@ async fn a_rebase_reload_keeps_roots_in_order_with_mailbox_messages() {
     let actor = ActorRef::parse("counter/a").unwrap();
     node.commit(sending("first", "a", 100, 120)).await.unwrap();
     node.commit(sending("second", "a", 150, 170)).await.unwrap();
-    let mut messages = node.store().db().mailbox().unwrap().into_iter();
+    let mut messages = node
+        .store()
+        .db()
+        .mailbox_entries(|_| true)
+        .unwrap()
+        .into_iter();
     let get = |id: &str| {
         let input = pb::Input {
             kind: Some(pb::input::Kind::Http(pb::HttpInput {
@@ -992,9 +1046,11 @@ async fn a_rebase_reload_keeps_roots_in_order_with_mailbox_messages() {
         node.start_root(actor.clone(), id.into(), input, None, origin)
     };
     let ahead = get("ahead");
-    node.enqueue_mailbox(messages.next().unwrap());
+    let row = messages.next().unwrap();
+    node.enqueue_mailbox(row.to, row.message_id);
     let between = get("between");
-    node.enqueue_mailbox(messages.next().unwrap());
+    let row = messages.next().unwrap();
+    node.enqueue_mailbox(row.to, row.message_id);
     let behind = get("behind");
     let order = ["ahead", "message@100", "between", "message@150", "behind"];
     assert_eq!(queued(&node, &actor), order);

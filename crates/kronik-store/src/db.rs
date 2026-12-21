@@ -235,6 +235,13 @@ pub struct MailboxCursor {
     ordinal: i64,
 }
 
+/// What the scheduler needs to order a pending message with its receiver's timers.
+pub struct MailboxEntry {
+    pub message_id: String,
+    pub to: kronik_core::ids::ActorRef,
+    pub released_ms: u64,
+}
+
 /// A committed message not yet consumed by its receiver.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MailboxRow {
@@ -1523,20 +1530,51 @@ impl StateDb {
     /// A compensation held for a timed-out call waits until the callee
     /// commits (#30), then follows that turn's own messages (#1745).
     pub fn mailbox(&self) -> Result<Vec<MailboxRow>, StoreError> {
-        self.mailbox_where(|_| true)
+        let mut out = Vec::new();
+        self.scan_mailbox(
+            &mut MailboxCursor::default(),
+            usize::MAX,
+            |_| true,
+            |row| {
+                out.push(row);
+                true
+            },
+        )?;
+        Ok(out)
     }
 
-    /// The pending messages for selected actors, in release order. Reads
-    /// only the headers of the others, even at startup.
-    pub fn mailbox_where(
+    /// Recover the local queues in one pass. Only records without a release
+    /// time need their input, for the sender's logical time (#1653).
+    pub fn mailbox_entries(
         &self,
-        include: impl FnMut(&kronik_core::ids::ActorRef) -> bool,
-    ) -> Result<Vec<MailboxRow>, StoreError> {
+        mut include: impl FnMut(&kronik_core::ids::ActorRef) -> bool,
+    ) -> Result<Vec<MailboxEntry>, StoreError> {
         let mut out = Vec::new();
-        self.scan_mailbox(&mut MailboxCursor::default(), usize::MAX, include, |row| {
-            out.push(row);
-            true
-        })?;
+        self.visit_mailbox(
+            &mut MailboxCursor::default(),
+            usize::MAX,
+            true,
+            |to, row| {
+                if include(&to) {
+                    let released_ms = match row.get::<_, Option<i64>>(5)? {
+                        Some(ms) => ms as u64,
+                        None => {
+                            let bytes = mailbox_blob(row, 6)?;
+                            match decode::<pb::Input>(bytes, "mailbox input")?.kind {
+                                Some(pb::input::Kind::Message(m)) => m.sent_logical_time_ms,
+                                _ => 0,
+                            }
+                        }
+                    };
+                    out.push(MailboxEntry {
+                        message_id: row.get(0)?,
+                        to,
+                        released_ms,
+                    });
+                }
+                Ok(true)
+            },
+        )?;
         Ok(out)
     }
 
@@ -1550,18 +1588,37 @@ impl StateDb {
         mut include: impl FnMut(&kronik_core::ids::ActorRef) -> bool,
         mut take: impl FnMut(MailboxRow) -> bool,
     ) -> Result<bool, StoreError> {
+        self.visit_mailbox(cursor, limit, false, |to, row| {
+            Ok(!include(&to) || take(self.mailbox_message(&row.get::<_, String>(0)?)?))
+        })
+    }
+
+    fn visit_mailbox(
+        &self,
+        cursor: &mut MailboxCursor,
+        limit: usize,
+        release_times: bool,
+        mut visit: impl FnMut(
+            kronik_core::ids::ActorRef,
+            &rusqlite::Row<'_>,
+        ) -> Result<bool, StoreError>,
+    ) -> Result<bool, StoreError> {
         let mut st = self.conn.prepare_cached(
-            "SELECT message_id, to_kind, to_key, lsn AS release_lsn, ordinal AS release_ordinal \
+            "SELECT message_id, to_kind, to_key, lsn AS release_lsn, ordinal AS release_ordinal, \
+                    CASE WHEN ?4 THEN released_ms END, \
+                    CASE WHEN ?4 AND released_ms IS NULL THEN input END \
              FROM mailbox WHERE (lsn, ordinal) > (?1, ?2) AND NOT EXISTS ( \
                  SELECT 1 FROM timed_out_calls WHERE compensation_id = mailbox.message_id \
                  AND released_lsn IS NOT caller_lsn) \
              UNION ALL \
-             SELECT m.message_id, m.to_kind, m.to_key, t.released_lsn, ?3 \
+             SELECT m.message_id, m.to_kind, m.to_key, t.released_lsn, ?3, \
+                    CASE WHEN ?4 THEN m.released_ms END, \
+                    CASE WHEN ?4 AND m.released_ms IS NULL THEN m.input END \
              FROM timed_out_calls t JOIN mailbox m ON m.message_id = t.compensation_id \
              WHERE t.released_lsn > t.caller_lsn AND t.released_lsn >= ?1 + (?2 = ?3) \
              ORDER BY release_lsn, release_ordinal",
         )?;
-        let mut rows = st.query(params![cursor.lsn, cursor.ordinal, i64::MAX])?;
+        let mut rows = st.query(params![cursor.lsn, cursor.ordinal, i64::MAX, release_times])?;
         for _ in 0..limit {
             let Some(r) = rows.next()? else {
                 return Ok(true);
@@ -1570,7 +1627,7 @@ impl StateDb {
                 kind: r.get(1)?,
                 key: r.get(2)?,
             };
-            if include(&to) && !take(self.mailbox_message(&r.get::<_, String>(0)?)?) {
+            if !visit(to, r)? {
                 return Ok(false);
             }
             cursor.lsn = r.get(3)?;
@@ -1581,14 +1638,12 @@ impl StateDb {
 
     /// Loads a pending message by id, including for a delivery retry.
     pub fn mailbox_message(&self, id: &str) -> Result<MailboxRow, StoreError> {
-        let row = self
-            .conn
-            .prepare_cached(
-                "SELECT message_id, to_kind, to_key, input, causal, lsn, released_ms \
-                 FROM mailbox WHERE message_id = ?1",
-            )?
-            .query_row([id], mailbox_columns)?;
-        mailbox_row(row)
+        let mut st = self.conn.prepare_cached(
+            "SELECT message_id, to_kind, to_key, input, causal, lsn, released_ms \
+             FROM mailbox WHERE message_id = ?1",
+        )?;
+        let mut rows = st.query([id])?;
+        mailbox_row(rows.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?)
     }
 
     /// The compensation of the timed-out call `call_message_id` that the
@@ -1600,16 +1655,13 @@ impl StateDb {
         call_message_id: &str,
         lsn: Lsn,
     ) -> Result<Option<MailboxRow>, StoreError> {
-        let row = self
-            .conn
-            .prepare_cached(
-                "SELECT m.message_id, m.to_kind, m.to_key, m.input, m.causal, m.lsn, m.released_ms \
-                 FROM timed_out_calls t JOIN mailbox m ON m.message_id = t.compensation_id \
-                 WHERE t.call_message_id = ?1 AND t.released_lsn = ?2",
-            )?
-            .query_row(params![call_message_id, i(lsn)], mailbox_columns)
-            .optional()?;
-        row.map(mailbox_row).transpose()
+        let mut st = self.conn.prepare_cached(
+            "SELECT m.message_id, m.to_kind, m.to_key, m.input, m.causal, m.lsn, m.released_ms \
+             FROM timed_out_calls t JOIN mailbox m ON m.message_id = t.compensation_id \
+             WHERE t.call_message_id = ?1 AND t.released_lsn = ?2",
+        )?;
+        let mut rows = st.query(params![call_message_id, i(lsn)])?;
+        rows.next()?.map(mailbox_row).transpose()
     }
 
     /// Apply the remote half of a fork call to the caller's overlay. Only
@@ -3233,32 +3285,23 @@ fn mailbox_insert(
     Ok(())
 }
 
-/// The columns `message_id, to_kind, to_key, input, causal, lsn,
-/// released_ms` of a mailbox row.
-type MailboxColumns = (String, String, String, Vec<u8>, Vec<u8>, i64, Option<i64>);
-
-fn mailbox_columns(r: &rusqlite::Row<'_>) -> rusqlite::Result<MailboxColumns> {
-    Ok((
-        r.get(0)?,
-        r.get(1)?,
-        r.get(2)?,
-        r.get(3)?,
-        r.get(4)?,
-        r.get(5)?,
-        r.get(6)?,
-    ))
+fn mailbox_blob<'a>(row: &'a rusqlite::Row<'_>, col: usize) -> Result<&'a [u8], StoreError> {
+    row.get_ref(col)?
+        .as_blob()
+        .map_err(|e| corrupt(format!("mailbox in state.db: {e}")))
 }
 
-fn mailbox_row(
-    (message_id, kind, key, input, causal, lsn, released): MailboxColumns,
-) -> Result<MailboxRow, StoreError> {
+fn mailbox_row(row: &rusqlite::Row<'_>) -> Result<MailboxRow, StoreError> {
     Ok(MailboxRow {
-        message_id,
-        to: kronik_core::ids::ActorRef { kind, key },
-        input: decode(&input, "mailbox input")?,
-        causal_key: decode(&causal, "mailbox causal key")?,
-        lsn: lsn as Lsn,
-        released_ms: released.map(|ms| ms as u64),
+        message_id: row.get(0)?,
+        to: kronik_core::ids::ActorRef {
+            kind: row.get(1)?,
+            key: row.get(2)?,
+        },
+        input: decode(mailbox_blob(row, 3)?, "mailbox input")?,
+        causal_key: decode(mailbox_blob(row, 4)?, "mailbox causal key")?,
+        lsn: row.get::<_, i64>(5)? as Lsn,
+        released_ms: row.get::<_, Option<i64>>(6)?.map(|ms| ms as u64),
     })
 }
 

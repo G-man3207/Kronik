@@ -881,6 +881,131 @@ async fn message_ids(node: &Node, sent: bool) -> Vec<String> {
     ids
 }
 
+async fn send_batch(node: &Node) {
+    let result = answer(node.send(
+        ActorRef::parse("counter/sender").unwrap(),
+        pb::Message {
+            name: "budget".into(),
+            body: Some(pb::Sealable::new_plain(None, "send 32 65536")),
+            ..Default::default()
+        },
+        audit(),
+        false,
+        node.local_operator_authority().unwrap(),
+    ))
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(result.committed(), "{:?}", result.outcome);
+}
+
+#[test]
+fn a_slow_local_actor_keeps_payloads_in_the_mailbox_across_restart_and_rebase() {
+    use kronik_store::sql::{FileOpener, SqlPool};
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sink = ActorRef::parse("counter/sink").unwrap();
+    let check_queue = |node: &Node| {
+        assert_eq!(pending(node), 256);
+        let actors = lock(&node.actors);
+        let queue = &actors[&sink].queue;
+        assert_eq!(queue.len(), 256);
+        let bytes: usize = queue
+            .iter()
+            .filter_map(Queued::ready)
+            .map(|job| job.input.encoded_len())
+            .sum();
+        assert_eq!(bytes, 0, "queued payload bytes");
+    };
+    let sent = run(async {
+        let node = start_local(env(), dir.path(), NodeConfig::default())
+            .await
+            .unwrap();
+        node.deploy(
+            &std::fs::read(COUNTER_BUDGET).unwrap(),
+            audit(),
+            false,
+            node.local_operator_authority().unwrap(),
+        )
+        .await
+        .unwrap();
+        node.hold_actor(&sink);
+        for _ in 0..8 {
+            send_batch(&node).await;
+        }
+        check_queue(&node);
+        message_ids(&node, true).await
+    });
+    run(async {
+        let branch = dir.path().join("branches/main");
+        let mut state = rusqlite::Connection::open(branch.join("state.db")).unwrap();
+        let queries = Arc::new(AtomicU64::new(0));
+        let count = queries.clone();
+        state
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(move |event: TraceEvent<'_>| {
+                    if let TraceEvent::Stmt(_, sql) = event
+                        && sql.contains("mailbox")
+                    {
+                        count.fetch_add(1, Ordering::Relaxed);
+                    }
+                }),
+            )
+            .unwrap();
+        let pool = SqlPool::for_node(Arc::new(FileOpener {
+            root: branch.join("sql"),
+        }));
+        let (park, rx) = crate::StartupPark::new();
+        let config = NodeConfig {
+            test_hold_open_connections: Some(park.clone()),
+            ..NodeConfig::default()
+        };
+        let parts = NodeParts {
+            env: env(),
+            log: LogConfig::new(branch.join("log"), config.branch.clone()),
+            store: Store::open(state, pool).unwrap(),
+            code: crate::shared_code(dir.path(), config.concurrency).unwrap(),
+            config,
+            secrets: None,
+            sealer: None,
+            key_source: None,
+            ownership: None,
+            blobs: None,
+        };
+        queries.store(0, Ordering::Relaxed);
+        let (node, drain) = tokio::join!(Node::start(parts), async {
+            let node = rx.await.unwrap().upgrade().unwrap();
+            let drain = node.drain(Duration::from_secs(10)).await.unwrap();
+            park.go();
+            drain
+        });
+        let node = node.unwrap();
+        assert_eq!(
+            queries.load(Ordering::Relaxed),
+            1,
+            "restart mailbox queries"
+        );
+        check_queue(&node);
+        queries.store(0, Ordering::Relaxed);
+        node.reload_after_rebase().unwrap();
+        assert_eq!(queries.load(Ordering::Relaxed), 1, "rebase mailbox queries");
+        check_queue(&node);
+        drop(drain);
+        until(|| pending(&node) == 0).await;
+        assert_eq!(message_ids(&node, false).await, sent);
+        let stored = node
+            .store
+            .db()
+            .kv_get("counter", "sink", "stored")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.len(), 65536);
+        assert!(stored.iter().all(|&b| b == b'x'));
+    });
+}
+
 /// #2262: the receiver commits the first batch but withholds its answer.
 /// Ten turns can still commit their sends. A restart loses the answer and
 /// retries that batch against the receiver's delivery records.
@@ -918,30 +1043,13 @@ fn a_slow_shard_keeps_the_backlog_in_the_mailbox() {
                 .unwrap();
             }
             port.barrier.store(zero.epoch(), Ordering::SeqCst);
-            let send = || async {
-                let result = answer(zero.send(
-                    ActorRef::parse("counter/sender").unwrap(),
-                    pb::Message {
-                        name: "budget".into(),
-                        body: Some(pb::Sealable::new_plain(None, "send 32 65536")),
-                        ..Default::default()
-                    },
-                    audit(),
-                    false,
-                    zero.local_operator_authority().unwrap(),
-                ))
-                .await
-                .unwrap()
-                .unwrap();
-                assert!(result.committed(), "{:?}", result.outcome);
-            };
-            send().await;
+            send_batch(&zero).await;
             answer(held).await.unwrap();
             let first_bytes = port.bytes.load(Ordering::SeqCst);
             assert!((1..=BATCH_BYTES as u64).contains(&first_bytes));
             assert_eq!(pending(&zero), 32);
             for _ in 1..10 {
-                send().await;
+                send_batch(&zero).await;
             }
             assert_eq!(pending(&zero), 320);
             assert_eq!(port.bytes.load(Ordering::SeqCst), first_bytes);
@@ -1150,9 +1258,9 @@ fn redeliver_after_compaction(big_replies: u32) {
             }))
             .await
             .unwrap();
-        let rows = sender.store().db().mailbox().unwrap();
+        let rows = sender.store().db().mailbox_entries(|_| true).unwrap();
         for row in rows {
-            sender.enqueue_mailbox(row);
+            sender.enqueue_mailbox(row.to, row.message_id);
         }
         let bytes = answer(rx).await.unwrap();
         assert_eq!(bytes > 64 << 20, big_replies != 0, "reply: {bytes} bytes");

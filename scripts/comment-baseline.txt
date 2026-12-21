@@ -227,7 +227,7 @@
 6 d61867129be38b3fbd89 crates/kronik-sched/src/host.rs
 6 83d1a083c82d9a2f4218 crates/kronik-sched/src/lib.rs
 3 1a645c60657582ee185d crates/kronik-sched/src/native_execution.rs
-306 88f78354ef256c6d83a9 crates/kronik-sched/src/node.rs
+299 f95c6862faedd49c3924 crates/kronik-sched/src/node.rs
 22 cc4ba47768e2a00ca79b crates/kronik-sched/src/node/audit_records.rs
 38 cf8b83bccf99f14008da crates/kronik-sched/src/node/cluster.rs
 1 7e9415961d75aaf6d413 crates/kronik-sched/src/node/cluster/tests.rs
@@ -257,7 +257,7 @@
 52 d525ab6d64b8bc02d0df crates/kronik-sched/src/secrets/erasure_tests.rs
 21 402d2f5812b15e25da05 crates/kronik-sched/src/secrets/file_data.rs
 11 35dc21cd319422fd9295 crates/kronik-sched/src/secrets/native_current.rs
-23 979a72db7c861f1690b0 crates/kronik-sched/src/secrets/recovery.rs
+20 5e6ed46ff35b1fe80f74 crates/kronik-sched/src/secrets/recovery.rs
 90 95c7da21f55a57a00ed5 crates/kronik-sched/src/secrets/recovery/tests.rs
 15 e2a8ec7e0331c72a80c9 crates/kronik-sched/src/secrets/shard.rs
 19 d1e5042f4d03f0b0fcbc crates/kronik-sched/src/secrets/shard/tests.rs
