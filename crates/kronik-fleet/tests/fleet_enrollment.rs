@@ -1938,8 +1938,14 @@ async fn bootstrap_refuses_an_existing_insecure_parent_without_chmod_or_key_writ
     )
     .await
     .unwrap();
-    let result = EnrollmentRecord::prepare(&env, &client, record.plan, 2).await;
-    assert!(matches!(result, Err(FleetError::Persistence)));
+    let error = EnrollmentRecord::prepare(&env, &client, record.plan, 2)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("create the local fleet client key")
+    );
     assert!(!key_path.exists());
     assert_eq!(
         std::fs::metadata(insecure).unwrap().permissions().mode() & 0o777,
