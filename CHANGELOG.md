@@ -6,6 +6,14 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Stopping a node is no longer logged as a storage failure (#2448).**
+  When `kronik serve` exits on an error after the node started, such as a
+  gateway port that is already in use, that error is the only one it logs.
+  A cluster member that stops a shard's node after losing the shard, also
+  while the node starts, no longer logs `fatal storage failure; the daemon
+  must restart` or `a start step failed after a storage failure` while it
+  goes on as a follower. A node logs why it stopped once.
+
 - **The admin UI checks promotion receipts (#2389).** If the API does not
   confirm a real deployment, the UI asks you to refresh the proposal
   instead of reporting that production changed.

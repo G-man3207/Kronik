@@ -5,6 +5,9 @@
 //! re-run, whose turn began before.
 //!
 //! #1646: an outbox's batches fit the cluster port.
+//!
+//! #2448: a node that stops, with the process or the member's shard, logs
+//! no storage failure.
 
 #![allow(clippy::disallowed_methods)]
 
@@ -91,8 +94,9 @@ async fn a_turn_the_halt_kept_from_beginning_is_answered_not_queued() {
 }
 
 /// The spawner of a shard's node. Closing `stopped` drops the actors'
-/// workers, as the end of the node's scope does (kronik-cluster's `scoped`).
-/// The node never hears why its log writer closed.
+/// workers and the log writer, as the end of the node's scope does
+/// (kronik-cluster's `scoped`). The node never hears why its log writer
+/// closed.
 struct Tasks {
     real: Arc<dyn kronik_core::env::Spawner>,
     stopped: Arc<Semaphore>,
@@ -102,7 +106,7 @@ impl kronik_core::env::Spawner for Tasks {
     fn spawn(&self, name: &'static str, task: BoxFuture<'static, ()>) {
         let stopped = self.stopped.clone();
         let task: BoxFuture<'static, ()> = match name {
-            "actor" => Box::pin(async move {
+            "actor" | "log-writer" => Box::pin(async move {
                 tokio::select! {
                     biased;
                     _ = stopped.acquire() => {}
@@ -323,6 +327,95 @@ async fn a_halt_does_not_hide_that_the_storage_failed() {
     shard.stop_log(Stop::Failed("the disk failed".into())).await;
     shard.node.halt(WENT.into());
     assert_eq!(shard.node.fatal().as_deref(), Some("the disk failed"));
+}
+
+/// The events logged on the thread that holds its guard, one line each.
+#[derive(Clone, Default)]
+struct Lines(Arc<Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for Lines {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Line(String);
+        impl tracing::field::Visit for Line {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0 += &format!("{}={value:?} ", field.name());
+            }
+        }
+        let mut line = Line(format!("{} ", event.metadata().level()));
+        event.record(&mut line);
+        lock(&self.0).push(line.0);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// #2448: the member halts the shard's node, and the end of the node's scope
+/// drops its log writer or refuses its next write; or the process ends, and
+/// its runtime drops the writer first. An append that waited for a majority,
+/// one after and a start step fail, and the node logs once why it stopped:
+/// never as a storage failure.
+#[tokio::test]
+async fn stopping_the_node_logs_no_storage_failure() {
+    const DROPPED: &str = "its task was dropped";
+    const REFUSED: &str = "the shard's node was stopped";
+    let term = || {
+        Record::ClusterTerm(pb::ClusterTerm {
+            term: 1,
+            leader: 1,
+            wall_time_ms: 0,
+        })
+    };
+    for (halted, ended) in [(true, DROPPED), (false, DROPPED), (true, REFUSED)] {
+        let lines = Lines::default();
+        let _guard = tracing::subscriber::set_default(lines.clone());
+        let shard = Shard::start().await;
+        shard.leader.hold.store(true, Ordering::SeqCst);
+        let before = shard.persisted();
+        let node = shard.node.clone();
+        let waiting = tokio::spawn(async move { node.append_cluster_record(term()).await });
+        until(|| shard.persisted() > before).await;
+        if halted {
+            shard.node.halt(WENT.into());
+        }
+        if ended == DROPPED {
+            shard.tasks.stopped.close();
+        } else {
+            shard.stop_log(Stop::Failed(REFUSED.into())).await;
+        }
+        let waited = answer(waiting).await.unwrap().unwrap_err();
+        let after = shard.node.append_cluster_record(term()).await.unwrap_err();
+        let step = shard
+            .node
+            .start_failure(StartError::Corrupt("a start step".into()));
+        {
+            let lines = lock(&lines.0);
+            let failure = lines.iter().any(|l| l.contains("storage failure"));
+            let stops = lines
+                .iter()
+                .filter(|l| l.contains("the node stops"))
+                .count();
+            assert!(
+                !failure && stops == 1,
+                "{ended}, halted {halted}: {lines:#?}"
+            );
+        }
+        for e in [waited, after] {
+            assert_eq!(e.code, ErrorCode::Unavailable, "{e:?}");
+            assert!(e.message.contains(ended), "{e:?}");
+        }
+        let why = shard.node.fatal().unwrap();
+        let want = if halted { WENT } else { ended };
+        assert!(why.contains(want), "{ended}, halted {halted}: {why}");
+        assert!(matches!(&step, StartError::Fatal(s) if *s == why), "{step}");
+    }
 }
 
 /// #2029: a worker took the message, and it waits for a code switch.

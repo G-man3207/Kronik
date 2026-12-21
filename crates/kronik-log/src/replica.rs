@@ -33,6 +33,13 @@ pub enum Stop {
     /// new leader (`NOT_LEADER`).
     #[error("{0}")]
     LostLeadership(String),
+    /// The writer's task was dropped before the writer stopped: the runtime
+    /// it ran on shut down, or a member stopped the scope of a shard's node
+    /// (docs/design/m16-cluster.md §8). Nothing failed in storage: the
+    /// process or the node is going away, and the next start recovers the
+    /// log as after a crash (#2448).
+    #[error("{0}")]
+    Shutdown(String),
     /// Anything else: the daemon must restart and recover.
     #[error("{0}")]
     Failed(String),
@@ -47,6 +54,7 @@ impl Stop {
     pub fn map(self, f: impl FnOnce(String) -> String) -> Stop {
         match self {
             Stop::LostLeadership(m) => Stop::LostLeadership(f(m)),
+            Stop::Shutdown(m) => Stop::Shutdown(f(m)),
             Stop::Failed(m) => Stop::Failed(f(m)),
         }
     }

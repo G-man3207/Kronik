@@ -14,8 +14,8 @@ struct Binding {
 
 pub struct NativeWriterState {
     open: AtomicBool,
-    /// Why the writer closed, set before `open` is false. A writer that was
-    /// dropped leaves none.
+    /// Why the writer closed, set before `open` is false. A writer that
+    /// panicked leaves none.
     stop: OnceLock<Stop>,
     changed: Notify,
     binding: Mutex<Option<Binding>>,
@@ -92,6 +92,35 @@ impl Log {
     /// Identity of the original WAL writer, not a live execution permission.
     pub fn has_native_writer(&self, original: &Arc<NativeWriterState>) -> bool {
         Arc::ptr_eq(&self.native_writer, original)
+    }
+}
+
+/// The log writer's task. Dropped before the writer stopped on its own, it
+/// records [`Stop::Shutdown`] before the writer's appends and inbox go, so
+/// that no append waiting on them takes the drop for a storage failure
+/// (#2448). A writer that panicked records nothing: its appends fail.
+pub(super) struct WriterTask {
+    pub(super) life: Arc<NativeWriterState>,
+    pub(super) writer: kronik_core::env::BoxFuture<'static, ()>,
+}
+
+impl Future for WriterTask {
+    type Output = ();
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        self.writer.as_mut().poll(cx)
+    }
+}
+
+impl Drop for WriterTask {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            let why = "its task was dropped: the process or the shard's node is stopping";
+            let _ = self.life.stop.set(Stop::Shutdown(why.into()));
+        }
     }
 }
 
