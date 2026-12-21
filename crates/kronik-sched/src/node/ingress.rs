@@ -1,5 +1,93 @@
 //! HTTP ingress from the gateway (M25 §6): root inputs, their Idempotency-Key and the body policy.
 use super::*;
+use prost::Message as _;
+
+const NODE_TURNS: usize = 4096;
+const ACTOR_TURNS: usize = 256;
+const NODE_BYTES: usize = 256 << 20;
+const ACTOR_BYTES: usize = kronik_log::MAX_RECORD as usize;
+
+#[derive(Default)]
+struct Usage {
+    turns: usize,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct Pending {
+    total: Usage,
+    actors: HashMap<ActorRef, Usage>,
+}
+
+/// Clones share the same admission limits, including across shard starts.
+#[derive(Clone, Default)]
+pub struct IngressBudget(Arc<Mutex<Pending>>);
+
+impl std::fmt::Debug for IngressBudget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IngressBudget").finish_non_exhaustive()
+    }
+}
+
+pub(super) struct Reservation {
+    budget: IngressBudget,
+    actor: ActorRef,
+    bytes: usize,
+}
+
+impl IngressBudget {
+    fn reserve(&self, actor: &ActorRef, bytes: usize) -> Result<Reservation, ApiError> {
+        if bytes > ACTOR_BYTES {
+            return Err(ApiError::new(
+                ErrorCode::PayloadTooLarge,
+                "the HTTP input exceeds the maximum log record size",
+            ));
+        }
+        let mut pending = lock(&self.0);
+        if pending.total.turns >= NODE_TURNS || pending.total.bytes + bytes > NODE_BYTES {
+            return Err(ApiError::new(
+                ErrorCode::Unavailable,
+                "too much HTTP work pending on this node; no turn was queued",
+            ));
+        }
+        if let Some(used) = pending.actors.get_mut(actor) {
+            if used.turns >= ACTOR_TURNS || used.bytes + bytes > ACTOR_BYTES {
+                return Err(ApiError::new(
+                    ErrorCode::Unavailable,
+                    "too much HTTP work pending for this actor; no turn was queued",
+                ));
+            }
+            used.turns += 1;
+            used.bytes += bytes;
+        } else {
+            pending
+                .actors
+                .insert(actor.clone(), Usage { turns: 1, bytes });
+        }
+        pending.total.turns += 1;
+        pending.total.bytes += bytes;
+        Ok(Reservation {
+            budget: self.clone(),
+            actor: actor.clone(),
+            bytes,
+        })
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut pending = lock(&self.budget.0);
+        pending.total.turns -= 1;
+        pending.total.bytes -= self.bytes;
+        if let Some(used) = pending.actors.get_mut(&self.actor) {
+            used.turns -= 1;
+            used.bytes -= self.bytes;
+            if used.turns == 0 {
+                pending.actors.remove(&self.actor);
+            }
+        }
+    }
+}
 
 impl Node {
     /// Admits an HTTP root input. With an `Idempotency-Key`, the saved
@@ -93,7 +181,6 @@ impl Node {
                 ))),
             });
         }
-        let waiter = Arc::new(Waiter::default());
         let input = |http| pb::Input {
             kind: Some(pb::input::Kind::Http(http)),
         };
@@ -103,12 +190,23 @@ impl Node {
                 "a subject request must keep its ingress key only in the header",
             ));
         }
-        let key = self.sealer.ingress_key(&http).map_err(internal)?;
-        let Some(key) = key else {
+        let admit = || {
             if body_withheld {
                 return Err(withheld());
             }
             self.check_running()?;
+            if lock(&self.actors).get(&actor).is_some_and(|s| s.held) {
+                return Err(ApiError::new(
+                    ErrorCode::Unavailable,
+                    "the actor is waiting for recovery at the next start; no turn was queued",
+                ));
+            }
+            self.cfg.ingress_budget.reserve(&actor, http.encoded_len())
+        };
+        let key = self.sealer.ingress_key(&http).map_err(internal)?;
+        let Some(key) = key else {
+            let reservation = admit()?;
+            let waiter = Arc::new(Waiter::default());
             let rx = self.start_root(
                 actor,
                 random_id(&self.env),
@@ -116,7 +214,7 @@ impl Node {
                 subject,
                 OperationOrigin::Internal,
             );
-            self.complete_later(rx, waiter.clone(), None, upload);
+            self.complete_later(rx, waiter.clone(), None, upload, Some(reservation));
             return Ok(Ingress::Started(waiter));
         };
         let entry = (actor.clone(), key);
@@ -162,12 +260,8 @@ impl Node {
                 })));
             }
         }
-        if body_withheld {
-            return Err(withheld());
-        }
-        // Joins and saved replies above write nothing: only a new turn
-        // needs the disk reserve.
-        self.check_running()?;
+        let reservation = admit()?;
+        let waiter = Arc::new(Waiter::default());
         inflight.insert(
             entry.clone(),
             Inflight {
@@ -183,7 +277,7 @@ impl Node {
             subject,
             OperationOrigin::Internal,
         );
-        self.complete_later(rx, waiter.clone(), Some(entry), upload);
+        self.complete_later(rx, waiter.clone(), Some(entry), upload, Some(reservation));
         Ok(Ingress::Started(waiter))
     }
 
@@ -196,6 +290,7 @@ impl Node {
         waiter: Arc<Waiter>,
         entry: Option<(ActorRef, String)>,
         upload: Option<kronik_blob::Lease>,
+        reservation: Option<Reservation>,
     ) {
         let Some(me) = self.me() else { return };
         self.env.spawn("ingress", async move {
@@ -211,6 +306,7 @@ impl Node {
             if let Some(entry) = entry {
                 lock(&me.inflight).remove(&entry);
             }
+            drop(reservation);
             waiter.complete(r);
         });
     }
@@ -221,4 +317,44 @@ fn reused(key: &str) -> ApiError {
         ErrorCode::IdempotencyKeyReused,
         format!("Idempotency-Key {key:?} was used for a different request"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_bytes_limit_one_actor_and_all_shards_together() {
+        let budget = IngressBudget::default();
+        let other_shard = budget.clone();
+        let a = ActorRef::parse("counter/a").unwrap();
+        let b = ActorRef::parse("counter/b").unwrap();
+        let c = ActorRef::parse("counter/c").unwrap();
+        let first = budget.reserve(&a, ACTOR_BYTES).unwrap();
+        assert!(matches!(budget.reserve(&a, 1), Err(e) if e.code == ErrorCode::Unavailable));
+        let second = other_shard.reserve(&b, NODE_BYTES - ACTOR_BYTES).unwrap();
+        assert!(matches!(budget.reserve(&c, 1), Err(e) if e.code == ErrorCode::Unavailable));
+        drop(first);
+        let replacement = other_shard.reserve(&a, ACTOR_BYTES).unwrap();
+        drop((second, replacement));
+        assert!(lock(&budget.0).actors.is_empty());
+        assert!(matches!(
+            budget.reserve(&c, ACTOR_BYTES + 1),
+            Err(e) if e.code == ErrorCode::PayloadTooLarge
+        ));
+    }
+
+    #[test]
+    fn small_inputs_cannot_exhaust_the_node_by_spreading_over_actors() {
+        let budget = IngressBudget::default();
+        let mut held = Vec::new();
+        for i in 0..NODE_TURNS {
+            let actor = ActorRef::new("counter", i.to_string()).unwrap();
+            held.push(budget.reserve(&actor, 1).unwrap());
+        }
+        let next = ActorRef::parse("counter/next").unwrap();
+        assert!(matches!(budget.reserve(&next, 1), Err(e) if e.code == ErrorCode::Unavailable));
+        held.pop();
+        let _admitted = budget.reserve(&next, 1).unwrap();
+    }
 }

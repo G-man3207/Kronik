@@ -234,7 +234,7 @@
 13 1b1bbe82bcc298c93e8f crates/kronik-sched/src/node/configuration.rs
 14 a2e23ba7bcd7cf929c16 crates/kronik-sched/src/node/connections.rs
 3 a844fa9c23661a73892c crates/kronik-sched/src/node/deploy.rs
-17 dc08d6141eb8f0403fc1 crates/kronik-sched/src/node/ingress.rs
+15 ea7b7b5fe60764672510 crates/kronik-sched/src/node/ingress.rs
 7 74a7ddd01a1842d42cb6 crates/kronik-sched/src/node/native.rs
 3 e7ee59da2827d8e6df61 crates/kronik-sched/src/node/native/source_tests.rs
 5 a918c36a0b118da7ba19 crates/kronik-sched/src/node/native_installation.rs

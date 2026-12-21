@@ -507,6 +507,82 @@ async fn an_upload_lease_outlives_its_ttl_while_its_turn_waits() {
     assert_eq!(slow.await.unwrap().status, 200);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timeout_waves_cannot_grow_a_held_actors_http_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let hold = kronik_sched::TestHold {
+        point: kronik_sched::HoldPoint::BlobFinished,
+        armed: dir.path().join("armed"),
+        reached: dir.path().join("reached"),
+    };
+    let node = common::deployed(
+        dir.path(),
+        MEDIA,
+        NodeConfig {
+            blobs: Some(BlobsConfig::default()),
+            test_hold: Some(hold.clone()),
+            ..NodeConfig::default()
+        },
+    )
+    .await;
+    let gw = Gateway::new(node.clone(), GatewayConfig::default());
+    let impatient = Gateway::new(
+        node.clone(),
+        GatewayConfig {
+            timeout: Duration::ZERO,
+            ..GatewayConfig::default()
+        },
+    );
+    let keyed = |key| request("info", &[("Idempotency-Key", key)]);
+    let saved = gw.handle(keyed("saved")).await;
+    assert_eq!(saved.status, 200);
+    std::fs::write(&hold.armed, b"armed").unwrap();
+    let mut write = request("write", &[]);
+    write.query = "size=64".into();
+    assert_eq!(impatient.handle(write).await.status, 504);
+    common::until("held writer", Duration::from_secs(5), async || {
+        hold.reached.exists()
+    })
+    .await;
+
+    let actor = ActorRef::parse("media/a").unwrap();
+    for _ in 0..254 {
+        assert_eq!(impatient.handle(request("info", &[])).await.status, 504);
+    }
+    assert_eq!(impatient.handle(keyed("last")).await.status, 504);
+    for _ in 0..3 {
+        for req in [keyed("excess"), request("info", &[])] {
+            let refused = impatient.handle(req).await;
+            assert_eq!(refused.status, 503);
+            assert_eq!(code(&refused), "UNAVAILABLE");
+            assert_eq!(common::header(&refused, "retry-after"), Some("1"));
+        }
+        let joined = impatient.handle(keyed("last")).await;
+        assert_eq!(joined.status, 409);
+        assert_eq!(code(&joined), "IDEMPOTENCY_IN_FLIGHT");
+        let mut changed = keyed("last");
+        changed.body = b"different".to_vec();
+        assert_eq!(impatient.handle(changed).await.status, 422);
+        assert_eq!(impatient.handle(keyed("saved")).await, saved);
+        assert_eq!(node.queued_jobs(&actor), 255);
+        assert!(!node.ingress_peek(&actor, "excess").unwrap());
+    }
+    let body = data(MIB + 1);
+    let id = kronik_blob::BlobId::parse(&format!("b3:{}", blake3::hash(&body).to_hex())).unwrap();
+    let refused = send(&gw, keyed("upload"), chunks(body, 64 << 10)).await;
+    assert_eq!(refused.status, 503);
+    assert!(!node.blob_store().unwrap().leases().is_leased(&id));
+    let mut other = request("info", &[]);
+    other.path = "/media/b/info".into();
+    assert_eq!(gw.handle(other).await.status, 200);
+
+    std::fs::remove_file(hold.armed).unwrap();
+    assert_eq!(gw.handle(keyed("last")).await.status, 200);
+    let row = node.store().db().actor("media", "a").unwrap().unwrap();
+    assert_eq!(row.turns, 257);
+    assert_eq!(gw.handle(keyed("excess")).await.status, 200);
+}
+
 /// A body sent `chunk` bytes at a time, `pause` apart: a client that drips.
 struct Drip {
     data: Vec<u8>,
