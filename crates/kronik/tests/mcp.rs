@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -32,6 +33,7 @@ const COUNTER_STEP2: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../tests/guests/counter-step2.wasm"
 );
+const NOTES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/guests/notes.wasm");
 const ENDPOINT: &str = "http://localhost/mcp";
 
 impl Daemon {
@@ -135,6 +137,49 @@ const TOOLS: [&str; 16] = [
     "send_to_fork",
     "trace_turn",
 ];
+
+#[tokio::test]
+async fn inspect_actor_results_match_the_advertised_schema_with_and_without_sql() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(dir.path());
+    let deployed = daemon.cli(&["deploy", NOTES, "--reason", "mcp test"]);
+    assert!(deployed.status.success(), "{deployed:?}");
+    let sent = daemon.cli(&[
+        "send", "notes/n", "add", "--text", "hello", "--reason", "mcp test",
+    ]);
+    assert!(sent.status.success(), "{sent:?}");
+
+    let client = connect(&daemon.socket()).await;
+    let tools = client.list_all_tools().await.unwrap();
+    let inspect = tools
+        .into_iter()
+        .find(|t| t.name == "inspect_actor")
+        .unwrap();
+    let schema = Value::Object(Arc::unwrap_or_clone(inspect.output_schema.unwrap()));
+    let url = "http://localhost/mcp/inspect_actor";
+    let mut schemas = boon::Schemas::new();
+    let mut compiler = boon::Compiler::new();
+    compiler.set_default_draft(boon::Draft::V2020_12);
+    compiler.add_resource(url, schema).unwrap();
+    let index = compiler.compile(url, &mut schemas).unwrap();
+
+    for (actor, sql) in [
+        ("counter/a", Value::Null),
+        ("notes/n", json!({"tables": [{"name": "notes", "rows": 1}]})),
+    ] {
+        let mut result = call(&client, "inspect_actor", json!({"actor": actor}))
+            .await
+            .unwrap();
+        assert_eq!(result.get("sql"), Some(&sql), "{actor}: {result}");
+        schemas.validate(&result, index).unwrap();
+        result["sql"] = json!(42);
+        assert!(
+            schemas.validate(&result, index).is_err(),
+            "{actor}: {result}"
+        );
+    }
+    client.cancel().await.unwrap();
+}
 
 #[test]
 fn tools_and_resources_over_streamable_http() {
