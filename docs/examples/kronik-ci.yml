@@ -1,6 +1,8 @@
 # Signed v0.6.5 example: approval follows the proposal ID, not the reviewed
-# diff. For hash-bound approval use docs/examples/kronik-ci-source.yml and
-# the setup in examples/github-flow/README.md. For this release set:
+# diff. The Action can report success without a deployment receipt or skip
+# promotion because of a newer run that failed or was cancelled. For stricter
+# checks, see docs/examples/kronik-ci-source.yml and the setup in
+# examples/github-flow/README.md. For this release set:
 #
 # - the repository variable KRONIK_BASE_URL: the download directory for v0.6.5
 #   containing kronik-x86_64-unknown-linux-musl.tar.gz and its .tar.gz.sigstore.json

@@ -169,7 +169,8 @@ class ActionTest(unittest.TestCase):
         self.addCleanup(self.gh.server_close)
         self.addCleanup(self.gh.shutdown)
 
-    def run_action(self, command, scen=None, event=None, event_name="pull_request", path_bin=True, extra_env=None, **inputs):
+    def run_action(self, command, scen=None, event=None, event_name="pull_request", path_bin=True,
+                   extra_env=None, script=SCRIPT, **inputs):
         log = self.tmp / "kronik.log"
         log.unlink(missing_ok=True)
         (self.tmp / "scenario.json").write_text(json.dumps(scen or scenario()))
@@ -201,7 +202,7 @@ class ActionTest(unittest.TestCase):
         )
         env.update({"INPUT_" + k.upper(): v for k, v in inputs.items()})
         env.update(extra_env or {})
-        p = subprocess.run([sys.executable, str(SCRIPT)], cwd=self.work, env=env, capture_output=True, text=True, timeout=60)
+        p = subprocess.run([sys.executable, str(script)], cwd=self.work, env=env, capture_output=True, text=True, timeout=60)
         calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
         self.assert_no_token_leak(p, calls)
         return p, calls
@@ -653,6 +654,46 @@ class PromoteTest(ActionTest):
 
     def approval(self, login, state="approved", environment="kronik-production", comment=""):
         return {"state": state, "comment": comment, "user": {"login": login}, "environments": [{"name": environment}]}
+
+    @unittest.skipIf(yaml is None, "PyYAML is not installed; cannot read the workflow pins")
+    def test_promotion_guarantees_of_the_pinned_examples(self):
+        for path in (WORKFLOW, SOURCE_WORKFLOW):
+            workflow = load(path)
+            steps = workflow["jobs"]["promote"]["steps"]
+            (step,) = [s for s in steps if s.get("with", {}).get("command") == "promote"]
+            self.assertRegex(step["uses"], r"^G-man3207/Kronik/action@[0-9a-f]{40}$")
+            pin = step["uses"].split("@")[1]
+            script = self.tmp / "kronik_action.py"
+            script.write_bytes(subprocess.check_output(["git", "-C", str(ROOT), "show", f"{pin}:action/kronik_action.py"]))
+            diff_hash = DIFF_HASH if "diff-hash" in step["with"] else ""
+            legacy = workflow.get("env", {}).get("KRONIK_VERSION") == "0.6.5"
+
+            self.gh.main_head = MERGE_SHA
+            for reply in (
+                {},
+                {"dry_run": False, "deployment": {"epoch": 3}},
+                {"dry_run": False, "deployment": {"lsn": 7}},
+            ):
+                with self.subTest(workflow=path.name, reply=reply):
+                    scen = scenario()
+                    scen["promote"]["stdout"] = reply
+                    p, calls = self.promote(scen, script=script, diff_hash=diff_hash)
+                    self.assertEqual(self.subcommands(calls).count("promote"), 1)
+                    self.assertEqual(p.returncode, 0 if legacy else 1, p.stdout + p.stderr)
+                    self.assertIn("Promoted: epoch" if legacy else "No valid deployment receipt", p.stdout)
+
+            self.gh.main_head = "c" * 40
+            for sha, conclusion in (
+                (self.gh.main_head, "failure"),
+                (self.gh.main_head, "cancelled"),
+                ("d" * 40, "success"),
+            ):
+                with self.subTest(workflow=path.name, sha=sha, conclusion=conclusion):
+                    self.gh.runs = [{"id": 43, "head_sha": sha, "status": "completed", "conclusion": conclusion}]
+                    p, calls = self.promote(scenario(), script=script, diff_hash=diff_hash)
+                    self.assertNotIn("promote", self.subcommands(calls))
+                    self.assertEqual(p.returncode, 0 if legacy else 1, p.stdout + p.stderr)
+                    self.assertIn("Status `skipped`" if legacy else "no newer push run", p.stdout)
 
     def test_changed_diff_requires_new_verification_and_review(self):
         p, _ = self.run_action("propose", scenario("require_approval"), event={}, event_name="push")
