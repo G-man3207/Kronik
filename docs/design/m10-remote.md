@@ -72,7 +72,15 @@ It promotes nothing when the branch's head is no longer the run's commit
 the workflow for the head is queued, running or finished with success
 (`actions: read`), else it fails: a newer run that failed or was cancelled
 promotes nothing. `allow` is promoted without an
-approval. This checkout's `install` downloads the licensed release archive
+approval.
+
+A failed `promote` step sets `status` to `failed` and `outcome` to `error`,
+including when the policy denies promotion, a reviewer is missing or a
+GitHub API call fails. The step keeps `proposal-id` and any `diff-hash` it
+verified, and the job summary says why promotion failed. A `propose` step
+still reports the policy's own outcome, including `deny`.
+
+This checkout's `install` downloads the licensed release archive
 and its per-archive `.sha256` sidecar from `https://`, `file://` or loopback
 `http://`, refuses a mismatch or missing notices, and atomically replaces the
 executable from a private destination-side file. Historical Action pins keep
