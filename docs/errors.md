@@ -1206,7 +1206,9 @@ Run the diagnosis under the actual service identity and its owned unit:
 
 Repair the root-controlled stable-user/subordinate-ID setup and the unit's `Delegate=yes` configuration. A matching pin is kept. A mismatched pin is never replaced automatically: stop its consumers and use explicit, ownership-checked unpin/setup before changing identity. Never remove a replacement or preexisting pin belonging to another runner.
 
-`kronik serve --init` never converts an existing installation in place. Keep a root installation with `kronik serve --init --root` and a nonroot one with `kronik serve --init --rootless`. To move to the other kind, ship the data (or take a snapshot), run `kronik serve --init` with the other kind's flag against an empty data directory and `kronik restore` into it. Foreign actors' data directories and checkpoints are local and are not part of a restore.
+`kronik serve --init` never converts an existing installation in place. Keep a root installation with `kronik serve --init --root` and a nonroot one with `kronik serve --init --rootless`.
+
+To switch, follow “Moving between the two installations” in the operations guide. Ship the log, snapshot and code, stop the old service and keep its data, configuration and master key. Protect the backup from writes and set `[ship] enabled = false` before `--init` with the other flag: it starts the service and a fresh log could overwrite the backup. Run `systemctl disable --now kronik.service` again, move the new data aside and create an empty directory owned by the new service. Run `kronik restore` there, start the unit and compare `kronik integrity` and a known actor value with the source before resuming shipping. Foreign actors' data directories and checkpoints are local and are not part of a restore.
 
 See also: [`FOREIGN_UNAVAILABLE`](#foreign_unavailable), [`isolation-level`](concepts/glossary.md#isolation-level).
 

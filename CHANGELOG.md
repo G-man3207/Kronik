@@ -11,6 +11,11 @@ until the v1.0 compatibility promise takes effect.
   building from outside it could copy an older component into `dist/` or
   report a missing file after a successful build.
 
+- **Moving between the root and nonroot services (#2216).** The operations
+  guide and `ROOTLESS_UNAVAILABLE` now account for `serve --init` starting
+  the new service. Protect the backup and turn shipping off before that
+  start, then stop the unit and set its new data aside before restoring.
+
 - **Cluster: proposals and promotion review every shard (#2205).** Forks
   and proposals now show the replay window and verified position for each
   shard. `kronik promote` checks new traffic across the cluster and applies

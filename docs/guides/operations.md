@@ -211,17 +211,143 @@ accepts only a directory that root owns (a first run) or the `kronik` user
 owns, reached without a symbolic link in its path, because root changes the
 owner of what is in it; any other owner is refused.
 
-To move an installation:
+**`serve --init` starts the new service.** It keeps the configuration, so
+the first shipping round could replace the old log in the bucket with an
+empty installation's log. Turn shipping off **before** `--init`. Even with
+shipping off, that start creates `state.db` and holds the directory lock.
+Do not restore over it, even with `--force`.
 
-1. Ship the data, so that a snapshot, the log and the code are in the target
-   (`[ship] url`: `s3://bucket/prefix`, or `file:///dir` on this machine; for
-   a restore into a nonroot installation the `kronik` user must be able to
-   read a `file://` target, see step 4).
-2. Stop and disable the old unit and keep the old data directory aside.
-3. Run `kronik serve --init` for the nonroot service (or `--init --root` for
-   the root service) against an empty data directory. For a nonroot
-   installation that creates it owned by `kronik`.
-4. Run `kronik restore --from <URL>` into it. Run as root against a nonroot
+The following moves a single node in either direction, on the same host
+and binary. Run the blocks in order in one root shell, stopping on any
+failure. They assume the default paths, ordinary directories (not links or
+mount points), `jq` and [shipping](#shipping-to-object-storage) already
+working to `file:///var/backups/kronik` or S3. Adapt the paths and the
+example actor to your installation. Keep traffic off and let pending work
+finish; timers and queued messages can still change state. Back up the
+[master key](#the-master-key) separately. Keep `/etc/kronik/master.key`
+in place, root-only, outside the data directory. For an environment or KMS
+source keep the same configuration, provider keys and credentials available
+to the installer, restore and service. Review unit drop-ins for the new user.
+
+**1. Record the recovery point.** A local snapshot alone is not a restore
+source. Ship the snapshot, log, code, blobs and keystore. Read the actor
+without sending it another turn.
+
+```sh
+set -eu
+unset KRONIK_URL KRONIK_TOKEN frozen
+conf=/etc/kronik/kronik.toml
+data=/var/lib/kronik
+save=$(mktemp -d /var/lib/kronik-move.XXXXXXXX)
+echo "Keep $save for recovery"
+actor=counter/alice
+local_api() { kronik --socket /run/kronik/api.sock --json "$@"; }
+local_api snapshot create --reason "move installation"
+local_api actors inspect "$actor" > "$save/actor.json"
+local_api integrity > "$save/before.json"
+lsn=$(jq -er .applied_lsn "$save/before.json")
+local_api snapshot list
+```
+
+Wait for the newest snapshot to show `shipped: true` and a successful
+shipping round after the last write, including the snapshot's audit event.
+Check the journal for shipping errors. If the node is still changing,
+repeat the measurements before stopping it.
+
+**2. Stop and preserve the source.** Choose `target=nonroot` to move from
+root, or `target=root` to move from nonroot. Keep the old unit, drop-ins,
+configuration and entire data directory, not just `state.db`.
+
+```sh
+target=nonroot
+case "$target" in
+    nonroot) owner=kronik; mode=--rootless ;;
+    root)    owner=root;   mode=--root ;;
+    *) exit 1 ;;
+esac
+systemctl disable --now kronik.service
+cp -a "$conf" /etc/systemd/system/kronik*.service* "$save/"
+if [ "$target" = root ]; then
+    systemctl stop kronik-userns.service
+    kronik userns unpin
+fi
+mv "$data" "$save/original"
+```
+
+**3. Protect the backup before installing.** For a directory target, move
+the whole bucket out of the service's writable path. Leave an empty directory
+at the old name for the unit's `ReadWritePaths=` and, later, new uploads.
+
+```sh
+frozen=$(mktemp -d /var/backups/kronik-source.XXXXXXXX)
+mv /var/backups/kronik "$frozen/bucket"
+mkdir -m 0700 /var/backups/kronik
+backup=file://$frozen/bucket
+```
+
+For S3 **instead**, deny writes and deletes to the source prefix, keep
+list and read access for restore, and set `backup=s3://my-bucket/kronik/prod`
+to that prefix. Supply `--endpoint` on restore for a custom endpoint.
+
+In **both** cases edit `/etc/kronik/kronik.toml` now: set `enabled = false`
+under `[ship]`. For S3 also change `url` to a new, empty prefix. Check the
+file before continuing. Do not change `[keys]` or the data path.
+
+**4. Install, then stop the new unit.** Disable it again so a reboot cannot
+start it during restore. Keep the data created by that first start separate
+from both the old data and the restore destination.
+
+```sh
+if ! kronik serve --init "$mode" --config "$conf"; then
+    systemctl disable --now kronik.service
+    exit 1
+fi
+systemctl disable --now kronik.service
+mv "$data" "$save/bootstrap"
+install -d -o "$owner" -g kronik -m 0700 "$data"
+```
+
+For the directory example, grant the nonroot destination read and search
+access to the frozen copy only for the restore (`setfacl` from `acl`).
+Do not make the backup public or change ownership of the old data.
+
+```sh
+if [ "$target" = nonroot ] && [ -n "${frozen:-}" ]; then
+    trap 'setfacl -x u:kronik "$frozen"' EXIT
+    setfacl -R -m u:kronik:rX "$frozen"
+fi
+kronik --json restore --from "$backup" --config "$conf" \
+    --data-dir "$data" > "$save/restore.json"
+test "$(jq -er .log_last_lsn "$save/restore.json")" = "$lsn"
+if [ "$target" = nonroot ] && [ -n "${frozen:-}" ]; then
+    setfacl -x u:kronik "$frozen"
+    trap - EXIT
+fi
+systemctl start kronik.service
+```
+
+**5. Verify before resuming shipping.** Wait for the socket to answer.
+The first start after restore appends a `restore` audit event, so compare
+the log through the source's applied LSN and the current state and actor:
+
+```sh
+local_api integrity --through "$lsn" > "$save/after.json"
+jq -e --slurpfile before "$save/before.json" \
+    '.log_hash == $before[0].log_hash and .state_hash == $before[0].state_hash' "$save/after.json"
+local_api actors inspect "$actor" > "$save/restored-actor.json"
+cmp "$save/actor.json" "$save/restored-actor.json"
+```
+
+On any mismatch, stop the new unit, keep shipping off and investigate with
+the saved installation and protected backup intact. Only after the checks
+pass, give the new service write access to the **empty** target
+(`chown "$owner:kronik" /var/backups/kronik` for the directory example),
+set `[ship] enabled = true`, run `systemctl restart kronik.service` and
+`systemctl enable kronik.service`. Confirm a new snapshot ships to the new
+target before reopening traffic. Keep the old backup private and apply
+your retention and erasure policy to it.
+
+**How restore runs as root.** Against a nonroot
    data directory it first does what needs root: it reads the master key (a
    root-only file, or a KMS provider's) and the credentials of an `s3://`
    remote, and decrypts the keystore backup. Then it gives up root for good
@@ -255,7 +381,6 @@ To move an installation:
    alone can change; any other path is refused, naming the directory (a data
    directory under an operator's home is such a path: run the command as that
    operator, or put the directory under a path that root controls).
-5. Start the service.
 
 What is not shipped is not restored. Foreign actors' declarations are in the
 log, so the actors are declared again, but their data directories and
