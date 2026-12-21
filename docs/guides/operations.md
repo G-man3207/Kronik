@@ -782,6 +782,12 @@ groups count only the listed items. The isolated replay's state changes
 have no count, and their section says so when they reach the 200 a diff
 lists at most.
 
+In **SQL row changes** and **Full diff JSON**, the UI shows all digits of
+64-bit integers, including primary keys. For example, `9007199254740993`
+is a number and `"9007199254740993"` is text. If your browser cannot
+display a large integer exactly, the UI asks you to update it before you
+can review, approve or promote that proposal.
+
 A diff whose window has connection inputs or sent frames (M24) has a Frames
 section after the responses, as the Markdown diff has: the counts, then the
 changed root inputs, grouped the same way. An input's change is its label,
