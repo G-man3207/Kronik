@@ -43,7 +43,30 @@ c = json.load(sys.stdin)
 assert c["kind"] == "shop-rs" and c["lang"] == "rust" and "Cargo.toml" in c["files"], c
 assert c["next"][-2:] == ["kronik build", "kronik deploy dist/shop-rs.wasm --reason '"'"'first deploy'"'"'"], c
 '
-(cd shop-rs && KRONIK_BIN="$bin" cargo test && "$bin" build)
+(
+    unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR
+    artifact=wasm32-wasip2/release/shop_rs.wasm
+    dist=shop-rs/dist/shop-rs.wasm
+    mkdir shop-rs/.cargo
+    printf '[build]\ntarget-dir = "target-v2"\n' >shop-rs/.cargo/config.toml
+    "$bin" build --dir shop-rs
+    cmp "$dist" "shop-rs/target-v2/$artifact"
+
+    CARGO_TARGET_DIR=target "$bin" build --dir shop-rs
+    cmp "$dist" "shop-rs/target/$artifact"
+    sed -i.bak 's/Output::json(200,/Output::json(201,/' shop-rs/src/lib.rs
+    "$bin" build --dir shop-rs
+    cmp "$dist" "shop-rs/target-v2/$artifact"
+    if cmp -s "$dist" "shop-rs/target/$artifact"; then
+        echo "build --dir packaged the old Rust component" >&2
+        exit 1
+    fi
+
+    mv shop-rs/src/lib.rs.bak shop-rs/src/lib.rs
+    rm shop-rs/.cargo/config.toml
+    (cd shop-rs && KRONIK_BIN="$bin" cargo test && "$bin" build)
+    cmp "$dist" "shop-rs/target/$artifact"
+)
 fi
 
 if has python; then

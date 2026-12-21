@@ -1123,8 +1123,12 @@ build, the component is kept, unless `--force`. `--entry` builds another
 entry than `package.json`'s `kronik.entry` as a variant:
 `--entry src/step2.ts` gives `dist/<name>-step2.wasm`. A Rust project (it has
 a `Cargo.toml`) is built with `cargo build --release --target wasm32-wasip2`,
-and the same sources give the same component wherever they are. A Python
-project (`pyproject.toml`) is built with componentize-py from the module in
+and the same sources give the same component wherever they are. With `--dir`,
+Kronik runs Cargo in the project directory. It copies the component to
+`dist/` from the target directory selected by Cargo, including overrides in
+`.cargo/config.toml` or `CARGO_TARGET_DIR`.
+
+A Python project (`pyproject.toml`) is built with componentize-py from the module in
 `[tool.kronik] entry` (default `actor`, in `src/`), a Go project (`go.mod`)
 with TinyGo from the package `.`; both are then composed with WASI-Virt's
 adapter, which keeps the filesystem and sockets out of the component, and

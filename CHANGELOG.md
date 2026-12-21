@@ -6,6 +6,11 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **`kronik build --dir` uses the Rust project's Cargo target directory
+  (#2219).** When a project set `build.target-dir` in `.cargo/config.toml`,
+  building from outside it could copy an older component into `dist/` or
+  report a missing file after a successful build.
+
 - **Cluster: proposals and promotion review every shard (#2205).** Forks
   and proposals now show the replay window and verified position for each
   shard. `kronik promote` checks new traffic across the cluster and applies

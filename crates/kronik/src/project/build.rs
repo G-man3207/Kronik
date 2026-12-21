@@ -354,14 +354,8 @@ fn rust(dir: &Path) -> Result<PathBuf, Failure> {
     let manifest = dir.join("Cargo.toml");
     let metadata = tool(
         Command::new("cargo")
-            .args([
-                "metadata",
-                "--format-version",
-                "1",
-                "--no-deps",
-                "--manifest-path",
-            ])
-            .arg(&manifest),
+            .args(["metadata", "--format-version", "1", "--no-deps"])
+            .current_dir(dir),
     )?;
     let metadata: serde_json::Value = serde_json::from_slice(&metadata.stdout)?;
     let package = metadata["packages"]
@@ -388,7 +382,10 @@ fn rust(dir: &Path) -> Result<PathBuf, Failure> {
             Failure::new(format!("{name} has no cdylib library"))
                 .hint("add to Cargo.toml: [lib] crate-type = [\"cdylib\"]")
         })?;
-    let target_dir = PathBuf::from(metadata["target_directory"].as_str().unwrap_or("target"));
+    let target_dir = metadata["target_directory"]
+        .as_str()
+        .map(Path::new)
+        .ok_or_else(|| Failure::new("cargo metadata returned no target directory"))?;
     eprintln!("building {name} (Rust, wasm32-wasip2)");
 
     let cargo_home = std::env::var_os("CARGO_HOME")
