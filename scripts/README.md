@@ -123,7 +123,7 @@ directory, move it aside or remove it after saving any results you need.
 | `cluster-partition.py` | The cut of shard 0's leader must succeed and overlap at least one forwarding attempt. Every forward must arrive exactly once and get an answer, with no long waits (ADR 0172) |
 | `cluster-privacy.py` | Privacy mode and erasure on a real cluster: wait for a snapshot containing the first subject, then check every member's live state, snapshots and keystore after erasure, including a member that was away and members killed during the test. No plaintext value may appear in any member's files (ADR 0181) |
 | `cluster-retention.py` | Retention on a real cluster: a member that was away past it catches up from snapshots of every shard, and carries them when another member fails (ADR 0179) |
-| `cluster-secrets.py` | A built-in secret on every shard of a real cluster: set, rotated and deleted, also after the leader of shard 0 fails, and its value in no file (ADR 0178) |
+| `cluster-secrets.py` | A built-in secret on every shard of a real cluster: rotation, failover of shard 0's leader, and no value in any member's files (ADR 0178). After deletion, each actor's HTTP 500 `TURN_FAILED` must identify a turn whose trace records the HMAC denied with `SECRET_NOT_FOUND` for that secret. |
 | `cluster-slow-call.py` | A call to another shard's actor whose turn queues longer than 10 s on a real cluster: answered once, when its turn commits (ADR 0173) |
 | `runbook-drills.py` | Backup, restore, crash recovery and credential rotation drills |
 | `perf-m1.sh` | Throughput and latency of committed turns (`docs/perf.md`) |
