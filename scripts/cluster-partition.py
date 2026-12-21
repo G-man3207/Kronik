@@ -19,6 +19,8 @@ traffic to and from the other members for --partition-for seconds; the heal
 is scheduled on that member (systemd-run) before the cut, so a lost SSH
 session cannot leave it cut off. The test fails when
 
+- the forwards finish before the cut, the isolation command fails, or no
+  forwarding attempt overlaps the confirmed partition, or
 - a sender's or receiver's counter is not exactly --step times the forwards
   it sent or received (each arrives exactly once), or
 - an attempt waited longer than --max-wait seconds for its answer: a member
@@ -28,6 +30,9 @@ session cannot leave it cut off. The test fails when
 
 Every attempt is written to --out as a JSON line (gateway, times, status,
 turn id, answer), so a slow one can be traced to the member that held it.
+The report's cut_at_s is null without a confirmed cut. Overlap counts from
+the command's success until the earliest the scheduled heal could run:
+--partition-for seconds after starting the command, not after its return.
 """
 
 import argparse
@@ -46,7 +51,7 @@ CHAIN = "KRONIK-PARTITION"
 
 def ssh(host, cmd):
     r = subprocess.run(cluster_member.argv(host, cmd),
-                       capture_output=True, text=True, timeout=60)
+                       check=False, capture_output=True, text=True, timeout=60)
     if r.returncode != 0:
         raise SystemExit(f"ssh {host} {cmd!r} failed: {r.stderr.strip()}")
     return r.stdout
@@ -101,8 +106,14 @@ def main():
     ap.add_argument("--max-wait", type=float, default=3.0)
     ap.add_argument("--out", default="partition-attempts.jsonl")
     a = ap.parse_args()
+    if a.count <= 0 or a.partition_for <= 0:
+        ap.error("--count and --partition-for must be positive")
+    if a.partition_at < 0:
+        ap.error("--partition-at must not be negative")
 
     ms = members(a.hosts)
+    if len(ms) < 3:
+        raise SystemExit(f"{len(ms)} members: a partition needs three or more")
     status = json.loads(ssh(a.hosts[0], "kronik cluster status"))
     lead = status["metadata"]["leader_member_id"]
     if lead not in ms:
@@ -110,17 +121,15 @@ def main():
     peers = [m["ip"] for n, m in ms.items() if n != lead]
     gateways = [ms[n]["gateway"] for n in sorted(ms)]
     run = f"p{int(time.time()) % 1000000}"
-    print(f"run {run}: member {lead} leads shard 0 and is cut off after {a.partition_at}s",
+    print(f"run {run}: member {lead} leads shard 0; cut scheduled after {a.partition_at}s",
           flush=True)
 
-    log = open(a.out, "w")
     lock = threading.Lock()
     start = time.time()
-    cut = {}
     # Every forward has an answer once the cut has healed and a leader is
     # elected; one still without one by then fails the run.
     deadline = start + a.count / a.rate + a.partition_at + a.partition_for + 120
-    unanswered = []
+    unanswered: list[int] = []
 
     def sender(i):
         return f"{run}s{i % a.keys}"
@@ -146,22 +155,32 @@ def main():
             n += 1
             time.sleep(0.1)
 
-    def partition():
-        time.sleep(a.partition_at)
-        cut_off(ms[lead]["host"], peers, a.partition_for)
-        cut["at"] = time.time()
+    def send_all():
+        with cf.ThreadPoolExecutor(a.workers) as pool:
+            futures = []
+            for i in range(a.count):
+                time.sleep(max(0.0, start + i / a.rate - time.time()))
+                futures.append(pool.submit(forward, i))
+            for f in futures:
+                f.result()
 
-    threading.Thread(target=partition, daemon=True).start()
-    with cf.ThreadPoolExecutor(a.workers) as pool:
-        futures = []
-        for i in range(a.count):
-            time.sleep(max(0.0, start + i / a.rate - time.time()))
-            futures.append(pool.submit(forward, i))
-        for f in futures:
-            f.result()
-    log.close()
+    cut_at = None
+    partition_error = None
+    with open(a.out, "w") as log, cf.ThreadPoolExecutor(1) as worker:
+        sending = worker.submit(send_all)
+        cf.wait([sending], timeout=a.partition_at)
+        if sending.done():
+            partition_error = "forwarding finished before the scheduled cut"
+        else:
+            earliest_heal = time.time() + a.partition_for
+            try:
+                cut_off(ms[lead]["host"], peers, a.partition_for)
+                cut_at = time.time()
+            except (SystemExit, OSError, subprocess.TimeoutExpired) as e:
+                partition_error = str(e)
+        sending.result()
 
-    want = {}
+    want: dict[str, int] = {}
     for i in range(a.count):
         for k in (sender(i), receiver(i)):
             want[k] = want.get(k, 0) + a.step
@@ -178,13 +197,22 @@ def main():
             break
         time.sleep(2)
 
-    attempts = [json.loads(line) for line in open(a.out)]
+    with open(a.out) as log:
+        attempts = [json.loads(line) for line in log]
+    overlap = 0
+    if cut_at is not None:
+        if cut_at < earliest_heal:
+            overlap = sum(r["t0"] < earliest_heal and r["t1"] > cut_at for r in attempts)
+        if not overlap:
+            partition_error = "no forwarding attempt overlapped the confirmed partition"
     slow = sorted((r for r in attempts if r["t1"] - r["t0"] > a.max_wait), key=lambda r: r["t0"])
     waits = sorted(r["t1"] - r["t0"] for r in attempts)
     print(json.dumps({
         "run": run,
-        "leader_cut_off": lead,
-        "cut_at_s": round(cut.get("at", start) - start, 2),
+        "leader_cut_off": lead if cut_at is not None else None,
+        "cut_at_s": round(cut_at - start, 2) if cut_at is not None else None,
+        "overlapping_attempts": overlap,
+        "partition_error": partition_error,
         "forwards": a.count,
         "attempts": len(attempts),
         "longest_wait_s": round(waits[-1], 2),
@@ -195,7 +223,7 @@ def main():
         "exactly_once": not wrong,
         "wrong": wrong[:10],
     }, indent=1))
-    sys.exit(1 if wrong or slow or unanswered else 0)
+    sys.exit(1 if not overlap or wrong or slow or unanswered else 0)
 
 
 if __name__ == "__main__":
