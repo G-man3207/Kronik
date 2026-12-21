@@ -287,6 +287,13 @@ pub trait ShardRouter: Send + Sync + 'static {
     fn forward_limit(&self) -> u64;
     /// Serves `req`, its body read whole, on the node of `shard`.
     fn forward(&self, shard: u32, req: HttpRequest) -> BoxFuture<'static, HttpResponse>;
+    /// Reads a response from a turn that ran on another shard while this
+    /// gateway held the connection open request.
+    fn response_blob(
+        &self,
+        shard: u32,
+        meta: kronik_blob::BlobMeta,
+    ) -> BoxFuture<'static, Result<kronik_blob::BlobReader, ApiError>>;
 }
 
 pub struct Gateway {
@@ -526,8 +533,8 @@ pub fn is_sse_route<'a>(routes: impl IntoIterator<Item = (&'a str, &'a str)>, pa
 /// attaches the connection's transport to the hub, or abandons it
 /// (`Hub::abandon`) when it cannot.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OpenAnswer {
-    pub response: HttpResponse,
+pub struct OpenAnswer<R = HttpResponse> {
+    pub response: R,
     pub connection: Option<String>,
     pub protocol: Option<pb::ConnectionProtocol>,
 }
@@ -1495,7 +1502,7 @@ impl Gateway {
         if http.is_some_and(|h| http_answer_erased(h, |b| self.erased_blob(b))) {
             return resp.into();
         }
-        match self.open_blob(blob, space).await {
+        match self.open_blob(blob, space, r.turn_id.shard).await {
             Ok(body) => Answer {
                 status: resp.status,
                 headers: resp.headers,
@@ -1510,18 +1517,24 @@ impl Gateway {
         }
     }
 
-    /// Opens a response blob in `space` (which also finds main's blobs)
-    /// under a streaming lease.
+    /// Opens a response blob on the turn's shard, in `space` (which also
+    /// finds main's blobs).
     async fn open_blob(
         &self,
         blob: &pb::BlobRef,
         space: &kronik_blob::Space,
+        shard: u32,
     ) -> Result<BlobBody, ApiError> {
         let missing = |why: String| ApiError::new(ErrorCode::BlobMissing, why);
+        let meta = kronik_blob::BlobMeta::from_pb(blob).map_err(|e| missing(e.to_string()))?;
+        if shard != self.node.shard()
+            && let Some(router) = &self.shards
+        {
+            return router.response_blob(shard, meta).await.map(BlobBody::new);
+        }
         let store = self.node.blob_store().ok_or_else(|| {
             missing("the response is a blob and the node has no blob store".into())
         })?;
-        let meta = kronik_blob::BlobMeta::from_pb(blob).map_err(|e| missing(e.to_string()))?;
         // Renewed while the answer streams, however slow the client.
         let lease = store.leases().take("stream");
         lease.add(meta.id);
@@ -1537,7 +1550,7 @@ impl Gateway {
                 ),
                 other => missing(format!("the response blob {}: {other}", meta.id)),
             })?;
-        Ok(BlobBody::new(reader, lease))
+        Ok(BlobBody::new(reader.under(lease)))
     }
 
     /// What a request is (M24 §5.1): a WebSocket upgrade, a GET that an
@@ -1596,6 +1609,15 @@ impl Gateway {
     /// stream's headers (SSE) with the actor's headers and the turn id; a
     /// refusal or a failure answers like an HTTP turn.
     pub async fn open_connection(&self, req: HttpRequest) -> OpenAnswer {
+        let answer = self.respond_open(req).await;
+        OpenAnswer {
+            response: answer.response.into_response().await,
+            connection: answer.connection,
+            protocol: answer.protocol,
+        }
+    }
+
+    async fn respond_open(&self, req: HttpRequest) -> OpenAnswer<Answer> {
         match self.open(req).await {
             Ok(answer) => answer,
             Err(e) => {
@@ -1606,7 +1628,7 @@ impl Gateway {
                         .push(("retry-after".into(), CONNECTION_LIMIT_RETRY_SECS.into()));
                 }
                 OpenAnswer {
-                    response,
+                    response: response.into(),
                     connection: None,
                     protocol: None,
                 }
@@ -1614,7 +1636,7 @@ impl Gateway {
         }
     }
 
-    async fn open(&self, mut req: HttpRequest) -> Result<OpenAnswer, ApiError> {
+    async fn open(&self, mut req: HttpRequest) -> Result<OpenAnswer<Answer>, ApiError> {
         self.admit_member_forward(&mut req);
         if self.preview.is_some()
             && preview_target(&req, self.cfg.preview_domain.as_deref()).is_some()
@@ -1705,7 +1727,7 @@ impl Gateway {
             (Some(pb::outcome::Output::Accept(a)), true) => a,
             _ => {
                 return Ok(OpenAnswer {
-                    response: turn_response_with(&r, |blob| self.erased_blob(blob)),
+                    response: self.turn_answer(&r, &kronik_blob::Space::Main).await,
                     connection: None,
                     protocol: None,
                 });
@@ -1743,10 +1765,10 @@ impl Gateway {
         // abandons it; the hub abandons it if neither happens in time.
         guard.disarm();
         Ok(OpenAnswer {
-            response: HttpResponse {
+            response: Answer {
                 status,
                 headers,
-                body: Vec::new(),
+                body: ResponseBody::Inline(Vec::new()),
             },
             connection: Some(conn),
             protocol: Some(protocol),

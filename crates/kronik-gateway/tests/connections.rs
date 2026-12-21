@@ -102,6 +102,40 @@ async fn an_accepted_websocket_answers_101() {
     node.hub().abandon(&answer.connection.unwrap());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_opens_return_the_held_blob_without_a_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = common::deployed(
+        dir.path(),
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/guests/room-refuse.wasm"
+        ),
+        kronik_sched::NodeConfig {
+            blobs: Some(kronik_sched::BlobsConfig::default()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let gw = Gateway::new(node.clone(), GatewayConfig::default());
+    for req in [
+        get("/room/lobby/events?deny=blob"),
+        upgrade("/room/lobby/ws?deny=blob", &[]),
+    ] {
+        let answer = gw.open_connection(req).await;
+        let r = answer.response;
+        assert_eq!(r.status, 403);
+        assert_eq!(r.body, b"<p>closed</p>");
+        assert_eq!(header(&r, "content-type"), Some("text/html"));
+        assert_eq!(
+            header(&r, TURN_ID_HEADER).unwrap(),
+            format!("main:{}", node.applied_lsn())
+        );
+        assert!(answer.connection.is_none());
+        assert_eq!(node.hub().live(), 0);
+    }
+}
+
 /// §4.2, §5.3: a refusal is the actor's response, a failure TURN_FAILED;
 /// neither leaves a connection. A bad handshake, a body, an unknown route
 /// and a non-GET are refused before any turn.

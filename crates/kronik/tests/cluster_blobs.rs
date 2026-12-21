@@ -19,6 +19,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
+use kronik_core::ids::{ActorRef, TurnId, shard_of};
 use serde_json::{Value, json};
 use two_shards::{first_member, second_member};
 
@@ -62,6 +63,53 @@ fn post(http: &str, path: &str, key: Option<&str>) -> common::Answer {
     )
     .unwrap();
     common::read_answer(s)
+}
+
+#[test]
+fn refused_opens_stream_the_blob_from_the_owners_shard() {
+    let root = tempfile::Builder::new()
+        .prefix("kronik-cluster-refusal-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let first = first_member(root.path());
+    let guest = Path::new(MEDIA).with_file_name("room-refuse.wasm");
+    let wasm = base64::engine::general_purpose::STANDARD.encode(std::fs::read(guest).unwrap());
+    first.api_as(
+        "POST",
+        "/v1/deployments",
+        json!({"wasm_base64": wasm, "reason": "test"}),
+        None,
+    );
+    let room = (0..)
+        .map(|i| ActorRef::new("room", format!("k{i}")).unwrap())
+        .find(|a| shard_of(a, 2) == 1)
+        .unwrap();
+    let check = |route: &str, headers: &str| {
+        let mut s = std::net::TcpStream::connect(&first.http).unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        write!(
+            s,
+            "GET /room/{}/{route}?deny=blob HTTP/1.1\r\nhost: x\r\n{headers}\r\n",
+            room.key
+        )
+        .unwrap();
+        let r = common::read_answer(s);
+        assert_eq!(r.status, 403, "{}", String::from_utf8_lossy(&r.body));
+        assert_eq!(r.body, b"<p>closed</p>");
+        assert_eq!(r.header("content-type"), Some("text/html"));
+        let turn = TurnId::parse(r.header(kronik_gateway::TURN_ID_HEADER).unwrap()).unwrap();
+        assert_eq!(turn.shard, 1);
+        let list = first.api("GET", "/v1/connections?kind=room", Value::Null);
+        assert_eq!(list["connections"], json!([]));
+    };
+    check("events", "accept: text/event-stream\r\n");
+    let _second = second_member(root.path(), &first);
+    check(
+        "ws",
+        "connection: Upgrade\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\n\
+         sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+    );
 }
 
 #[test]

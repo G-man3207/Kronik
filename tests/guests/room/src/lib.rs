@@ -50,6 +50,7 @@
 //! Feature `refuse` (room-refuse.wasm) refuses every open with 403 and
 //! changes nothing else: a fork with it holds none of production's
 //! connections (the replay tests of M24 §7.2).
+//! With `deny=blob` the refusal body is a held blob.
 //!
 //! Feature `bare` (room-bare.wasm) builds the same manifest for the world
 //! `actor`, without the `connection-handler` export: deploy must refuse it
