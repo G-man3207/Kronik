@@ -20,6 +20,7 @@ use kronik_privacy::sealer::{Opened, Sealer};
 use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
 use kronik_runtime::{CodeError, CodeStore, LogEvent, Program, TurnLimits, TurnRequest};
+use kronik_store::db::MailboxEntry;
 use kronik_store::sql::TurnOpts;
 use kronik_store::{Store, StoreError};
 use std::time::Duration;
@@ -101,24 +102,10 @@ fn dead_letter_gone(lsn: Lsn) -> ApiError {
     )
 }
 
-/// When a queued message was released: a start and a rebase reload queue
-/// the timers due by then ahead of it (#1653). A record from before the
-/// release time gives the sent time.
-fn release_time(row: &kronik_store::db::MailboxRow) -> u64 {
-    row.released_ms.unwrap_or(match &row.input.kind {
-        Some(pb::input::Kind::Message(m)) => m.sent_logical_time_ms,
-        _ => 0,
-    })
-}
-
-fn overdue_for_mailbox(
-    wheel: &Wheel,
-    mailbox: &[kronik_store::db::MailboxRow],
-    now: u64,
-) -> Overdue {
+fn overdue_for_mailbox(wheel: &Wheel, mailbox: &[MailboxEntry], now: u64) -> Overdue {
     mailbox
         .iter()
-        .map(release_time)
+        .map(|row| row.released_ms)
         .max()
         .map(|latest| wheel.overdue(latest.min(now)))
         .unwrap_or_default()
@@ -318,14 +305,38 @@ impl Job {
             _ => None,
         }
     }
+}
+
+enum Queued {
+    Mailbox(String),
+    Ready(Box<Job>),
+}
+
+impl Queued {
+    fn ready(&self) -> Option<&Job> {
+        match self {
+            Self::Ready(job) => Some(job),
+            Self::Mailbox(_) => None,
+        }
+    }
+
+    fn refuse(self) {
+        if let Self::Ready(job) = self {
+            job.refuse();
+        }
+    }
 
     /// A message from the mailbox or a timer: replaced by the rebased
     /// mailbox and timers at a rebase switch.
     fn state_job(&self) -> Option<StateJob<'_>> {
-        if self.rerun.is_some() {
+        let job = match self {
+            Self::Mailbox(id) => return Some(StateJob::Message(id)),
+            Self::Ready(job) => job,
+        };
+        if job.rerun.is_some() {
             return None;
         }
-        match self.input.kind.as_ref()? {
+        match job.input.kind.as_ref()? {
             pb::input::Kind::Message(m)
                 if matches!(
                     pb::MessageSource::try_from(m.source),
@@ -418,7 +429,7 @@ struct Rerun {
 
 #[derive(Default)]
 struct Slot {
-    queue: VecDeque<Job>,
+    queue: VecDeque<Queued>,
     running: bool,
     /// A job ended without a terminal record. Later inputs stay queued
     /// until this process stops (#1235).
@@ -1066,7 +1077,7 @@ impl Node {
                 db.time_hwm()?,
                 db.config_epoch()?,
                 db.kinds()?,
-                db.mailbox_where(|to| {
+                db.mailbox_entries(|to| {
                     pending += 1;
                     if let Some(cluster) = &config.cluster {
                         let shard = cluster.link.shard_of(to);
@@ -1474,11 +1485,11 @@ impl Node {
             // turn's messages, which go out at its commit (#1653). A record
             // from before the release time is ordered by the sent time.
             // Later timers are the timer loop's.
-            let due = lock(&node.wheel).take_due_by(&mut overdue, &row.to, release_time(&row));
+            let due = lock(&node.wheel).take_due_by(&mut overdue, &row.to, row.released_ms);
             for (actor, id, due_ms) in due {
                 node.fire_timer(actor, id, due_ms);
             }
-            node.enqueue_mailbox(row);
+            node.enqueue_mailbox(row.to, row.message_id);
         }
         // Every connection still open in state.db lost its socket with the
         // last process: a host close with the reason `restart` (M24 §4.8),
@@ -1749,11 +1760,11 @@ impl Node {
     /// (#1427).
     pub fn halt(&self, message: String) {
         self.fatal.set(Stop::LostLeadership(message));
-        let dropped: Vec<Job> = lock(&self.actors)
+        let dropped: Vec<Queued> = lock(&self.actors)
             .values_mut()
             .flat_map(|slot| slot.queue.drain(..))
             .collect();
-        dropped.into_iter().for_each(Job::refuse);
+        dropped.into_iter().for_each(Queued::refuse);
     }
 
     /// The node stopped, and the shard's next leader runs what did not begin
@@ -1861,13 +1872,17 @@ impl Node {
     /// Queues a job for an actor of this node's shard. Once [`Node::halt`] can
     /// have emptied the queues no worker comes for it, and it is refused.
     fn enqueue_local(&self, actor: ActorRef, job: Job) {
+        self.push_local(actor, Queued::Ready(Box::new(job)));
+    }
+
+    fn push_local(&self, actor: ActorRef, job: Queued) {
         let Some(me) = self.me() else { return };
         let mut actors = lock(&self.actors);
         if self.gave_up_shard() {
             return job.refuse();
         }
         let slot = actors.entry(actor.clone()).or_default();
-        let call = job.is_call();
+        let call = job.ready().is_some_and(Job::is_call);
         slot.queue.push_back(job);
         if call {
             // A drained worker runs callee turns.
@@ -1919,7 +1934,9 @@ impl Node {
                 };
                 // While drained only callee turns start (ADR 0018).
                 let pick = if drain.drained {
-                    slot.queue.iter().position(Job::is_call)
+                    slot.queue
+                        .iter()
+                        .position(|q| q.ready().is_some_and(Job::is_call))
                 } else if slot.queue.is_empty() {
                     None
                 } else {
@@ -1945,6 +1962,18 @@ impl Node {
             let Some(job) = next else {
                 changed.await;
                 continue;
+            };
+            let job = match job {
+                Queued::Ready(job) => *job,
+                Queued::Mailbox(id) => match self.load_mailbox(&id) {
+                    Ok(job) => job,
+                    Err(e) => {
+                        self.stop(format!("reading a queued mailbox message: {e}"));
+                        let _dropped = lock(&self.actors).remove(&actor);
+                        self.gate.turn_ended();
+                        return;
+                    }
+                },
             };
             if let Some(probe) = job.probe {
                 Box::pin(self.answer_call_probe(&actor, probe)).await;
@@ -2469,7 +2498,7 @@ impl Node {
     /// The compensation of the timed-out call `call_message_id` that the
     /// record at `lsn` released (#30). A failed read leaves it in the
     /// mailbox, where the next start delivers it.
-    pub(crate) fn released_compensation(
+    fn released_compensation(
         &self,
         call_message_id: &str,
         lsn: Lsn,
@@ -2495,26 +2524,28 @@ impl Node {
         }
     }
 
-    fn enqueue_mailbox(&self, row: kronik_store::db::MailboxRow) {
-        if let Some((link, shard)) = self.remote_shard(&row.to) {
+    fn enqueue_mailbox(&self, to: ActorRef, message_id: String) {
+        if let Some((link, shard)) = self.remote_shard(&to) {
             self.wake_outbox(link, shard);
             return;
         }
+        self.push_local(to, Queued::Mailbox(message_id));
+    }
+
+    fn load_mailbox(&self, id: &str) -> Result<Job, StoreError> {
+        let row = self.store.db().mailbox_message(id)?;
         let (parent_time, subject) = Self::mailbox_metadata(&row.input);
-        self.enqueue_local(
-            row.to,
-            Job {
-                input: row.input,
-                probe: None,
-                causal_key: row.causal_key,
-                parent_time,
-                subject,
-                reply: None,
-                rerun: None,
-                origin: OperationOrigin::Internal,
-                born: Born::Lsn(row.lsn),
-            },
-        );
+        Ok(Job {
+            input: row.input,
+            probe: None,
+            causal_key: row.causal_key,
+            parent_time,
+            subject,
+            reply: None,
+            rerun: None,
+            origin: OperationOrigin::Internal,
+            born: Born::Lsn(row.lsn),
+        })
     }
 
     /// After a rebase switch (ADR 0018) has installed its code: the timer
@@ -2528,7 +2559,9 @@ impl Node {
     pub(crate) fn reload_after_rebase(&self) -> Result<(), ApiError> {
         let resends: Vec<Lsn> = lock(&self.actors)
             .values()
-            .flat_map(|s| s.queue.iter().filter_map(Job::resend_of))
+            .flat_map(|s| s.queue.iter())
+            .filter_map(Queued::ready)
+            .filter_map(Job::resend_of)
             .collect();
         let (timers, mailbox, gone_letters) = {
             let db = self.store.db();
@@ -2540,13 +2573,13 @@ impl Node {
             }
             (
                 db.timers(None).map_err(store_err)?,
-                db.mailbox().map_err(store_err)?,
+                db.mailbox_entries(|_| true).map_err(store_err)?,
                 gone,
             )
         };
         enum Restored {
             Timer((ActorRef, u64, u64)),
-            Message(Box<kronik_store::db::MailboxRow>),
+            Message(MailboxEntry),
         }
         let mut gone = Vec::new();
         {
@@ -2567,9 +2600,9 @@ impl Node {
             let mut order = Vec::new();
             let mut overdue = overdue_for_mailbox(&w, &mailbox, now.logical_ms);
             for row in mailbox {
-                let due = w.take_due_by(&mut overdue, &row.to, release_time(&row));
+                let due = w.take_due_by(&mut overdue, &row.to, row.released_ms);
                 order.extend(due.into_iter().map(Restored::Timer));
-                order.push(Restored::Message(Box::new(row)));
+                order.push(Restored::Message(row));
             }
             order.extend(w.take_due(now).into_iter().map(Restored::Timer));
             let positions: HashMap<_, _> = order
@@ -2584,7 +2617,7 @@ impl Node {
                 })
                 .collect();
             // Root inputs to queue right after the item of `order` they follow.
-            let mut behind: HashMap<usize, Vec<(ActorRef, Job)>> = HashMap::new();
+            let mut behind: HashMap<usize, Vec<(ActorRef, Queued)>> = HashMap::new();
             for (actor, slot) in lock(&self.actors).iter_mut() {
                 // The last in `order` of the messages and timers ahead of this job.
                 let mut after = None;
@@ -2593,7 +2626,7 @@ impl Node {
                         after = after.max(positions.get(&(actor, key)).copied());
                         continue;
                     }
-                    match job.resend_of() {
+                    match job.ready().and_then(Job::resend_of) {
                         Some(lsn) if gone_letters.contains(&lsn) => gone.push((lsn, job)),
                         _ => match after {
                             Some(i) => behind.entry(i).or_default().push((actor.clone(), job)),
@@ -2609,16 +2642,18 @@ impl Node {
                             self.enqueue_timer(row);
                         }
                     }
-                    Restored::Message(row) => self.enqueue_mailbox(*row),
+                    Restored::Message(row) => self.enqueue_mailbox(row.to, row.message_id),
                 }
                 for (actor, job) in behind.remove(&i).into_iter().flatten() {
-                    self.enqueue(actor, job);
+                    self.push_local(actor, job);
                 }
             }
         }
         for (lsn, job) in gone {
             lock(&self.resending).remove(&lsn);
-            if let Some(reply) = job.reply {
+            if let Queued::Ready(job) = job
+                && let Some(reply) = job.reply
+            {
                 let _ = reply.send(Err(dead_letter_gone(lsn)));
             }
         }
@@ -3640,16 +3675,11 @@ impl Node {
         );
         let mut outcome = record.outcome.clone().unwrap_or_default();
         let mut committed = outcome.kind == pb::OutcomeKind::Committed as i32;
-        // The stripping ladder may have left the compensations out of the
-        // record, for a failed turn an earlier release began: then its
-        // committed calls are orphans, and a compensation must not be
-        // delivered as if the record held it.
-        let mut deliver_compensations = !record.compensations.is_empty();
-        let mut messages = if committed {
-            record.messages.clone()
+        let mut messages = Self::delivery_targets(if committed {
+            &record.messages
         } else {
-            Vec::new()
-        };
+            &record.compensations
+        });
         let mut timers = if committed {
             record.timers.clone()
         } else {
@@ -3722,17 +3752,14 @@ impl Node {
                 );
                 crate::record_budget::erased(t, &fxs.compensations);
                 outcome = t.outcome.clone().unwrap_or_default();
-                deliver_compensations = !t.compensations.is_empty();
+                messages = Self::delivery_targets(&t.compensations);
             }
             committed = false;
-            messages.clear();
             timers.clear();
             connection_ops.clear();
             fence = self.seal_born(&mut record, born).await?;
         }
-        self.tombstone_outbound(&mut messages, born);
-        let mut compensations = fxs.compensations;
-        self.tombstone_outbound(&mut compensations, born);
+        drop(fxs.compensations);
         self.tombstone_handoff(born, &mut connection_ops, &mut outcome);
         // Mutation testing of the DST harness only (M24 §14): the frames go
         // out before the record is even appended. DST's C3 must catch it.
@@ -3770,40 +3797,19 @@ impl Node {
                 self.hub.deliver(actor, &connection_ops);
             }
         }
-        for m in messages {
-            self.deliver(actor, &key, time, m, pb::MessageSource::Actor, "", born);
-        }
-        if !committed && (!timed_out.is_empty() || deliver_compensations) {
-            self.wake_call_recovery();
-        }
-        if !committed && deliver_compensations {
-            for m in compensations {
-                let compensates = causal::message_id(&key, m.ordinal);
-                // A timed-out call's compensation goes out only once its
-                // callee's turn commits (#30): now if that turn came first,
-                // else when it is applied.
-                if timed_out.contains(&m.ordinal)
-                    && self.released_compensation(&compensates, lsn).is_none()
-                {
-                    continue;
-                }
-                self.deliver(
-                    actor,
-                    &key,
-                    time,
-                    m,
-                    pb::MessageSource::Compensation,
-                    &compensates,
-                    born,
-                );
+        if committed {
+            for (to, id, _) in messages {
+                self.enqueue_mailbox(to, id);
             }
+        } else {
+            self.deliver_compensations(&key, &timed_out, messages, lsn);
         }
         // The callee's turn of a call whose caller failed after the call
         // timed out: the compensation it released (#30).
         if let Some(call_message_id) = &call_message_id
             && let Some(row) = self.released_compensation(call_message_id, lsn)
         {
-            self.enqueue_mailbox(row);
+            self.enqueue_mailbox(row.to, row.message_id);
         }
         if !timers.is_empty() {
             let now = self.timer_now();
@@ -4179,16 +4185,6 @@ impl Node {
             .collect()
     }
 
-    /// Tombstones the values of messages a turn sends that predate an
-    /// erasure, before they are queued in memory.
-    pub(crate) fn tombstone_outbound(&self, messages: &mut [pb::OutboundMessage], born: Born) {
-        lock(&self.erasure_marks).tombstone(born, |f| {
-            for m in messages.iter_mut() {
-                kronik_proto::sealables::message_mut(m.msg.as_mut(), &mut *f);
-            }
-        });
-    }
-
     /// The `Erasure` record of `subject` is applied at `lsn`: queued inputs
     /// lose their values of the subject from before it to its tombstones,
     /// so no plaintext of it stays in this process's queues.
@@ -4198,7 +4194,8 @@ impl Node {
         // for one job, not the whole queue. No mark holder waits for actors.
         let mut actors = lock(&self.actors);
         for slot in actors.values_mut() {
-            for job in slot.queue.iter_mut() {
+            for job in &mut slot.queue {
+                let Queued::Ready(job) = job else { continue };
                 let born = job.born;
                 lock(&self.erasure_marks).tombstone(born, |f| {
                     kronik_proto::sealables::input_mut(Some(&mut job.input), &mut *f);
@@ -4255,7 +4252,8 @@ impl Node {
         let mut out = std::collections::BTreeSet::new();
         let mut actors = lock(&self.actors);
         for slot in actors.values_mut() {
-            for job in slot.queue.iter_mut() {
+            for job in &mut slot.queue {
+                let Queued::Ready(job) = job else { continue };
                 let born = job.born;
                 lock(&self.erasure_marks).predating_subjects(
                     born,
@@ -4618,57 +4616,41 @@ impl Node {
             .ok_or_else(|| ApiError::new(ErrorCode::Unavailable, "Side-effect worker stopped"))?
     }
 
-    /// Queues a message a turn sent; `born`: where the turn's values came
-    /// from (crate::erasure).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn deliver(
+    pub(crate) fn delivery_targets(
+        messages: &[pb::OutboundMessage],
+    ) -> Vec<(ActorRef, String, u32)> {
+        messages
+            .iter()
+            .filter_map(|m| {
+                Some((
+                    ActorRef::from_pb(m.to.as_ref()?),
+                    m.message_id.clone(),
+                    m.ordinal,
+                ))
+            })
+            .collect()
+    }
+
+    pub(crate) fn deliver_compensations(
         &self,
-        from: &ActorRef,
         key: &pb::CausalKey,
-        time: u64,
-        m: pb::OutboundMessage,
-        source: pb::MessageSource,
-        compensates: &str,
-        born: Born,
+        timed_out: &std::collections::BTreeSet<u32>,
+        messages: Vec<(ActorRef, String, u32)>,
+        lsn: Lsn,
     ) {
-        let Some(to) = m.to.as_ref().map(ActorRef::from_pb) else {
-            return;
-        };
-        if let Some((link, shard)) = self.remote_shard(&to) {
-            self.wake_outbox(link, shard);
-            return;
+        if !timed_out.is_empty() || !messages.is_empty() {
+            self.wake_call_recovery();
         }
-        let subject = body_subject(m.msg.as_ref());
-        let causal_key = if source == pb::MessageSource::Compensation {
-            causal::compensation(key, from, m.ordinal, &to)
-        } else {
-            causal::child(key, from, m.ordinal)
-        };
-        let input = pb::Input {
-            kind: Some(pb::input::Kind::Message(pb::MessageInput {
-                source: source as i32,
-                sender: Some(from.to_pb()),
-                msg: m.msg,
-                message_id: m.message_id,
-                sent_logical_time_ms: time,
-                compensates: compensates.to_owned(),
-                ..Default::default()
-            })),
-        };
-        self.enqueue_local(
-            to,
-            Job {
-                input,
-                probe: None,
-                causal_key,
-                parent_time: time,
-                subject,
-                reply: None,
-                rerun: None,
-                origin: OperationOrigin::Internal,
-                born,
-            },
-        );
+        for (to, id, ordinal) in messages {
+            if timed_out.contains(&ordinal)
+                && self
+                    .released_compensation(&causal::message_id(key, ordinal), lsn)
+                    .is_none()
+            {
+                continue;
+            }
+            self.enqueue_mailbox(to, id);
+        }
     }
 
     /// Queues the callee's turn of a `call`.
@@ -4796,6 +4778,7 @@ impl Node {
                 let mut removed = false;
                 for slot in lock(&self.actors).values_mut() {
                     slot.queue.retain(|job| {
+                        let Some(job) = job.ready() else { return true };
                         // A connection resend's root id is the causal key, not message_id (#193).
                         let matches = job.causal_key.root == root && job.causal_key.path.is_empty();
                         if matches && let Some(lsn) = job.resend_of() { lock(&self.resending).remove(&lsn); }

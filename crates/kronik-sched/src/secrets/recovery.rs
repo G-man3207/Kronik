@@ -458,7 +458,7 @@ impl Node {
             input: begin.input,
             effects,
             outcome: Some(outcome.clone()),
-            compensations: compensations.clone(),
+            compensations,
             config_epoch: begin.config_epoch,
             ..Default::default()
         };
@@ -496,14 +496,10 @@ impl Node {
                  record; the effect results in the log keep them"
             ),
         }
-        // The stripping ladder may have left the compensations out: then
-        // the committed calls are orphans, and nothing may be delivered as
-        // if the record still held them.
-        let deliver_compensations = !record.compensations.is_empty();
+        let targets = Self::delivery_targets(&record.compensations);
         let execution_id = record.execution_id.clone();
         let mut closing = Record::TurnRecord(record);
         let fence = self.seal_born(&mut closing, born).await?;
-        self.tombstone_outbound(&mut compensations, born);
         self.stamp_released(&mut closing);
         let lsn = self.commit(closing).await;
         drop(fence);
@@ -525,28 +521,7 @@ impl Node {
             }
             other => other?,
         };
-        if !timed_out.is_empty() || deliver_compensations {
-            self.wake_call_recovery();
-        }
-        if deliver_compensations {
-            for message in compensations {
-                let compensates = causal::message_id(&key, message.ordinal);
-                if timed_out.contains(&message.ordinal)
-                    && self.released_compensation(&compensates, lsn).is_none()
-                {
-                    continue;
-                }
-                self.deliver(
-                    &actor,
-                    &key,
-                    time,
-                    message,
-                    pb::MessageSource::Compensation,
-                    &compensates,
-                    born,
-                );
-            }
-        }
+        self.deliver_compensations(&key, &timed_out, targets, lsn);
         Ok(TurnResult {
             turn_id: self.turn_id(lsn),
             outcome,

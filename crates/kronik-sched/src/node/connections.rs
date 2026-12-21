@@ -232,6 +232,7 @@ impl Node {
             .iter()
             .filter(|(actor, _)| kinds.contains(&actor.kind))
             .flat_map(|(_, slot)| slot.queue.iter())
+            .filter_map(Queued::ready)
             .filter_map(|job| match job.input.kind.as_ref() {
                 Some(pb::input::Kind::Connection(c))
                     if matches!(c.event, Some(pb::connection_input::Event::Close(_))) =>

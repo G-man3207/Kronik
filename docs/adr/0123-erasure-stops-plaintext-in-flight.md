@@ -118,6 +118,19 @@ running turns: it must not depend on how long other work takes.
 A value that arrives after the erasure began (a new request of the subject)
 is new data: it is sealed under a new key version, as before.
 
+## Local mailbox delivery (2026-12-21, #2374)
+
+A slow actor's queue now keeps only IDs for local sends and released
+compensations. One indexed read at delivery replaces keeping a copy of
+every input in memory. Restart and rebase recover IDs and release times
+in one scan. This still costs one queue entry per message, preserving
+its place relative to timers and root inputs.
+
+The worker reads the current row, including any tombstone, and uses the
+sender's LSN for provenance, not the LSN that released a held compensation.
+Reading the row cannot replace the erasure fence: erasure may begin after
+the read, and calls, roots and running turns still hold values in memory.
+
 ## Alternatives
 
 - **Pause main's turns while the keys go** (as a privacy-mode change does).
@@ -125,9 +138,8 @@ is new data: it is sealed under a new key version, as before.
   longer than the pause allows, for example one waiting on a slow effect: a
   data subject's erasure must not depend on unrelated work. With provenance,
   the running turn finishes and its records carry tombstones.
-- **Re-read the mailbox row when a job starts.** It covers delivered
-  messages only, not calls, compensations, requests or running turns, and
-  costs a read per turn.
+- **Rely on reading the mailbox row alone.** It covers queued sends and
+  compensations, not calls, requests or running turns.
 - **Refuse new key versions for an erased subject altogether.** A subject
   may come back after its erasure (the keystore numbers its new keys after
   the erased ones); only plaintext from before the erasure must not be
