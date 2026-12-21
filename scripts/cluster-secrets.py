@@ -21,7 +21,8 @@ through each gateway in turn. The test fails when
   stopped, or after another `secret set` on the new leader;
 - an actor that reveals the value has it in its state, or `counter/sink`,
   which each of them sends it to, has it in its state or history;
-- a MAC is made after `secret delete` returned; or
+- after `secret delete`, any actor's response lacks a matching failed turn
+  that records the HMAC denial `SECRET_NOT_FOUND` for that secret; or
 - a value is in a file of a member's data directory.
 
 The stopped member is started again at the end, also when the test fails.
@@ -32,6 +33,7 @@ import hashlib
 import hmac
 import http.client
 import json
+import re
 import secrets
 import sys
 import time
@@ -56,11 +58,11 @@ def request(gateway, path, body):
         c = http.client.HTTPConnection(gateway, timeout=30)
         c.request("POST", path, body=body)
         r = c.getresponse()
-        out = (r.status, r.read().decode("utf-8", "replace"))
+        data = r.read()
         c.close()
-        return out
-    except (OSError, http.client.HTTPException) as e:
-        return None, f"{type(e).__name__}: {e}"
+        return r.status, data.decode(), r.getheader("kronik-turn-id")
+    except (OSError, http.client.HTTPException, UnicodeDecodeError) as e:
+        return None, f"{type(e).__name__}: {e}", None
 
 
 def post(gateways, n, path, body, wait):
@@ -72,6 +74,42 @@ def post(gateways, n, path, body, wait):
             return got
         n += 1
         time.sleep(0.5)
+
+
+def deletion_error(host, key, name, response):
+    status, body, turn_id = response
+    if status is None:
+        return "gateway request failed"
+    if status != 500:
+        return f"expected HTTP 500, got {status}"
+    if not re.fullmatch(r"main:(?:[1-9][0-9]*:)?[1-9][0-9]*", turn_id or ""):
+        return "missing or invalid kronik-turn-id"
+
+    try:
+        error = json.loads(body)["error"]
+        if error["code"] != "TURN_FAILED":
+            return "expected TURN_FAILED"
+        trace = json.loads(ssh(host, f"kronik trace {turn_id} --json"))
+        turn = trace["turn"]
+        if (trace["actor"] != f"counter/{key}" or turn["turn_id"] != turn_id
+                or turn["input"]["type"] != "http"
+                or turn["input"]["summary"] != f"POST /counter/{key}/hmac"):
+            return "trace does not match the HMAC request"
+        outcome = turn["outcome"]
+        message = outcome["message"]
+        if (outcome["kind"] != "failed" or outcome["error_code"] != "TURN_FAILED"
+                or error["message"] != f"turn {turn_id} failed: {message}"):
+            return "gateway and recorded failure do not agree"
+        effect, = turn["effects"]
+        denial = f"SECRET_NOT_FOUND: {name}"
+        if (effect["kind"] != "crypto.hmac-sha256" or effect["target"] != f"secret:{name}"
+                or effect["status"] != "denied" or effect["error"] != denial
+                or not isinstance(message, str) or not message.startswith("hmac: ")
+                or denial not in message):
+            return f"expected HMAC denial {denial}"
+    except (ValueError, KeyError, TypeError):
+        return "malformed gateway error or turn trace"
+    return None
 
 
 def main():
@@ -103,10 +141,10 @@ def main():
         want = values and hmac.new(values[-1].encode(), b"data", hashlib.sha256).hexdigest()
         gateways, bad = [ms[n]["gateway"] for n in live], 0
         for i, key in enumerate(keys):
-            got = post(gateways, i, f"/counter/{key}/hmac", f"{name}\ndata", a.wait)
-            if got != (200, want):
+            status, answer, _ = post(gateways, i, f"/counter/{key}/hmac", f"{name}\ndata", a.wait)
+            if status != 200 or answer != want:
                 bad += 1
-                failures.append({what: key, "got": got[0], "answer": got[1][:200]})
+                failures.append({what: key, "got": status, "answer": answer[:200]})
         print(f"{what}: {len(keys) - bad} of {len(keys)} MACs as expected", flush=True)
 
     ssh(host, f"kronik grant counter secret:{name} {why}")
@@ -118,9 +156,9 @@ def main():
 
     gateways = [ms[n]["gateway"] for n in live]
     for i, key in enumerate(keys):
-        got = post(gateways, i, f"/counter/{key}/reveal-persist", name, a.wait)
-        if got[0] != 200 or values[-1] in got[1]:
-            failures.append({"reveal": key, "got": got[0], "answer": got[1][:200]})
+        status, answer, _ = post(gateways, i, f"/counter/{key}/reveal-persist", name, a.wait)
+        if status != 200 or values[-1] in answer:
+            failures.append({"reveal": key, "got": status, "answer": answer[:200]})
     time.sleep(2)
     for actor in [f"counter/{keys[0]}", f"counter/{keys[-1]}", "counter/sink"]:
         seen = ssh(host, f"kronik actors inspect {actor} --json && kronik history {actor} --json")
@@ -142,14 +180,16 @@ def main():
         use("version 3 on the new leader")
 
     ssh(host, f"kronik secret delete {name} {why}")
-    live, gateways = sorted(ms), [ms[n]["gateway"] for n in sorted(ms)]
-    made = 0
+    gateways = [ms[n]["gateway"] for n in sorted(ms)]
+    denied = 0
     for i, key in enumerate(keys):
         got = post(gateways, i, f"/counter/{key}/hmac", f"{name}\ndata", a.wait)
-        if got[0] == 200:
-            made += 1
-            failures.append({"a MAC after the deletion": key})
-    print(f"deleted: {made} of {len(keys)} MACs made", flush=True)
+        error = deletion_error(host, key, name, got)
+        if error:
+            failures.append({"deleted": key, "turn": got[2], "error": error})
+        else:
+            denied += 1
+    print(f"deleted: {denied} of {len(keys)} HMACs denied with SECRET_NOT_FOUND", flush=True)
 
     # The pattern goes over stdin, so it is in no command line.
     for n in sorted(ms):
