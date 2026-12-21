@@ -134,7 +134,7 @@ directory, move it aside or remove it after saving any results you need.
 
 | Script | Purpose |
 | --- | --- |
-| `verify-compatibility.py` | Released logs and components through a candidate binary |
+| `verify-compatibility.py` | Released logs and components through a candidate binary. After identity replay and before sending new messages, it compares the live counter, notes and downstream counter with the release's observations. It then lists the notes to check both texts in order, not just the row count. |
 | `verify-cluster-migration.py` | A released v0.1.0 node becomes member 1 of a cluster through a candidate binary: its log stays an unchanged prefix, its turns keep their ids on every member, and its actors stay on shard 0 (M16) |
 | `compatibility-contracts.py` | Backward compatibility of the published JSON contracts |
 | `compatibility-corpus.py`, `promote-compatibility-corpus.py` | Records released data under `tests/compatibility/` |

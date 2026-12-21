@@ -168,16 +168,6 @@ def check_history(daemon, manifest, turns):
             raise Violation(f"turn {turn} does not read as it did before the migration")
 
 
-def check_actors(daemon, observations):
-    """The released actors have the turns, state and SQL tables they had."""
-    for name in ("counter", "notes", "sink"):
-        released = observations[name]
-        actor = f"{released['actor']['kind']}/{released['actor']['key']}"
-        now = corpus.checked_api(daemon, "GET", f"/v1/actors/{actor}")
-        if {field: now.get(field) for field in released} != released:
-            raise Violation(f"{actor} is not as {RELEASE} left it: {now}")
-
-
 def send(daemon, actor, expected, name, text=""):
     """One turn that replies `expected`; its id."""
     answer = corpus.message(daemon, actor, name, text)
@@ -227,7 +217,7 @@ def migrate(args, case, manifest, source, members):
     if [f"main:{view['lsn']}" for view in turns.values()] != list(turns):
         raise Violation("the single node does not read the released turns under their ids")
     check_history(daemon, manifest, turns)
-    check_actors(daemon, observations)
+    corpus.check_actors(daemon, observations)
     daemon.stop()
     check_prefix(released, first.log)
 
@@ -240,7 +230,7 @@ def migrate(args, case, manifest, source, members):
     wait_for("three voters on every shard", lambda: settled(members), seconds=180, retry=(AssertionError,))
 
     check_history(daemon, manifest, turns)
-    check_actors(daemon, observations)
+    corpus.check_actors(daemon, observations)
     follows = check_follows(daemon, manifest, engine)
     new_turns = {}
     for actor, expected, *message in (("counter/a", "7", "increment"), ("notes/a", "2", "count"),
