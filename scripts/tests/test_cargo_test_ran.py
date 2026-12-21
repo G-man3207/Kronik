@@ -5,12 +5,12 @@ ignored root test would leave `ci.sh foreign` green without running it. The
 cargo here is a stand-in that filters its test names by substring, as libtest
 does, and records its arguments.
 """
-from pathlib import Path
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 CARGO = f"""#!{sys.executable}
@@ -18,7 +18,7 @@ import os, sys
 names = ["sys::tests::a_launcher_mounts_its_root", "supervisor::tests::a_new_actor_reclaims_its_cgroup"]
 with open(os.environ["ARGS"], "w") as record:
     record.write("\\n".join(sys.argv[1:]))
-ran = [name for name in names if sys.argv[-1] in name]
+ran = names if len(sys.argv) == 3 else [name for name in names if sys.argv[-1] in name]
 print(f"running {{len(ran)}} tests")
 for name in ran:
     print(f"test {{name}} ... {{os.environ['RESULT']}}")
@@ -36,9 +36,17 @@ class CargoTestRan(unittest.TestCase):
             env = {**os.environ, "PATH": f"{directory}:{os.environ['PATH']}",
                    "ARGS": str(Path(directory) / "args"), "RESULT": result, "STATUS": str(status)}
             run = subprocess.run(["bash", str(ROOT / "scripts/cargo-test-ran.sh"), *args],
-                                 env=env, capture_output=True, text=True, timeout=60)
+                                 env=env, capture_output=True, text=True, timeout=60, check=False)
             record = Path(directory) / "args"
             return run, record.read_text().split("\n") if record.exists() else None
+
+    def test_an_unfiltered_run_needs_a_passing_test(self):
+        run, args = self.run_script()
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(args, ["test", "--locked"])
+        run, _ = self.run_script(result="ignored")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("no test ran", run.stderr)
 
     def test_a_filter_that_ran_a_test_passes_and_reaches_cargo_test(self):
         run, args = self.run_script("sys::tests", "-p", "kronik-foreign", "--lib")

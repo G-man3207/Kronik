@@ -10,7 +10,7 @@ check below runs from the repository root; the tool requirements are in
 | Script | Purpose |
 | --- | --- |
 | `ci.sh` | Runs the CI steps locally, with the same commands as `ci.yml` |
-| `cargo-test-ran.sh` | `cargo-test-ran.sh FILTER [ARGS...]` runs `cargo test --locked ARGS FILTER` and fails unless a test whose name contains `FILTER` passed: a filter that matches nothing exits 0 (`ci.sh foreign` and `sdks`) |
+| `cargo-test-ran.sh` | `cargo-test-ran.sh [FILTER [ARGS...]]` runs `cargo test --locked ARGS FILTER` and requires a passing test matching `FILTER`. Without arguments it runs the whole project and requires at least one passing test (`ci.sh foreign`, `sdks` and `ts`). |
 | `go-test-ran.sh` | `go-test-ran.sh [-run NAME[\|NAME...]] [ARGS...]` runs `go test -v ARGS`, with `-run '^(NAME\|...)$'` when names are given, and fails unless each named test passed, or without names a test passed, and when a test was skipped: a filter that matches nothing, a skip and a package without test files exit 0 (`ci.sh sdks`) |
 | `unittest-ran.sh` | `unittest-ran.sh [ARGS...]` runs `python3 -m unittest discover ARGS` and fails unless it ran a test and skipped none: a skip exits 0, and before Python 3.12 so does a discovery that finds no test (`ci.sh sdks` and `action`) |
 | `lib.sh` | Shell helpers that the other scripts and the demos source |
@@ -85,7 +85,7 @@ directory, move it aside or remove it after saving any results you need.
 
 | Script | Checks |
 | --- | --- |
-| `e2e-init.sh` | `kronik init` projects in every language |
+| `e2e-init.sh` | Creates, tests and builds each selected `kronik init` project. Set `E2E_INIT_LANGS` to a whitespace-separated list of `ts`, `rust`, `python` and `go` (default: `ts rust`). An empty list or an unknown language fails before the work directory is touched. Each project must pass a test; a successful build alone does not count. |
 | `e2e-webhook-relay.sh` | The webhook-relay example |
 | `e2e-acme-pebble.sh` | Gateway certificates from an ACME CA (Pebble), and the renewal of a short-lived one (about 3.5 minutes) |
 | `e2e-keys.py`, `e2e-secrets.py`, `e2e-pkcs11.py` | M23: key and secret backends against emulators and SoftHSM2 |
