@@ -6,11 +6,9 @@ order ci.sh lists them, since a later step of a job can use what an earlier
 one built. A step that skips with a message where its environment is missing
 (foreign without root and runsc, s3 without docker, identity's todo-ts
 without libfaketime) must run with its variable set to `require`, so that CI
-never passes by skipping. The workflow step that runs it sets the variable in
-its `run:` commands, or the innermost `env:` that names the variable (the
-step's, its job's or the workflow's) sets it: a step's `env:` does not reach
-the other steps of its job. The workflow is read as text, so the check needs
-no YAML library.
+never passes by skipping. Check literal commands in `run:` with their own
+assignments, preceding exports and inherited `env:` values. The workflow is
+read as text, so the check needs no YAML library.
 """
 
 import pathlib
@@ -71,43 +69,94 @@ def job_steps(job):
     return found
 
 
-def calls(text, steps):
-    """The ci.sh steps that the commands in `text` run, in order."""
-    runs = []
-    for line in re.sub(r"\\\n[ \t]*", " ", text).splitlines():
-        if line.lstrip().startswith("#"):
-            continue
-        match = re.search(r"\bscripts/ci\.sh\b(.*)", line)
-        if match is None:
-            continue
-        lexer = shlex.shlex(match.group(1), posix=True, punctuation_chars=";&|()<>")
-        lexer.whitespace_split = True
-        args = []
-        for arg in lexer:
-            if arg and arg[0] in ";&|()<>":
-                break
-            args.append(arg)
-        runs.extend(args or steps)
-    return runs
-
-
 REQUIRED = {"foreign": "KRONIK_FOREIGN_TESTS", "s3": "KRONIK_TEST_S3",
             "identity": "KRONIK_TEST_FAKETIME"}
 
 
-def requires(run, envs, variable):
-    """Whether a step sets `variable` to `require` in its `run:` commands, or
-    the first of `envs`, innermost first, that names it sets it to `require`.
-    A comment that names it does not count."""
-    def code(text):
-        return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
-    setting = rf"\b{variable}(?:=|:[ \t]*)[\"']?require\b"
-    if re.search(setting, code(run)):
-        return True
-    for env in envs:
-        if re.search(rf"\b{variable}[ \t]*:", code(env)):
-            return re.search(setting, code(env)) is not None
-    return False
+def environment(fields):
+    """The guarded variables declared in this workflow, job or step's env mapping."""
+    return {name: bool(re.fullmatch(r"""\s*(?:require|'require'|"require")(?:\s+#.*)*\s*""", value))
+            for name, value in keys(fields.get("env", "")).items() if name in REQUIRED.values()}
+
+
+def commands(run):
+    """Literal commands in a run block, excluding comments and failure handlers."""
+    for line in re.sub(r"\\\n[ \t]*", " ", run).splitlines():
+        lexer = shlex.shlex(line, posix=True, punctuation_chars=";&|()<>")
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        words: list[str] = []
+        for word in lexer:
+            if word in (";", "&&"):
+                if words:
+                    yield words
+                    words = []
+            elif word.startswith(("#", "&", "|", "(", ")", "<", ">")):
+                break
+            else:
+                words.append(word)
+        if words:
+            yield words
+
+
+def assignments(words, index, values):
+    while index < len(words) and re.match(r"[A-Za-z_][A-Za-z_0-9]*=", words[index]):
+        name, value = words[index].split("=", 1)
+        values[name] = value == "require"
+        index += 1
+    return index
+
+
+def calls(run, env):
+    """Yield each ci.sh argument list and the requirements in force at that call."""
+    exported = set(env)
+    for words in commands(run):
+        if words[0] == "export":
+            for word in words[1:]:
+                name, assigned, value = word.partition("=")
+                exported.add(name)
+                if assigned:
+                    env[name] = value == "require"
+            continue
+        if words[0] == "unset":
+            for name in words[1:]:
+                exported.discard(name)
+                env.pop(name, None)
+            continue
+
+        local: dict[str, bool] = {}
+        index = assignments(words, 0, local)
+        if index == len(words):
+            env.update(local)
+            continue
+
+        preserve = True
+        if words[index] == "sudo":
+            index += 1
+            preserve = index < len(words) and words[index] in ("-E", "--preserve-env")
+            if preserve:
+                index += 1
+            else:
+                local.clear()
+            index = assignments(words, index, local)
+        if index < len(words) and words[index] == "env":
+            index = assignments(words, index + 1, local)
+        if index < len(words) and words[index] in ("scripts/ci.sh", "./scripts/ci.sh"):
+            if preserve:
+                for name in exported:
+                    local.setdefault(name, env.get(name, False))
+            yield words[index + 1:], local
+
+
+def job_calls(text, defaults):
+    env = defaults | environment(keys(text))
+    for item in job_steps(text):
+        fields = keys(item)
+        run = fields.get("run", "")
+        quoted = re.fullmatch(r"""[ \t]*(['"])(.*)\1(?:\s+#.*)*\s*""", run)
+        if quoted:
+            run = quoted.group(2)
+        yield from calls(run, env | environment(fields))
 
 
 def check(script, workflow):
@@ -115,17 +164,14 @@ def check(script, workflow):
     if match is None:
         raise ValueError("scripts/ci.sh has no default step inventory")
     steps = match.group(1).split()
-    where = {}
-    defaults = keys(workflow).get("env", "")
+    where: dict[str, list[str]] = {}
+    defaults = environment(keys(workflow))
     for job, text in jobs(workflow).items():
         runs = []
-        env = keys(text).get("env", "")
-        for item in job_steps(text):
-            fields = keys(item)
-            envs = (fields.get("env", ""), env, defaults)
-            for step in calls(item, steps):
+        for args, required in job_calls(text, defaults):
+            for step in args or steps:
                 variable = REQUIRED.get(step)
-                if variable and not requires(fields.get("run", ""), envs, variable):
+                if variable and not required.get(variable):
                     raise ValueError(f"job {job} runs {step} without {variable}=require in that step")
                 runs.append(step)
         unknown = sorted(set(runs) - set(steps))

@@ -856,7 +856,10 @@ class CiInventoryTest(unittest.TestCase):
         for name, job in workflow["jobs"].items():
             with self.subTest(job=name):
                 steps = job["steps"]
-                runs = checker["calls"]("\n".join(step.get("run", "") for step in steps), [])
+                runs = []
+                for step in steps:
+                    for args, _ in checker["calls"](step.get("run", ""), {}):
+                        runs.extend(args)
                 self.assertTrue(runs, "every job runs ci.sh steps")
                 (checkout,) = [s for s in steps if s.get("uses", "").startswith("actions/checkout@")]
                 self.assertIs(checkout["with"]["persist-credentials"], False)
