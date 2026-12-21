@@ -15,6 +15,36 @@ import (
 	"kronik.dev/sdk/testkit"
 )
 
+func TestSendAndStateUseLiteralActorKeys(t *testing.T) {
+	raw, err := os.ReadFile("../testdata/testhost-actors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var actors map[string]string
+	if err := json.Unmarshal(raw, &actors); err != nil {
+		t.Fatal(err)
+	}
+	host := testkit.Start(t, testkit.Options{NoDir: true, Wasm: []string{"../../tests/guests/counter.wasm"}})
+	for actor := range actors {
+		host.Send(actor, "store", actor)
+	}
+	for actor, path := range actors {
+		answer := host.API("GET", path, nil)
+		var body struct {
+			State []struct{ Key, Text string }
+		}
+		if err := json.Unmarshal(answer.Body, &body); err != nil {
+			t.Fatal(err)
+		}
+		if answer.Status != 200 || len(body.State) != 1 || body.State[0].Key != "stored" || body.State[0].Text != actor {
+			t.Errorf("GET %s: %d %s", path, answer.Status, answer.Body)
+		}
+		if got := string(host.State(actor)["stored"]); got != actor {
+			t.Errorf("stored by %s = %q", actor, got)
+		}
+	}
+}
+
 func TestAPIRequestsAnswerAsTheSharedFixtureSays(t *testing.T) {
 	raw, err := os.ReadFile("../testdata/testhost-api.json")
 	if err != nil {

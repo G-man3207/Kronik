@@ -16,6 +16,18 @@ CASES = json.loads((ROOT / "sdk" / "testdata" / "testhost-api.json").read_text(e
 
 
 class ApiTest(unittest.TestCase):
+    def test_send_and_state_use_literal_actor_keys(self):
+        actors = json.loads((ROOT / "sdk" / "testdata" / "testhost-actors.json").read_text(encoding="utf-8"))
+        with TestHost.start(dir=None, wasm=[ROOT / "tests" / "guests" / "counter.wasm"]) as host:
+            for actor in actors:
+                host.send(actor, "store", actor)
+            for actor, path in actors.items():
+                with self.subTest(actor=actor):
+                    answer = host.api("GET", path)
+                    self.assertEqual(answer.status, 200, answer.body)
+                    self.assertEqual(answer.body["state"][0]["text"], actor)
+                    self.assertEqual(host.state(actor), {"stored": actor.encode()})
+
     def test_api_requests_answer_as_the_shared_fixture_says(self):
         with TestHost.start(dir=None) as host:
             for case in CASES:

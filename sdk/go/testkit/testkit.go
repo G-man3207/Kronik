@@ -26,6 +26,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"strconv"
@@ -303,11 +304,20 @@ func (h *TestHost) HTTP(method, path string, body any, headers ...Header) *Respo
 	return res
 }
 
+func (h *TestHost) actorPath(actor string) string {
+	h.t.Helper()
+	kind, key, ok := strings.Cut(actor, "/")
+	if !ok || kind == "" || key == "" {
+		h.t.Fatalf("%q is not an actor: expected kind/key (see `kronik explain actor`)", actor)
+	}
+	return "/v1/actors/" + url.PathEscape(kind) + "/" + url.PathEscape(key)
+}
+
 // Send sends the message name with a text body to actor ("kind/key") as the
 // operator and returns the API's answer (outcome, reply, turn_id).
 func (h *TestHost) Send(actor, name, body string) json.RawMessage {
 	h.t.Helper()
-	return h.api("POST", "/v1/actors/"+actor+"/messages", map[string]any{"name": name, "text": body, "reason": "test"})
+	return h.api("POST", h.actorPath(actor)+"/messages", map[string]any{"name": name, "text": body, "reason": "test"})
 }
 
 // SendReply sends like [TestHost.Send] and returns the reply's text.
@@ -402,7 +412,7 @@ func (h *TestHost) State(actor string) map[string][]byte {
 			Base64 string `json:"base64"`
 		} `json:"state"`
 	}
-	if err := json.Unmarshal(h.api("GET", "/v1/actors/"+actor, nil), &answer); err != nil {
+	if err := json.Unmarshal(h.api("GET", h.actorPath(actor), nil), &answer); err != nil {
 		h.t.Fatal(err)
 	}
 	state := make(map[string][]byte, len(answer.State))
