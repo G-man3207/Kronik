@@ -881,6 +881,9 @@ async fn failed_fetch() {
     }
 }
 
+/// Time stands still while the leader commits with one follower: on a slow
+/// disk an fsync of that follower can outlast these tests' 100 ms election
+/// timeout, and check-quorum would depose the leader (#2406).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replica_away_past_retention_catches_up_from_a_snapshot() {
     within(past_retention()).await.expect("in time");
@@ -893,9 +896,11 @@ async fn past_retention() {
     let near = 6 - leader - away;
     let g = c.group(leader);
     c.net.cut.lock().unwrap().insert(away);
+    c.net.still.store(true, Ordering::Relaxed);
     for n in 1..=60 {
         g.propose(policy(n)).await.unwrap();
     }
+    c.net.still.store(false, Ordering::Relaxed);
     let commit = g.commit();
     committed_until(&c.group(near), commit).await;
     let had = c.group(away).status().last;
@@ -1011,7 +1016,8 @@ async fn behind_the_cache() {
 /// `MAX_RECORD` is sent that record alone: in one append with them it is
 /// over the `/raft` body limit, the receiver refuses it, and the leader
 /// packs the same append again (#1413). From the leader's disk, and from
-/// a cache that holds the record.
+/// a cache that holds the record. Time stands still from the cut on, as in
+/// [`a_replica_away_past_retention_catches_up_from_a_snapshot`].
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_max_record_behind_other_entries_replicates() {
     for cache in [SMALL_CACHE, 256 << 20] {
@@ -1029,6 +1035,7 @@ async fn max_record_behind_others(cache: usize) {
     committed_until(&c.group(behind), 1).await;
 
     c.net.cut.lock().unwrap().insert(behind);
+    c.net.still.store(true, Ordering::Relaxed);
     let text = |len: usize| {
         Record::Policy(pb::Policy {
             epoch: 1,
@@ -1045,7 +1052,6 @@ async fn max_record_behind_others(cache: usize) {
     // Writing and reading it outlasts these tests' 100 ms election timeout,
     // and check-quorum would depose a busy leader: time stands still while
     // the record moves, and the replies drive the catch-up.
-    c.net.still.store(true, Ordering::Relaxed);
     let last = g.propose(max).await.unwrap();
     committed_until(&g, last).await;
     c.net.cut.lock().unwrap().remove(&behind);
@@ -1064,7 +1070,9 @@ async fn max_record_behind_others(cache: usize) {
 
 /// A follower behind more entries than one append holds catches up without
 /// a refused append after each append that went short: the leader's cursor
-/// follows the entries it sent, not the window it named (#1541).
+/// follows the entries it sent, not the window it named (#1541). Time stands
+/// still from the cut on, as in
+/// [`a_replica_away_past_retention_catches_up_from_a_snapshot`].
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_catch_up_past_one_append_is_not_refused_after_each_short_one() {
     for cache in [SMALL_CACHE, 256 << 20] {
@@ -1082,6 +1090,7 @@ async fn short_appends_catch_up(cache: usize) {
     committed_until(&c.group(behind), 1).await;
 
     c.net.cut.lock().unwrap().insert(behind);
+    c.net.still.store(true, Ordering::Relaxed);
     // About 1 MiB each: seven go in one append.
     let mut last = 0;
     for _ in 0..24 {
@@ -1094,7 +1103,6 @@ async fn short_appends_catch_up(cache: usize) {
     }
     committed_until(&g, last).await;
     // The replies alone drive the catch-up: no heartbeat sends past them.
-    c.net.still.store(true, Ordering::Relaxed);
     c.net.replies.lock().unwrap().clear();
     c.net.cut.lock().unwrap().remove(&behind);
     g.tick();
