@@ -628,11 +628,12 @@ This section is the contract for `kronik-policy`.
   does (#1798). Both Markdown views show that evaluation. If it requires
   approval and no approval names the file's hash, `proposal status`
   suggests `kronik approve` even if an earlier diff was approved.
-  An approval the log holds for the file, recovered
-  after the process stopped before the proposal recorded it, names the
-  file the same way, with the proposal's sample only when the proposal
-  described the file. Without a sample, an approval holds for that exact
-  diff alone.
+  If the process stops after logging an approval but before saving it in
+  `proposal.json`, recovery takes the latest completed approval for the
+  file's hash after the cached approval's LSN (#2220). A request or an
+  approval of another diff does not replace the cached approval. The
+  recovered approval keeps the proposal's sample only when the proposal
+  described the file. Without a sample, it holds for that exact diff alone.
 - **`promote`** (refused with `BAD_REQUEST` for a proposal replayed in
   isolated mode alone with a sample below 100%, §6):
   1. Catch-up: continuous replay continues from `verified_through_lsn` to

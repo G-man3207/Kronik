@@ -1775,11 +1775,8 @@ impl Proposals {
         let (deployments, approvals) = {
             let db = self.node.store().db();
             let deployments = db.deployments().map_err(internal)?;
-            let approvals = if meta.approved.is_none() {
-                db.approvals(&meta.id).map_err(internal)?
-            } else {
-                Vec::new()
-            };
+            let after = meta.approved.as_ref().map_or(0, |a| a.lsn);
+            let approvals = db.approvals_after(&meta.id, after).map_err(internal)?;
             (deployments, approvals)
         };
         let promoted = deployments.into_iter().find(|(_, d)| {
@@ -1811,14 +1808,13 @@ impl Proposals {
                 }));
             }
             changed = true;
-        } else if meta.approved.is_none()
+        } else if !approvals.is_empty()
             && let Some(bytes) = &saved
         {
-            let hash = blake3::hash(bytes).as_bytes().to_vec();
+            let hash = blake3::hash(bytes);
             let approval = approvals
                 .into_iter()
-                .rev()
-                .find(|(_, a)| !a.request && a.diff_hash == hash);
+                .rfind(|(_, a)| !a.request && a.diff_hash.as_slice() == hash.as_bytes());
             if let Some((lsn, _)) = approval {
                 let d: diff::Diff = serde_json::from_slice(bytes).map_err(internal)?;
                 // As `approve` would have: under the policy in force, for

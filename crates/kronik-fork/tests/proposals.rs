@@ -1513,16 +1513,7 @@ fn a_promote_stopped_after_its_switch_is_checked_against_the_deployment() {
     );
 }
 
-/// Issues #1708 and #1798: a proposal and a real promote's catch-up over
-/// it. The policy allows the first three inputs and requires approval
-/// once catch-up includes the fourth. The refused promote saves that diff.
-/// Returns the proposal as made, its original `diff.json` and
-/// `proposal.json`, and the catch-up's `diff.json`.
-fn caught_up(
-    p: &Proc,
-    props: &Arc<Proposals>,
-    dir: &std::path::Path,
-) -> (Proposal, Vec<u8>, Vec<u8>, Vec<u8>) {
+fn propose_small_window(p: &Proc, props: &Arc<Proposals>) -> Proposal {
     let rules = r#"
         [[rule]]
         name = "review-larger-window"
@@ -1536,6 +1527,20 @@ fn caught_up(
     }
     let prop = propose(p, props, "counter-step2", DiffOptions::default());
     assert_eq!(prop.policy["outcome"], "allow");
+    prop
+}
+
+/// Issues #1708 and #1798: a proposal and a real promote's catch-up over
+/// it. The policy allows the first three inputs and requires approval
+/// once catch-up includes the fourth. The refused promote saves that diff.
+/// Returns the proposal as made, its original `diff.json` and
+/// `proposal.json`, and the catch-up's `diff.json`.
+fn caught_up(
+    p: &Proc,
+    props: &Arc<Proposals>,
+    dir: &std::path::Path,
+) -> (Proposal, Vec<u8>, Vec<u8>, Vec<u8>) {
+    let prop = propose_small_window(p, props);
     let branch = dir.join("branches").join(&prop.id);
     let made = std::fs::read(branch.join("diff.json")).unwrap();
     let before = std::fs::read(branch.join("proposal.json")).unwrap();
@@ -1689,6 +1694,55 @@ fn a_proposal_takes_the_diff_file_saved_without_it() {
     let got = props_get(&p, &props, &prop.id);
     on_the_file(&got);
     assert_eq!(got.approved, Some(approved));
+}
+
+#[test]
+fn a_committed_reapproval_survives_a_restart_with_the_previous_approval_cached() {
+    let dir = tempdir();
+    let p = Proc::start(dir.path());
+    let props = Arc::new(Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap());
+    let prop = propose_small_window(&p, &props);
+    let id = &prop.id;
+    let (first, _) =
+        p.rt.block_on(props.approve(id, audit(), false, None, None, p.owner()))
+            .unwrap();
+    p.http("a", "increment", "");
+    p.settle();
+    let promote = |dry| p.rt.block_on(props.promote(id, audit(), dry, p.owner()));
+    assert_eq!(
+        promote(false).unwrap_err().code,
+        ErrorCode::ApprovalRequired
+    );
+
+    let (_, old_diff) = props.approvals(id).unwrap().pop().unwrap();
+    p.rt.block_on(p.node.record_approval(old_diff, p.owner()))
+        .unwrap();
+    p.rt.block_on(props.request_approval(id, audit(), false, p.owner()))
+        .unwrap();
+    let caught = props_get(&p, &props, id);
+    assert_ne!(caught.diff_hash, first.diff_hash);
+    assert_eq!(caught.approved, Some(first));
+    assert_eq!(promote(true).unwrap_err().code, ErrorCode::ApprovalRequired);
+
+    let file = dir.path().join("branches").join(id).join("proposal.json");
+    let before = std::fs::read(&file).unwrap();
+    let (second, _) =
+        p.rt.block_on(props.approve(id, audit(), false, Some(&caught.diff_hash), None, p.owner()))
+            .unwrap();
+    drop(props);
+    drop(p);
+    std::fs::write(&file, before).unwrap();
+
+    let p = Proc::reopen(dir.path());
+    let props = Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap();
+    let recovered = props_get(&p, &props, id);
+    assert_eq!(recovered.approved, Some(second));
+    let saved: Proposal = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    assert_eq!(saved.approved, recovered.approved);
+    let result =
+        p.rt.block_on(props.promote(id, audit(), false, p.owner()))
+            .unwrap();
+    assert_eq!(last_deployment(&p).0, result.lsn);
 }
 
 /// Issue #1708: an approve appended its `Approval` of the catch-up's
