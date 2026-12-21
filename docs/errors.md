@@ -813,6 +813,8 @@ A `kronik send` or `kronik dead-letters resend` answers this code after its turn
 
 For a resend the API also returns the recorded turn in `Kronik-Turn-Id`. The admin UI marks the letter resent and shows the reply error.
 
+If `kronik blobs gc` cannot list the branches or read a fork's blob roots, it stops before deleting blobs. Restore read access to the reported path and retry with `kronik blobs gc --dry-run`.
+
 ## KEYSTORE_INCOMPLETE
 
 HTTP status 409, milestone M8. A sealed value's subject key is not in the keystore.

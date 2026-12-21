@@ -326,10 +326,46 @@ fn a_fork_keeps_its_base_and_the_records_after_its_point() {
     assert!(p.node.log_first(&storage).unwrap() > fork_lsn + 2);
     assert_eq!(p.node.blob_floor().unwrap(), fork_lsn + 1);
     assert!(dry(&p).is_empty());
-    p.gc(SweepOptions {
+    let immediate = SweepOptions {
         immediate: true,
         ..Default::default()
-    });
+    };
+    let loose = p.write_upload(b"unrooted even while the fork exists");
+    let stopped = |path: &str| {
+        let error = p.rt.block_on(p.node.blob_gc(immediate)).unwrap_err();
+        assert!(error.message.contains(path), "{error:?}");
+        assert!(p.exists(&base) && p.exists(&after) && p.exists(&loose));
+    };
+
+    let branches = dir.path().join("branches");
+    let saved = dir.path().join("saved");
+    std::fs::rename(&branches, &saved).unwrap();
+    stopped("branches");
+    std::fs::rename(&saved, &branches).unwrap();
+
+    std::fs::rename(&fork, &saved).unwrap();
+    std::os::unix::fs::symlink("f1", &fork).unwrap();
+    stopped("branches/f1");
+    let error = p.node.compact(&storage).unwrap_err();
+    assert!(error.message.contains("branches/f1"), "{error:?}");
+    std::fs::remove_file(&fork).unwrap();
+    std::fs::rename(&saved, &fork).unwrap();
+
+    let file = fork.join("blobs.roots");
+    let proposal = fork.join("proposal.json");
+    std::fs::write(&proposal, format!(r#"{{"fork_lsn":{fork_lsn}}}"#)).unwrap();
+    std::fs::rename(&file, &saved).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    stopped("blobs.roots");
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::remove_file(&proposal).unwrap();
+    std::fs::create_dir(&proposal).unwrap();
+    stopped("proposal.json");
+    std::fs::remove_dir(&proposal).unwrap();
+    std::fs::rename(&saved, &file).unwrap();
+
+    assert_eq!(p.gc(immediate).report.deleted, 1);
+    assert!(!p.exists(&loose));
     assert!(p.exists(&base) && p.exists(&after));
 
     std::fs::remove_dir_all(&fork).unwrap();
@@ -342,10 +378,7 @@ fn a_fork_keeps_its_base_and_the_records_after_its_point() {
     ];
     expected.sort();
     assert_eq!(unrooted, expected);
-    let gone = p.gc(SweepOptions {
-        immediate: true,
-        ..Default::default()
-    });
+    let gone = p.gc(immediate);
     assert_eq!(gone.report.deleted, 2, "{gone:?}");
     assert!(!p.exists(&base) && !p.exists(&after));
 }

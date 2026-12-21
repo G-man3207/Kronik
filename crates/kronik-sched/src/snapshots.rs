@@ -2316,7 +2316,11 @@ impl Node {
         }
         // The pins of the saved responses compaction deleted (M26 §5.4).
         // ... and of saved call outcomes below the blob floor.
-        let floor = self.blob_floor().unwrap_or(first);
+        let floor = if self.blobs.is_some() {
+            self.blob_floor()?
+        } else {
+            first
+        };
         self.store()
             .db()
             .prune_blob_pins(floor)

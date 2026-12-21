@@ -3629,8 +3629,10 @@ The dry run names a reason for each file:
 
 `--immediate` skips the second pass's grace. It stays safe, because leases
 and running turns keep what they use. If the collector cannot list the
-local snapshots or read their manifests, it stops before sweeping blobs,
-even with `--immediate`. Each pass records an `AuditEvent` `blobs.gc`.
+local snapshots or forks, read a snapshot manifest or read a fork's blob
+roots, it stops before sweeping blobs, even with `--immediate`. Check that
+the daemon can read the reported path, then retry with `--dry-run`.
+Each pass records an `AuditEvent` `blobs.gc`.
 
 The metrics:
 - `kronik_blob_objects` and `kronik_blob_bytes`: what the store holds;

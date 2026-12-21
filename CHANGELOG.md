@@ -42,6 +42,10 @@ until the v1.0 compatibility promise takes effect.
   the new service. Protect the backup and turn shipping off before that
   start, then stop the unit and set its new data aside before restoring.
 
+- **Blob collection stops when it cannot read the forks (#2265).**
+  Even with `--immediate`, a failed branch listing or an unreadable fork
+  no longer puts blobs needed only by that fork at risk of deletion.
+
 - **`kronik blobs get` rejects non-blob responses (#2232).** A proxy's
   maintenance page or a 204 response no longer replaces an existing file
   or reaches standard output as a successful download.
