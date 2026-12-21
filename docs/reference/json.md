@@ -8763,9 +8763,7 @@ below it was is unknown, and `frames_written` is null.
     "installed",
     "outcome",
     "members",
-    "steps",
-    "error",
-    "rollback_error"
+    "steps"
   ],
   "type": "object"
 }

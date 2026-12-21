@@ -81,11 +81,11 @@ pub(crate) struct RollOutput {
     /// What the roll did, in order, its rollback included.
     steps: Vec<RollStep>,
     /// The failure that stopped the roll, as the error JSON.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "kronik_api::openapi::error_schema")]
     error: Option<serde_json::Value>,
     /// The failure that stopped the rollback, as the error JSON.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "kronik_api::openapi::error_schema")]
     rollback_error: Option<serde_json::Value>,
 }
@@ -1545,6 +1545,40 @@ mod tests {
             .map(|(m, w)| format!("{m} {w}"))
             .collect();
         (out, error, asked)
+    }
+
+    #[test]
+    fn every_roll_outcome_matches_its_json_schema() {
+        let schema = kronik_api::openapi::generator().into_root_schema_for::<RollOutput>();
+        let url = "file:///kronik/RollOutput.json";
+        let mut schemas = boon::Schemas::new();
+        let mut compiler = boon::Compiler::new();
+        compiler.set_default_draft(boon::Draft::V2020_12);
+        compiler.add_resource(url, schema.to_value()).unwrap();
+        let index = compiler.compile(url, &mut schemas).unwrap();
+
+        let validate = |outcome: &str, out: RollOutput| {
+            let value = serde_json::to_value(out).unwrap();
+            assert_eq!(value["outcome"], outcome);
+            assert_eq!(
+                value.get("error").is_some(),
+                matches!(outcome, "rolled_back" | "stopped")
+            );
+            assert_eq!(value.get("rollback_error").is_some(), outcome == "stopped");
+            if let Err(e) = schemas.validate(&value, index) {
+                panic!("{outcome} does not match the roll schema:\n{e:#}");
+            }
+        };
+        let seen = views([A; 3], &[], &[1, 2, 3]);
+        let failed_check = format!("check {B}");
+        let failed_switch = format!("switch {A}");
+        validate("planned", planned(&seen, [B; 3]).unwrap());
+        validate("completed", roll(&[]).0);
+        validate("rolled_back", roll(&[(3, &failed_check)]).0);
+        validate(
+            "stopped",
+            roll(&[(3, &failed_check), (2, &failed_switch)]).0,
+        );
     }
 
     fn forward(m: NodeId) -> Vec<String> {
