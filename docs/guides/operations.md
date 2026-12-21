@@ -1661,9 +1661,10 @@ turn before it is acknowledged. The member that leads a shard runs its turns. Th
 leaderships spread over the members, and another member takes a shard over
 within a few seconds when its leader fails. Messages between actors of
 different shards arrive once, and a grant's `--rate` holds for the whole
-cluster. A cluster of more than one shard refuses state rebases
-(`NOT_IMPLEMENTED`); `--shards 1` keeps one replicated log with them, for
-durability and failover without more throughput.
+cluster. A cluster of more than one shard refuses state rebases and
+[deployment watches](#watching-a-deployment) (`NOT_IMPLEMENTED`);
+`--shards 1` supports both on one replicated log, for durability and
+failover without more throughput.
 
 Each member needs:
 
@@ -2701,7 +2702,15 @@ revealed secret values are replaced with `[secret:<name>]`.
 
 ## Watching a deployment
 
-After `kronik promote`, watch the new code against the traffic before it:
+**With more than one shard**, monitor traffic across all shards separately.
+The watch can see only shard 0, which can be idle while other shards fail.
+`kronik watch` (including `--dry-run`) returns `NOT_IMPLEMENTED`. At
+restart, an unfinished watch becomes `failed` with that error and no
+metrics. It cannot alert or roll back. Check `kronik watches show <id>`;
+a `done` result from an older version covered only shard 0 on such a cluster.
+
+On a standalone node or a one-shard cluster, watch the new code after
+`kronik promote` against the traffic before it:
 
 ```sh
 kronik watch <epoch> --for 10m --reason "after promote"

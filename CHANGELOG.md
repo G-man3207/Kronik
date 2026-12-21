@@ -17,6 +17,11 @@ until the v1.0 compatibility promise takes effect.
   version left an unmarked directory, save any results you need and move
   it aside or choose a new path. See [Scripts](scripts/README.md#milestone-acceptance).
 
+- **Deployment watches refuse partial traffic (#2235).** With more than
+  one shard, `kronik watch` and its dry run return `NOT_IMPLEMENTED`, and
+  unfinished watches fail at restart. Shard 0 alone could miss failures
+  elsewhere or trigger an unwarranted rollback.
+
 - **`kronik upgrade check` replays dead letters sent to undeployed kinds
   (#2225).** The check no longer reports `STORAGE_CORRUPT` for a delivery
   that failed with `ACTOR_NOT_FOUND` before any code ran. It compares the

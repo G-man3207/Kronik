@@ -474,8 +474,25 @@ impl Watches {
         self
     }
 
-    /// Resumes every watch still `watching`: it recomputes its metrics from
-    /// the log, and its `GuardTriggered` records decide what is left.
+    fn check_coverage(&self) -> Result<(), ApiError> {
+        let Some(shards) = self.node.cluster_shards() else {
+            return Ok(());
+        };
+        Err(ApiError::new(
+            ErrorCode::NotImplemented,
+            format!(
+                "deployment watches see only shard 0 of {shards} shards; \
+                 traffic on the other shards is unknown"
+            ),
+        )
+        .with_hint(
+            "Monitor all shards separately. Use `kronik watch` only on a standalone node \
+             or a cluster with one shard.",
+        ))
+    }
+
+    /// Resumes unfinished watches from the log. Without full shard coverage
+    /// they fail before the daemon serves their status.
     pub fn start(self) -> Arc<Watches> {
         let this = Arc::new(self);
         let ids: Vec<String> = lock(&this.watches)
@@ -484,7 +501,18 @@ impl Watches {
             .map(|w| w.id.clone())
             .collect();
         for id in ids {
-            drop(this.spawn(id));
+            if let Err(error) = this.check_coverage() {
+                tracing::error!(watch = %id, %error, "the watch cannot resume");
+                if let Err(e) = this.update(&id, |w| {
+                    w.status = "failed".into();
+                    w.metrics = None;
+                    w.error = Some(error);
+                }) {
+                    tracing::error!(watch = %id, error = %e, "could not save the failed watch");
+                }
+            } else {
+                drop(this.spawn(id));
+            }
         }
         this
     }
@@ -502,12 +530,11 @@ impl Watches {
     }
 
     /// Changes the watch `id` and saves it.
-    fn update(&self, id: &str, f: impl FnOnce(&mut Watch)) -> Result<Watch, ApiError> {
+    fn update(&self, id: &str, f: impl FnOnce(&mut Watch)) -> Result<(), ApiError> {
         let mut watches = lock(&self.watches);
         let w = watches.get_mut(id).ok_or_else(|| not_found(id))?;
         f(w);
-        self.save(w)?;
-        Ok(w.clone())
+        self.save(w)
     }
 
     pub fn list(&self) -> Vec<Watch> {
@@ -546,6 +573,7 @@ impl Watches {
                 "Name how long to watch, up to 24h: kronik watch <epoch> --for 10m --reason \"...\"",
             ));
         }
+        self.check_coverage()?;
         let deployments = self.node.store().db().deployments().map_err(internal)?;
         let Some((lsn, d)) = deployments.iter().find(|(_, d)| d.epoch == epoch).cloned() else {
             return Err(ApiError::new(

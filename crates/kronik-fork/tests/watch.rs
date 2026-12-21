@@ -7,12 +7,16 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
 
 mod common;
+#[path = "../../kronik-sched/tests/common/shards.rs"]
+mod shards;
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use common::*;
 use kronik_core::error::ErrorCode;
+use kronik_core::ids::ActorRef;
 use kronik_fork::proposal::Proposals;
 use kronik_fork::watch::{EVAL_ERROR, MAX_FOR_MS, Triggered, Watch, Watches};
 use kronik_proto::Record;
@@ -100,6 +104,92 @@ fn rollbacks(p: &Proc) -> Vec<pb::Deployment> {
 fn get_n(p: &Proc, n: usize) {
     for _ in 0..n {
         p.http("a", "get", "");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_watch_never_judges_a_cluster_by_shard_zero_alone() {
+    for failures_on_zero in [false, true] {
+        let dir = tempdir();
+        let two = shards::Two::start(dir.path()).await;
+        let zero = &two.zero;
+        let owner = || zero.local_operator_authority().unwrap();
+        for name in ["counter", "counter-fail-get"] {
+            let wasm = std::fs::read(guest(name)).unwrap();
+            zero.deploy(&wasm, audit(), false, owner()).await.unwrap();
+        }
+        two.copy().await;
+        let epoch = zero.epoch();
+        let props = Arc::new(Proposals::open(zero.clone(), dir.path().to_owned()).unwrap());
+        let open = || Watches::open(zero.clone(), props.clone(), dir.path().to_owned()).unwrap();
+
+        two.link.shards.store(1, Ordering::SeqCst);
+        let single = open().with_interval(Duration::from_secs(3600)).start();
+        let pending = single
+            .watch(epoch, 60_000, audit(), false, false, owner())
+            .await
+            .unwrap();
+        shards::until("the single-shard watch measured zero traffic", || {
+            single
+                .get(&pending.id)
+                .unwrap()
+                .metrics
+                .is_some_and(|m| m["after"]["turns"] == 0)
+        })
+        .await;
+
+        two.link.shards.store(2, Ordering::SeqCst);
+        let traffic = if failures_on_zero {
+            [("zero", 3, 17), ("one", 0, 60)]
+        } else {
+            [("zero", 0, 0), ("one", 20, 0)]
+        };
+        for (key, failures, successes) in traffic {
+            let actor = ActorRef::new("counter", key).unwrap();
+            for i in 0..failures + successes {
+                let op = if i < failures { "get" } else { "increment" };
+                let turn = zero
+                    .send(actor.clone(), msg(op, ""), audit(), false, owner())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(turn.turn_id.shard, u32::from(key == "one"));
+                assert_eq!(turn.committed(), i >= failures);
+            }
+        }
+
+        two.link.shards.store(1, Ordering::SeqCst);
+        let local = single
+            .watch(epoch, 60_000, audit(), true, false, owner())
+            .await
+            .unwrap();
+        assert_eq!(
+            !error_rate_up(&local.triggered).is_empty(),
+            failures_on_zero
+        );
+        drop(single);
+
+        two.link.shards.store(2, Ordering::SeqCst);
+        two.link.one_down.store(!failures_on_zero, Ordering::SeqCst);
+        let head = zero.applied_lsn();
+        let watches = open().start();
+        let failed = watches.get(&pending.id).unwrap();
+        assert_eq!(failed.status, "failed");
+        assert!(failed.metrics.is_none());
+        assert!(failed.triggered.is_empty());
+        assert_eq!(open().get(&pending.id).unwrap(), failed);
+        for dry_run in [true, false] {
+            let error = watches
+                .watch(epoch, 60_000, audit(), dry_run, false, owner())
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::NotImplemented);
+            assert!(error.message.contains("shard 0"), "{error}");
+            assert_eq!(failed.error.as_ref(), Some(&error));
+        }
+        assert_eq!(watches.list(), [failed]);
+        assert_eq!(zero.applied_lsn(), head);
+        assert_eq!(zero.epoch(), epoch);
     }
 }
 

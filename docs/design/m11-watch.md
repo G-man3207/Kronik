@@ -98,6 +98,11 @@ the file; `policy test` evaluates the rules only.
 
 ## 3. The watch job
 
+A watch needs a standalone node or a one-shard cluster. With more than
+one shard, the watch endpoint returns `NOT_IMPLEMENTED` (501), even for a
+dry run. At startup, unfinished watches fail with that error instead of
+resuming. See [ADR 0024](../adr/0024-watch-guards.md).
+
 `POST /v1/deployments/{epoch}/watch` (scope `promote`) checks the
 deployment, `0 < for_ms <= 86400000` (24h), and that no later deployment
 touched any of its kinds (`BAD_REQUEST` otherwise: a guard's rollback
@@ -145,9 +150,10 @@ caller and reason in the watch (`stopped`). It takes the same lock as an
 evaluation that acts, so once it returns the watch writes no record and
 rolls nothing back. A watch that is over answers `BAD_REQUEST`.
 
-**Restart.** At startup every watch still `watching` resumes: it rescans
-the log from the start. Its `GuardTriggered` records (matched by
-`watch_id`) decide which guards already fired. A rollback deployment
+**Restart.** On a supported node every watch still `watching` resumes
+at startup: it rescans the log from the start. Its `GuardTriggered`
+records (matched by `watch_id`) decide which guards already fired.
+A rollback deployment
 whose audit reason starts with `watch <id>:` but has no `GuardTriggered`
 yet (the daemon stopped between the two) is recorded for the guard its
 reason names, whatever the guards say now, and the watch ends

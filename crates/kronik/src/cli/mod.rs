@@ -180,6 +180,7 @@ pub enum Command {
     Rollback(fork::RollbackArgs),
     /// Watch a deployment's error rate and latency against the window
     /// before it; the policy's guards alert or roll back (M11).
+    /// Not available with more than one shard.
     Watch(fork::WatchArgs),
     /// List the watches, or show one.
     #[command(subcommand)]
