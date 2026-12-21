@@ -514,6 +514,12 @@ as it was; after it, do not start it; and when a tree it moved aside could
 not be put back, that tree is in `<data-dir>/.restore/previous`, which the
 next restore puts back first.
 
+Restoring `main` sets aside existing local forks, previews, proposals and
+diffs in a new private `<data-dir>/pre-restore-forks-<number>/`. The command
+prints its path on stderr, including with `--json`. They are not loaded
+against the recovered history. To leave the previous installation untouched,
+restore into an empty `--data-dir` instead of using `--force`.
+
 When the source node is gone and its newest backup lacks a subject's key
 (it ships within a minute of a new subject's first value),
 `--allow-missing-keys` installs that backup anyway: only the listed

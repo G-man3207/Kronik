@@ -205,6 +205,44 @@ fn the_restore_marker_is_durable_before_state_db_is_replaced() {
     assert_eq!(marker["through_lsn"], 7);
 }
 
+#[test]
+fn repeated_restores_set_forks_aside_privately_without_touching_other_branches() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let branches = data.join("branches");
+    let roots = kronik_sched::blob_gc::FORK_ROOTS;
+    std::fs::create_dir_all(branches.join("other")).unwrap();
+    std::fs::write(branches.join("other/state.db"), GOOD).unwrap();
+    std::fs::create_dir(branches.join("main")).unwrap();
+    assert_eq!(super::archive_forks(data).unwrap(), None);
+
+    let save = |bytes: &[u8]| {
+        std::fs::create_dir(branches.join("review")).unwrap();
+        std::fs::write(branches.join("review/proposal.json"), bytes).unwrap();
+        std::fs::create_dir(branches.join("unfinished")).unwrap();
+        std::fs::write(branches.join("unfinished").join(roots), bytes).unwrap();
+        super::archive_forks(data).unwrap().unwrap()
+    };
+    let first = save(b"first");
+    let second = save(b"second");
+    for (archive, expected) in [(first, "first"), (second, "second")] {
+        let mode = archive.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        for path in [
+            archive.join("review/proposal.json"),
+            archive.join("unfinished").join(roots),
+        ] {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), expected);
+        }
+    }
+    assert_eq!(
+        std::fs::read(branches.join("other/state.db")).unwrap(),
+        GOOD
+    );
+}
+
 const PREVIOUS_SEGMENT: &[u8] = b"previous-log-segment";
 const PREVIOUS_ACTOR: &[u8] = b"previous-actor-rows";
 

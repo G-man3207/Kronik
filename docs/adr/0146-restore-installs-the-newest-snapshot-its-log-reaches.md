@@ -143,3 +143,21 @@ bring back the state. That drops history which the operator has not agreed to
 lose, so it stays a manual step on a copy of the bucket. The
 [operations guide](../guides/operations.md#shipping-to-object-storage)
 describes it.
+
+## Amendment (2026-12-21): local forks belong to the previous history
+
+A restore of `main` into a used directory could show a promotion beyond the
+recovered log's end (#2226). Forks, including previews and proposals, live
+beside `main`, not in the backup. Matching a deployment LSN cannot prove
+that a saved diff or approval belongs to the restored history.
+
+After validation and replacement of the log, before publishing `state.db`,
+move the fork directories identified by `proposal.json` or `blobs.roots`
+(ADR 0120) into a fresh private directory outside `branches/` and `.restore/`.
+Sync the new directory's parent before the moves and both directories
+afterwards. A retry never overwrites an earlier archive. A failure during
+the moves is an interrupted install, not a refusal before replacement.
+
+This preserves the files without reloading them or pinning the new log's
+blobs. They are offline copies, not working forks; the operator must protect
+and retire them separately.

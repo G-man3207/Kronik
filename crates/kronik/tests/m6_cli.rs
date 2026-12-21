@@ -860,6 +860,128 @@ fn restore_refuses_an_existing_directory_and_dry_run_writes_nothing() {
 }
 
 #[test]
+fn restoring_main_sets_aside_proposals_from_the_previous_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let bucket = tempfile::tempdir().unwrap();
+    let url = format!("file://{}", bucket.path().display());
+    let deployments = |s: &Serve| s.run(&["--json", "deployments", "list"]).json();
+    let serve = Serve::start(dir.path());
+    assert_eq!(serve.run(&["deploy", COUNTER, "--reason", "v1"]).code, 0);
+    assert_eq!(
+        serve
+            .run(&["send", "counter/a", "increment", "--reason", "traffic"])
+            .code,
+        0
+    );
+    let before = deployments(&serve);
+    assert_eq!(
+        serve
+            .run(&["snapshot", "create", "--reason", "backup"])
+            .code,
+        0
+    );
+    drop(serve);
+    ship_now(&data, &url);
+
+    let propose = |s: &Serve| {
+        let out = s.run(&["--json", "propose", COUNTER_STEP2, "--reason", "v2"]);
+        assert_eq!(out.code, 0, "{out:?}");
+        out.json()["proposal"]["id"].as_str().unwrap().to_owned()
+    };
+    let serve = Serve::start(dir.path());
+    let id = propose(&serve);
+    let promoted = serve.run(&["promote", &id, "--reason", "ship v2"]);
+    assert_eq!(promoted.code, 0, "{promoted:?}");
+    assert_eq!(deployments(&serve)["deployments"][1]["cause"], "promote");
+    drop(serve);
+    let local = data.join("branches").join(&id);
+    let meta = std::fs::read(local.join("proposal.json")).unwrap();
+    let diff = std::fs::read(local.join("diff.json")).unwrap();
+
+    let dry_run = kronik(&[
+        "restore",
+        "--dry-run",
+        "--force",
+        "--from",
+        &url,
+        "--data-dir",
+        data.to_str().unwrap(),
+    ]);
+    assert_eq!(dry_run.code, 0, "{dry_run:?}");
+    assert!(dry_run.stdout.contains("would be set aside"));
+    assert!(local.join("proposal.json").is_file());
+    let force = |from: &str| {
+        kronik(&[
+            "--json",
+            "restore",
+            "--from",
+            from,
+            "--force",
+            "--data-dir",
+            data.to_str().unwrap(),
+        ])
+    };
+    let empty = tempfile::tempdir().unwrap();
+    let failed = force(&format!("file://{}", empty.path().display()));
+    assert_eq!(failed.code, 1, "{failed:?}");
+    assert!(
+        failed.json()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no snapshot")
+    );
+    let serve = Serve::start(dir.path());
+    let show = ["--json", "proposals", "show", &id];
+    assert_eq!(serve.run(&show).json()["status"], "promoted");
+    assert_eq!(serve.run(&["diff", "show", &id]).code, 0);
+    drop(serve);
+
+    let restored = force(&url);
+    assert_eq!(restored.code, 0, "{restored:?}");
+    let archive = data.join("pre-restore-forks-1");
+    assert!(
+        restored.stderr.contains(archive.to_str().unwrap()),
+        "{restored:?}"
+    );
+    let saved = archive.join(&id);
+    assert_eq!(std::fs::read(saved.join("proposal.json")).unwrap(), meta);
+    assert_eq!(std::fs::read(saved.join("diff.json")).unwrap(), diff);
+
+    let fresh = tempfile::tempdir().unwrap();
+    let clean = fresh.path().join("data");
+    std::fs::create_dir_all(clean.join("keys")).unwrap();
+    std::fs::copy(data.join("keys/master.key"), clean.join("keys/master.key")).unwrap();
+    let restored = kronik(&[
+        "--json",
+        "restore",
+        "--from",
+        &url,
+        "--data-dir",
+        clean.to_str().unwrap(),
+    ]);
+    assert_eq!(restored.code, 0, "{restored:?}");
+
+    for root in [fresh.path(), dir.path()] {
+        let serve = Serve::start(root);
+        assert_eq!(deployments(&serve), before);
+        let list = serve.run(&["--json", "proposals", "list"]).json();
+        assert_eq!(list["proposals"], serde_json::json!([]));
+        assert_eq!(
+            serve.run(&show).json()["error"]["code"],
+            "PROPOSAL_NOT_FOUND"
+        );
+    }
+    let serve = Serve::start(dir.path());
+    let new_id = propose(&serve);
+    drop(serve);
+    let serve = Serve::start(dir.path());
+    let list = serve.run(&["--json", "proposals", "list"]).json();
+    assert_eq!(list["proposals"].as_array().unwrap().len(), 1);
+    assert_eq!(list["proposals"][0]["id"], new_id);
+}
+
+#[test]
 fn restore_from_a_file_bucket_lands_in_the_named_directory() {
     let dir = tempfile::tempdir().unwrap();
     let bucket = tempfile::tempdir().unwrap();
