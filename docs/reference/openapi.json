@@ -16748,7 +16748,7 @@
             "browserSession": []
           }
         ],
-        "summary": "Delete every version of a secret",
+        "summary": "Disable every version of a built-in secret without erasing its encrypted values",
         "x-kronik-scope": "operate"
       },
       "put": {

@@ -1925,13 +1925,17 @@ Next     kronik grant <kind> secret:stripe-key --reason "..."
 
 `kronik secret delete <NAME> --reason <REASON> [--dry-run]`
 
-Deletes every version of a secret; an unknown name gives
-`SECRET_NOT_FOUND`. An effect that needs a deleted secret, also when a turn
-runs again after a crash, is denied. A delete that answers
-`SECRET_UNAVAILABLE` after the store has deleted the value (its directory
-sync failed) still takes effect: the node records it at its next
-certification of the secret inventory, without a restart, also when a
-`secret set` of the name after it failed too.
+Disables every version of a built-in secret without erasing its encrypted
+values. Kronik [keeps the values for redaction](../guides/operations.md#secret-retention)
+in `keys/secrets.db`. An effect that needs a deleted secret is denied,
+even when a turn runs again after a crash. An unknown name gives
+`SECRET_NOT_FOUND`.
+
+If the directory sync fails after the store marks the versions as deleted,
+the command returns `SECRET_UNAVAILABLE` but the deletion still takes
+effect. The node records it the next time it certifies the secret inventory,
+without a restart, even if a subsequent `secret set` for the same name
+also failed.
 
 ```text
 $ kronik secret delete stripe-key --reason "rotated out" --dry-run

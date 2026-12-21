@@ -2781,10 +2781,21 @@ the hash key from the master key, so the hash cannot confirm a guess
 about private text. `kronik audit verify` needs the master key to check
 each v3 line.
 
+Verification accepts legacy v1 and v2 lines alongside v3, checks each
+schema, hash and identity against the source record, and counts mixed
+retries as one logical item. Only trusted source restores authorize
+superseding cuts, never sink-provided lines. `restore.through_lsn` and
+`audit.gap.from`/`to` are validated action-specific `u64` positions.
+They are JSON numbers in v3 and v2 and decimal strings in v1. Other text
+gets no key-name exemption.
+
+### Secret retention
+
 Since v0.5.0 the node can certify the inventory of every secret version
 the retained log, state and snapshots can hold, even after a restart.
-It keeps deleted built-in versions and an encrypted, scrub-only copy of
-each recorded external version in `keys/secrets.db`
+To redact those values from history and other output, the node keeps
+deleted built-in versions encrypted in `keys/secrets.db`. It also keeps
+an encrypted, scrub-only copy of each recorded external version there
 ([ADR 0082, amended 2026-12-04](../adr/0082-what-leaves-the-node.md#amendment-2026-12-04-the-retained-secret-inventory-is-complete)).
 
 While the inventory is uncertified, privacy-sensitive API projections
@@ -2795,14 +2806,6 @@ If the wait expires, it records `[withheld: secrets could not be loaded]`
 in place of its reason. If a backend outage keeps rebuilds from succeeding,
 mutations record the placeholder without waiting once the previous
 inventory expires. Unrelated node work remains usable.
-
-Verification accepts legacy v1 and v2 lines alongside v3, checks each
-schema, hash and identity against the source record, and counts mixed
-retries as one logical item. Only trusted source restores authorize
-superseding cuts, never sink-provided lines. `restore.through_lsn` and
-`audit.gap.from`/`to` are validated action-specific `u64` positions.
-They are JSON numbers in v3 and v2 and decimal strings in v1. Other text
-gets no key-name exemption.
 
 ### Logs
 
