@@ -93,6 +93,51 @@ fn previews_keep_bounded_state_and_are_capped() {
 }
 
 #[test]
+fn startup_only_deletes_a_preview_when_its_record_is_missing() {
+    let dir = tempdir();
+    let p = Proc::reopen(dir.path());
+    let data = dir.path().join("manager");
+    let open = || Proposals::open(p.node.clone(), data.clone());
+    let branches = data.join("branches");
+    let preview = branches.join("v-0123456789ab");
+    let fork = branches.join("review");
+    for branch in [&preview, &fork] {
+        let record = branch.join("proposal.json");
+        std::fs::create_dir_all(&record).unwrap();
+        let err = open().err().unwrap();
+        assert_eq!(err.code, ErrorCode::Internal);
+        assert!(err.message.contains(&record.display().to_string()), "{err}");
+        assert!(record.is_dir());
+        std::fs::remove_dir(&record).unwrap();
+
+        std::os::unix::fs::symlink("unavailable", &record).unwrap();
+        let err = open().err().unwrap();
+        assert!(err.message.contains(&record.display().to_string()), "{err}");
+        assert!(record.is_symlink());
+        std::fs::remove_file(&record).unwrap();
+    }
+
+    open().unwrap();
+    assert!(!preview.exists());
+    assert!(fork.is_dir());
+}
+
+#[test]
+fn startup_reports_a_branch_directory_it_cannot_list() {
+    let dir = tempdir();
+    let p = Proc::reopen(dir.path());
+    let data = dir.path().join("manager");
+    std::fs::create_dir(&data).unwrap();
+    let branches = data.join("branches");
+    std::fs::write(&branches, "not a directory").unwrap();
+    let err = Proposals::open(p.node.clone(), data).err().unwrap();
+    assert!(
+        err.message.contains(&branches.display().to_string()),
+        "{err}"
+    );
+}
+
+#[test]
 fn preview_persistence_failures_keep_intent_failure_and_caller_context() {
     let dir = tempdir();
     let mut fault = None;

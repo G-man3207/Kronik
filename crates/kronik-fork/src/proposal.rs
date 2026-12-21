@@ -12,7 +12,8 @@
 //! but never undoes an already-admitted durable intent.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -429,6 +430,28 @@ pub(crate) fn internal(m: impl std::fmt::Display) -> ApiError {
     ApiError::new(ErrorCode::Internal, m.to_string())
 }
 
+pub(crate) fn path_error(path: &Path, err: impl std::fmt::Display) -> ApiError {
+    internal(format!("{}: {err}", path.display()))
+}
+
+pub(crate) fn read_if_present<'a, T>(
+    path: &'a Path,
+    read: impl FnOnce(&'a Path) -> std::io::Result<T>,
+) -> Result<Option<T>, ApiError> {
+    match read(path) {
+        Ok(value) => Ok(Some(value)),
+        Err(err)
+            if err.kind() == ErrorKind::NotFound
+                && path
+                    .symlink_metadata()
+                    .is_err_and(|e| e.kind() == ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(path_error(path, err)),
+    }
+}
+
 /// A replay's error: a sealed value without its key and a blob without its
 /// bytes have their own codes.
 fn replay_error(e: replay::ReplayError) -> ApiError {
@@ -534,25 +557,32 @@ impl Proposals {
     pub fn open(node: Arc<Node>, data: PathBuf) -> Result<Proposals, ApiError> {
         let mut entries = BTreeMap::new();
         let branches = data.join("branches");
-        if let Ok(dir) = std::fs::read_dir(&branches) {
-            for e in dir.flatten() {
-                let name = e.file_name().to_string_lossy().into_owned();
+        if let Some(dir) = read_if_present(&branches, std::fs::read_dir)? {
+            for entry in dir {
+                let entry = entry.map_err(|err| path_error(&branches, err))?;
+                let name = entry.file_name();
                 if name == "main" {
                     continue;
                 }
-                let path = e.path().join("proposal.json");
-                let Ok(bytes) = std::fs::read(&path) else {
+                let branch = entry.path();
+                let meta = branch.metadata().map_err(|err| path_error(&branch, err))?;
+                if !meta.is_dir() {
+                    continue;
+                }
+                let path = branch.join("proposal.json");
+                let Some(bytes) = read_if_present(&path, std::fs::read)? else {
                     // A preview whose creation stopped before its record
                     // was written (P-F7).
+                    let name = name.to_string_lossy();
                     if name.starts_with(preview::ID_PREFIX)
-                        && let Err(err) = std::fs::remove_dir_all(e.path())
+                        && let Err(err) = std::fs::remove_dir_all(&branch)
                     {
                         tracing::warn!(preview = %name, error = %err, "deleting an unfinished preview");
                     }
                     continue;
                 };
-                let mut meta: Proposal = serde_json::from_slice(&bytes)
-                    .map_err(|err| internal(format!("{}: {err}", path.display())))?;
+                let mut meta: Proposal =
+                    serde_json::from_slice(&bytes).map_err(|err| path_error(&path, err))?;
                 // A job does not survive the daemon: its proposal failed.
                 let failed = meta.status == "running";
                 if failed {
@@ -570,7 +600,7 @@ impl Proposals {
                 // promoted record is final, with its deployment's verified
                 // LSN (#1608).
                 let adopted = if meta.status != "promoted"
-                    && let Ok(diff) = std::fs::read(e.path().join("diff.json"))
+                    && let Ok(diff) = std::fs::read(branch.join("diff.json"))
                 {
                     meta.adopt_diff(&node, &diff)?
                 } else {
@@ -581,7 +611,7 @@ impl Proposals {
                     write_atomic(&path, &bytes)?;
                 }
                 // Copies of foreign actors never survive the daemon (M14).
-                let _ = std::fs::remove_dir_all(e.path().join("foreign"));
+                let _ = std::fs::remove_dir_all(branch.join("foreign"));
                 entries.insert(meta.id.clone(), Entry { meta, live: None });
             }
         }
