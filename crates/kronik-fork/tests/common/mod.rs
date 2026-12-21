@@ -673,6 +673,7 @@ pub fn model_server() -> (String, Arc<std::sync::Mutex<Vec<Vec<u8>>>>) {
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let s = seen.clone();
     let addr = http::serve(move |req, w| {
+        assert_eq!(req.method, "POST");
         let n = {
             let mut seen = s.lock().unwrap();
             seen.push(req.body);
