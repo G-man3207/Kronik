@@ -12,12 +12,17 @@ instead reverses inputs that committed while the call was waiting.
 
 ## Decision
 
-For [single-node replay](../design/m3-fork.md#35-the-deterministic-scheduler-and-matching),
-index the first matched synchronous commit below each caller, including
-nested calls. Start the caller there. A running chain yields to the ordered
+For [replay](../design/m3-fork.md#35-the-deterministic-scheduler-and-matching)
+on a single node or within a cluster shard, index the first matched
+synchronous commit below each caller, including nested local calls.
+Start the caller there. A running chain yields to the ordered
 queue before a later matched call or commit. Keep the caller's own position
 for its writes and consequences. A recorded timeout still releases its
 callee independently.
+
+A cross-shard delivery reserves the start of the receiving turn on its
+own shard, including any synchronous local calls. No LSN is compared with
+one from another shard.
 
 An isolated tree starts before the caller's begin. Merge intervening
 production records outside that tree before a matched callee reads state.

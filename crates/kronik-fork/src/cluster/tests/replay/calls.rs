@@ -30,17 +30,22 @@ async fn recording(code: &CodeStore, inputs: Vec<pb::TurnRecord>) -> [Vec<pb::Tu
         for effect in &mut t.effects {
             if let Some(source) = &mut effect.callee_source {
                 let id = &sources[&source.lsn];
-                source.shard = Some(id.shard);
-                source.lsn = id.lsn;
-                source.branch = id.branch.clone();
-                let mut answer = answer(effect);
-                answer.turn_id = id.to_string();
-                effect.response = Some(pb::Sealable::new_plain(None, answer.encode_to_vec()));
+                set_source(effect, id);
             }
         }
         log.push(t);
     }
     logs
+}
+
+fn set_source(effect: &mut pb::EffectRecord, id: &TurnId) {
+    let source = effect.callee_source.as_mut().unwrap();
+    source.shard = Some(id.shard);
+    source.lsn = id.lsn;
+    source.branch = id.branch.clone();
+    let mut answer = answer(effect);
+    answer.turn_id = id.to_string();
+    effect.response = Some(pb::Sealable::new_plain(None, answer.encode_to_vec()));
 }
 
 fn history_of(logs: [Vec<pb::TurnRecord>; 3]) -> History {
@@ -236,6 +241,30 @@ async fn a_call_waits_for_earlier_receiver_state_and_can_call_back_to_a_differen
     assert_eq!(response(&shards[0].turns[2]), "reply reply 1");
     check_source(&shards[0].turns[2], &shards[2].turns[2], 2);
     check_source(&shards[2].turns[2], &shards[0].turns[1], 0);
+}
+
+#[tokio::test]
+async fn a_remote_call_reserves_its_first_local_callee_before_an_independent_input() {
+    let code = code();
+    let x = ActorRef::new("counter", "x").unwrap();
+    let mut logs = recording(
+        &code,
+        vec![
+            input(&actor(2), 10, "call", &format!("{} call", actor(0))),
+            input(&x, 20, "increment", ""),
+        ],
+    )
+    .await;
+    logs[0].swap(1, 2);
+    set_source(&mut logs[2][0].effects[0], &TurnId::on("main", 0, 3));
+    let h = history_of(logs);
+    let replay = fork(&h, &code, "counter", Point::Lsn(0)).await;
+    let shards = replay.continuous().await.unwrap();
+    let trees = replay.isolated().await.unwrap();
+    assert_identity(&shards, &trees);
+    assert_eq!(response(&shards[2].turns[0]), "reply reply 1");
+    assert_eq!(response(&shards[0].turns[1]), "2");
+    distributed::assert_both(&h, &code, &replay, &shards, &trees).await;
 }
 
 #[tokio::test]

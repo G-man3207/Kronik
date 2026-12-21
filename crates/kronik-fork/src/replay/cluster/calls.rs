@@ -117,13 +117,15 @@ impl ClusterReplay {
 struct Step {
     shard: usize,
     at: Lsn,
-    run: BoxFuture<'static, Result<Option<ForkTurn>, ReplayError>>,
+    commit: Lsn,
+    run: Caller,
 }
 
 pub(super) struct Calls {
     tx: mpsc::UnboundedSender<Call>,
     rx: mpsc::UnboundedReceiver<Call>,
     waiting: HashMap<String, (Step, oneshot::Sender<ForkTurn>)>,
+    suspended: HashMap<(usize, Lsn), Caller>,
     sequence: u64,
 }
 
@@ -134,6 +136,7 @@ impl Calls {
             tx,
             rx,
             waiting: HashMap::new(),
+            suspended: HashMap::new(),
             sequence: 0,
         }
     }
@@ -147,14 +150,13 @@ impl Calls {
             .unwrap_or(Lsn::MAX)
     }
 
-    pub(super) fn is_callee(&self, queued: &Queued) -> bool {
-        matches!(queued, Queued::Turn(p)
-            if matches!(&p.input.kind, Some(pb::input::Kind::Message(m))
-                if self.waiting.contains_key(&m.message_id)))
+    pub(super) fn is_callee(&self, input: Option<&pb::Input>) -> bool {
+        matches!(input.and_then(|input| input.kind.as_ref()), Some(pb::input::Kind::Message(m))
+            if self.waiting.contains_key(&m.message_id))
     }
 
     pub(super) fn stalled(&self) -> bool {
-        !self.waiting.is_empty()
+        !self.waiting.is_empty() || !self.suspended.is_empty()
     }
 
     pub(super) async fn step(
@@ -165,17 +167,27 @@ impl Calls {
         (order, queued): (Vec<u64>, Queued),
         sends: &mut Vec<Send>,
     ) -> Result<Option<Edge>, ReplayError> {
-        let runner = shards[i].runner.clone();
+        let at = order[0];
+        let (commit, suspended) = match queued {
+            Queued::Caller(lsn) => (lsn, self.suspended.remove(&(i, lsn))),
+            _ => (at, None),
+        };
+        let run = suspended.unwrap_or_else(|| {
+            let dispatch = ReplayDispatch::Cluster(self.tx.clone());
+            Box::pin(shards[i].runner.clone().step(order, queued, dispatch))
+        });
         let mut step = Step {
             shard: i,
-            at: order[0],
-            run: Box::pin(runner.step(order, queued, ReplayDispatch::Cluster(self.tx.clone()))),
+            at,
+            commit,
+            run,
         };
         loop {
             let i = step.shard;
-            let turn = tokio::select! {
+            let runner = &shards[i].runner;
+            let result = tokio::select! {
                 biased;
-                result = &mut step.run => result?,
+                result = runner.poll_caller(step.at, &mut step.run) => result?,
                 Some(call) = self.rx.recv() => {
                     let p = call.pending;
                     let Some(pb::input::Kind::Message(m)) = &p.input.kind else {
@@ -194,8 +206,16 @@ impl Calls {
                 }
             };
             shards[i].last = shards[i].last.max(step.at);
-            sends.append(&mut lock(&shards[i].runner.outgoing));
-            let Some(turn) = turn else { return Ok(None) };
+            sends.append(&mut lock(&runner.outgoing));
+            let turn = match result {
+                ControlFlow::Continue(next) => {
+                    self.suspended.insert((i, step.commit), step.run);
+                    lock(&runner.queue).insert(vec![next], Queued::Caller(step.commit));
+                    return Ok(None);
+                }
+                ControlFlow::Break(Some(turn)) => turn,
+                ControlFlow::Break(None) => return Ok(None),
+            };
             let Some(pb::input::Kind::Message(m)) = turn
                 .record
                 .input

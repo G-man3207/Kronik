@@ -124,11 +124,12 @@ the root id).
   serialized in that order. So matched turns run in production order and
   new turns run right after their causal parent.
 - **Calls** run the callee's turn in the fork (re-executed, not taken from
-  the recording); its result is internal. On a single node, continuous
-  replay starts a matched caller at the first synchronous callee's commit
-  position, not at the caller's begin or commit. Later calls and the caller's
-  own commit wait for their recorded positions. An independent input to the
-  callee thus sees the call's writes only if it followed the call in production.
+  the recording); its result is internal. On a single node and within each
+  cluster shard, continuous replay starts a matched caller at the first
+  synchronous local callee's commit, not at the caller's begin or commit.
+  Later calls and the caller's own commit wait for their recorded positions.
+  An independent input to the callee thus sees the call's writes only if it
+  followed the call in production.
   The call's record names that fork turn as its callee source
   (`callee_source`: the fork's name and the
   turn's LSN in the fork's store), as production names the callee's turn
