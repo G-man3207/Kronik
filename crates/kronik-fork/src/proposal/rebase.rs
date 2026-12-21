@@ -208,7 +208,7 @@ impl Proposals {
                     authority.clone(),
                 )
                 .await?;
-            let (d, bytes, hash) = this.build(&id, &live, &options)?;
+            let (mut d, bytes, hash) = this.build(&id, &live, &options)?;
             let policy = evaluate(&this.node, &bytes)?;
             let denied = policy["outcome"] == "deny";
             let meta = Proposal {
@@ -222,6 +222,7 @@ impl Proposals {
                 policy,
                 summary: serde_json::to_value(&d.summary).map_err(internal)?,
                 sampled: Some(live.sampled()),
+                additional_effect_targets: std::mem::take(&mut d.effects.additional_targets),
                 options,
                 kinds: kinds
                     .iter()
@@ -672,7 +673,7 @@ impl Proposals {
             .await?;
         // 4. The saved diff covers main's turns up to the switch.
         self.write_log(id, live).await?;
-        let (d, bytes, hash) = self.build(id, live, &options)?;
+        let (mut d, bytes, hash) = self.build(id, live, &options)?;
         let turns = live
             .continuous
             .as_ref()
@@ -683,6 +684,7 @@ impl Proposals {
         meta.diff_hash = hash;
         meta.summary = serde_json::to_value(&d.summary).map_err(internal)?;
         meta.sampled = Some(live.sampled());
+        meta.additional_effect_targets = std::mem::take(&mut d.effects.additional_targets);
         meta.status = "promoted".into();
         meta.promoted = Some(Promoted { epoch, lsn });
         meta.rebase = Some(RebaseInfo {

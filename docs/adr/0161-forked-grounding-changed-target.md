@@ -55,3 +55,17 @@ diff hash is unchanged. The rule is pinned by
 
 Revisit if forked answers become deterministic, or if they are reviewed
 somewhere that already covers every later forked row.
+
+## Amendment: targets beyond the item limit (#2371)
+
+A removed call has no fork grounding row. Its target must still count
+when it sorts past the 200 items in the diff. Before truncating, keep
+each changed target absent from those items once, alongside the proposal's
+sample. Use it only with the matching diff hash and discard it when
+adopting a different diff after an interrupted save.
+
+The public diff and its hash stay unchanged. A matching hash proves the
+displayed items match, not that the omitted targets do. Both promotion
+paths therefore check target coverage even for a matching hash. An old
+approval lacking a newly discovered target requires fresh review; a
+second change to a covered target does not.

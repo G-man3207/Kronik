@@ -455,7 +455,8 @@ or removed in mid-turn therefore shifts the pairs: at each ordinal from that
 point whose request differs, the item is `changed`; the extra or missing
 effect is `added` or `removed` at the tail. A `removed` item's `grounding` is
 `live` only because there is no fork effect to grade. `items` is capped at
-200; the counts are not. ADR 0147 gives the cases and the policy limits.
+200; the counts and the targets checked for approval are not. ADR 0147
+gives the cases and the policy limits.
 
 ### 5.6 `state`
 
@@ -877,7 +878,9 @@ differs from it:
   given for, and also for a later diff (after catch-up) whose outcome is
   not stricter, whose changed targets (approximate, forked or synthetic
   grounding rows, changed effects) were all changed when approved, and which
-  replays every root input the approved diff sampled in isolation. A later
+  replays every root input the approved diff sampled in isolation. The
+  target check includes removed calls beyond the 200 items shown in
+  `effects.items`, even though they have no fork grounding row. A later
   diff that drops one of those roots needs a new approval, even if its
   changed targets are a subset: the approval does not cover evidence it
   never saw.
