@@ -410,6 +410,8 @@
     const submit = element("button", label, { id: `${name}-button`, type: "submit", "aria-describedby": `${name}-effect ${name}-scope` });
     const allowed = has(scope);
     let completed = false;
+    let retired = false;
+    let dryRunStatus;
     submit.disabled = !allowed;
     const explanation = element("p", allowed ? `Requires ${scope} scope. Every real change records your reason and caller identity.` : `Disabled: missing ${scope} scope (or admin).`, { id: `${name}-scope` });
     function nameButton() {
@@ -430,10 +432,12 @@
         submit.disabled = true;
         $("error").hidden = true;
         $("status").textContent = "Working…";
+        if (body.dry_run) dryRunStatus = $("status").firstChild;
         result.setAttribute("aria-busy", "true");
         try {
           // The view signal aborts on Refresh. A real POST must finish: the server may already have accepted it.
           const data = await request(path, { method: "POST", body, signal: body.dry_run ? controller?.signal : null });
+          if (body.dry_run && retired) return;
           if (!body.dry_run && !form.isConnected) {
             keepMutation({ status: `${label} completed.` });
             // A failure to update the view is reported as its own, not as this request's.
@@ -451,6 +455,7 @@
             if (onSuccess) await perform(() => onSuccess(data), `${label} completed.`);
           }
         } catch (error) {
+          if (body.dry_run && retired) return;
           // A real request without an answer may have changed production, so
           // its form is not offered again until the view is refreshed: a
           // second resend would repeat its effects. A dry run changed nothing
@@ -472,6 +477,7 @@
           if (!body.dry_run && options.onError) await options.onError(error);
           throw error;
         } finally {
+          dryRunStatus = null;
           submit.disabled = completed || !has(scope);
           result.setAttribute("aria-busy", "false");
         }
@@ -480,6 +486,10 @@
         if (document.activeElement === document.body) (submit.disabled ? result.firstChild : submit).focus();
       });
     });
+    return () => {
+      retired = true;
+      dryRunStatus?.remove();
+    };
   }
 
   async function historyView(signal) {
@@ -903,6 +913,7 @@
     const selected = section(content, "Resend", "deadletter-detail");
     selected.setAttribute("tabindex", "-1");
     let selectedLetter = null;
+    let retireDryRun;
     let loads = 0;
     function page(after) {
       const query = new URLSearchParams({ limit: "50" });
@@ -966,13 +977,15 @@
       select(letter);
     }
     function select(letter, focus = true) {
+      retireDryRun?.();
+      retireDryRun = null;
       selectedLetter = letter;
       setTitle("deadletters", letter.id);
       selected.replaceChildren(heading(selected, `Dead letter ${letter.id}`), fields(letter));
       if (letter.resent_as) {
         selected.append(element("p", "Already resent as "), turnLink(letter.resent_as));
       } else {
-        mutation(selected, "resend", "Resend dead letter", "operate", `/v1/dead-letters/${encodeURIComponent(letter.id)}/resend`, "Resend the original input as a new root input. A real resend may perform production effects.", async (data, away) => {
+        retireDryRun = mutation(selected, "resend", "Resend dead letter", "operate", `/v1/dead-letters/${encodeURIComponent(letter.id)}/resend`, "Resend the original input as a new root input. A real resend may perform production effects.", async (data, away) => {
           if (data?.turn_id) letter.resent_as = data.turn_id;
           await markResent(letter, away);
         }, `Resend ${letter.id}: production effects may run`, { done: "This input has been resent. Select its new turn to inspect the outcome.", refresh: "Refresh the Dead letters view to see whether the letter is marked resent." });

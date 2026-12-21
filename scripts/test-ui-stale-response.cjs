@@ -200,9 +200,9 @@ async function main() {
     await evaluate(`[...document.querySelectorAll('[data-testid="deadletter-open"]')].find((b) => b.textContent === ${JSON.stringify(id)}).click()`);
     await until(`document.getElementById('resend-form') !== null && document.querySelector('#deadletter-detail h2').textContent`, (h) => h === `Dead letter ${id}`, `open ${id}`);
   }
-  const resendNow = () => evaluate(`(() => {
+  const resendNow = (dryRun = false) => evaluate(`(() => {
     document.getElementById('resend-reason').value = 'retry';
-    document.getElementById('resend-dry-run').checked = false;
+    document.getElementById('resend-dry-run').checked = ${dryRun};
     document.getElementById('resend-form').requestSubmit();
   })()`);
   const loaded = (x) => x.status === 'Dead letters loaded.' && x.rows && x.rows.length > 0;
@@ -509,6 +509,24 @@ async function main() {
     })()`;
     const focusReason = () => evaluate(`document.getElementById('resend-reason').focus()`);
     const reopen = (id) => evaluate(`[...document.querySelectorAll('[data-testid="deadletter-open"]')].find((b) => b.textContent === ${JSON.stringify(id)}).click()`);
+    const dryPost = 'POST /v1/dead-letters/dl004/resend';
+    for (const [index, fail] of [[5, false], [6, true]]) {
+      const letter = `dl${pad(index)}`;
+      await openLetter('dl004');
+      const dry = fail ? failing(dryPost, 'a replaced dry run') : hold(dryPost);
+      await resendNow(true);
+      await dry.arrived;
+      assert.equal((await evaluate(REPORT)).status, 'Working…');
+      await openLetter(letter);
+      assert.notEqual((await evaluate(REPORT)).status, 'Working…', 'the previous dry run still says it is busy');
+      await focusReason();
+      await resendNow();
+      await shown('deadletter-list', (x) => x.rows?.[index]?.[4] === resent.get(letter) && x.status === 'Resend dead letter completed.', `resend of ${letter}`);
+      await release(dry, '/dl004/resend');
+      assert.deepEqual(await evaluate(REPORT), { error: '', hidden: true, status: 'Resend dead letter completed.', focus: 'resend-reason' });
+      assert.deepEqual(await evaluate(DETAIL), { heading: `Dead letter ${letter}`, form: true, resent: resent.get(letter), focus: 'resend-reason' });
+      assert.equal(resent.has('dl004'), false);
+    }
     // The same letter opened again, its new form in use: the list and that
     // letter show the new turn, Resend is not offered again, and focus stays
     // in the letter's section.
