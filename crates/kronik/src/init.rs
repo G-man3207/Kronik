@@ -1266,10 +1266,9 @@ fn hidden_from_the_unit(path: &Path) -> Option<&'static str> {
 /// sandbox hides. Not a refusal: `--init` writes the file it was asked to
 /// write (ADR 0150), and a drop-in can make it visible.
 fn hidden_configuration(config: &Path) -> Option<String> {
-    let named = std::path::absolute(config).unwrap_or_else(|_| config.to_owned());
-    let hidden = hidden_from_the_unit(&named).or_else(|| {
+    let hidden = hidden_from_the_unit(config).or_else(|| {
         // The file may not exist yet: its nearest existing directory decides.
-        let real = named
+        let real = config
             .ancestors()
             .find_map(|path| path.canonicalize().ok())?;
         hidden_from_the_unit(&real)
@@ -1310,14 +1309,17 @@ pub fn run(
         if !args.dry_run {
             reject_hidden_executable(&host.exe)?;
         }
+        let config_path = std::path::absolute(config_path)
+            .with_context(|| format!("resolving --config {}", config_path.display()))?;
         // Before the steps: an install that fails because of it prints no
         // plan. On stderr, so that stdout stays one object with --json.
-        if let Some(warning) = hidden_configuration(config_path) {
+        if let Some(warning) = hidden_configuration(&config_path) {
             eprintln!("warning: {warning}");
         }
-        execute_on(args, config_path, &host)
+        let out = execute_on(args, &config_path, &host)?;
+        Ok((out, config_path))
     }) {
-        Ok(out) => crate::project::emit(out, json, |out| {
+        Ok((out, config_path)) => crate::project::emit(out, json, |out| {
             if out.dry_run {
                 println!("kronik serve --init would do this (dry run, nothing changed):");
             }
@@ -1327,7 +1329,7 @@ pub fn run(
             if !out.dry_run {
                 println!(
                     "Kronik runs as kronik.service. Next:\n  {}\n  journalctl -u kronik -f",
-                    doctor_command(out.mode, config_path)
+                    doctor_command(out.mode, &config_path)
                 );
                 print_warnings(&out.warnings);
                 if !args.domain.is_empty() {

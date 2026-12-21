@@ -248,8 +248,7 @@ fn unreadable_configuration(path: &Path, uid: u32, gid: u32) -> anyhow::Result<O
         };
         (metadata.mode() >> shift) & bit != 0
     };
-    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
-    let mut ancestors: Vec<_> = absolute.ancestors().collect();
+    let mut ancestors: Vec<_> = path.ancestors().collect();
     ancestors.reverse();
     for component in ancestors {
         let metadata = match std::fs::metadata(component) {
@@ -260,7 +259,7 @@ fn unreadable_configuration(path: &Path, uid: u32, gid: u32) -> anyhow::Result<O
             Err(error) => return Err(error.into()),
         };
         let mode = metadata.mode() & 0o7777;
-        let (what, bit) = if component == absolute {
+        let (what, bit) = if component == path {
             ("read", 0o4)
         } else {
             ("search", 0o1)

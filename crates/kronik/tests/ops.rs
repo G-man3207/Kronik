@@ -228,6 +228,46 @@ fn init_dry_run_prints_the_plan_and_changes_nothing() {
     );
 }
 
+#[test]
+fn init_resolves_a_relative_config_before_planning_and_warning() {
+    let dir = tempfile::tempdir_in("/var/tmp").unwrap();
+    let config = dir.path().join("kronik.toml");
+    let data = dir.path().join("data");
+    let key = dir.path().join("master.key");
+    let directory = format!("{} (mode 0755)", dir.path().display());
+    let rootless = nonroot_host();
+    for existing in [false, true] {
+        if existing {
+            std::fs::write(
+                &config,
+                format!("[server]\ndata_dir = {data:?}\n[keys]\nmaster_key_file = {key:?}\n"),
+            )
+            .unwrap();
+        }
+        for service in ["--root", "--rootless"] {
+            let out = command()
+                .current_dir(dir.path())
+                .args(["serve", "--init", service, "--dry-run", "--config"])
+                .arg("./kronik.toml")
+                .arg("--data-dir")
+                .arg(&data)
+                .output()
+                .unwrap();
+            let warning = String::from_utf8_lossy(&out.stderr);
+            assert!(warning.contains(config.to_str().unwrap()), "{out:?}");
+            if service == "--rootless" && !rootless {
+                continue;
+            }
+            assert!(out.status.success(), "{out:?}");
+            let plan = String::from_utf8_lossy(&out.stdout);
+            assert!(plan.contains(&directory), "{plan}");
+            let expected = if existing { &key } else { &config };
+            assert!(plan.contains(expected.to_str().unwrap()), "{plan}");
+            assert_eq!(config.exists(), existing);
+        }
+    }
+}
+
 /// #1125: either service's sandbox hides a configuration under /tmp and its
 /// like, so `--init` says so before its steps, on stderr, also with `--json`.
 #[test]

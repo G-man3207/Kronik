@@ -86,6 +86,11 @@ installations](#moving-between-the-two-installations)). `--dry-run` shows the
 plan, as text or with `--json` (`{dry_run, mode, steps}`), and changes
 nothing.
 
+With either service, `--init` resolves a relative `--config` from the directory
+where you run the command, even if the file does not exist yet. For example,
+from `/opt/site`, `--config ./kronik.toml` puts `/opt/site/kronik.toml` in
+both `ExecStart` and `ExecStopPost`. `--dry-run` uses the same path.
+
 The configuration's directory is created with mode 0755 explicitly, whatever
 the caller's umask is, and an older one is brought to 0755: the nonroot
 service reads the file inside it as `kronik`, so a hardened `umask 077` must
