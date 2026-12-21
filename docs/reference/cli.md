@@ -1128,8 +1128,11 @@ Builds the project in `<DIR>` (default `.`) into `dist/<name>.wasm` and checks
 the component's imports against the allowlist, failing with
 `IMPORT_NOT_ALLOWED` as `kronik deploy` would. A TypeScript project (it has a
 `package.json`; run `npm install` first) is type-checked with `tsc --noEmit`
-and built with `jco componentize`; when no input changed since the last
-build, the component is kept, unless `--force`. `--entry` builds another
+and bundled by `jco componentize` on every build, including in the test
+host. Kronik checks the effective compiler settings (including `extends`)
+and the bundle (including imports outside the project) before reusing a
+component. If the inputs are unchanged, it skips the Wasm build and keeps
+the same code hash, unless you pass `--force`. `--entry` builds another
 entry than `package.json`'s `kronik.entry` as a variant:
 `--entry src/step2.ts` gives `dist/<name>-step2.wasm`. A Rust project (it has
 a `Cargo.toml`) is built with `cargo build --release --target wasm32-wasip2`,
@@ -1160,7 +1163,9 @@ dist/billing.wasm  b3:7ca3c84a00b3  13119624 bytes
 
 $ kronik build
 building billing (TypeScript, @bytecodealliance/jco@1.39.0, @bytecodealliance/componentize-js@0.23.0, typescript@7.0.2)
-  inputs unchanged since the last build (input b3:f20db4c60316), kept the component
+  tsc --noEmit                                     0.1 s
+  jco componentize                                 0.4 s
+  inputs unchanged since the last build (input sha256:f20db4c60316), kept the component
   imports: 18, all within the allowlist
 dist/billing.wasm  b3:7ca3c84a00b3  13119624 bytes
 ```

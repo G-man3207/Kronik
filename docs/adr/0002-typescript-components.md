@@ -422,3 +422,23 @@ The rest of the guide's table holds as well: `ctx.now()` costs about 35,000,
 `ctx.state.get` 65,000 to 100,000, a value of a SQL result 24,000 to 50,000,
 and an iteration of a loop with one statement 730. A call that converts a whole
 message costs more: `ctx.send` about 290,000.
+
+## Amendment (2026-12-21): check the bundle before reusing a component
+
+Walking the actor and SDK directories misses inherited compiler settings
+and imports from elsewhere in a workspace (#2228). A list of files from
+`tsc` alone would miss JavaScript implementations for which the compiler
+sees only declarations.
+
+Both `build` and the test host now type-check before looking for a hit.
+The input includes `tsc --showConfig` and the single JavaScript module
+that Jco's bundler produces. A Rolldown `generateBundle` hook combines the
+existing input digest and the effective settings with that module using
+Node's built-in SHA-256. Only when the result matches the previous
+component's input section does the Jco child exit before pre-initialization.
+`--force` supplies no previous digest. The component's code hash remains
+BLAKE3, and a hit still checks its imports.
+
+This costs a type check and a bundle on warm builds, but avoids running
+Wizer again or maintaining a second implementation of module resolution.
+The first build with the new key replaces an old cached component.
