@@ -1488,6 +1488,148 @@ fn a_replay_with_one_worker_over_calls_is_empty_at_any_concurrency() {
     }
 }
 
+fn timed_roots(times: impl IntoIterator<Item = u64>) -> ProductionIndex {
+    use kronik_log::{Committed, Position};
+    use kronik_proto::log::v1 as pb;
+
+    let records = (1..)
+        .zip(times)
+        .map(|(lsn, logical_time_ms)| Committed {
+            lsn,
+            pos: Position {
+                segment: 1,
+                offset: 0,
+            },
+            record: kronik_proto::Record::TurnRecord(pb::TurnRecord {
+                actor: Some(pb::ActorRef {
+                    kind: "counter".into(),
+                    key: lsn.to_string(),
+                }),
+                causal_key: Some(kronik_core::causal::root(lsn.to_string())),
+                input: Some(pb::Input {
+                    kind: Some(pb::input::Kind::Message(pb::MessageInput::default())),
+                }),
+                logical_time_ms,
+                ..Default::default()
+            }),
+        })
+        .collect();
+    ProductionIndex::from_records(records, 0, u64::MAX)
+}
+
+#[test]
+fn timer_deadlines_use_the_first_qualifying_root_in_commit_order() {
+    assert!(timed_roots([]).first_root_at_or_after(0).is_none());
+    let index = timed_roots([0, 10, 4, 10, 9, 15, 11]);
+    let at = |due| index.first_root_at_or_after(due).map(|r| r.lsn);
+    assert_eq!(at(0), Some(1));
+    assert_eq!(at(4), Some(2));
+    assert_eq!(at(10), Some(2));
+    assert_eq!(at(11), Some(6));
+    assert_eq!(at(15), Some(6));
+    assert_eq!(at(16), None);
+}
+
+#[test]
+fn future_timer_deadlines_scale_with_the_replay_window() {
+    use std::{hint::black_box, time::Instant};
+
+    for n in [3_000, 6_000, 12_000] {
+        let index = timed_roots(1..=n);
+        let start = Instant::now();
+        for due in n + 1..=2 * n {
+            assert!(
+                black_box(&index)
+                    .first_root_at_or_after(black_box(due))
+                    .is_none()
+            );
+        }
+        eprintln!("{n} roots and {n} future timers: {:?}", start.elapsed());
+        assert_eq!(index.first_root_at_or_after(n).unwrap().lsn, n);
+    }
+}
+
+#[test]
+fn extending_replay_fires_pending_timers_in_order_and_keeps_recorded_matches() {
+    use kronik_core::ids::ActorRef;
+    use kronik_proto::log::v1 as pb;
+
+    let dir = tempdir();
+    let p = Proc::start(dir.path());
+    let fork = p.node.applied_lsn();
+    let scheduled = p.send("counter/t", "schedule", "1 increment").turn_id.lsn;
+    p.wait_kv("counter/t", "n");
+    let fired = p.node.applied_lsn();
+    let next = p.send("counter/t", "increment", "").turn_id.lsn;
+    let setup = |index: ProductionIndex| {
+        let kinds = fork_kinds(
+            &index,
+            fork,
+            |h| p.node.code().get(h).map_err(|e| e.to_string()),
+            &[],
+        )
+        .unwrap()
+        .kinds;
+        Arc::new(ReplaySetup::recorded(
+            "f-test".into(),
+            Arc::new(index),
+            kinds,
+            Default::default(),
+            None,
+        ))
+    };
+    p.rt.block_on(async {
+        let index = ProductionIndex::load_from(p.node.reader(), None, fork, scheduled)
+            .await
+            .unwrap();
+        let now = index.roots[0].logical_time_ms;
+        let mut replay = Continuous::start(setup(index), &[]).unwrap();
+        replay.run().await.unwrap();
+        for key in ["a", "b"] {
+            replay
+                .send(
+                    ActorRef::new("counter", key).unwrap(),
+                    msg("schedule", "1 increment"),
+                    key.into(),
+                    now,
+                    p.owner(),
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(replay.store.db().timers(None).unwrap().len(), 3);
+        let initial = replay.setup();
+        let extended = initial
+            .index
+            .extended(p.node.reader(), next, &initial.privacy)
+            .await
+            .unwrap();
+        replay.extend(setup(extended)).await.unwrap();
+        let turns = replay.turns();
+        assert_eq!(
+            turns.iter().map(|t| t.prod_lsn).collect::<Vec<_>>(),
+            [
+                Some(scheduled),
+                None,
+                None,
+                Some(fired),
+                None,
+                None,
+                Some(next)
+            ]
+        );
+        for (timer, source) in turns[3..6].iter().zip(&turns[..3]) {
+            let Some(pb::input::Kind::Timer(input)) =
+                timer.record.input.as_ref().and_then(|i| i.kind.as_ref())
+            else {
+                panic!("expected timer, got {:?}", timer.record.input)
+            };
+            assert_eq!(input.scheduled_by, source.id);
+        }
+        assert!(replay.store.db().timers(None).unwrap().is_empty());
+    });
+}
+
 #[test]
 fn isolated_identity_over_timers_and_calls_is_empty() {
     let dir = tempdir();

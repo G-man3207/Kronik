@@ -890,13 +890,16 @@ impl Runner {
             // as when the timer is queued in that turn's round (review
             // M13-1). Production scheduled the others: what that turn read
             // is unknown, so they count as personal (review N12-3).
-            let (by, sql, personal, unverified) = lock(&self.turns)
-                .iter()
-                .find(|f| f.lsn == t.lsn)
-                .map_or_else(
-                    || (String::new(), false, true, false),
-                    |f| (f.id.clone(), f.sql, f.personal, f.erased),
-                );
+            let (by, sql, personal, unverified) = {
+                let turns = lock(&self.turns);
+                match turns.binary_search_by_key(&t.lsn, |f| f.lsn) {
+                    Ok(i) => {
+                        let f = &turns[i];
+                        (f.id.clone(), f.sql, f.personal, f.erased)
+                    }
+                    Err(_) => (String::new(), false, true, false),
+                }
+            };
             self.schedule_timer(
                 &t.actor,
                 t.causal_key,
