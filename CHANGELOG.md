@@ -30,6 +30,10 @@ until the v1.0 compatibility promise takes effect.
   (#2376).** The leader no longer checks the same log prefix again for
   every consecutive batch it sends.
 
+- **Restart and rollback by replay preserve each actor's timer order
+  (#2386).** A message to another actor can no longer move an overdue
+  timer ahead of a message released to its actor before the timer was due.
+
 - **Restarting with many pending timers uses less memory (#2377).** The
   scheduler restores deadlines without loading all the messages at once.
   It reads each message when its timer fires.

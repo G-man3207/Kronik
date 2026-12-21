@@ -576,17 +576,15 @@ async fn ran(node: &Node, key: &str) -> Vec<&'static str> {
 /// the same way.
 #[test]
 fn a_start_orders_an_overdue_timer_by_when_a_message_was_released() {
-    // Per actor: its timer's due time, its message's sent and release
-    // times (0: none), and which of the two runs first. In the order of
-    // their release (else sent) times, as a log holds them: before each
-    // message a start fires every timer due by that message's time.
     let cases = [
-        // Released before the timer was due: the message stays ahead.
-        ("b", 1_000, 800, 900, "message"),
-        ("d", 2_000, 1_900, 0, "message"),
+        ("y", 300, 300, 0, "timer"),
+        ("x", 200, 100, 0, "message"),
         // The timer came due while the sending turn ran, after the turn
         // started and before it released its message: the timer was ahead.
         ("a", 3_000, 2_800, 3_100, "timer"),
+        // Released before the timer was due: the message stays ahead.
+        ("b", 1_000, 800, 900, "message"),
+        ("d", 2_000, 1_900, 0, "message"),
         ("c", 4_000, 4_100, 0, "timer"),
     ];
     for rebuild in [false, true] {
@@ -1055,6 +1053,7 @@ async fn a_rebase_reload_queues_an_overdue_timer_where_it_was_due() {
             .await
             .unwrap();
     }
+    node.commit(sending("b-send", "b", 260, 0)).await.unwrap();
     node.commit(sending("a-early", "a", 100, 120))
         .await
         .unwrap();
@@ -1122,7 +1121,7 @@ async fn a_rebase_reload_queues_an_overdue_timer_where_it_was_due() {
                 "message@150",
             ],
         ),
-        (&b, &["timer@300", "b-behind"]),
+        (&b, &["message@260", "timer@300", "b-behind"]),
         (&c, &["c-behind", "timer@260"]),
     ];
     for (actor, order) in expected {

@@ -164,7 +164,8 @@ fork's log (a timer input's `scheduled_by`) are kept as recorded.
    The node then switches its code to the old code, reloads its timer wheel
    and replaces the queued messages and timers with the rebased mailbox and
    the timers already due, in the order a start queues them (m2-effects
-   §7): a timer ahead of the messages released at or after its due time.
+   §7): a timer ahead of the first message to its actor released at or
+   after its due time, regardless of other actors' messages.
    Each waiting root input goes after the last restored message or timer
    that was ahead of it in its actor's queue. If none remain, it goes
    before the restored jobs. The node matches messages by message ID
