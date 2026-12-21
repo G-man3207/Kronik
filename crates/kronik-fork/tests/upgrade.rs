@@ -145,6 +145,67 @@ fn the_check_replays_the_window_with_this_engine_and_passes() {
     assert_eq!(short.report.root_inputs, 1);
 }
 
+#[test]
+fn the_check_compares_a_dead_letter_even_after_its_kind_is_deployed() {
+    let dir = tempdir();
+    let p = common::Proc::open(dir.path(), NodeConfig::default());
+    p.deploy("counter-relay");
+    let sent = p.send("counter/a", "relay", "notes/key add one");
+    assert!(sent.committed(), "{sent:?}");
+    p.rt.block_on(settle(&p.node, sent.turn_id.lsn));
+    let letters = p.node.store().db().dead_letters(0, 10).unwrap();
+    assert_eq!(letters.len(), 1);
+    assert_eq!(letters[0].actor, ActorRef::parse("notes/key").unwrap());
+    assert_eq!(letters[0].error_code, "ACTOR_NOT_FOUND");
+
+    let check = || {
+        let checked =
+            p.rt.block_on(kronik_fork::upgrade::check(
+                p.node.env(),
+                dir.path(),
+                Duration::from_secs(3600),
+                2,
+                None,
+            ))
+            .unwrap();
+        assert!(checked.report.passed, "{:?}", checked.diff);
+        let s = &checked.diff.summary;
+        assert_eq!((s.root_inputs, s.turns_prod, s.turns_fork), (1, 2, 2));
+        assert_eq!(s.unverifiable, 0);
+    };
+    check();
+    p.deploy("notes");
+    check();
+}
+
+#[test]
+fn the_check_rejects_missing_or_malformed_hashes_for_turns_that_ran() {
+    let rt = rt();
+    let env = Env::real(rt.handle().clone());
+    for (op, len) in [("increment", 0), ("fail", 0), ("increment", 31)] {
+        let dir = tempdir();
+        let p = common::Proc::start(dir.path());
+        p.send("counter/a", op, "");
+        drop(p);
+        let mut turn = recorded_turn(&rt, dir.path(), "counter/a", op);
+        turn.causal_key.as_mut().unwrap().root = "damaged".into();
+        turn.code_hash.truncate(len);
+        append(&rt, dir.path(), turn);
+
+        let error = rt
+            .block_on(kronik_fork::upgrade::check(
+                &env,
+                dir.path(),
+                Duration::from_secs(3600),
+                2,
+                None,
+            ))
+            .err()
+            .expect("invalid code hash accepted");
+        assert!(error.is_corrupt(), "{op} with a {len}-byte hash: {error}");
+    }
+}
+
 /// Sealed values in the window (privacy mode on, a message with a subject)
 /// open with the data directory's keystore and master key, as the daemon
 /// opens them; without them the replay cannot read its inputs.

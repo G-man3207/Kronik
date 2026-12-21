@@ -588,6 +588,10 @@ configuration with `--config` (or `KRONIK_CONFIG`). File/env sources use
 `master.wrapped`, provider key and credentials. Missing/mismatched material
 is refused; KMS never falls back to an environment seed or raw key file.
 
+A message that failed with `ACTOR_NOT_FOUND` because its kind was not
+deployed counts as a turn. The check compares that failure even if the
+kind was deployed later. It does not resend the dead letter.
+
 A diff with no verified difference writes `<data-dir>/upgrade/<engine>.json`
 and exits 0; differences of turns that met erased data do not count as
 changes. A diff with a verified difference writes that report and

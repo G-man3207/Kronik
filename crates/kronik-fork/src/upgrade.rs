@@ -9,8 +9,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kronik_core::env::Env;
+use kronik_core::error::ErrorCode;
 use kronik_core::ids::{CodeHash, Lsn};
 use kronik_log::{LogError, LogReader};
+use kronik_proto::log::v1::OutcomeKind;
 use kronik_runtime::{CodeStore, ENGINE_VERSION, PoolSize, build_engine};
 use kronik_sched::upgrade::{REPORT_SCHEMA, UpgradeReport};
 
@@ -282,6 +284,15 @@ async fn run_check(
     }
     for committed in index.records.iter().filter(|c| c.lsn > fork_lsn) {
         if let kronik_proto::Record::TurnRecord(turn) = &committed.record {
+            if turn.code_hash.is_empty()
+                && turn.random_seed.is_empty()
+                && turn.outcome.as_ref().is_some_and(|o| {
+                    o.kind == OutcomeKind::Failed as i32
+                        && o.error_code == ErrorCode::ActorNotFound.as_str()
+                })
+            {
+                continue;
+            }
             let hash = CodeHash::from_slice(&turn.code_hash)
                 .ok_or_else(|| LogError::Corrupt("corrupt recorded turn code hash".into()))?;
             if let Entry::Vacant(entry) = setup.upgrade_code.entry(hash) {
