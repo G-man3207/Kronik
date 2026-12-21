@@ -6,6 +6,13 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A start that loses a shard's leadership no longer reports a storage
+  failure (#2406).** When a cluster member's start lost a shard's leadership
+  while it recorded the switch to a new engine, it logged `a start step failed
+  after a storage failure` at ERROR. It now logs `a start step stopped: its
+  log's leadership went` at INFO, as the node already did for a leadership it
+  lost after its start; the next leader records the switch.
+
 - **The event schema no longer constrains record kinds that do not exist
   (#2406).** `docs/reference/events.schema.json`, which `GET
   /v1/events/schemas` serves, had branches for record kinds 20 to 25, which

@@ -1817,8 +1817,13 @@ impl Node {
     /// native lifecycle ends with a fatal failure), and its own error would
     /// hide the cause from an operator and from a supervisor.
     fn start_failure(&self, error: StartError) -> StartError {
-        match self.fatal() {
-            Some(fatal) => {
+        match self.fatal.stop() {
+            Some(stop) if stop.is_lost_leadership() => {
+                tracing::info!(%error, reason = %stop, "a start step stopped: its log's leadership went");
+                StartError::Fatal(stop.to_string())
+            }
+            Some(stop) => {
+                let fatal = stop.to_string();
                 tracing::error!(%error, %fatal, "a start step failed after a storage failure");
                 StartError::Fatal(fatal)
             }
