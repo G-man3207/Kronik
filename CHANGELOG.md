@@ -16,6 +16,12 @@ until the v1.0 compatibility promise takes effect.
   the command you run. Without it, `$KRONIK_URL` can send the real change
   to a different daemon than the dry run.
 
+- **The CLI rejects invalid success responses (#2279).** `--json` reports
+  `UNAVAILABLE` instead of printing a proxy page or an incomplete receipt.
+  If a send or resend has an unknown outcome, check the actor's history
+  before trying again. The GitHub Action requires a deployment epoch and
+  LSN before reporting a successful promotion.
+
 - **`kronik fleet enroll` identifies local client key failures (#2243).**
   If a dry run succeeds but enrollment cannot read or create the key, check
   for symbolic links in the data directory path. The [operations guide](docs/guides/operations.md#fleet)

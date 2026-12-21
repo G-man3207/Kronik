@@ -804,6 +804,29 @@ class PromoteTest(ActionTest):
                 self.assertIn("Hint: a hint", summary)
                 self.assertIn("epoch 3, lsn 7", summary)
 
+    def test_promote_requires_a_deployment_receipt_and_never_retries(self):
+        for reply in (
+            "<html>maintenance</html>",
+            {},
+            {"dry_run": True, "deployment": {"epoch": 3, "lsn": 7}},
+            {"dry_run": False, "deployment": []},
+            {"dry_run": False, "deployment": {"epoch": 3}},
+            {"dry_run": False, "deployment": {"lsn": 7}},
+            {"dry_run": False, "deployment": {"epoch": True, "lsn": 7}},
+            {"dry_run": False, "deployment": {"epoch": 3, "lsn": "7"}},
+            {"dry_run": False, "deployment": {"epoch": 3, "lsn": 0}},
+        ):
+            with self.subTest(reply=reply):
+                scen = scenario("allow")
+                scen["promote"]["stdout"] = reply
+                p, calls = self.promote(scen)
+                self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                self.assertEqual(self.subcommands(calls).count("promote"), 1)
+                self.assertEqual(self.outputs(), {"proposal-id": "p-1", "outcome": "error", "status": "failed"})
+                self.assertIn("UNAVAILABLE", p.stdout)
+                self.assertNotIn("Promoted:", p.stdout)
+                self.assertNotIn("maintenance", p.stdout)
+
     def test_promote_error_fails(self):
         p, _ = self.promote(scenario("allow", promote_error="PROPOSAL_STALE"))
         self.assertEqual(p.returncode, 1)
