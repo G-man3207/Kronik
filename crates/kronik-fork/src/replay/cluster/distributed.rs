@@ -8,7 +8,7 @@ use std::marker::Send;
 use std::task::Poll;
 
 use super::*;
-use crate::cluster::privacy_stamp;
+use crate::cluster::{Saved, privacy_stamp};
 use crate::diff::{DiffOptions, Mode};
 use kronik_core::authority::Principal;
 pub(super) use wire::{Action, Change, Finish};
@@ -413,7 +413,7 @@ impl ClusterReplay {
                 .zip(stores)
                 .zip(&self.setups)
                 .map(|((output, store), setup)| {
-                    let result = output.restore(store, setup)?;
+                    let result = output.restore(store, setup, &self.saved)?;
                     if let Some(progress) = progress {
                         progress
                             .continuous_done
@@ -454,7 +454,12 @@ impl Groups {
 }
 
 impl Output {
-    fn restore(self, store: Arc<Store>, setup: &ReplaySetup) -> Result<ShardResult, ReplayError> {
+    fn restore(
+        self,
+        store: Arc<Store>,
+        setup: &ReplaySetup,
+        saved: &Saved,
+    ) -> Result<ShardResult, ReplayError> {
         let mut journal = self.journal.into_iter().peekable();
         let mut turns = self.turns.iter();
         loop {
@@ -489,7 +494,7 @@ impl Output {
                 record: Record::TurnRecord(turn.record.clone()),
             }])?;
         }
-        if journal.next().is_some() || store.state_hash()? != self.state {
+        if journal.next().is_some() || saved.state_hash(&store)? != self.state {
             return Err(unavailable("cluster replay state mismatch"));
         }
         Ok(ShardResult {

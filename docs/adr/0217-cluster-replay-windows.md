@@ -83,10 +83,10 @@ Ordering the fork's own deliveries is separate (ADR 0216).
 
 ### Saving and reopening
 
-`cluster-window.json` v1 is an atomic, synced file in the fork directory.
+`cluster-window.json` is an atomic, synced file in the fork directory.
 It holds the schema, cluster id, hash of the sorted pin map, privacy mode,
 the two vectors and shortening flags, and a BLAKE3 history digest. Hash the
-v1 serialization with an empty digest followed in shard order by each fork
+serialization with an empty digest followed in shard order by each fork
 state hash and the fixed-width record hashes through its end. This binds the
 state, configuration and comparison interval without persisting payloads,
 leader identities, paths or segment offsets. It is an integrity check, not
@@ -116,3 +116,18 @@ or network calls. A lagging group or overlapping turns can move a boundary
 back on several shards. The selector does not execute distributed replay,
 change proposal coverage, or change the native and one-shard fork formats.
 Existing saved forks continue to use their original reader.
+
+## Amendment (2026-12-21): cached ingress replies (#2261)
+
+A snapshot expires `ingress_keys` at its logical time without a log record.
+A log-only cursor can still hold those replies. Replay executes recorded
+inputs directly and never asks the gateway to deduplicate a retry. The
+gateway's current TTL cannot tell us which replies a past snapshot kept.
+
+Window v2 omits only `ingress_keys` from the state hash at the start and
+from the continuous worker's final state check. Every record in the window,
+including HTTP requests and replies, still counts. Snapshot and restore
+integrity hashes still include the cache. A v1 window must verify with its
+original full hash before catch-up can extend it as v2. If its cache can
+no longer be reconstructed, take a new window rather than accepting
+unverified history.

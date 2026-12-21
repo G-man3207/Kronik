@@ -14,7 +14,7 @@ configuration switch.
 
 ## Decision
 
-Embed the [v1 window](0217-cluster-replay-windows.md) in the atomic
+Embed the [saved window](0217-cluster-replay-windows.md) in the atomic
 proposal record alongside its coverage and sampled `(shard, LSN)` pairs.
 Capture an explicit time as a time, never as the LSN of the last turn on
 shard 0. Read committed heads from the serving leaders and wait for those

@@ -26,7 +26,7 @@ use crate::replay::{advance, cursor};
 use plan::Plan;
 
 const FILE: &str = "cluster-window.json";
-const SCHEMA: u32 = 1;
+const SCHEMA: u32 = 2;
 
 pub struct Topology {
     pub cluster_id: String,
@@ -114,6 +114,14 @@ struct Boundary {
 }
 
 impl Saved {
+    pub(crate) fn state_hash(&self, store: &Store) -> Result<String, kronik_store::StoreError> {
+        if self.schema == 1 {
+            store.state_hash()
+        } else {
+            store.replay_state_hash()
+        }
+    }
+
     pub(crate) fn count(&self) -> u32 {
         self.start.positions.len() as u32
     }
@@ -243,7 +251,7 @@ impl ClusterHistory<'_> {
         saved: Saved,
         to: Option<Point>,
     ) -> Result<ClusterWindow, ApiError> {
-        if saved.schema != SCHEMA
+        if !matches!(saved.schema, 1 | SCHEMA)
             || saved.cluster_id != self.cluster_id
             || saved.no_pii != self.privacy.no_pii
             || saved.pinned_hash != self.pinned_hash()
@@ -263,6 +271,7 @@ impl ClusterHistory<'_> {
         }
         plan.verify(&window.saved.start, &end)?;
         let mut saved = window.saved;
+        saved.schema = SCHEMA;
         saved.end = end;
         saved.history_hash.clear();
         self.load(saved, &plan).await
@@ -309,7 +318,7 @@ impl ClusterHistory<'_> {
             index.sealer = self.privacy.sealer.clone();
             let store = cursor(&index).map_err(internal)?;
             advance(&store, &index, from).map_err(internal)?;
-            hash.update(store.state_hash().map_err(internal)?.as_bytes());
+            hash.update(saved.state_hash(&store).map_err(internal)?.as_bytes());
             for c in index
                 .records
                 .iter()

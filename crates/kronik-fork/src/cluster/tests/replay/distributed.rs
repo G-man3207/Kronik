@@ -165,6 +165,122 @@ async fn independent(code: &CodeStore) -> History {
 }
 
 #[tokio::test]
+async fn a_snapshot_expiring_ingress_changes_neither_the_window_nor_the_worker_result() {
+    let a = actor(1);
+    let request = |time, key: &str| {
+        let mut t = root(&a, time);
+        t.input = Some(pb::Input {
+            kind: Some(pb::input::Kind::Http(pb::HttpInput {
+                body: Some(pb::Body {
+                    value: Some(pb::body::Value::Inline(pb::Sealable::new_plain(None, b""))),
+                }),
+                idempotency_key: key.into(),
+                ..Default::default()
+            })),
+        });
+        Record::TurnRecord(t)
+    };
+    let mut records = [
+        request(1, "old"),
+        request(20, "new"),
+        Record::TurnRecord(input(&a, 21, "increment", "")),
+    ];
+    let h = History::new([0, 3, 0]);
+    let worker = History::new(h.heads);
+    for member in [&h, &worker] {
+        log(member.data.path(), 0, &[]);
+        log(member.data.path(), 1, &records);
+        log(member.data.path(), 2, &[]);
+    }
+    let heads = |s: u32| Some(h.heads[s as usize]);
+    let source = h.source(&heads);
+    let dir = tempfile::tempdir().unwrap();
+    let window = h.capture(Start::At(Point::Time(20)), Point::Head).await;
+    assert_eq!(window.start.positions, [0, 2, 0]);
+    window.save(dir.path()).unwrap();
+    let before = source.reopen(dir.path()).await.unwrap();
+    let index = &before.shards[1];
+    assert!(index.base.is_none());
+    let store = cursor(index).unwrap();
+    advance(&store, index, index.fork_lsn).unwrap();
+    let full = store.state_hash().unwrap();
+    assert!(
+        store
+            .db()
+            .ingress("counter", &a.key, "old")
+            .unwrap()
+            .is_some()
+    );
+    let snap = snapshots::snapshots_dir(&source.data_at(1), "main").join(format!("{:020}", 2));
+    let copy = store.snapshot_to_with_ingress_ttl(&snap, Some(10)).unwrap();
+    assert_ne!(copy.state_hash, full);
+    assert!(
+        store
+            .db()
+            .ingress("counter", &a.key, "old")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .db()
+            .ingress("counter", &a.key, "new")
+            .unwrap()
+            .is_some()
+    );
+    let manifest = snapshots::Manifest {
+        format: 1,
+        id: format!("main-{:020}", copy.lsn),
+        branch: "main".into(),
+        lsn: copy.lsn,
+        engine_version: kronik_runtime::ENGINE_VERSION.into(),
+        created_wall_ms: 20,
+        logical_time_ms: copy.logical_time_ms,
+        segments: vec![kronik_log::segment_name(1)],
+        files: Vec::new(),
+        state_hash: copy.state_hash,
+        reason: "manual".into(),
+        blobs: Default::default(),
+    };
+    std::fs::write(
+        snap.join("manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let after = source.reopen(dir.path()).await.unwrap();
+    assert_eq!(after.shards[1].base.as_ref().unwrap().lsn, 2);
+    assert_eq!(after.saved, before.saved);
+    let code = code();
+    let fork = after
+        .into_replay("trial", &code, &[guest(&code, "counter")], None, |_| None)
+        .unwrap();
+    let shards = fork.continuous().await.unwrap();
+    assert_eq!(response(&shards[1].turns[0]), "1");
+    assert_both(
+        &worker,
+        &code,
+        &fork,
+        &shards,
+        &fork.isolated().await.unwrap(),
+    )
+    .await;
+
+    let Record::TurnRecord(turn) = &mut records[2] else {
+        unreachable!()
+    };
+    turn.fuel_used += 1;
+    log(worker.data.path(), 1, &records);
+    let error = worker
+        .source(&heads)
+        .reopen(dir.path())
+        .await
+        .err()
+        .unwrap();
+    assert!(error.message.contains("different history"));
+}
+
+#[tokio::test]
 async fn sampled_jobs_match_the_whole_diff_and_verify_only_replayed_windows() {
     let code = &code();
     let h = &independent(code).await;

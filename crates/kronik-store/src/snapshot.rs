@@ -72,6 +72,12 @@ const HASHED_COLUMNS: &[(&str, &[&str])] = &[
     ),
 ];
 
+#[derive(Clone, Copy)]
+enum HashScope {
+    Integrity,
+    Replay,
+}
+
 /// What `Store::snapshot_to` wrote.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotCopy {
@@ -99,12 +105,20 @@ pub(crate) fn hash_for_test(db: &crate::db::StateDb, tables: &[&str]) -> String 
     } else {
         tables
     };
-    hash_tables(db.conn(), tables, &mut h).unwrap();
+    hash_tables(db.conn(), tables, HashScope::Integrity, &mut h).unwrap();
     h.finalize().to_hex().to_string()
 }
 
-fn hash_tables(conn: &Connection, tables: &[&str], h: &mut blake3::Hasher) -> rusqlite::Result<()> {
+fn hash_tables(
+    conn: &Connection,
+    tables: &[&str],
+    scope: HashScope,
+    h: &mut blake3::Hasher,
+) -> rusqlite::Result<()> {
     for t in tables {
+        if matches!(scope, HashScope::Replay) && *t == "ingress_keys" {
+            continue;
+        }
         let mut cols: Vec<String> = conn
             .prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")?
             .query_map([t], |r| r.get(0))?
@@ -402,7 +416,7 @@ fn sql_actors_at(state: &Path) -> Result<Vec<String>, StoreError> {
 fn hash_snapshot_at(dir: &Path, state: &Path, actors: &[String]) -> Result<String, StoreError> {
     let mut h = blake3::Hasher::new();
     let conn = Connection::open(state).map_err(sqlite)?;
-    hash_tables(&conn, HASHED_TABLES, &mut h).map_err(sqlite)?;
+    hash_tables(&conn, HASHED_TABLES, HashScope::Integrity, &mut h).map_err(sqlite)?;
     for name in actors {
         let rel = actor_file(Path::new("sql"), name);
         let copy = Connection::open(dir.join(&rel)).map_err(sqlite)?;
@@ -695,7 +709,7 @@ impl Store {
     /// live connections and retries if an apply lands mid-hash.
     pub fn state_hash(&self) -> Result<String, StoreError> {
         if self.cow.is_some() {
-            return self.state_hash_consistent();
+            return self.state_hash_consistent(HashScope::Integrity);
         }
         let path = {
             let db = self.db();
@@ -708,8 +722,14 @@ impl Store {
             self.state_hash_from_files(&path)
         } else {
             // shortcut: in-memory (DST, forks) has no file; retry covers an apply.
-            self.state_hash_consistent()
+            self.state_hash_consistent(HashScope::Integrity)
         }
+    }
+
+    /// The state of an in-memory replay cursor, excluding cached ingress
+    /// replies. Replay runs recorded inputs, never gateway retries (ADR 0217).
+    pub fn replay_state_hash(&self) -> Result<String, StoreError> {
+        self.state_hash_consistent(HashScope::Replay)
     }
 
     fn state_hash_from_files(&self, state_path: &Path) -> Result<String, StoreError> {
@@ -775,7 +795,7 @@ impl Store {
             .ok_or_else(|| StoreError::Corrupt(format!("actor {name} has no database file")))
     }
 
-    fn state_hash_consistent(&self) -> Result<String, StoreError> {
+    fn state_hash_consistent(&self, scope: HashScope) -> Result<String, StoreError> {
         let mut waiting = false;
         for _ in 0..SNAPSHOT_LSN_RETRIES {
             #[cfg(test)]
@@ -791,7 +811,7 @@ impl Store {
                 waiting |= self.sql.erasure_deferred();
                 continue;
             }
-            let hash = self.state_hash_locked()?;
+            let hash = self.state_hash_locked(scope)?;
             if hash_cut_stable(self, epoch, cut) {
                 return Ok(hash);
             }
@@ -800,9 +820,9 @@ impl Store {
         Err(hash_moved(self, waiting))
     }
 
-    fn state_hash_locked(&self) -> Result<String, StoreError> {
+    fn state_hash_locked(&self, scope: HashScope) -> Result<String, StoreError> {
         let mut h = blake3::Hasher::new();
-        hash_tables(self.db().conn(), HASHED_TABLES, &mut h).map_err(sqlite)?;
+        hash_tables(self.db().conn(), HASHED_TABLES, scope, &mut h).map_err(sqlite)?;
         let actors = self.db().sql_actors()?;
         for name in actors {
             let db = self.sql.get(&name)?;
