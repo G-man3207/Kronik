@@ -76,6 +76,7 @@ docker run --rm --name "$name" --network host \
     -e RUNSC="${RUNSC:-0}" -e PORT="$port" \
     -v "$release:/release:ro" -v "$work/bad:/bad:ro" -v "$work/unsigned:/unsigned:ro" \
     -v "$work/upgrade:/upgrade:ro" -v "$fixture/data:/fixture:ro" \
+    -v "$PWD/scripts/check-installed-release.sh:/check-installed-release.sh:ro" \
     "$image" bash -euo pipefail -c '
 apt-get update -qq >/dev/null
 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates bzip2 >/dev/null
@@ -83,17 +84,17 @@ DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates bzip2
 echo "== 1. root on $(uname -m), from file://"
 KRONIK_BASE_URL=file:///release sh /release/install.sh </dev/null
 test "$(command -v kronik)" = /usr/local/bin/kronik
-tar -xzOf "/release/kronik-$(uname -m)-unknown-linux-musl.tar.gz" kronik | cmp - /usr/local/bin/kronik
-for file in LICENSE NOTICE THIRD_PARTY_LICENSES.txt; do
-    test -s "/usr/local/bin/kronik-licenses/$file"
-done
-kronik --version
+mkdir /expected
+tar -xzf "/release/kronik-$(uname -m)-unknown-linux-musl.tar.gz" -C /expected \
+    kronik LICENSE NOTICE THIRD_PARTY_LICENSES.txt
+/check-installed-release.sh /expected /usr/local/bin
 kronik doctor
 
 echo "== 2. a user, curl | sh over HTTP"
 useradd -m dev
-su dev -c "curl -fsSL http://127.0.0.1:$PORT/install.sh | KRONIK_BASE_URL=http://127.0.0.1:$PORT sh"
-su dev -c "test -x ~/.local/bin/kronik && ~/.local/bin/kronik --version | head -n 1"
+su -s /bin/bash dev -c "set -o pipefail
+    curl -fsSL http://127.0.0.1:$PORT/install.sh | KRONIK_BASE_URL=http://127.0.0.1:$PORT sh"
+su dev -c "/check-installed-release.sh /expected ~/.local/bin"
 
 echo "== 3. corrupted and unsigned archives preserve an actual executable"
 mkdir /tmp/bad
