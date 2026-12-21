@@ -6,6 +6,15 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A member that has led shard 0 copies its snapshots again (#2406).** A
+  node writes `secret-coverage.json` with the service's umask, so under the
+  root unit's `UMask=0007` a member that had led shard 0 kept it
+  group-readable. Once it followed again, each copy of the leader's
+  snapshots stopped at that file (`insecure private file`, logged at every
+  try): the member took no snapshot from the leader and did not trim its
+  copy of the log. The leader's watermark is now written privately beside
+  the file and renamed over it.
+
 - **Steady load no longer starves snapshots, and so retention (#2406).** A
   snapshot copied `state.db` and each actor database under the apply lock one
   at a time and started again when an apply had moved the applied LSN in

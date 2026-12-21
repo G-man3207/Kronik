@@ -371,7 +371,7 @@ impl Ctx {
         if !listing.coverage.is_empty()
             && !std::fs::read(&known).is_ok_and(|b| b == listing.coverage)
         {
-            super::write_private(&known, &listing.coverage).map_err(|e| format!("{e:#}"))?;
+            replace_coverage(&data, &listing.coverage).map_err(|e| format!("{e:#}"))?;
         }
         let fetch = async |lsn: Lsn| {
             let reader = Reader(|path: String, offset| {
@@ -466,6 +466,18 @@ impl Ctx {
     }
 }
 
+/// Replaces the shard's secret-coverage watermark with the leader's. Its
+/// node writes the file with the service's umask, group-readable under the
+/// root unit's `UMask=0007`, which `write_private` refuses to replace: a
+/// member that had led the shard could copy no snapshot of it again
+/// (#2406). The copy is written privately beside it and renamed over it.
+fn replace_coverage(data: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let copy = data.join(format!("{}.copy", coverage::FILE));
+    super::write_private(&copy, bytes)?;
+    std::fs::rename(&copy, data.join(coverage::FILE))?;
+    std::fs::File::open(data)?.sync_all()
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -473,6 +485,22 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
+
+    /// #2406: the node's own watermark, group-readable, is replaced by the
+    /// leader's, which is private.
+    #[test]
+    fn a_group_readable_coverage_watermark_is_replaced() {
+        let data = tempfile::tempdir().unwrap();
+        let known = data.path().join(coverage::FILE);
+        std::fs::write(&known, b"mine").unwrap();
+        std::fs::set_permissions(&known, std::fs::Permissions::from_mode(0o660)).unwrap();
+        assert!(super::super::write_private(&known, b"leader's").is_err());
+        replace_coverage(data.path(), b"leader's").unwrap();
+        assert_eq!(std::fs::read(&known).unwrap(), b"leader's");
+        let mode = std::fs::metadata(&known).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(std::fs::read_dir(data.path()).unwrap().count(), 1);
+    }
 
     /// #2048: the answer of `/snapshots/<shard>` and the body of `/snapshot`
     /// as v0.6.5 encoded them.
