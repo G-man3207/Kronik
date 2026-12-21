@@ -115,8 +115,14 @@ environment, masked; `read,propose` for `propose` and `verify`,
   promotion after the branch moved on (skipped with a newer run of the head
   that is live or succeeded, failed without one, when it failed or was
   cancelled, or on an API error), the token never on a command line;
-  the reference workflow's shape and pins (pinned to an ancestor) (criterion
-  4 as far as it can be tested without GitHub).
+  the reference workflow's shape and pins (pinned to an ancestor).
+- The maintainers accepted criterion 4 on 2026-12-21
+  ([#2004](https://github.com/G-man3207/Kronik/issues/2004)). On two heads of
+  a private PR, the Action updated one comment and posted a neutral
+  `require_approval` check for each head. A reviewer approved the second
+  proposal through the production Kronik Cloud service. The staging node
+  retained the approval for the same diff hash and verified-through LSN
+  across a restart. The synthetic change was neither merged nor promoted.
 - `.github/workflows/kronik.yml` and `scripts/e2e-github-flow.py`: the bounded
   public-proof adaptation uses the existing pinned Action and two real prebuilt
   components, a private internal-network daemon with verified TLS, and an exact
@@ -134,7 +140,6 @@ environment, masked; `read,propose` for `propose` and `verify`,
   response; it explicitly is not GitHub approval.
 - `action/tests/test_github_fixture.py`: strict component selection, secret
   exclusion, safe bounded archive extraction, composite identity and log decoding.
-- Still not done: two actual public PR heads with the same updated comment and
-  actual check, a distinct authenticated App-authored main event, actual human
-  environment approval and exact main promotion (criterion 4). Environment
-  configuration readback and local product proof do not close this criterion.
+- The [public exercise](../../examples/github-flow/README.md) remains optional.
+  Its App-authored push, GitHub Environment review, stale-head rejection and
+  promotion on `main` were not part of the accepted run.

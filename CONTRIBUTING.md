@@ -278,8 +278,8 @@ The synthetic M10 workflow (`.github/workflows/kronik.yml`) is not a general
 build. It still starts only when `examples/github-flow/proof/change.json`
 changes, and only on a real pull request or push, because a manual dispatch
 cannot stand in for that proof. No such manifest is committed, so installing
-the workflow does not start a run. Its real fixture smoke and remaining
-public acceptance requirements are in `examples/github-flow/README.md`.
+the workflow does not start a run. See the [GitHub flow example](examples/github-flow/README.md)
+for the local smoke test and the optional public promotion exercise.
 
 ### Acceptance scripts run by hand
 

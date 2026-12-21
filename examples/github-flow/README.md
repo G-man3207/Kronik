@@ -8,10 +8,10 @@ This directory is what goes in a repository that runs Kronik's
 With it, pull requests are proposed with a comment and a check, and after a
 merge to main the change is promoted once a reviewer approves.
 
-> **Public GitHub acceptance is not yet complete.** The reusable workflow below
-> still needs a reachable daemon and repository settings. Kronik's root workflow
-> now has a real, locally exercised TLS/persisted-proposal fixture (below);
-> local success is not evidence of a GitHub PR, check/comment or human gate approval.
+> The maintainers accepted [M10 criterion 4](https://github.com/G-man3207/Kronik/issues/2004)
+> on a real pull request with human approval through Kronik Cloud. That approval
+> covered the PR proposal only. The optional public exercise below uses a
+> separate GitHub Environment review to promote a proposal on `main`.
 
 The files are kept in step with Kronik itself:
 - `kronik.yml` is `docs/examples/kronik-ci.yml` itself, as a symlink, so the
@@ -26,7 +26,7 @@ The files are kept in step with Kronik itself:
 The root [proof workflow](../../.github/workflows/kronik.yml) uses
 [`scripts/e2e-github-flow.py`](../../scripts/e2e-github-flow.py), not the external
 daemon/secrets setup below. Its strict manifest path is
-`examples/github-flow/proof/change.json`; the first actual proof PR will create:
+`examples/github-flow/proof/change.json`. To run the exercise, open a PR adding:
 
 ```json
 {"component":"counter-step2.wasm","reason":"M10 public proof, first head"}
@@ -35,7 +35,7 @@ daemon/secrets setup below. Its strict manifest path is
 A second PR head changes only the reason, after the first actual check/comment
 exists, to prove that the same comment is updated for the new head/proposal.
 The only other allowed component is the hash-pinned `counter.wasm` baseline.
-No manifest is committed with this preparation, so installing the workflow
+The repository ships without the manifest, so installing the workflow
 does not itself start a proof run.
 
 Each job allocates a bounded, non-root daemon in an owned internal Docker
@@ -79,9 +79,8 @@ python3 scripts/e2e-github-flow.py smoke
 ```
 
 This performs real local product approval with an explicit **not GitHub approval**
-reason. It cannot satisfy the still-pending public PR/updated comment/check,
-App-authored merge, actual human environment approval and main promotion.
-Publishing branches or triggering those runs is a separate, manual step.
+reason. It does not open a PR, post a check or comment, merge as an App,
+request a GitHub Environment review or promote on `main`.
 
 
 ## 1. A daemon GitHub can reach
