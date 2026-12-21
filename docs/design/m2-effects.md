@@ -403,9 +403,10 @@ count as an exhausted `UNAVAILABLE` re-run.
   `now-ms + delay`; `cancel(id)` buffers `CANCEL` and returns whether the
   timer is pending (committed or scheduled earlier in the turn). Applied
   with the turn record into `timers (kind, key, id, due_ms, msg, causal
-  key)`. At fire time the scheduler looks up that actor and timer id at
-  the expected due time and decodes only the matching message and causal
-  key. The timer wheel fires a timer as a turn with `TimerInput`, logical
+  key)`. At startup the scheduler streams just the actor, timer id and
+  due time into the wheel in deadline order. At fire time it looks up the
+  actor and timer id at the expected due time and decodes only the matching
+  message and causal key. The timer fires as a turn with `TimerInput`, logical
   time ≥ due, causal key `child(scheduling turn key, actor, ordinal)`. The
   turn runs, and applying it removes the row, only when the stored `due_ms`
   is still the due time that fired. A later schedule of the same id replaces
