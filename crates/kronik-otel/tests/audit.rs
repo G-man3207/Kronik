@@ -944,7 +944,8 @@ fn class(record: &Record) -> Class {
         | Record::SnapshotMarker(_)
         | Record::ClusterTerm(_)
         | Record::ClusterConfig(_)
-        | Record::OutboxDelivered(_) => Class::None,
+        | Record::OutboxDelivered(_)
+        | Record::CallReceipt(_) => Class::None,
     }
 }
 
@@ -1011,6 +1012,7 @@ fn every_record_with_an_audit_is_classified() {
         ClusterConfig,
         ClusterMeta,
         OutboxDelivered,
+        CallReceipt,
     ];
     let kinds: Vec<u8> = all.iter().map(|(r, _)| r.kind()).collect();
     assert_eq!(

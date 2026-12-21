@@ -130,6 +130,37 @@ fn effect_record_simulator_v1() {
     decoded("effect-record-simulator-v1", &record);
 }
 
+#[test]
+fn cross_shard_call_receipts_v1() {
+    let mut t = turn();
+    let mut receipt = pb::CallReceipt {
+        call_message_id: "00112233aabbccdd".into(),
+        callee: t.actor.clone(),
+        shard: 2,
+        lsn: 71,
+        state: pb::call_receipt::State::Committed as i32,
+    };
+    decoded("call-receipt-v1", &Record::CallReceipt(receipt.clone()));
+    receipt.lsn = 0;
+    assert!(Record::decode(54, &receipt.encode_to_vec()).is_err());
+    receipt.state = pb::call_receipt::State::Fence as i32;
+    decoded("call-fence-v1", &Record::CallReceipt(receipt.clone()));
+    t.input = Some(pb::Input {
+        kind: Some(pb::input::Kind::Message(pb::MessageInput {
+            source: pb::MessageSource::Call as i32,
+            message_id: receipt.call_message_id,
+            remote_call: true,
+            msg: Some(pb::Message {
+                name: "increment".into(),
+                body: Some(pb::Sealable::new_plain(None, Vec::new())),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+    });
+    decoded("remote-call-turn-v2", &Record::TurnRecord(t));
+}
+
 /// A small committed turn record, as a rebase fork records one.
 fn turn() -> pb::TurnRecord {
     pb::TurnRecord {

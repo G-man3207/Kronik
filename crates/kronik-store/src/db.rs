@@ -10,6 +10,7 @@ use kronik_log::{Committed, Position};
 use kronik_privacy::sealer::Sealer;
 use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
+use pb::call_receipt::State as CallState;
 use prost::Message as _;
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -72,6 +73,16 @@ CREATE TABLE IF NOT EXISTS orphans (
   callee_turn TEXT NOT NULL, caller_kind TEXT NOT NULL, caller_key TEXT NOT NULL,
   caller_lsn INTEGER NOT NULL, compensation_id TEXT, resolved_lsn INTEGER) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS orphans_resolved ON orphans (resolved_lsn);
+CREATE TABLE IF NOT EXISTS remote_resolutions (
+  call_message_id TEXT PRIMARY KEY, turn_id TEXT NOT NULL) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS forget_resolution AFTER DELETE ON orphans BEGIN
+  DELETE FROM remote_resolutions WHERE call_message_id = OLD.call_message_id;
+END;
+CREATE TABLE IF NOT EXISTS remote_outcomes (
+  call_message_id TEXT NOT NULL, compensation INTEGER NOT NULL, lsn INTEGER NOT NULL,
+  state INTEGER NOT NULL, PRIMARY KEY (call_message_id, compensation)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS waiting_callees (
+  call_message_id TEXT PRIMARY KEY, kind TEXT NOT NULL, key TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS timed_out_calls (
   call_message_id TEXT PRIMARY KEY, caller_kind TEXT NOT NULL, caller_key TEXT NOT NULL,
   caller_lsn INTEGER NOT NULL, compensation_id TEXT, released_lsn INTEGER) WITHOUT ROWID;
@@ -212,6 +223,8 @@ pub struct WaitingCall {
     pub caller: kronik_core::ids::ActorRef,
     /// The caller's failed record.
     pub caller_lsn: Lsn,
+    /// Absent in snapshots that predate cross-shard call recovery.
+    pub callee: Option<kronik_core::ids::ActorRef>,
 }
 
 /// The last release visited in the mailbox. A late compensation sorts
@@ -289,6 +302,8 @@ pub struct OrphanRow {
     pub caller_lsn: Lsn,
     pub compensation_id: Option<String>,
     pub resolved_lsn: Option<Lsn>,
+    /// The latest remote compensation attempt, including a failed resend.
+    pub remote_attempt: Option<String>,
 }
 
 /// A kind's current code.
@@ -1037,6 +1052,7 @@ impl StateDb {
                 | Record::ClusterTerm(_)
                 | Record::ClusterConfig(_)
                 | Record::ClusterMeta(_) => {}
+                Record::CallReceipt(r) => apply_call_receipt(&tx, i(c.lsn), r)?,
                 // A leader of another shard took these messages (M16): their
                 // rows leave this shard's mailbox, as a delivery here does,
                 // and the pin's charge lasts until the sender's next turn.
@@ -1243,6 +1259,9 @@ impl StateDb {
             "connection_dead_letters",
             "orphans",
             "timed_out_calls",
+            "waiting_callees",
+            "remote_outcomes",
+            "remote_resolutions",
         ] {
             tx.execute(&format!("DELETE FROM {table}"), [])?;
             copy_rows(&shadow.conn, &tx, table, "1", [])?;
@@ -1625,7 +1644,8 @@ impl StateDb {
     /// compensations, if any, are held.
     pub fn waiting_timed_out_calls(&self) -> Result<Vec<WaitingCall>, StoreError> {
         let mut st = self.conn.prepare_cached(
-            "SELECT call_message_id, caller_kind, caller_key, caller_lsn FROM timed_out_calls \
+            "SELECT call_message_id, caller_kind, caller_key, caller_lsn, kind, key \
+             FROM timed_out_calls LEFT JOIN waiting_callees USING (call_message_id) \
              WHERE released_lsn IS NULL ORDER BY caller_lsn, call_message_id",
         )?;
         let rows = st.query_map([], |r| {
@@ -1636,6 +1656,13 @@ impl StateDb {
                     key: r.get(2)?,
                 },
                 caller_lsn: r.get::<_, i64>(3)? as Lsn,
+                callee: match r.get(4)? {
+                    Some(kind) => Some(kronik_core::ids::ActorRef {
+                        kind,
+                        key: r.get(5)?,
+                    }),
+                    None => None,
+                },
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -2317,6 +2344,64 @@ impl StateDb {
         Ok(())
     }
 
+    /// An incoming call's durable decision, independent of the saved reply's lifetime.
+    pub fn remote_outcome(
+        &self,
+        id: &str,
+        compensation: bool,
+    ) -> Result<Option<(Lsn, CallState)>, StoreError> {
+        let row: Option<(i64, i32)> = self.conn.prepare_cached(
+            "SELECT lsn, state FROM remote_outcomes WHERE call_message_id = ?1 AND compensation = ?2",
+        )?.query_row(params![id, compensation], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        row.map(|(lsn, state)| {
+            Ok((
+                lsn as Lsn,
+                CallState::try_from(state).map_err(|_| corrupt("unknown remote outcome"))?,
+            ))
+        })
+        .transpose()
+    }
+
+    /// Older snapshots have only deliveries and the dead letter resend chain.
+    pub fn probe_call(
+        &self,
+        id: &str,
+        compensation: &str,
+    ) -> Result<Option<(Lsn, CallState)>, StoreError> {
+        if let Some(result) = self.remote_outcome(id, !compensation.is_empty())? {
+            return Ok(Some(result));
+        }
+        if compensation.is_empty() {
+            return Ok(self.call_outcome(id)?.map(|(lsn, o)| {
+                (
+                    lsn,
+                    if call_outcome_committed(&o) {
+                        CallState::Committed
+                    } else {
+                        CallState::Failed
+                    },
+                )
+            }));
+        }
+        let Some(mut lsn) = self.delivery(compensation)? else {
+            return Ok(None);
+        };
+        let mut next = self
+            .conn
+            .prepare_cached("SELECT resent_as FROM dead_letters WHERE lsn = ?1")?;
+        loop {
+            match next
+                .query_row([i(lsn)], |r| r.get::<_, Option<i64>>(0))
+                .optional()?
+            {
+                None => return Ok(Some((lsn, CallState::Compensated))),
+                Some(None) => return Ok(Some((lsn, CallState::DeadLetter))),
+                Some(Some(n)) if n > i(lsn) => lsn = n as Lsn,
+                _ => return Err(corrupt("invalid compensation resend chain")),
+            }
+        }
+    }
+
     /// The saved outcome of the call turn that consumed `message_id`.
     pub fn call_outcome(&self, message_id: &str) -> Result<Option<(Lsn, pb::Outcome)>, StoreError> {
         let row = self
@@ -2406,7 +2491,8 @@ impl StateDb {
     pub fn orphans(&self, all: bool) -> Result<Vec<OrphanRow>, StoreError> {
         let mut st = self.conn.prepare_cached(
             "SELECT call_message_id, callee_kind, callee_key, callee_turn, caller_kind, caller_key, \
-             caller_lsn, compensation_id, resolved_lsn FROM orphans \
+             caller_lsn, compensation_id, resolved_lsn, turn_id FROM orphans \
+             LEFT JOIN remote_resolutions USING (call_message_id) \
              WHERE ?1 OR resolved_lsn IS NULL ORDER BY caller_lsn, call_message_id",
         )?;
         let rows = st.query_map([all], |r| {
@@ -2424,6 +2510,7 @@ impl StateDb {
                 caller_lsn: r.get::<_, i64>(6)? as u64,
                 compensation_id: r.get(7)?,
                 resolved_lsn: r.get::<_, Option<i64>>(8)?.map(|v| v as u64),
+                remote_attempt: r.get(9)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -2850,6 +2937,10 @@ fn apply_failed_turn(
                     continue;
                 }
                 None => {
+                    tx.prepare_cached(
+                        "INSERT OR REPLACE INTO waiting_callees VALUES (?1, ?2, ?3)",
+                    )?
+                    .execute(params![call_message_id, to.kind, to.key])?;
                     timed_out_call_insert(
                         tx,
                         &call_message_id,
@@ -2960,6 +3051,21 @@ fn apply_turn_input(
                     blobs::unpin(tx, blob_source::MAILBOX, &m.message_id, lsn as Lsn)?;
                     removed != 0
                 };
+                if call && m.remote_call {
+                    let state = if committed {
+                        CallState::Committed
+                    } else {
+                        CallState::Failed
+                    };
+                    save_remote_outcome(tx, &m.message_id, false, lsn, state)?;
+                } else if source == pb::MessageSource::Compensation && !from_mailbox {
+                    let state = if committed {
+                        CallState::Compensated
+                    } else {
+                        CallState::DeadLetter
+                    };
+                    save_remote_outcome(tx, &m.compensates, true, lsn, state)?;
+                }
                 let saved = call.then(|| outcome.encode_to_vec());
                 let subject = outcome_subject(outcome).filter(|_| call);
                 tx.prepare_cached(
@@ -3216,6 +3322,51 @@ fn timed_out_call_insert(
     Ok(())
 }
 
+fn save_remote_outcome(
+    tx: &Connection,
+    id: &str,
+    compensation: bool,
+    lsn: i64,
+    state: CallState,
+) -> Result<(), StoreError> {
+    tx.prepare_cached("INSERT INTO remote_outcomes VALUES (?1, ?2, ?3, ?4)")?
+        .execute(params![id, compensation, lsn, state as i32])?;
+    Ok(())
+}
+
+fn apply_call_receipt(tx: &Connection, lsn: i64, r: &pb::CallReceipt) -> Result<(), StoreError> {
+    let id = &r.call_message_id;
+    let turn = kronik_core::ids::TurnId::on("main", r.shard, r.lsn);
+    match r.state() {
+        CallState::Fence => save_remote_outcome(tx, id, false, lsn, CallState::NotRun)?,
+        CallState::NotRun | CallState::Failed | CallState::Committed => {
+            let actor = r.callee.as_ref().ok_or_else(|| corrupt("missing callee"))?;
+            let committed = r.state() == CallState::Committed;
+            resolve_timed_out_call(tx, id, &actor.kind, &actor.key, lsn, committed, 0)?;
+            if committed {
+                tx.prepare_cached(
+                    "UPDATE orphans SET callee_turn = ?2 WHERE call_message_id = ?1",
+                )?
+                .execute(params![id, turn.to_string()])?;
+            }
+        }
+        CallState::Compensated | CallState::DeadLetter => {
+            tx.prepare_cached("DELETE FROM timed_out_calls WHERE call_message_id = ?1")?
+                .execute([id])?;
+            tx.prepare_cached("INSERT OR REPLACE INTO remote_resolutions VALUES (?1, ?2)")?
+                .execute(params![id, turn.to_string()])?;
+            if r.state() == CallState::Compensated {
+                tx.prepare_cached(
+                    "UPDATE orphans SET resolved_lsn = ?2 WHERE call_message_id = ?1",
+                )?
+                .execute(params![id, lsn])?;
+            }
+        }
+        CallState::Unspecified => return Err(corrupt("missing call receipt state")),
+    }
+    Ok(())
+}
+
 fn finish_compensation(
     tx: &Connection,
     m: &pb::MessageInput,
@@ -3224,6 +3375,18 @@ fn finish_compensation(
 ) -> Result<(), StoreError> {
     if m.compensates.is_empty() {
         return Ok(());
+    }
+    if m.source() == pb::MessageSource::DeadLetterResend {
+        let state = if committed {
+            CallState::Compensated
+        } else {
+            CallState::DeadLetter
+        };
+        tx.prepare_cached(
+            "UPDATE remote_outcomes SET lsn = ?2, state = ?3 \
+             WHERE call_message_id = ?1 AND compensation = 1",
+        )?
+        .execute(params![m.compensates, lsn, state as i32])?;
     }
     // A compensation that ran, committed or not, has been delivered:
     // nothing of its timed-out call is left to wait for.
@@ -3265,6 +3428,8 @@ fn resolve_timed_out_call(
     let Some((caller_kind, caller_key, caller_lsn, compensation)) = waiting else {
         return Ok(());
     };
+    tx.prepare_cached("DELETE FROM waiting_callees WHERE call_message_id = ?1")?
+        .execute([call_message_id])?;
     if committed {
         let callee = kronik_core::ids::ActorRef {
             kind: callee_kind.to_owned(),
@@ -4175,6 +4340,46 @@ mod tests {
         };
         let callee = callee_turn(root.ends_with("ok"));
         (caller, call_id, callee)
+    }
+
+    #[test]
+    fn remote_call_decisions_outlive_the_reply_and_release_only_committed_changes() {
+        for (root, state) in [
+            ("remote-ok", CallState::Committed),
+            ("remote-failed", CallState::Failed),
+        ] {
+            let (caller, id, mut callee) = timed_out_caller(root, true);
+            let input = callee.turn_mut().unwrap().input.as_mut().unwrap();
+            let Some(pb::input::Kind::Message(m)) = &mut input.kind else {
+                panic!()
+            };
+            m.remote_call = true;
+            let mut receiver = StateDb::open(Connection::open_in_memory().unwrap()).unwrap();
+            receiver.apply(&[committed(1, callee)]).unwrap();
+            receiver.compact(2, 0).unwrap();
+            assert!(receiver.call_outcome(&id).unwrap().is_none());
+            assert_eq!(receiver.probe_call(&id, "").unwrap(), Some((1, state)));
+
+            let mut sender = StateDb::open(Connection::open_in_memory().unwrap()).unwrap();
+            sender.apply(&[committed(1, caller)]).unwrap();
+            let receipt = pb::CallReceipt {
+                call_message_id: id,
+                callee: Some(pb::ActorRef {
+                    kind: "counter".into(),
+                    key: "b".into(),
+                }),
+                shard: 1,
+                lsn: 1,
+                state: state as i32,
+            };
+            sender
+                .apply(&[committed(2, Record::CallReceipt(receipt))])
+                .unwrap();
+            assert!(sender.waiting_timed_out_calls().unwrap().is_empty());
+            let expected = usize::from(state == CallState::Committed);
+            assert_eq!(sender.orphans(false).unwrap().len(), expected);
+            assert_eq!(sender.mailbox().unwrap().len(), expected);
+        }
     }
 
     /// One page does not sort the sending turn's entire fanout or

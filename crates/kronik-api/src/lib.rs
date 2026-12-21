@@ -1137,6 +1137,7 @@ impl Api {
                 ["v1", "turns", id] => self.main_turn(id, pii).await,
                 ["v1", "turns", id, "trace"] => self.main_trace(id, pii).await,
                 ["v1", "actors"] => self.actors(&q),
+                ["v1", "orphans"] => ok(&self.orphans(&q)?),
                 ["v1", "dead-letters"] => self.dead_letters(&q, pii),
                 ["v1", "connections"] => self.connections(&q, pii).await,
                 ["v1", "connections", id] => self.connection(id, pii).await,
@@ -1826,7 +1827,18 @@ impl Api {
             ("POST", ["v1", "secrets", name, "refresh"]) => self.secret_refresh(req, name).await,
             ("POST", ["v1", "secrets", name, "restore"]) => self.secret_restore(req, name).await,
             ("GET", ["v1", "secrets", name, "history"]) => self.secret_history(name).await,
-            ("GET", ["v1", "orphans"]) => self.orphans(&q),
+            ("GET", ["v1", "orphans"]) => {
+                let mut result = self.orphans(&q)?;
+                if let Some(shards) = self.sharded() {
+                    for answer in self.ask_shards(shards, "/v1/orphans", &q, false).await? {
+                        match Self::shard_page::<OrphansResponse>(answer) {
+                            Ok(page) => result.orphans.extend(page.orphans),
+                            Err(failed) => return Ok(failed),
+                        }
+                    }
+                }
+                ok(&result)
+            }
             ("GET", ["v1", "actors", kind, key, "timers"]) => self.timers(kind, key),
             ("GET", ["v1", "actors", kind, key, "blobs"]) => {
                 self.actor_blobs(kind, key, &q, caller.has(auth::Scope::PiiRead))
@@ -2905,7 +2917,7 @@ impl Api {
         })
     }
 
-    fn orphans(&self, q: &Query) -> Result<ApiResponse> {
+    fn orphans(&self, q: &Query) -> Result<OrphansResponse> {
         let all = matches!(q.get("all"), Some("true" | "1"));
         let branch = self.node.branch().to_owned();
         let id = |lsn| TurnId::on(branch.clone(), self.node.shard(), lsn).to_string();
@@ -2917,7 +2929,9 @@ impl Api {
                 Some(m) => {
                     let state = if o.resolved_lsn.is_some() {
                         "done"
-                    } else if db.delivery(m).map_err(internal)?.is_some() {
+                    } else if o.remote_attempt.is_some()
+                        || db.delivery(m).map_err(internal)?.is_some()
+                    {
                         "dead_letter"
                     } else {
                         "pending"
@@ -2946,10 +2960,12 @@ impl Api {
                 caller_turn_id: id(o.caller_lsn),
                 call_message_id: o.call_message_id.clone(),
                 compensation,
-                resolved_turn_id: o.resolved_lsn.map(id),
+                resolved_turn_id: o
+                    .resolved_lsn
+                    .map(|lsn| o.remote_attempt.unwrap_or_else(|| id(lsn))),
             });
         }
-        ok(&OrphansResponse { orphans })
+        Ok(OrphansResponse { orphans })
     }
 
     fn timers(&self, kind: &str, key: &str) -> Result<ApiResponse> {

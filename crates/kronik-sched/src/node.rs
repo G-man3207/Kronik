@@ -253,6 +253,7 @@ impl Drop for RunningTurn<'_> {
 
 struct Job {
     input: pb::Input,
+    probe: Option<cluster::CallProbe>,
     causal_key: pb::CausalKey,
     parent_time: u64,
     subject: Option<String>,
@@ -1413,6 +1414,7 @@ impl Node {
                 actor,
                 Job {
                     input,
+                    probe: None,
                     causal_key: begin.causal_key.clone().unwrap_or_default(),
                     parent_time: 0,
                     subject,
@@ -1443,6 +1445,7 @@ impl Node {
             }
         }
         if let Some(cluster) = &node.cfg.cluster {
+            node.wake_call_recovery();
             for shard in remote_mailboxes {
                 node.wake_outbox(cluster.link.clone(), shard);
             }
@@ -1930,6 +1933,11 @@ impl Node {
                 changed.await;
                 continue;
             };
+            if let Some(probe) = job.probe {
+                Box::pin(self.answer_call_probe(&actor, probe)).await;
+                self.gate.turn_ended();
+                continue;
+            }
             let resend = job.resend_of();
             let timer = match &job.input.kind {
                 Some(pb::input::Kind::Timer(t)) => Some(t.timer_id),
@@ -2315,7 +2323,7 @@ impl Node {
         }
     }
 
-    /// Timed-out calls that wait for a callee turn no process will run: a
+    /// Local timed-out calls that wait for a callee turn no process will run: a
     /// queued call lives only in the process that queued it (#30). At start,
     /// before any turn runs, each is closed as a failed `CALL` turn of its
     /// callee (`UNAVAILABLE`), so the applier resolves it as a callee that
@@ -2329,7 +2337,12 @@ impl Node {
     async fn close_lost_calls(&self, running: &HashSet<String>) -> Result<(), StartError> {
         let waiting = self.store.db().waiting_timed_out_calls()?;
         for call in waiting {
-            if running.contains(&call.call_message_id) {
+            if running.contains(&call.call_message_id)
+                || call
+                    .callee
+                    .as_ref()
+                    .is_some_and(|a| self.remote_shard(a).is_some())
+            {
                 continue;
             }
             let Some((callee, input, key, parent_time)) = self.lost_call(&call).await else {
@@ -2342,6 +2355,9 @@ impl Node {
                 );
                 continue;
             };
+            if self.remote_shard(&callee).is_some() {
+                continue;
+            }
             tracing::info!(
                 call = %call.call_message_id,
                 callee = %callee,
@@ -2476,6 +2492,7 @@ impl Node {
             row.to,
             Job {
                 input: row.input,
+                probe: None,
                 causal_key: row.causal_key,
                 parent_time,
                 subject,
@@ -2996,6 +3013,19 @@ impl Node {
                         outcome,
                         scrubbed_with: None,
                     }));
+                }
+                if m.remote_call
+                    && self
+                        .store
+                        .db()
+                        .remote_outcome(&m.message_id, false)
+                        .map_err(store_err)?
+                        .is_some()
+                {
+                    return Err(ApiError::new(
+                        ErrorCode::Unavailable,
+                        "the remote call is already closed",
+                    ));
                 }
                 if matches!(
                     pb::MessageSource::try_from(m.source),
@@ -3728,6 +3758,9 @@ impl Node {
         }
         for m in messages {
             self.deliver(actor, &key, time, m, pb::MessageSource::Actor, "", born);
+        }
+        if !committed && (!timed_out.is_empty() || deliver_compensations) {
+            self.wake_call_recovery();
         }
         if !committed && deliver_compensations {
             for m in compensations {
@@ -4612,6 +4645,7 @@ impl Node {
             to,
             Job {
                 input,
+                probe: None,
                 causal_key,
                 parent_time: time,
                 subject,
@@ -4641,6 +4675,7 @@ impl Node {
             to,
             Job {
                 input,
+                probe: None,
                 causal_key: key,
                 parent_time: time,
                 subject,
@@ -4722,6 +4757,7 @@ impl Node {
             actor,
             Job {
                 input,
+                probe: None,
                 causal_key: causal::root(root_id),
                 parent_time: 0,
                 subject,
@@ -5115,6 +5151,7 @@ impl Node {
             row.actor,
             Job {
                 input,
+                probe: None,
                 causal_key: row.causal_key,
                 parent_time: row.due_ms,
                 subject,

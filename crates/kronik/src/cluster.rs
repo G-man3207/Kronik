@@ -6161,7 +6161,7 @@ mod tests {
                     subject: Some("user-7".into()),
                     gateway: "hub-1".into(),
                     erasures: 5,
-                    token: String::new(),
+                    ..Default::default()
                 }],
                 keys: 12,
                 term: None,
@@ -6181,7 +6181,7 @@ mod tests {
                         ..Default::default()
                     }),
                     source: Some(source.clone()),
-                    not_queued: false,
+                    ..Default::default()
                 }],
                 keys: 13,
             },

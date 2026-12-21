@@ -94,6 +94,7 @@ message MessageInput {
   // For compensations and their resends: the message id of the call being
   // compensated.
   string compensates = 9;
+  bool remote_call = 10;
 }
 
 message TimerInput {

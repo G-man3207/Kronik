@@ -32,6 +32,8 @@ use kronik_sched::connections::RecordingTransport;
 use kronik_sched::{BlobsConfig, Node, NodeConfig, start_local};
 use serde_json::{Value, json};
 
+#[path = "shards/calls.rs"]
+mod calls;
 mod common;
 #[path = "../../kronik-sched/tests/common/leader.rs"]
 mod leader;

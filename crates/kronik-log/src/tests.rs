@@ -199,6 +199,16 @@ fn samples() -> Vec<Record> {
             shard: 3,
             message_ids: vec!["00112233aabbccdd".into()],
         }),
+        Record::CallReceipt(pb::CallReceipt {
+            call_message_id: "00112233aabbccdd".into(),
+            callee: Some(pb::ActorRef {
+                kind: "counter".into(),
+                key: "a".into(),
+            }),
+            shard: 3,
+            lsn: 8,
+            state: pb::call_receipt::State::Compensated as i32,
+        }),
     ]
 }
 

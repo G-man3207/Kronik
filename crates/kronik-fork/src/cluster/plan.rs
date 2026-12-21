@@ -83,6 +83,7 @@ impl Plan {
         let mut messages = Messages::new();
         let mut snapshots = Vec::new();
         let mut barriers = Vec::new();
+        let mut receipts = Vec::new();
         for (i, line) in lines.iter_mut().enumerate() {
             let data = history.data_at(i as u32);
             let reader = history.reader(&data);
@@ -149,6 +150,20 @@ impl Plan {
                             }
                             turn(history, &mut messages, i, last, &t)?;
                         }
+                        Record::CallReceipt(r) => {
+                            let fence = r.state() == pb::call_receipt::State::Fence;
+                            if r.shard >= history.shards
+                                || (r.shard as usize == i) != fence
+                                || r.callee
+                                    .as_ref()
+                                    .is_none_or(|a| history.owner(&ActorRef::from_pb(a)) != r.shard)
+                            {
+                                return Err(LogError::Corrupt("wrong call receipt shard".into()));
+                            }
+                            if !fence {
+                                receipts.push((r.shard as usize, r.lsn, i, last));
+                            }
+                        }
                         Record::OutboxDelivered(ack) => {
                             if ack.shard >= history.shards {
                                 return Err(LogError::Corrupt("unknown outbox destination".into()));
@@ -208,6 +223,9 @@ impl Plan {
             {
                 line.floor = line.times[line.times.partition_point(|&(_, t)| t < cutoff)].0;
             }
+        }
+        for (shard, lsn, caller, receipt) in receipts {
+            lines[shard].requires(lsn, caller, receipt);
         }
         for (lsn, barrier) in barriers {
             if barrier.lsns.len() != lines.len() {

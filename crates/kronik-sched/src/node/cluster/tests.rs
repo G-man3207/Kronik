@@ -51,6 +51,7 @@ fn queue(node: &Node, rerun: Option<Rerun>) -> oneshot::Receiver<Result<TurnResu
     let (tx, rx) = oneshot::channel();
     let job = Job {
         input: operator_message("increment", ""),
+        probe: None,
         causal_key: kronik_core::causal::root("r".into()),
         parent_time: 0,
         subject: None,

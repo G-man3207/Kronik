@@ -38,7 +38,7 @@ How this design upholds the invariants it touches:
 | I7 | The keys are in one keystore, which a follower copies before it writes what they seal. An erasure deletes them there, and is a configuration epoch that every shard copies; a member deletes the state it has of a shard before it writes one (ADR 0181). |
 | I14 | `TurnBegin` resolves only when a majority has fsynced it, so an effect never runs before a new leader could re-run its turn. |
 | I15 | Logical time's high-water mark is in the log; a new leader starts from it, whatever its clock says. |
-| I16 | The segment format is unchanged. Four record kinds are added (50–53): `OutboxDelivered` (53) is written by a node of a cluster of several shards; a single-node log never holds any of them. |
+| I16 | The segment format is unchanged. Five record kinds are added (50–54): `OutboxDelivered` (53) and `CallReceipt` (54) are written by a node of a cluster of several shards; a single-node log never holds any of them. |
 
 ## 1. Groups
 
@@ -600,6 +600,17 @@ ADR 0171 records the decisions; this is how they run.
    until the call's effect timeout. Unreachable or leaderless shards are
    retried until then. An answer that the cluster port does not read is
    `PAYLOAD_TOO_LARGE`, which is not retried (#1647).
+   If the caller fails after a timeout, its leader asks the callee's
+   leader for the decision by call ID, also after restart. An unavailable
+   shard leaves the compensation held. A committed call releases it once;
+   a failed call or a durable decision not to run it drops it. The caller
+   records the decision, not a turn for the other shard's actor (ADR 0225).
+
+   `GET /v1/orphans` lists the callers' orphans across the shards.
+   A compensation stays `pending` until its outcome reaches the caller.
+   A failed one shows as `dead_letter`; resend it on its own shard with
+   `kronik dead-letters resend`. After success only `?all=true` shows
+   the orphan, with `done` and the actual compensation or resend turn ID.
 8. **Rate limits.** With several shards, a grant's `--rate` is paced by the
    leader of shard 0 for the whole cluster (`/pace`). Its limiter starts
    full in each term it leads; its sliding bound has a 250 ms margin, and a

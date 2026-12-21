@@ -29,6 +29,7 @@ use prost::Message as _;
 pub struct Link {
     nodes: Mutex<Vec<Weak<Node>>>,
     pub next_run_fault: Mutex<Option<RunFault>>,
+    pub probes_down: AtomicBool,
     /// Awaited by the next `run` once the sender has handed its jobs over,
     /// before the shard's node has them.
     pub before_next_run: Mutex<Option<BoxFuture<'static, ()>>>,
@@ -62,6 +63,8 @@ pub struct Link {
 pub type Operators = Arc<dyn Fn(&str, AuthLease) -> Result<AuthLease, ApiError> + Send + Sync>;
 
 pub enum RunFault {
+    HoldAnswer,
+    DelayCall(tokio::sync::oneshot::Sender<Vec<RemoteJob>>),
     NoLeader,
     LoseAnswer,
     DuplicateAnswer,
@@ -122,6 +125,10 @@ impl ClusterLink for Link {
         shard: u32,
         jobs: Vec<RemoteJob>,
     ) -> BoxFuture<'static, Result<Vec<RemoteDone>, ApiError>> {
+        if self.probes_down.load(Ordering::SeqCst) && jobs.iter().any(|j| !j.probe_call.is_empty())
+        {
+            return Box::pin(async { Err(lost()) });
+        }
         let down = shard == 1 && self.one_down.load(Ordering::SeqCst);
         let node = self.node(if down { u32::MAX } else { shard });
         if self.frames_fail.load(Ordering::SeqCst) && jobs.iter().all(is_frame) {
@@ -163,8 +170,13 @@ impl ClusterLink for Link {
                 );
                 return Ok(vec![RemoteDone::refused(&e); jobs.len()]);
             }
+            if let Some(RunFault::DelayCall(sender)) = fault {
+                sender.send(jobs).unwrap();
+                return std::future::pending().await;
+            }
             let mut answer = node?.run_remote(jobs).await;
             match fault {
+                Some(RunFault::HoldAnswer) => return std::future::pending().await,
                 Some(RunFault::LoseAnswer) => return Err(lost()),
                 Some(RunFault::DuplicateAnswer) => answer.extend_from_within(..),
                 Some(RunFault::Internal) => {
