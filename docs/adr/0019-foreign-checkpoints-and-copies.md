@@ -32,8 +32,8 @@ to resume for a checkpoint and about 100 ms for a restore, with no KVM.
   an exact cut of the boundary. Per actor (each at its own LSN): close the
   actor's call gate, so main's calls to it wait in the daemon, and let main
   run again; pause the sandbox, copy its data directory, `runsc checkpoint
-  --leave-running`, resume (retried; a sandbox that does not resume is
-  killed and restarts); plus the sandbox's `config.json` and a `meta.json`.
+  --leave-running`, resume (retried; see the amendment below if it fails);
+  plus the sandbox's `config.json` and a `meta.json`.
   If turns do not pause within 2 s, that checkpoint is skipped and the
   snapshot goes on. Checkpoints are local
   files (`foreign/actors/<name>/checkpoints/<lsn>/`), the newest
@@ -99,3 +99,11 @@ to resume for a checkpoint and about 100 ms for a restore, with no KVM.
   fork runs leaves that fork's copy on the old one until its next replay.
 - A host restored from the bucket has no checkpoints until its first
   snapshot; forks fall back to `recorded` and the diff says why.
+
+## Amendment (2026-12-21): a failed resume is not an exit
+
+If `runsc` disappears during a checkpoint, neither `resume` nor `kill`
+can run (#2276). The actor enters `stopping` with the command results.
+Its existing supervisor retries forced removal with backoff and waits for
+the foreground child to exit before restarting. A separate recovery task
+could outlive that run and remove its replacement: both have the same id.

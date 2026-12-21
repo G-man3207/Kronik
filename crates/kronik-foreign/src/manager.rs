@@ -1293,10 +1293,10 @@ impl ForeignHost for Host {
                 return Err(unavailable(&name, &why));
             };
             let env = &me.ctx.env;
+            let _calls = a.calls.read().await;
             a.running(env, CALL_WAIT)
                 .await
                 .map_err(|why| unavailable(&name, &why))?;
-            let _calls = a.calls.read().await;
             crate::bridge::send(env, &a.pool, &a.dialer, &name, req).await
         })
     }

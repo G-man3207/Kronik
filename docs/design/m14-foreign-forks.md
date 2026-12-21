@@ -86,8 +86,11 @@ at its own LSN:
    checkpoints are deleted before the next one). The resume follows every
    step that failed, a `runsc pause` that exits non-zero or times out
    included, since it may have paused the sandbox. A resume that fails is
-   retried twice; a sandbox that still does not resume is killed, so its
-   supervisor restarts it: production never stays paused.
+   retried twice. If it still fails, Kronik sends `KILL` and reports
+   whether `runsc kill` succeeded. The actor is `stopping` until its
+   supervisor sees the exit. While the sandbox remains, the supervisor
+   retries `runsc delete --force` with backoff, then follows the normal
+   [restart path](m7-foreign.md#5-lifecycle-and-supervision).
 5. The call gate opens. Checkpoints beyond `checkpoints_kept` are deleted,
    oldest first; removing the actor deletes its checkpoints.
 

@@ -26,7 +26,7 @@ use crate::layout::private_dir;
 use crate::manager::Foreign;
 use crate::microvm::RemoveDirOnDrop;
 use crate::runtime::{Engine, Runtime, container_id, run_quick, wait_quick};
-use crate::supervisor::State;
+use crate::supervisor::{State, quick_failure};
 
 const QUICK: Duration = Duration::from_secs(30);
 /// How long a restored copy may take to answer its first connection.
@@ -53,19 +53,25 @@ fn dir_name(lsn: u64) -> String {
     format!("{lsn:020}")
 }
 
-/// Resumes the paused sandbox `id`, retrying. One that stays paused is
-/// killed, so its supervisor restarts it: production never stays paused.
-pub(crate) async fn resume(env: &Env, rt: &Runtime, id: &str, log: &Path) -> Result<(), String> {
+/// Retries resume, then asks runsc to stop the sandbox. Only the supervisor
+/// can confirm its exit.
+async fn resume(env: &Env, rt: &Runtime, id: &str, log: &Path) -> Result<(), String> {
     let mut last = String::new();
     for _ in 0..3 {
         match run_quick(env, rt.pause(id, true, log), QUICK).await {
             Ok(Some(0)) => return Ok(()),
-            r => last = format!("runsc resume: {r:?}"),
+            r => last = format!("runsc resume failed: {}", quick_failure(r)),
         }
     }
-    let _ = run_quick(env, rt.kill(id, "KILL", log), QUICK).await;
-    tracing::error!(id, error = %last, "a foreign actor did not resume; killed it, it restarts");
-    Err(format!("{last}; the sandbox was killed and restarts"))
+    let error = match run_quick(env, rt.kill(id, "KILL", log), QUICK).await {
+        Ok(Some(0)) => format!("{last}; sent KILL to the sandbox"),
+        r => format!(
+            "{last}; runsc kill failed: {}; the sandbox may still be paused",
+            quick_failure(r)
+        ),
+    };
+    tracing::error!(id, %error, "a foreign actor did not resume");
+    Err(error)
 }
 
 /// What an entry of a data directory, or of its copy, counts (`m` from
@@ -399,8 +405,10 @@ impl Foreign {
             Err(e) => Err(e.clone()),
         };
         // Always resume, whatever failed.
-        let resumed = resume(env, rt, &id, &log).await;
-        resumed?;
+        if let Err(error) = resume(env, rt, &id, &log).await {
+            a.stop_after_checkpoint(env, &error);
+            return Err(error);
+        }
         saved?;
         let bytes = copied?;
         let paused_ms = env.clock.monotonic().saturating_sub(started).as_millis();
@@ -921,17 +929,15 @@ mod tests {
         assert_ne!(a, copy_key("f-1", "pg"));
     }
 
-    /// A sandbox that does not resume is retried, then killed so its
-    /// supervisor restarts it (review M12).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_sandbox_that_does_not_resume_is_killed() {
+    async fn a_failed_kill_after_resume_retries_reports_both_failures() {
         let dir = tempfile::tempdir().unwrap();
         let calls = dir.path().join("calls");
         let program = dir.path().join("runsc");
         std::fs::write(
             &program,
             format!(
-                "#!/bin/sh\necho \"$3 $4\" >> {}\n[ \"$3\" = resume ] && exit 1\nexit 0\n",
+                "#!/bin/sh\necho \"$3 $4\" >> {}\n[ \"$3\" = resume ] && exit 1\nexit 2\n",
                 calls.display()
             ),
         )
@@ -945,8 +951,12 @@ mod tests {
             root: dir.path().join("root"),
         };
         let env = Env::real(tokio::runtime::Handle::current());
-        let r = resume(&env, &rt, "x", &dir.path().join("log")).await;
-        assert!(r.is_err());
+        let e = resume(&env, &rt, "x", &dir.path().join("log"))
+            .await
+            .unwrap_err();
+        assert!(e.contains("runsc resume failed: exit status 1"), "{e}");
+        assert!(e.contains("runsc kill failed: exit status 2"), "{e}");
+        assert!(!e.contains("killed") && !e.contains("restart"), "{e}");
         assert_eq!(
             std::fs::read_to_string(&calls).unwrap(),
             "resume x\nresume x\nresume x\nkill x\n"
@@ -954,8 +964,8 @@ mod tests {
     }
 
     /// A pause that fails may have paused the sandbox before it exited or
-    /// was killed at its timeout: it is resumed too, and a sandbox that does
-    /// not resume is killed (#1340).
+    /// was killed at its timeout: it is resumed too, with KILL as a last
+    /// resort (#1340).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_failed_pause_is_resumed() {
         let dir = tempfile::tempdir().unwrap();
@@ -1006,7 +1016,7 @@ mod tests {
             .checkpoint_into(&a, "echo", 5, &tmp, None)
             .await
             .unwrap_err();
-        assert!(e.contains("the sandbox was killed"), "{e}");
+        assert!(e.contains("sent KILL to the sandbox"), "{e}");
         assert_eq!(
             std::fs::read_to_string(&calls).unwrap(),
             format!(
