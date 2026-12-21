@@ -28,10 +28,10 @@ two tokens with the read scope and revokes one of them. On both the old
 and the new leader, `GET /v1/actors` must complete with HTTP 200 for the
 kept token and HTTP 401 for the revoked one.
 
-The old leader's service is killed and kept stopped until a survivor leads
-shard 0. Through the survivors' gateways, every actor's `held-sum` must
-match the one read before (a blob the new leader of its shard lacks reads
-as BLOB_MISSING).
+The drill kills the old leader's service and checks that it is stopped
+before and after the survivor checks. Through the survivors' gateways,
+every actor's `held-sum` must match the one read before (a blob the new
+leader of its shard lacks reads as BLOB_MISSING).
 
 The stopped member is started again at the end, also when the test fails.
 """
@@ -172,8 +172,7 @@ def main():
                          f"got {tokens}; is server.api_listen set on every member?")
 
     survivors = [n for n in sorted(ms) if n != lead]
-    try:
-        ssh(old, "systemctl kill -s KILL kronik; systemctl stop kronik", check=False)
+    with cluster_member.stopped(old):
         killed = time.time()
         new = None
         while time.time() - killed < a.wait:
@@ -196,8 +195,6 @@ def main():
         for name, expected in EXPECTED_TOKEN_STATUSES.items():
             if tokens[name] != expected:
                 failures.append({f"{name} token on the new leader": tokens[name]})
-    finally:
-        ssh(old, "systemctl start kronik", check=False)
 
     print(json.dumps({
         "run": run,

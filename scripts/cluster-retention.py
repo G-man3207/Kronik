@@ -36,22 +36,13 @@ A stopped member is started again at the end, also when the test fails.
 import argparse
 import http.client
 import json
-import subprocess
 import sys
 import time
-
-import cluster_member
 from concurrent.futures import ThreadPoolExecutor
 
+from cluster_member import ssh, stopped
+
 DATA = "/var/lib/kronik"
-
-
-def ssh(host, cmd, check=True, stdin=None):
-    r = subprocess.run(cluster_member.argv(host, cmd), input=stdin,
-                       capture_output=True, text=True, timeout=180)
-    if check and r.returncode != 0:
-        raise SystemExit(f"ssh {host} {cmd!r} failed: {r.stdout.strip()} {r.stderr.strip()}")
-    return r.stdout
 
 
 def leader(host):
@@ -148,18 +139,11 @@ def main():
         logs = numbers(ms[node]["host"], "log")
         return [s for s in shards if min(logs.get(s, [0])) < mark[s]]
 
-    def stop(node):
-        ssh(ms[node]["host"], "systemctl kill -s KILL kronik; systemctl stop kronik", check=False)
-
-    def start(node):
-        ssh(ms[node]["host"], "systemctl reset-failed kronik; systemctl start kronik", check=False)
-
     name, why = f"{run}-key", "--reason 'cluster retention test'"
     ssh(ms[lead]["host"], f"kronik grant counter secret-reveal:{name} {why}")
     ssh(ms[lead]["host"], f"kronik secret set {name} {why}", stdin=run)
-    try:
-        increment(sorted(ms))
-        stop(away)
+    increment(sorted(ms))
+    with stopped(ms[away]["host"]):
         since = int(time.time())
         # A segment of every shard that starts after the member stopped: with
         # the next ones, the last one's start is past what it has.
@@ -188,25 +172,24 @@ def main():
         if failures:
             raise SystemExit(json.dumps(failures[:20], indent=1))
 
-        start(away)
-        began = time.time()
-        while behind(away) and time.time() - began < a.wait:
-            increment(others)
-            time.sleep(1)
-        journal = ssh(ms[away]["host"], f"journalctl -u kronik --since @{since} --no-pager -o cat")
-        installed = {w for line in journal.splitlines() if "installed a snapshot: " in line
-                     for w in line.split() if w.startswith("group=")}
-        print(f"member {away}: {len(shards) - len(behind(away))} of {len(shards)} logs go on after a "
-              f"snapshot after {time.time() - began:.0f}s", flush=True)
-        if behind(away) or len(installed) < len(shards):
-            failures.append({"not caught up": away, "shards": behind(away), "installed": sorted(installed)})
+    began = time.time()
+    while behind(away) and time.time() - began < a.wait:
+        increment(others)
+        time.sleep(1)
+    journal = ssh(ms[away]["host"], f"journalctl -u kronik --since @{since} --no-pager -o cat")
+    installed = {w for line in journal.splitlines() if "installed a snapshot: " in line
+                 for w in line.split() if w.startswith("group=")}
+    print(f"member {away}: {len(shards) - len(behind(away))} of {len(shards)} logs go on after a "
+          f"snapshot after {time.time() - began:.0f}s", flush=True)
+    if behind(away) or len(installed) < len(shards):
+        failures.append({"not caught up": away, "shards": behind(away), "installed": sorted(installed)})
 
-        for down in others:
-            # Leaderships spread, and the members catch up.
-            time.sleep(30)
-            live = [n for n in sorted(ms) if n != down]
-            increment(sorted(ms))
-            stop(down)
+    for down in others:
+        # Leaderships spread, and the members catch up.
+        time.sleep(30)
+        live = [n for n in sorted(ms) if n != down]
+        increment(sorted(ms))
+        with stopped(ms[down]["host"]):
             killed, new = time.time(), None
             while new not in live and time.time() - killed < a.wait:
                 time.sleep(0.5)
@@ -220,10 +203,6 @@ def main():
                 failures.append({"no secret history on member": new, "answer": seen[:200]})
             increment(live)
             check(f"with member {down} stopped, again", live)
-            start(down)
-    finally:
-        for n in ms:
-            start(n)
 
     time.sleep(15)
     check("with every member", sorted(ms))
