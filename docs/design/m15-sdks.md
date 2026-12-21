@@ -127,7 +127,10 @@ that matches nothing, a skipped test and a package without tests all exit
 (`scripts/unittest-ran.sh`); the Go 386 test, the Go host tests and the
 Rust testkit tests must each pass by name (`scripts/go-test-ran.sh`,
 `scripts/cargo-test-ran.sh`); and each Go example must pass a test and
-skip none.
+skip none. The Go wrapper uses `-count=1` because the host binary or Wasm
+component can change without a change to the Go tests. `scripts/e2e-init.sh`
+replaces the host at the same path and checks that the unchanged Go test
+fails against the replacement.
 It then runs `scripts/acceptance-m15.sh`, the M1 to M3 commands in the
 table above, for both languages. That script is runnable on its own. It
 prints a skip and exits 0 when the pinned tools are absent, and it does

@@ -70,7 +70,7 @@ class GoTestRan(unittest.TestCase):
     def test_named_tests_run_verbose_and_anchored_and_pass(self):
         run, args = self.run_script("-run", HOST, "-tags", "kronikhost", ".")
         self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertEqual(args, ["test", "-v", "-run", f"^({HOST})$", "-tags", "kronikhost", "."])
+        self.assertEqual(args, ["test", "-v", "-count=1", "-run", f"^({HOST})$", "-tags", "kronikhost", "."])
         self.assertIn("--- PASS: TestBlobHoldsAndMessages (0.00s)", run.stdout)
         self.assertNotIn("TestBlobsInAnActorUnderAQuota", run.stdout)
 
@@ -101,7 +101,7 @@ class GoTestRan(unittest.TestCase):
     def test_a_run_of_every_test_needs_one_that_passed(self):
         run, args = self.run_script("./...", tests="TestEachCounterCountsItsIncrements")
         self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertEqual(args, ["test", "-v", "./..."])
+        self.assertEqual(args, ["test", "-v", "-count=1", "./..."])
         run, _ = self.run_script("./...", tests="")
         self.assertNotEqual(run.returncode, 0)
 
