@@ -107,6 +107,24 @@ fn get_n(p: &Proc, n: usize) {
     }
 }
 
+#[test]
+fn startup_distinguishes_a_missing_watch_directory_from_a_listing_error() {
+    let dir = tempdir();
+    let p = Proc::reopen(dir.path());
+    let props = Arc::new(Proposals::open(p.node.clone(), dir.path().to_owned()).unwrap());
+    let open = || Watches::open(p.node.clone(), props.clone(), dir.path().to_owned());
+    assert!(open().unwrap().list().is_empty());
+
+    let watches = dir.path().join("watches");
+    std::fs::write(&watches, "not a directory").unwrap();
+    let err = open().err().unwrap();
+    assert_eq!(err.code, ErrorCode::Internal);
+    assert!(
+        err.message.contains(&watches.display().to_string()),
+        "{err}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_watch_never_judges_a_cluster_by_shard_zero_alone() {
     for failures_on_zero in [false, true] {

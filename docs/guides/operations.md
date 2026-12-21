@@ -2768,6 +2768,10 @@ before it, every 5 seconds. It runs in the daemon: the CLI can go away
 "..."` ends it without further alerts or rollbacks. `kronik watch
 --dry-run` shows the metrics now and which guards would fire.
 
+A missing `watches` directory means there are no watches. If the daemon
+cannot list the directory or read a watch record, it stops at startup
+and names the path. Restore access and restart so the guards can resume.
+
 Only the latest deployment of its kinds can be watched. A later promote,
 deploy or rollback of any of them ends the watch `superseded`: nothing
 acts on code that no longer runs, so a hotfix is never rolled back by an
@@ -4505,11 +4509,14 @@ Preview create and requests are refused below `[log] disk_reserve`, like
 any new input. A preview is not a fork to change: `deploy --fork`,
 `replay`, `send --fork` and `fork delete` refuse it. The daemon deletes a
 preview (directory and routes) within a minute after `[fork] preview_ttl`
-or `--ttl`, also after a restart, and deletes at start the directory of a
-preview whose creation stopped half-way; `kronik preview delete` does it
-at once. After a restart a preview's state starts again from its fork
-point, and its next request replaces the log of the requests before the
-restart.
+or `--ttl`, also after a restart. `kronik preview delete` does it at once.
+
+At startup the daemon removes an unfinished `branches/v-*` directory only
+if `proposal.json` is missing. If it cannot list `branches` or read an
+existing fork's `proposal.json`, it stops and names the path. Restore
+access rather than deleting the record. After a restart a preview's state
+starts again from its fork point, and its next request replaces the log
+of the requests before the restart.
 
 ## Troubleshooting
 

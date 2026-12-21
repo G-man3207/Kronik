@@ -25,7 +25,7 @@ use kronik_sched::Node;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::proposal::{Proposals, internal, write_atomic};
+use crate::proposal::{Proposals, internal, path_error, read_if_present, write_atomic};
 
 /// How often a watch evaluates its guards.
 pub const INTERVAL: Duration = Duration::from_secs(5);
@@ -477,15 +477,15 @@ impl Watches {
     ) -> Result<Watches, ApiError> {
         let dir = data.join("watches");
         let mut watches = BTreeMap::new();
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for e in entries.flatten() {
-                let path = e.path();
+        if let Some(entries) = read_if_present(&dir, std::fs::read_dir)? {
+            for entry in entries {
+                let path = entry.map_err(|err| path_error(&dir, err))?.path();
                 if path.extension().is_none_or(|x| x != "json") {
                     continue;
                 }
-                let bytes = std::fs::read(&path).map_err(internal)?;
-                let w: Watch = serde_json::from_slice(&bytes)
-                    .map_err(|err| internal(format!("{}: {err}", path.display())))?;
+                let bytes = std::fs::read(&path).map_err(|err| path_error(&path, err))?;
+                let w: Watch =
+                    serde_json::from_slice(&bytes).map_err(|err| path_error(&path, err))?;
                 watches.insert(w.id.clone(), w);
             }
         }
