@@ -64,7 +64,7 @@ a reviewer signs in with OIDC to read a diff and approve it.
 On Linux (x86_64 or aarch64), the latest release:
 
 ```sh
-curl -fsSL https://github.com/G-man3207/Kronik/releases/download/v0.6.5/install.sh | sh
+curl -fsSL https://github.com/G-man3207/Kronik/releases/download/v0.7.0/install.sh | sh
 kronik doctor
 ```
 
@@ -120,20 +120,20 @@ those paths. `scripts/ci.sh book` builds an mdBook from `docs/`.
 
 ## Status
 
-The latest release is **v0.6.5** (4 December 2026,
-[release notes](https://github.com/G-man3207/Kronik/releases/tag/v0.6.5)), a
-release on the v0.6 line with the cluster (M16), not yet accepted, and the
-fixes, cleanup and speedups since v0.6.1. v0.6.0 brought the admin web
-interface, accepted on a single node, and fixes to privacy, erasure, forks,
-durability and performance. Earlier attested releases are **v0.6.1**,
-**v0.6.0**, **v0.5.0**, **v0.4.1** and **v0.4.0**. The historical **v0.3.0**
-and **v0.1.0** remain unsigned, and current consumers refuse their unsigned
-artifacts. `v0.6.5` ships static musl binaries for
-x86_64 and aarch64 with `install.sh`, checksums, CycloneDX SBOMs and
-two-build byte-equality evidence.
+The latest release is **v0.7.0** (22 December 2026,
+[release notes](https://github.com/G-man3207/Kronik/releases/tag/v0.7.0)),
+"Controllable from outside". The maintainers accepted fleet control (M29),
+the event stream with signed webhooks (M30) and the cluster (M16) on three
+VPSs. v0.6.0 brought the admin web interface, accepted on a single node.
+Earlier attested releases are **v0.6.5**, **v0.6.1**, **v0.6.0**,
+**v0.5.0**, **v0.4.1** and **v0.4.0**. The historical **v0.3.0** and
+**v0.1.0** remain unsigned, and current consumers refuse their unsigned
+artifacts. `v0.7.0` ships static musl binaries for x86_64 and aarch64 with
+`install.sh`, checksums, CycloneDX SBOMs and two-build byte-equality
+evidence.
 
-`main` is the unreleased `0.7.0-dev` line. The [changelog](CHANGELOG.md)
-lists what changed since `v0.6.5`. As of `v0.6.5`, 154 of the 196 criteria
+`main` is the unreleased `0.8.0-dev` line. The [changelog](CHANGELOG.md)
+lists what changed since `v0.7.0`. As of `v0.7.0`, 168 of the 196 criteria
 in the [build brief](https://github.com/G-man3207/Kronik/wiki/Build-Brief)
 are implemented. The
 [compliance audit](https://github.com/G-man3207/Kronik/wiki/Compliance-audit)
@@ -142,20 +142,21 @@ maps each one, and the
 page tracks the milestones and the known gaps.
 
 Kronik replaces Kubernetes on one server today. Running it on several
-servers is a 1.0 goal, and the cluster is partial: since `v0.6.5`, M16
-replicates a node's log to other members over Raft, fails over to one of them
-and spreads the actors over shards; it is not accepted yet, and M17–M19 are
-not implemented. The admin
-web interface (M27) is accepted on a single node; its browser acceptance runs
-in the manual nightly workflow on a single node, up to the cluster gate, which
-needs a cluster of three members. The
-WASI 0.3 remainder (M22) and the fleet and hardening tracks (M29–M34) are
-partial or absent. Some checks ran against pinned emulators and disposable
-hosted runners, not production: ACME against Pebble, key and secret backends
-against emulators, blob shipping against directory buckets and a local S3
-server, and the nonroot and microVM levels on GitHub-hosted Ubuntu 24.04
-runners. There has been no independent external security review, production
-pilot or three-node soak.
+servers is a 1.0 goal. The cluster (M16), accepted in `v0.7.0`, replicates
+each shard's log to other members over Raft, fails over to one of them and
+spreads the actors over shards. Placement by load and failure zones (M17),
+cluster forks and promotes (M18) and `kronik upgrade roll` (M19) are in the
+release but not accepted, and a cluster's backup ships shard 0 only
+([#2000](https://github.com/G-man3207/Kronik/issues/2000)). The admin web
+interface (M27) is accepted on a single node; its browser acceptance runs in
+the manual nightly workflow on a single node, up to the cluster gate, which
+needs a cluster of three members. The WASI 0.3 remainder (M22) and the
+hardening tracks (M31–M34) are partial or absent. Some checks ran against
+pinned emulators and disposable hosted runners, not production: ACME against
+Pebble, key and secret backends against emulators, blob shipping against
+directory buckets and a local S3 server, and the nonroot and microVM levels
+on GitHub-hosted Ubuntu 24.04 runners. There has been no independent
+external security review, production pilot or three-node soak.
 
 ## Development
 

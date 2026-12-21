@@ -4,7 +4,31 @@ All notable changes to Kronik are recorded here. The project is in beta; the
 formats, the API, the WIT interface and the CLI may change between releases
 until the v1.0 compatibility promise takes effect.
 
-## Unreleased
+## v0.7.0 — 2026-12-22
+
+"Controllable from outside", v0.7 of the build brief. The maintainers
+accepted its milestones on three VPSs, along with the cluster (M16): fleet
+control (M29) and the event stream with webhooks (M30). Earlier releases
+shipped both in part. An installation enrolls with a controller over mTLS. It
+takes commands over a connection it opens itself, so it can sit behind NAT,
+and those commands go through the same scopes, policy and audit as a local
+operator's. Operational records reach `GET /v1/events`, SSE, WebSocket,
+`kronik events tail` and signed, retried webhooks, which keep their event
+IDs when shard 0's leader changes. The cluster also gains placement by load
+and failure zones (M17), cluster-wide forks and promotes (M18), and a check
+of every shard with `kronik upgrade roll` (M19); the maintainers have not
+accepted those three yet. Wasmtime moves to 50.0.5, so the engine is now
+`kronik-0.7.0+wasmtime-50.0.5`. Data written by v0.6.5 needs `kronik upgrade
+check` before the new binary starts on it, and a v0.6.5 cluster changes all
+its members at once
+([Upgrading from v0.6.5](docs/guides/operations.md#upgrading-from-v065)).
+`kronik serve --init` now installs the nonroot service; existing root
+services stay as they are. The log format stays v1, with the new record
+`CallReceipt` (kind 54) and fields that v0.6.5 does not know. The actor WIT
+stays `kronik:actor@0.1.1`. API `/v1` gains no operation. It gains the
+error codes `APPROVAL_DIFF_MISMATCH`, `HTTP_HOST_REFUSED` and
+`METHOD_NOT_ALLOWED`, and its OpenAPI requires a nonblank `reason` on
+mutations.
 
 - **An erased blob's file stays deleted when a writer of its subject ends
   after the erasure (#2406).** A guest's writer, an upload or an effect

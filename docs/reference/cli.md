@@ -3935,8 +3935,7 @@ docs:  kronik explain UNAUTHENTICATED
 
 ## kronik fleet enroll
 
-Part of M29 (fleet control), which is not accepted yet: the command and its
-output may still change.
+Part of M29 (fleet control), accepted since v0.7.0.
 
 `kronik fleet enroll <URL> [--token <ONE_TIME> | --token-file <PATH> | --token-stdin] --reason <REASON> [--dry-run]`
 
@@ -4036,8 +4035,7 @@ kronik fleet revoke --reason "revoke the owned fixture's enrollment" --dry-run
 
 ## kronik events list
 
-Part of M30 (operational events), which is not accepted yet: the command and
-its output may still change.
+Part of M30 (operational events), accepted since v0.7.0.
 
 `kronik events list [--source actor-native|actor-N] [--cursor <CURSOR>] [--limit <N>]`
 
