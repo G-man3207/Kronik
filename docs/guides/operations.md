@@ -1041,7 +1041,7 @@ the script for the real clouds, are described in the design's §9.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `live_allowlist` | `[]` | Hosts that forks may call live: an effect with no recording that is a `GET` without secret headers to a listed host, whose grant's effective delivery class is `replay-safe`, goes out for real. Anything else never leaves a fork. A host is matched as an `http:` grant names it, in any letter case and with or without an IPv6 literal's brackets. A URL beyond loopback with an explicit port is denied `HTTP_PORT_REFUSED`, as in production |
+| `live_allowlist` | `[]` | Hosts that forks may call live: an effect with no recording that is a `GET` without secret headers to a listed host, whose grant's effective delivery class is `replay-safe`, goes out for real. Anything else never leaves a fork. A host is matched as an `http:` grant names it, in any letter case and with or without an IPv6 literal's brackets. A URL beyond loopback with a non-default port is denied `HTTP_PORT_REFUSED`, as in production |
 | `preview_ttl` | `"24h"` | How long a preview fork lives unless `kronik preview create --ttl` says otherwise; see [previews](#previews) |
 | `preview_blob_bytes` | `"256MiB"` | What a preview's blob space holds, in bytes of blob files on disk (each file's 512-byte header and frame overhead included): its uploads and the blobs its turns write, which no collector sweeps while it lives (the space is deleted with the preview). Past it an upload is `409 PREVIEW_FULL` and a turn's write answers `quota-exceeded`. `"0B"`: no cap |
 
@@ -4136,7 +4136,7 @@ scheduled three hours earlier fired after the upgrade.
   and `kronik doctor` fails its `config` check. No section or key is new.
 - **The fetch gate** ([#269](https://github.com/G-man3207/Kronik/issues/269)).
   An `http:` grant names only a host. Beyond loopback, a fetch to a URL with
-  an explicit port is now denied `HTTP_PORT_REFUSED`, and a secret header on
+  a non-default port is now denied `HTTP_PORT_REFUSED`, and a secret header on
   a cleartext `http` URL is denied `SECRET_CLEARTEXT_REFUSED`. The check
   does not catch this, because it serves the recorded fetches of its window
   from their recording. This was drilled: v0.5.0 recorded three fetches to

@@ -1718,9 +1718,16 @@ code hash, and take effect at a new configuration epoch.
 
 An `http:` host is a hostname, an IPv4 address, or an IPv6 literal. Brackets
 are accepted (`http:[::1]`, `http:[2001:db8::1]`) and stored without them
-(`http:::1`, `http:2001:db8::1`); a denial names that same spelling. A port
-is not part of the capability: `http:example.com:8443` is refused, and a
-grant of the host covers every port.
+(`http:::1`, `http:2001:db8::1`); a denial names that same spelling. Grant
+the host without a port: `http:example.com:8443` is refused.
+
+Outside loopback, a fetch URL must use the scheme's default port (80 for
+HTTP, 443 for HTTPS), whether omitted or written explicitly. For example,
+`http:example.com` allows `https://example.com/` and `https://example.com:443/`,
+but `https://example.com:8443/` is denied with
+[`HTTP_PORT_REFUSED`](../errors.md#http_port_refused). Only `localhost`,
+`127.0.0.1` and `[::1]` may use other ports in the URL. They still need a
+host grant: `http:localhost` allows `http://localhost:8080/`.
 
 `--in-forks` chooses what a fork does with an unmatched
 `crypto.hmac-sha256` or `crypto.sign-ed25519` of a `secret:` grant

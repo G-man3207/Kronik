@@ -3641,33 +3641,34 @@ mod target_rule_tests {
         );
     }
 
-    /// #269: beyond loopback an explicit port is refused for either scheme,
-    /// and cleartext http carries no secret; https without a port, and every
-    /// loopback target, pass.
     #[test]
-    fn beyond_loopback_a_port_or_a_cleartext_secret_is_refused() {
-        for host in ["localhost", "127.0.0.1", "[::1]"] {
-            assert_eq!(
-                scheme_or_port_refusal("http", host, Some(8080), true),
-                None,
-                "{host}"
-            );
+    fn only_loopback_accepts_non_default_ports_or_cleartext_secrets() {
+        let refusal = |url: &str, secret_header| {
+            let target = parse_url(url).unwrap();
+            scheme_or_port_refusal(&target.scheme, &target.host, target.port, secret_header)
+        };
+        for (url, secret_header) in [
+            ("http://example.com/", false),
+            ("http://example.com:80/", false),
+            ("https://example.com/", true),
+            ("https://example.com:443/", true),
+            ("http://localhost:8080/", true),
+            ("http://127.0.0.1:8080/", true),
+            ("http://[::1]:8080/", true),
+        ] {
+            assert_eq!(refusal(url, secret_header), None, "{url}");
         }
         assert_eq!(
-            scheme_or_port_refusal("https", "example.com", Some(8443), false),
-            Some("HTTP_PORT_REFUSED: example.com:8443".into())
+            refusal("https://example.com:8443/", false).as_deref(),
+            Some("HTTP_PORT_REFUSED: example.com:8443")
         );
         assert_eq!(
-            scheme_or_port_refusal("http", "example.com", None, true),
-            Some("SECRET_CLEARTEXT_REFUSED: example.com".into())
+            refusal("http://example.com:443/", false).as_deref(),
+            Some("HTTP_PORT_REFUSED: example.com:443")
         );
         assert_eq!(
-            scheme_or_port_refusal("http", "example.com", None, false),
-            None
-        );
-        assert_eq!(
-            scheme_or_port_refusal("https", "example.com", None, true),
-            None
+            refusal("http://example.com:80/", true).as_deref(),
+            Some("SECRET_CLEARTEXT_REFUSED: example.com")
         );
     }
 }

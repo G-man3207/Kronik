@@ -317,9 +317,9 @@ kronik grant fetcher http:admin.internal --reason "allow the fixture admin servi
 
 ## HTTP_PORT_REFUSED
 
-A fixture actor fetches a URL with an explicit port, such as
-`https://api.example.com:8443/rates`. A capability names a host and never a
-port, so no grant covers another port of that host. Fetch the default port, or
+A fixture actor granted `http:api.example.com` fetches
+`https://api.example.com:8443/rates`. Outside loopback, no grant covers a
+non-default port. Fetch `https://api.example.com/rates` on port 443, or
 give the service on the other port a host name of its own that answers on the
 default port (for example a reverse proxy in front of it), and grant that name.
 
