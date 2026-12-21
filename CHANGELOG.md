@@ -6,6 +6,12 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **The event schema no longer constrains record kinds that do not exist
+  (#2406).** `docs/reference/events.schema.json`, which `GET
+  /v1/events/schemas` serves, had branches for record kinds 20 to 25, which
+  no record has; no event matched them. Every event the daemon emits still
+  matches the schema, and tests now check the real feed against it.
+
 - **The admin UI checks promotion receipts (#2389).** If the API does not
   confirm a real deployment, the UI asks you to refresh the proposal
   instead of reporting that production changed.
