@@ -2234,6 +2234,11 @@ root input, every shard stays verified only through its start. Multi-shard
 replay uses recorded answers only: do not configure live GETs, stubs,
 simulators or copies of foreign actors.
 
+A snapshot expiring cached `Idempotency-Key` replies does not invalidate
+a new cluster fork or proposal. Older v1 windows included those replies
+in their history check. If such a window reports a different history
+after a snapshot, create a new fork or proposal and review its diff.
+
 `--stub` gives canned answers to effects that have no recording, which
 otherwise fail closed. The file is TOML with `[[stub]]` tables, or a JSON
 array, of rules: `method` (any when absent), `url_prefix`, and either a

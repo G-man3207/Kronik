@@ -201,7 +201,7 @@ impl ClusterReplay {
                     turns: std::mem::take(&mut *lock(&shard.runner.turns)),
                     skipped: std::mem::take(&mut *lock(&shard.runner.skipped)),
                     journal,
-                    state: shard.runner.store.state_hash()?,
+                    state: self.saved.state_hash(&shard.runner.store)?,
                 });
             }
         }

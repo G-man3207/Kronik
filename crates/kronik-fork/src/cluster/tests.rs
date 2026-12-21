@@ -396,6 +396,7 @@ async fn v1_empty_cluster_fixture_reopens_but_unknown_schemas_do_not() {
     let w = source.reopen(h.data.path()).await.unwrap();
     assert_eq!(w.start.positions, [0; 3]);
     assert_eq!(w.end.positions, [0; 3]);
-    std::fs::write(&file, bytes.replace(r#""schema":1"#, r#""schema":2"#)).unwrap();
-    assert!(source.reopen(h.data.path()).await.is_err());
+    std::fs::write(&file, bytes.replace(r#""schema":1"#, r#""schema":3"#)).unwrap();
+    let error = source.reopen(h.data.path()).await.err().unwrap();
+    assert!(error.message.contains("incompatible cluster replay window"));
 }
