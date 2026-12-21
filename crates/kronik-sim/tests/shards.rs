@@ -19,7 +19,9 @@
 //!
 //! Clients write values of a few subjects and send them to counters of every
 //! shard, while the operator turns privacy mode on and erases the subjects,
-//! now and then with a shard's crash right after (#1070). Shard 0's node has
+//! now and then with a shard's crash right after (#1070). An erasure answers
+//! `UNAVAILABLE` while a shard is down (ADR 0181); if every one did, the
+//! operator erases a subject once the faults stop. Shard 0's node has
 //! the keystore; the nodes of the others read their member's copy of it,
 //! which is as old as what the member last needed of shard 0.
 //!
@@ -1166,6 +1168,7 @@ async fn chaos(w: Arc<World>) {
         }
         w.handle.sleep(Duration::from_millis(200)).await;
     }
+    erase_after_faults(&w, calm + Duration::from_secs(120)).await;
     // Every shard holds shard 0's epoch, and what its erasures delete is
     // gone from its state.
     loop {
@@ -1181,6 +1184,36 @@ async fn chaos(w: Arc<World>) {
         w.handle.sleep(Duration::from_millis(200)).await;
     }
     w.done.store(true, Ordering::Relaxed);
+}
+
+/// Erases a subject on shard 0, retried as a client would until `until`,
+/// unless an erasure is in its log already: every erasure of the operator
+/// can meet a shard that is down and answer `UNAVAILABLE` (ADR 0181), and
+/// each run must still check one.
+async fn erase_after_faults(w: &Arc<World>, until: Duration) {
+    while w.handle.now() < until {
+        if let Some((_, node)) = w.node(0) {
+            if !node.store().db().erasures().unwrap().is_empty() {
+                return;
+            }
+            if let Ok(authority) = node.local_operator_authority() {
+                let r = w
+                    .on_shard(0, Some(Duration::from_secs(20)), move |n| {
+                        Box::pin(async move {
+                            let erase = n.erase_subject(SUBJECTS[0], audit(), false, authority);
+                            erase.await.map(|d| (d.epoch, d.key_version))
+                        })
+                    })
+                    .await
+                    .map(|r| r.map_err(|e| e.code));
+                w.event(format!("erase {} after the faults: {r:?}", SUBJECTS[0]));
+                if let Some(Ok(_)) = r {
+                    return;
+                }
+            }
+        }
+        w.handle.sleep(Duration::from_millis(200)).await;
+    }
 }
 
 /// The erased values in the shards' states; `None` while a shard has not
