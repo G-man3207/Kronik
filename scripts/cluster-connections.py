@@ -21,9 +21,12 @@ test fails when
 
 - a WebSocket does not get the answers to its frames (a broadcast, an echo, a
   `send-now`) in order, each once, or its SSE stream the broadcasts;
-- it does not with a member that leads no shard 0 killed (`kill -9`) and kept
-  stopped meanwhile, or one of the connections closes. Of a client of a shard
-  that member led, one `send-now` can have been under way: its result did not
+- no member other than the gateway leads a connected room, the test cannot
+  kill (`kill -9`) and keep that member stopped, or the gateway does not see
+  new leaders for its rooms' shards in higher terms;
+- a connection closes or misses frames before, during or after that change.
+  On a shard that member led, one `send-now` per client may have been in
+  flight: its result did not
   reach the log, so the new leader's re-run does not send the frame again and
   answers `now unknown` (M24 criterion 3, ADR 0180 point 5). The frame went
   out once or not at all;
@@ -65,6 +68,39 @@ def leader(host):
         return json.loads(ssh(host, "kronik cluster status", check=False))["metadata"]["leader_member_id"]
     except (ValueError, KeyError, TypeError):
         return None
+
+
+def shard_leaders(host):
+    status = json.loads(ssh(host, "kronik cluster status"))
+    return {s["shard_id"]: (s["leader_member_id"], s["local"]["term"]) for s in status["shards"]}
+
+
+def require_stopped(host):
+    state = ssh(host, "systemctl show -p ActiveState --value kronik").strip()
+    if state not in ("inactive", "failed"):
+        raise SystemExit(f"{host}: expected kronik to be stopped, got {state!r}")
+
+
+def kill_and_stop(host):
+    ssh(host, "systemctl kill -s KILL kronik && systemctl stop kronik")
+    require_stopped(host)
+
+
+def wait_for_successors(ms, lead, victim, lost, wait):
+    deadline = time.monotonic() + wait
+    while True:
+        leaders = shard_leaders(ms[lead]["host"])
+        if leaders[0][0] != lead:
+            raise SystemExit(f"shard 0's leader moved to member {leaders[0][0]}; run the test again")
+        moved = {s: n for s, (n, term) in leaders.items()
+                 if s in lost and n in ms and n != victim and term > lost[s]}
+        if moved.keys() == lost.keys():
+            print(f"room shards formerly led by member {victim}: new leaders {moved}", flush=True)
+            return
+        if time.monotonic() >= deadline:
+            raise SystemExit(f"no new leader for room shards {sorted(lost.keys() - moved.keys())} "
+                             f"after waiting {wait}s with member {victim} stopped")
+        time.sleep(0.5)
 
 
 def post(gateway, path, body, wait):
@@ -162,10 +198,12 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--hosts", nargs="+", required=True, help="the members: SSH targets, or docker:CONTAINER")
     ap.add_argument("--rooms", type=int, default=32, help="rooms")
-    ap.add_argument("--rounds", type=int, default=40, help="rounds during the first failure")
+    ap.add_argument("--rounds", type=int, default=40, help="rounds across the first failure (at least 3)")
     ap.add_argument("--foreign", help="foreign://NAME/PATH, answered 200")
     ap.add_argument("--wait", type=float, default=90.0, help="for a new leader and each answer, s")
     a = ap.parse_args()
+    if a.rounds < 3:
+        ap.error("--rounds needs at least 3 rounds: before the stop, while stopped and after election")
 
     ms = {}
     for h in a.hosts:
@@ -188,11 +226,11 @@ def main():
         `now ok` can be `now unknown`, its frame sent once or not at all."""
         want = {c: ([], []) for c in clients}
         for n in numbers:
+            time.sleep(pause)
             for c in clients:
                 frames, event = c.chat(n)
                 want[c][0].extend(frames)
                 want[c][1].append(event)
-            time.sleep(pause)
         deadline = time.time() + a.wait
         def settled(c):
             return len(c.ws_frames) >= len(want[c][0]) and len(c.events) >= len(want[c][1])
@@ -254,19 +292,29 @@ def main():
     stopped = []
     try:
         # A member that leads other shards fails while every client chats.
-        victim = max(n for n in ms if n != lead)
-        shards = json.loads(ssh(ms[lead]["host"], "kronik cluster status"))["shards"]
-        lost = {s["shard_id"] for s in shards if s["leader_member_id"] == victim}
-        stopped.append(victim)
-        kill = threading.Timer(2.0, ssh, (ms[victim]["host"],
-                               "systemctl kill -s KILL kronik; systemctl stop kronik", False))
-        kill.start()
-        rounds(f"member {victim} failed", clients, range(1, a.rounds + 1), 0.25, lost)
-        kill.join()
-        now = leader(ms[lead]["host"])
-        if now != lead:
-            raise SystemExit(f"shard 0's leader moved to member {now}; run the test again")
-        ssh(ms[victim]["host"], "systemctl start kronik")
+        leaders = shard_leaders(ms[lead]["host"])
+        shards = {c.shard for c in clients if c.shard}
+        candidates = {n for s, (n, _) in leaders.items() if s in shards and n in ms and n != lead}
+        if not candidates:
+            raise SystemExit("no member other than the gateway leads a connected room; try more rooms")
+        victim = max(candidates)
+        host = ms[victim]["host"]
+        lost = {s: term for s, (n, term) in leaders.items() if s in shards and n == victim}
+        local = shard_leaders(host)
+        if local[0][0] != lead or any(local.get(s) != leaders[s] for s in lost):
+            raise SystemExit(f"member {victim} disagrees with the gateway on leadership; try again")
+
+        def across_stop():
+            yield 1
+            stopped.append(victim)
+            kill_and_stop(host)
+            yield from range(2, a.rounds)
+
+        rounds(f"member {victim} failed", clients, across_stop(), 0.25, lost)
+        wait_for_successors(ms, lead, victim, lost, a.wait)
+        rounds("chat on the new shard leaders", clients, [a.rounds], 0.1)
+        require_stopped(host)
+        ssh(host, "systemctl start kronik")
         stopped.remove(victim)
 
         seen = {c["id"] for c in listed(lead, "open") if c["state"] == "open"}
@@ -286,7 +334,7 @@ def main():
         time.sleep(10)
         old = lead
         stopped.append(old)
-        ssh(ms[old]["host"], "systemctl kill -s KILL kronik; systemctl stop kronik", check=False)
+        kill_and_stop(ms[old]["host"])
         killed, live = time.time(), [n for n in sorted(ms) if n != old]
         while lead == old and time.time() - killed < a.wait:
             time.sleep(0.5)
@@ -328,7 +376,7 @@ def main():
             c.ws.close()
     finally:
         for n in stopped:
-            ssh(ms[n]["host"], "systemctl start kronik", check=False)
+            ssh(ms[n]["host"], "systemctl start kronik")
     print(json.dumps({"run": run, "rooms": len(rooms), "failures": failures[:20],
                       "failed": len(failures)}, indent=1))
     sys.exit(1 if failures else 0)
