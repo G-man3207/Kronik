@@ -21,16 +21,45 @@ spec.loader.exec_module(partition)
 
 
 class Partition(unittest.TestCase):
-    def run_check(self, *, delay=0, fail=False, setup=0, attempt=(100, 100.5), counter="1"):
+    def run_check(self, *, delay=0, fail=False, setup=0, attempt=(100, 100.5), counter=None,
+                  count=1, duplicate=False, missing_history=False):
         members = {n: {"host": f"m{n}", "gateway": f"m{n}:80", "ip": f"192.0.2.{n}"}
                    for n in (1, 2, 3)}
         cutting = threading.Event()
         now = 100.0
 
+        def read(path):
+            if path.startswith("actors/"):
+                sender = "p100s0" in path
+                i = 0 if "&before=" in path else count - 1
+                tid = f"main:{i + 1}" if sender else f"main:2:{i + 1}"
+                return {"turns": [{"turn_id": tid}], "next": i + 1 if i else None}
+            tid = path.removeprefix("turns/")
+            i = int(tid.split(":")[-1]) - 1
+            if tid.startswith("main:2:"):
+                if duplicate:
+                    i = 0
+                actor = "counter/p100r0"
+                inp = {"type": "message", "source": "MESSAGE_SOURCE_ACTOR",
+                       "sender": "counter/p100s0", "message_id": f"msg{i}"}
+                messages = []
+            else:
+                actor = "counter/p100s0"
+                inp = {"type": "http", "method": "POST", "idempotency_key": f"p100-{i}"}
+                messages = [{"message_id": f"msg{i}", "to": "counter/p100r0"}]
+            return {"turn_id": tid, "actor": actor, "input": inp, "messages": messages,
+                    "outcome": {"kind": "committed"}, "causal_key": {"root": f"root{i}"}}
+
         def command(cmd, **kwargs):
             nonlocal now
             if cmd[-1] == "kronik cluster status":
                 return subprocess.CompletedProcess(cmd, 0, '{"metadata":{"leader_member_id":1}}')
+            if cmd[-1].startswith("curl "):
+                if missing_history:
+                    return subprocess.CompletedProcess(cmd, 22, "", "turn unavailable")
+                paths = [json.loads(line.split(" = ")[1]).split("/v1/")[1]
+                         for line in kwargs["input"].splitlines()]
+                return subprocess.CompletedProcess(cmd, 0, "\n".join(json.dumps(read(p)) for p in paths))
             now += setup
             cutting.set()
             return subprocess.CompletedProcess(cmd, int(fail), "", "isolation refused")
@@ -39,14 +68,15 @@ class Partition(unittest.TestCase):
             nonlocal now
             if method == "GET":
                 now += 121
-                return {"status": 200, "body": counter}
+                return {"status": 200, "body": counter or str(count)}
             if not delay:
                 self.assertTrue(cutting.wait(5), "the cut never started")
-            return {"status": 200, "t0": attempt[0], "t1": attempt[1]}
+            i = int(kwargs["key"].split("-")[1])
+            return {"status": 200, "turn": f"main:{i + 1}", "t0": attempt[0], "t1": attempt[1]}
 
         out = io.StringIO()
         with tempfile.TemporaryDirectory() as d:
-            argv = ["cluster-partition.py", "--hosts", "m1", "m2", "m3", "--count", "1",
+            argv = ["cluster-partition.py", "--hosts", "m1", "m2", "m3", "--count", str(count), "--keys", "1",
                     "--partition-at", str(delay), "--partition-for", "2", "--out", f"{d}/log"]
             with (mock.patch.object(sys, "argv", argv),
                   mock.patch.object(partition, "members", return_value=members),
@@ -58,6 +88,22 @@ class Partition(unittest.TestCase):
                 partition.main()
         self.assertEqual(cutting.is_set(), delay == 0)
         return exit.exception.code, json.loads(out.getvalue().split("\n", 1)[1])
+
+    def test_lost_and_repeated_delivery_fail_even_with_both_counters_correct(self):
+        code, report = self.run_check(count=2)
+        self.assertEqual(code, 0, report)
+        code, report = self.run_check(count=2, duplicate=True)
+        self.assertEqual(code, 1)
+        self.assertEqual(report["wrong"], [])
+        self.assertFalse(report["exactly_once"])
+        self.assertIn("repeated message id msg0", str(report["delivery_errors"]))
+        self.assertIn("missing or mismatched delivery msg1", str(report["delivery_errors"]))
+
+    def test_unavailable_history_is_not_proof_of_delivery(self):
+        code, report = self.run_check(missing_history=True)
+        self.assertEqual(code, 1)
+        self.assertFalse(report["exactly_once"])
+        self.assertIn("turn unavailable", report["delivery_errors"][0])
 
     def test_isolation_failure_reaches_the_report_despite_perfect_counters(self):
         code, report = self.run_check(fail=True)

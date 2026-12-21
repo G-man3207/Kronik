@@ -8,8 +8,9 @@ Usage: python3 scripts/cluster-partition.py --hosts SSH_TARGET... [options]
 Needs a running cluster of three or more members, each reachable as
 `ssh SSH_TARGET` (root: the cut is made with iptables), with its data in
 /var/lib/kronik and the test guest (tests/guests/test-actor, its `counter`
-kind) deployed. This machine must reach every member's gateway at the
-address the member advertises.
+kind) deployed. Each member needs curl, the API at /run/kronik/api.sock and
+enough history to keep the run through verification. This machine must
+reach every member's gateway at the address the member advertises.
 
 Each forward is `POST /counter/<sender>/forward` with the receiver's key as
 its body and an `Idempotency-Key` of its own; on any answer but 200, or no
@@ -22,7 +23,10 @@ session cannot leave it cut off. The test fails when
 - the forwards finish before the cut, the isolation command fails, or no
   forwarding attempt overlaps the confirmed partition, or
 - a sender's or receiver's counter is not exactly --step times the forwards
-  it sent or received (each arrives exactly once), or
+  it sent or received, or
+- an acknowledged turn did not commit exactly one send to the intended
+  counter, its message id did not arrive exactly once at that counter with
+  the same sender and causal root, or no message crossed shards, or
 - an attempt waited longer than --max-wait seconds for its answer: a member
   must give up on a leader it no longer hears from within an election
   timeout (ADR 0172), not at the client's timeout, or
@@ -49,8 +53,8 @@ import cluster_member
 CHAIN = "KRONIK-PARTITION"
 
 
-def ssh(host, cmd):
-    r = subprocess.run(cluster_member.argv(host, cmd),
+def ssh(host, cmd, stdin=None):
+    r = subprocess.run(cluster_member.argv(host, cmd), input=stdin,
                        check=False, capture_output=True, text=True, timeout=60)
     if r.returncode != 0:
         raise SystemExit(f"ssh {host} {cmd!r} failed: {r.stderr.strip()}")
@@ -90,6 +94,78 @@ def request(gateway, method, path, body=None, key=None, timeout=10.0):
         rec.update(status=None, error=f"{type(e).__name__}: {e}")
     rec["t1"] = time.time()
     return rec
+
+
+def api(host, paths):
+    """Batch reads of the leader's local JSON API in one SSH session."""
+    urls = "".join(f'url = {json.dumps("http://localhost/v1/" + path)}\n' for path in paths)
+    out = ssh(host, r"curl -qfsS --fail-early --unix-socket /run/kronik/api.sock -w '\n' -K -", urls)
+    return [json.loads(line) for line in out.splitlines()]
+
+
+def turns(host, keys):
+    pages = {k: "" for k in keys}
+    while pages:
+        paths = [f"actors/counter/{k}/history?limit=500{before}" for k, before in pages.items()]
+        ids: list[str] = []
+        more = {}
+        for k, page in zip(pages, api(host, paths), strict=True):
+            ids.extend(t["turn_id"] for t in page["turns"])
+            if page["next"] is not None:
+                more[k] = f"&before={page['next']}"
+        for i in range(0, len(ids), 256):
+            batch = ids[i:i + 256]
+            records = api(host, [f"turns/{tid}" for tid in batch])
+            for tid, record in zip(batch, records, strict=True):
+                if record["turn_id"] != tid:
+                    raise ValueError(f"asked for {tid}, got {record['turn_id']}")
+                yield record
+        pages = more
+
+
+def delivery_errors(acked, records):
+    """Match acknowledgements to sends and sends to inputs, in any shard order."""
+    pending = dict(acked)
+    sent: dict[str, tuple[str, str, str, str]] = {}
+    received: dict[str, tuple[str, str, str, str]] = {}
+    errors = []
+    for t in records:
+        tid, actor, inp = t["turn_id"], t["actor"], t["input"]
+        if inp["type"] == "http" and inp["method"] == "GET" and not t["messages"]:
+            continue
+        if inp["type"] == "migrate":
+            continue
+        if t["outcome"]["kind"] != "committed":
+            errors.append(f"{tid} did not commit")
+            continue
+        root = t["causal_key"]["root"]
+        if inp["type"] == "http" and inp["method"] == "POST" and len(t["messages"]) == 1:
+            msg, = t["messages"]
+            key = inp["idempotency_key"]
+            if pending.pop(key, None) != (tid, actor, msg["to"]):
+                errors.append(f"{tid}: unexpected or misdirected forward {key}")
+            table, mid, src, dst = sent, msg["message_id"], actor, msg["to"]
+        elif inp["type"] == "message" and inp["source"] == "MESSAGE_SOURCE_ACTOR":
+            table, mid, src, dst = received, inp["message_id"], inp["sender"], actor
+        else:
+            errors.append(f"{tid}: expected one send or an actor message")
+            continue
+        if not mid or mid in table:
+            errors.append(f"{tid}: empty or repeated message id {mid}")
+        table[mid] = (src, dst, root, tid.rsplit(":", 1)[0])
+
+    errors.extend(f"missing acknowledged forward {key}" for key in pending)
+    crossed = False
+    for mid, (src, dst, root, shard) in sent.items():
+        delivery = received.pop(mid, None)
+        if not root or delivery is None or delivery[:3] != (src, dst, root):
+            errors.append(f"missing or mismatched delivery {mid} from {src} to {dst}")
+        elif delivery[3] != shard:
+            crossed = True
+    errors.extend(f"unexpected delivery {mid}" for mid in received)
+    if not crossed:
+        errors.append("no forward crossed shards")
+    return errors
 
 
 def main():
@@ -199,6 +275,23 @@ def main():
 
     with open(a.out) as log:
         attempts = [json.loads(line) for line in log]
+    errors = []
+    if not wrong and not unanswered:
+        acked = {}
+        for r in attempts:
+            if r["status"] == 200:
+                i = r["i"]
+                acked[f"{run}-{i}"] = (r["turn"], f"counter/{sender(i)}", f"counter/{receiver(i)}")
+        peer = next(m["host"] for n, m in ms.items() if n != lead)
+        try:
+            current = json.loads(ssh(peer, "kronik cluster status"))["metadata"]["leader_member_id"]
+            if current not in ms:
+                errors.append("no leader to read the run's history")
+            else:
+                errors = delivery_errors(acked, turns(ms[current]["host"], want))
+        except (SystemExit, OSError, subprocess.TimeoutExpired, ValueError) as e:
+            errors.append(f"could not verify delivery history: {e}")
+    exactly_once = not (wrong or unanswered or errors)
     overlap = 0
     if cut_at is not None:
         if cut_at < earliest_heal:
@@ -220,10 +313,11 @@ def main():
         "slow": [{k: r.get(k) for k in ("i", "n", "gw", "status", "error")} |
                  {"took_s": round(r["t1"] - r["t0"], 2)} for r in slow],
         "unanswered": sorted(unanswered),
-        "exactly_once": not wrong,
+        "exactly_once": exactly_once,
+        "delivery_errors": errors[:10],
         "wrong": wrong[:10],
     }, indent=1))
-    sys.exit(1 if not overlap or wrong or slow or unanswered else 0)
+    sys.exit(1 if not overlap or not exactly_once or slow else 0)
 
 
 if __name__ == "__main__":
