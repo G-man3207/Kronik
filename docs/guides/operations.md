@@ -3276,7 +3276,10 @@ does.
 - **What is uploaded:** each closed log segment once, the active segment
   again whenever it has grown (so the last records of an idle node leave
   within one round), each snapshot (its files, then its manifest), and the
-  code. Everything but manifests is compressed with zstd. A snapshot file
+  code. The shipper uploads a component before the first segment or
+  snapshot that needs it. If it cannot list `<data_dir>/code` or read or
+  upload a new component, the round fails and the next round retries.
+  Everything but manifests is compressed with zstd. A snapshot file
   is compressed as it is read and goes up in 8 MiB parts, so the shipper's
   memory does not grow with the size of `state.db` or an actor database.
   Retention removes expired segments and snapshots from the bucket too.

@@ -67,6 +67,172 @@ fn ship_destroy_and_restore_from_a_directory_bucket() {
     ship_and_restore(&remote);
 }
 
+#[test]
+fn a_failed_component_put_and_a_stop_after_the_segment_leave_a_working_backup() {
+    let src = tempdir("ship-deploy-");
+    let bucket = tempdir("ship-deploy-bucket-");
+    let remote = Remote::open(&format!("file://{}", bucket.path().display()), None).unwrap();
+    let p = start(src.path(), None);
+    p.deploy("counter");
+    p.snapshot();
+    p.ship(&remote, src.path());
+    let before = ShipState::load(src.path()).unwrap();
+    let key = std::fs::read(src.path().join("keys/master.key")).unwrap();
+    let restored_increment = || {
+        let dst = destination("ship-deploy-dst-", &key);
+        restore_main(&remote, dst.path()).unwrap();
+        let q = start(dst.path(), None);
+        q.send("counter/a", "increment", "")
+    };
+
+    p.deploy("counter-step2");
+    let name = format!("{}.wasm", blake3::hash(&common::guest("counter-step2")));
+    let object = bucket.path().join(format!("code/{name}.zst"));
+    std::fs::create_dir(&object).unwrap();
+    let env = Env::real(p.rt.handle().clone());
+    let round = |stop| {
+        p.rt.block_on(kronik_ship::ship_once_with_fault(
+            &env,
+            &remote,
+            src.path(),
+            "main",
+            &mut ShipState::load(src.path()).unwrap(),
+            &|step| {
+                if stop && step == "segment" {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                Ok(())
+            },
+        ))
+    };
+    assert!(matches!(round(false), Err(ShipError::Store(_))));
+    assert_eq!(ShipState::load(src.path()).unwrap(), before);
+    assert_eq!(restored_increment(), "1");
+
+    std::fs::remove_dir(&object).unwrap();
+    assert!(matches!(
+        round(true),
+        Err(ShipError::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted
+    ));
+    let stopped = ShipState::load(src.path()).unwrap();
+    assert!(stopped.code.contains(&name));
+    assert_eq!(stopped.active, before.active);
+    assert_eq!(restored_increment(), "2");
+    p.ship(&remote, src.path());
+    assert_eq!(p.ship(&remote, src.path()).objects, 0);
+}
+
+#[test]
+fn a_deploy_after_the_code_listing_ships_before_its_segment() {
+    let src = tempdir("ship-race-");
+    let bucket = tempdir("ship-race-bucket-");
+    let remote = Remote::open(&format!("file://{}", bucket.path().display()), None).unwrap();
+    let p = start(src.path(), None);
+    p.deploy("counter");
+    p.snapshot();
+    let result = p.rt.block_on(kronik_ship::ship_once_with_fault(
+        &Env::real(p.rt.handle().clone()),
+        &remote,
+        src.path(),
+        "main",
+        &mut ShipState::default(),
+        &|step| {
+            match step {
+                "segment-read" => tokio::task::block_in_place(|| p.deploy("counter-step2")),
+                "segment" => return Err(std::io::ErrorKind::Interrupted.into()),
+                _ => {}
+            }
+            Ok(())
+        },
+    ));
+    assert!(matches!(
+        result,
+        Err(ShipError::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted
+    ));
+    let name = format!("{}.wasm", blake3::hash(&common::guest("counter-step2")));
+    assert!(ShipState::load(src.path()).unwrap().code.contains(&name));
+    assert!(bucket.path().join(format!("code/{name}.zst")).is_file());
+    p.ship(&remote, src.path());
+    let key = std::fs::read(src.path().join("keys/master.key")).unwrap();
+    let dst = destination("ship-race-dst-", &key);
+    assert_eq!(restore_main(&remote, dst.path()).unwrap().components, 2);
+}
+
+#[test]
+fn a_snapshot_waits_for_code_whose_deployment_left_the_log() {
+    let src = tempdir("ship-snapshot-code-");
+    let bucket = tempdir("ship-snapshot-code-bucket-");
+    let remote = Remote::open(&format!("file://{}", bucket.path().display()), None).unwrap();
+    let p = start(src.path(), Some(Duration::ZERO));
+    p.deploy("counter");
+    let deployed = p.node.applied_lsn();
+    for _ in 0..40 {
+        p.send("counter/a", "increment", "");
+    }
+    let snapshot = p.snapshot();
+    p.age_and_compact();
+    let first = p.node.log_first(p.node.storage_config().unwrap()).unwrap();
+    assert!(first > deployed);
+
+    let name = format!("{}.wasm", blake3::hash(&common::guest("counter")));
+    let path = src.path().join("code").join(&name);
+    let saved = src.path().join("saved");
+    std::fs::rename(&path, &saved).unwrap();
+    let failed = p.rt.block_on(kronik_ship::ship_once(
+        &Env::real(p.rt.handle().clone()),
+        &remote,
+        src.path(),
+        "main",
+        &mut ShipState::default(),
+    ));
+    assert!(matches!(failed, Err(ShipError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound));
+    assert!(!bucket.path().join("main/snapshots").exists());
+
+    std::fs::rename(saved, path).unwrap();
+    p.ship(&remote, src.path());
+    let key = std::fs::read(src.path().join("keys/master.key")).unwrap();
+    let dst = destination("ship-snapshot-code-dst-", &key);
+    let restored = restore_main(&remote, dst.path()).unwrap();
+    assert_eq!(restored.snapshot_lsn, snapshot.lsn);
+    assert!(dst.path().join("code").join(name).is_file());
+}
+
+#[test]
+fn a_failed_code_listing_or_missing_component_stops_the_round() {
+    let src = tempdir("ship-list-code-");
+    let bucket = tempdir("ship-list-code-bucket-");
+    let remote = Remote::open(&format!("file://{}", bucket.path().display()), None).unwrap();
+    let p = start(src.path(), None);
+    p.deploy("counter");
+    let code = src.path().join("code");
+    let saved = src.path().join("saved");
+    std::fs::rename(&code, &saved).unwrap();
+    let check = |kind| {
+        let failed = p.rt.block_on(kronik_ship::ship_once(
+            &Env::real(p.rt.handle().clone()),
+            &remote,
+            src.path(),
+            "main",
+            &mut ShipState::default(),
+        ));
+        assert!(matches!(failed, Err(ShipError::Io(e)) if e.kind() == kind));
+        assert!(bucket_starts(&p.rt, &remote).is_empty());
+    };
+    std::fs::write(&code, b"not a directory").unwrap();
+    check(std::io::ErrorKind::NotADirectory);
+    std::fs::remove_file(&code).unwrap();
+    std::fs::create_dir(&code).unwrap();
+    let path = code.join(format!("{}.wasm", blake3::hash(&common::guest("counter"))));
+    std::fs::create_dir(&path).unwrap();
+    check(std::io::ErrorKind::IsADirectory);
+    std::fs::remove_dir(path).unwrap();
+    check(std::io::ErrorKind::NotFound);
+    std::fs::remove_dir(&code).unwrap();
+    std::fs::rename(saved, code).unwrap();
+    p.ship(&remote, src.path());
+    assert_eq!(bucket_starts(&p.rt, &remote), [1]);
+}
+
 /// The start LSNs of the bucket's segments, ascending.
 fn bucket_starts(rt: &Runtime, remote: &Remote) -> Vec<u64> {
     let (names, _) = rt.block_on(remote.list("main/segments")).unwrap();

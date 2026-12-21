@@ -815,6 +815,24 @@ impl ShipState {
         Ok(missing.unwrap_or(active).saturating_sub(1))
     }
 
+    async fn ship_component(
+        &mut self,
+        env: &Env,
+        remote: &Remote,
+        data: &Path,
+        name: &str,
+        report: &mut ShipReport,
+    ) -> Result<(), ShipError> {
+        if self.code.contains(name) {
+            return Ok(());
+        }
+        let path = data.join("code").join(name);
+        report.bytes += put_compressed(env, remote, &format!("code/{name}.zst"), &path).await?;
+        report.objects += 1;
+        self.code.insert(name.to_owned());
+        self.save(data)
+    }
+
     fn save(&self, data: &Path) -> Result<(), ShipError> {
         use std::io::Write as _;
         use std::os::unix::fs::OpenOptionsExt as _;
@@ -949,12 +967,12 @@ impl BlobRound<'_> {
     }
 }
 
-/// A segment the round will upload: its length, whether a reseal mark named
-/// these bytes, the blob ids its records reference, and the zstd image.
+/// A segment the round will upload and the blobs and code its records need.
 struct PreparedSegment {
     size: u64,
     dirty: bool,
     ids: Vec<kronik_blob::BlobId>,
+    code: BTreeSet<String>,
     compressed: Vec<u8>,
 }
 
@@ -995,16 +1013,22 @@ fn read_segment_for_upload(
     if closed && already && !dirty {
         return Ok(SegmentToUpload::Current);
     }
-    let mut refs = BTreeMap::new();
-    blobs::segment_refs(&bytes, branch, start, closed, &mut refs)?;
-    let ids = refs
-        .keys()
-        .filter_map(|hash| kronik_blob::BlobId::parse(hash).ok())
-        .collect();
+    let mut ids = BTreeSet::new();
+    let mut code = BTreeSet::new();
+    kronik_log::scan_segment_image(&bytes, branch, start, 0, Lsn::MAX, !closed, |c| {
+        for r in kronik_proto::blobs::refs(&c.record) {
+            if let Ok(id) = kronik_blob::BlobId::parse(&r.hash) {
+                ids.insert(id);
+            }
+        }
+        note_deployment_hashes(&c.record, &mut code)
+    })
+    .map_err(|e| ShipError::Restore(format!("segment {start}: {e}")))?;
     Ok(SegmentToUpload::Upload(PreparedSegment {
         size,
         dirty,
-        ids,
+        ids: ids.into_iter().collect(),
+        code,
         compressed: compress(&bytes)?,
     }))
 }
@@ -1096,12 +1120,13 @@ async fn put_compressed(
     Ok(size)
 }
 
-/// Uploads what is missing remotely: the blobs that what follows references
-/// (ADR 0122), closed segments (once), the active segment when it grew (so
-/// an idle node's last records leave within one round) and snapshots (files,
-/// then the manifest). Lists snapshots before the log so the uploaded log
-/// reaches them. Prunes expired snapshots and the log prefix only after a
-/// kept snapshot covers it, then ships components and removes obsolete blobs.
+/// Uploads components and blobs before the segments and snapshots that
+/// reference them, including deployments made after the `code/` listing.
+/// Ships closed segments once, the active segment when it grew (so an idle
+/// node's last records leave within one round), and snapshots (files, then
+/// the manifest). Lists snapshots before the log so the uploaded log reaches
+/// them. Prunes expired snapshots and the log prefix only after a kept
+/// snapshot covers it, then removes obsolete blobs.
 ///
 /// A closed segment `state` already lists is not opened unless a reseal mark
 /// names it, and the active segment is not opened when its length is the one
@@ -1135,6 +1160,16 @@ pub async fn ship_once_with_fault(
     fault: &(dyn Fn(&str) -> std::io::Result<()> + Sync),
 ) -> Result<ShipReport, ShipError> {
     let mut report = ShipReport::default();
+    for entry in std::fs::read_dir(data.join("code"))? {
+        let file = entry?.file_name();
+        if let Some(name) = file.to_str()
+            && name.ends_with(".wasm")
+        {
+            state
+                .ship_component(env, remote, data, name, &mut report)
+                .await?;
+        }
+    }
     let mut round = BlobRound {
         data,
         shipped: None,
@@ -1206,6 +1241,11 @@ pub async fn ship_once_with_fault(
             SegmentToUpload::Current => continue,
             SegmentToUpload::Upload(prepared) => prepared,
         };
+        for hash in prepared.code {
+            state
+                .ship_component(env, remote, data, &format!("{hash}.wasm"), &mut report)
+                .await?;
+        }
         // The blobs its records reference go first (ADR 0122 §3, step 1).
         round.ship(remote, prepared.ids, &mut report, fault).await?;
         report.bytes += prepared.compressed.len() as u64;
@@ -1237,6 +1277,16 @@ pub async fn ship_once_with_fault(
             );
             continue;
         };
+        let code = blocking_ship(env, "ship-snapshot-code", {
+            let dir = dir.clone();
+            move || snapshot_code_hashes(&dir)
+        })
+        .await?;
+        for hash in code {
+            state
+                .ship_component(env, remote, data, &format!("{hash}.wasm"), &mut report)
+                .await?;
+        }
         // The blobs its state roots go first (step 1).
         round
             .ship(
@@ -1314,25 +1364,6 @@ pub async fn ship_once_with_fault(
         if !remote.exists(&format!("{base}/manifest.json")).await? {
             remote.delete_snapshot_files(env, &base).await?;
             report.deleted += 1;
-        }
-    }
-    if let Ok(entries) = std::fs::read_dir(data.join("code")) {
-        for e in entries.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if !name.ends_with(".wasm") || state.code.contains(&name) {
-                continue;
-            }
-            let path = e.path();
-            let z = blocking_ship(env, "ship-compress", move || {
-                let bytes = std::fs::read(&path)?;
-                compress(&bytes)
-            })
-            .await?;
-            report.bytes += z.len() as u64;
-            report.objects += 1;
-            remote.put(&format!("code/{name}.zst"), z).await?;
-            state.code.insert(name);
-            state.save(data)?;
         }
     }
     // Step 6: remote blobs gone locally, now that the remote segments and
@@ -2307,21 +2338,11 @@ async fn stage_after_keys(
         let allow_tail = Some(start) == active;
         kronik_log::scan_segment_image(&bytes, branch, start, 0, Lsn::MAX, allow_tail, |mut c| {
             through_lsn = through_lsn.max(c.lsn);
-            match &c.record {
-                kronik_proto::Record::Erasure(e) => {
-                    let wall = e.audit.as_ref().map_or(0, |a| a.wall_time_ms);
-                    erasures.push((e.subject.clone(), e.key_version, wall));
-                }
-                kronik_proto::Record::Deployment(d) => {
-                    note_deployment_hashes(d, &mut deployed)?;
-                }
-                _ => {}
+            if let kronik_proto::Record::Erasure(e) = &c.record {
+                let wall = e.audit.as_ref().map_or(0, |a| a.wall_time_ms);
+                erasures.push((e.subject.clone(), e.key_version, wall));
             }
-            if let Some((_, switch)) = c.record.rebase_switch()
-                && let Some(d) = &switch.deployment
-            {
-                note_deployment_hashes(d, &mut deployed)?;
-            }
+            note_deployment_hashes(&c.record, &mut deployed)?;
             for r in kronik_proto::blobs::refs(&c.record) {
                 blob_refs.entry(r.hash.clone()).or_insert_with(|| r.clone());
             }
@@ -2443,8 +2464,7 @@ async fn stage_after_keys(
         };
         listed.insert(names::component_hash(name)?);
     }
-    let mut wanted = kronik_store::snapshot::deployment_code_hashes(&snap)
-        .map_err(|e| ShipError::Restore(format!("the snapshot's state.db: {e}")))?;
+    let mut wanted = snapshot_code_hashes(&snap)?;
     wanted.extend(deployed);
     let mut components = Vec::new();
     for hash in &wanted {
@@ -2651,13 +2671,25 @@ fn stage_keystore(
     })
 }
 
-/// The code hashes (`<64 hex>`, the name a `code/` object carries before
-/// `.wasm`) a deployment record names, added to `out` (m6-storage §6
-/// step 3).
+fn snapshot_code_hashes(dir: &Path) -> Result<BTreeSet<String>, ShipError> {
+    kronik_store::snapshot::deployment_code_hashes(dir)
+        .map_err(|e| ShipError::Restore(format!("the snapshot's state.db: {e}")))
+}
+
+/// The code hashes named by a deployment or a rollback via replay.
 fn note_deployment_hashes(
-    d: &kronik_proto::log::v1::Deployment,
+    record: &kronik_proto::Record,
     out: &mut BTreeSet<String>,
 ) -> Result<(), kronik_log::LogError> {
+    let deployment = match record {
+        kronik_proto::Record::Deployment(d) => Some(d),
+        _ => record
+            .rebase_switch()
+            .and_then(|(_, s)| s.deployment.as_ref()),
+    };
+    let Some(d) = deployment else {
+        return Ok(());
+    };
     for kind in &d.kinds {
         let hash = CodeHash::from_slice(&kind.code_hash).ok_or_else(|| {
             kronik_log::LogError::Corrupt(format!(
