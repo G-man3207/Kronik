@@ -1671,10 +1671,6 @@ impl Proposals {
                     "nothing to propose: main already runs every component ({})",
                     names.join(", ")
                 ),
-            )
-            .with_hint(
-                "Change a component and build it again. To replay the running code, run: \
-                 kronik fork create --reason \"...\" then kronik replay <fork> --reason \"...\"",
             ));
         }
         self.node.check_set_routes(&kinds)?;
@@ -1951,7 +1947,7 @@ impl Proposals {
         if !path.exists() {
             return Err(ApiError::new(
                 ErrorCode::BadRequest,
-                format!("{id} has no diff yet; run: kronik replay {id}"),
+                format!("{id} has no diff yet; run: kronik replay {id} --reason '...'"),
             ));
         }
         let bytes = std::fs::read(path).map_err(internal)?;

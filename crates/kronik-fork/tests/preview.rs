@@ -375,6 +375,11 @@ fn fork_commands_refuse_a_preview() {
     ];
     for e in errors {
         assert!(e.message.contains("is a preview"), "{e}");
+        let hint = e.hint.as_deref().unwrap();
+        assert!(
+            hint.contains("kronik preview delete <id> --reason"),
+            "{hint}"
+        );
     }
     assert_eq!(http_body(&send(&p, &props, &id, "increment", "")), "3");
 }

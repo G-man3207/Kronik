@@ -491,7 +491,7 @@ See also: [`deployment`](concepts/glossary.md#deployment), [`configuration-epoch
 
 HTTP status 413, milestone M1. The turn's effects would record more than its effect bytes allow.
 
-Default hint: Raise the kind's limit with `kronik limits set <kind> --effect-bytes-per-turn <size>`, move large bodies to blobs (streaming), or split the work over several turns.
+Default hint: Raise the kind's limit with `kronik limits set <kind> --effect-bytes-per-turn <size> --reason '...'`, move large bodies to blobs (streaming), or split the work over several turns.
 
 An effect of a turn would have made the turn's effects record more than the actor type's `effect_bytes_per_turn` (32 MiB by default) in the log. The bytes counted are what the turn's effect results hold inline: the request and the response of every effect as recorded (an HTTP body with its headers, a `call`'s message and reply, a frame sent now, the small records of crypto and secret reveals). A body stored as a blob counts only its reference: the blob quota bounds it.
 
@@ -820,7 +820,7 @@ If `kronik blobs gc` cannot list the branches or read a fork's blob roots, it st
 
 HTTP status 409, milestone M8. A sealed value's subject key is not in the keystore.
 
-Default hint: Let the source ship its keystore again and restore again; if it is gone, `kronik restore --allow-missing-keys` keeps every other subject readable.
+Default hint: Let the source ship its keystore again and restore again; if it is gone, `kronik restore --from <url> --allow-missing-keys` keeps every other subject readable.
 
 A sealed value (privacy mode on, a value tagged with a subject) needs its subject's key from the privacy keystore, `keys/keystore.db`, and the keystore does not hold it. The subject was not erased either, so the value is not a tombstone: it is data that nobody can read on this node.
 
@@ -838,7 +838,7 @@ Typical causes:
 - The restore ran with `--allow-missing-keys` (some keys) or `--without-keystore` (every key).
 - `keys/keystore.db` was deleted or replaced on this node.
 
-To fix it, let the source node ship again (or wait a minute while it runs) and restore again, or restore from another bucket that has a newer backup. If the source is gone, `kronik restore --allow-missing-keys` installs the newest backup anyway: the listed subjects' sealed values stay unreadable, every other subject's stay readable. `--without-keystore` is not the way out here: it installs no backup and drops every subject's key.
+To fix it, let the source node ship again (or wait a minute while it runs) and restore again, or restore from another bucket that has a newer backup. If the source is gone, `kronik restore --from <url> --allow-missing-keys` installs the newest backup anyway: the listed subjects' sealed values stay unreadable, every other subject's stay readable. `--without-keystore` is not the way out here: it installs no backup and drops every subject's key.
 
 See also: [`MASTER_KEY_MISSING`](#master_key_missing), [`SUBJECT_ERASED`](#subject_erased).
 
@@ -962,7 +962,7 @@ Use `GET` for `/metrics` and `/healthz`, even if the monitor normally probes wit
 
 HTTP status 409, milestone M10. Main already runs every component of the proposal.
 
-Default hint: Nothing changed: main already runs this code. Change a component and build it again.
+Default hint: Change a component and build it again. To replay the running code, choose a point before the inputs and run `kronik fork create --at <lsn> --reason '...'`, then `kronik replay <fork> --reason '...'`.
 
 `kronik propose` skips a component when main runs its code now and ran it at the fork point too (M9). When that leaves nothing, there is no change to verify, and propose answers with this code and writes nothing: the message names each component with its kind and short code hash.
 
@@ -972,9 +972,12 @@ Change a component and build it again, then propose:
 
     kronik propose <wasm>... --reason "..."
 
-To replay the code main already runs, use a fork instead:
+To replay the code main already runs, choose a retained LSN after deployment
+and before the inputs you want to replay. Use the fork name printed by the
+first command in the second:
 
-    kronik fork create --reason "..." then kronik replay <fork> --reason "..."
+    kronik fork create --at <lsn> --reason "..."
+    kronik replay <fork> --reason "..."
 
 See also: [`proposal`](concepts/glossary.md#proposal).
 
@@ -1065,7 +1068,7 @@ See also: [`proposal`](concepts/glossary.md#proposal), [`behavior-diff`](concept
 
 HTTP status 409, milestone M11. The preview took as many requests, or as many blob bytes, as it can hold.
 
-Default hint: Delete it with `kronik preview delete <id>` and create a new one with `kronik preview create <proposal>`.
+Default hint: Delete it with `kronik preview delete <id> --reason '...'` and create a new one with `kronik preview create <proposal> --reason '...'`.
 
 A preview keeps every request's effect on its state in memory (an in-memory copy of production's state, plus each request's rows), and anyone with its URL can send it requests. So a preview takes at most 10,000 requests; the next one answers this code and changes nothing. The count starts again when the preview's state is rebuilt from its fork point (after a daemon restart or an erasure).
 
@@ -1074,7 +1077,7 @@ Its blobs have a cap too. A preview's uploads, and the blobs its turns write, go
 Delete the preview and create a new one:
 
     kronik preview delete <id> --reason "..."
-    kronik preview create <proposal>
+    kronik preview create <proposal> --reason "..."
 
 See also: [`PREVIEW_LIMIT`](#preview_limit), [`PREVIEW_NOT_FOUND`](#preview_not_found).
 
@@ -1082,7 +1085,7 @@ See also: [`PREVIEW_LIMIT`](#preview_limit), [`PREVIEW_NOT_FOUND`](#preview_not_
 
 HTTP status 409, milestone M11. As many previews are live as there can be.
 
-Default hint: Delete one with `kronik preview delete <id>` (see `kronik preview list`), or wait until one expires.
+Default hint: Delete one with `kronik preview delete <id> --reason '...'` (see `kronik preview list`), or wait until one expires.
 
 A daemon keeps at most 16 previews live at once. Each one holds a copy of production's state at its fork point in memory for its whole time to live, and anyone with its URL can send it requests, so the number is capped to keep the daemon's memory bounded. `kronik preview create` answers this code when 16 previews have not expired yet; nothing is created.
 
@@ -1097,7 +1100,7 @@ See also: [`PREVIEW_NOT_FOUND`](#preview_not_found), [`fork`](concepts/glossary.
 
 HTTP status 404, milestone M11. No such preview, or it expired.
 
-Default hint: List the previews with `kronik preview list`; create one with `kronik preview create <proposal>`.
+Default hint: List the previews with `kronik preview list`; create one with `kronik preview create <proposal> --reason '...'`.
 
 No preview has this id, or its time to live ran out and the daemon deleted it. A preview id is `v-` followed by 12 hex characters; `kronik preview create` prints it with the preview's URL, and the preview's fork has the same name.
 
@@ -1188,7 +1191,7 @@ HTTP status 409, milestone M3. The schema version changed since that deployment.
 
 Default hint: Fix forward: propose a corrected version that keeps the current schema version.
 
-`kronik rollback <deployment>` would lower the schema version of at least one actor type. This can happen if a promotion raised the version while the rollback waited. No actor type is rolled back, even if no actor has run `migrate` yet.
+`kronik rollback <deployment> --reason '...'` would lower the schema version of at least one actor type. This can happen if a promotion raised the version while the rollback waited. No actor type is rolled back, even if no actor has run `migrate` yet.
 
 To fix it, fix forward: propose a corrected version that keeps or raises the current schema version, and promote it after review:
 
@@ -1239,7 +1242,7 @@ See also: [`kind`](concepts/glossary.md#kind), [`ROUTE_NOT_FOUND`](#route_not_fo
 
 HTTP status 404, milestone M1. No deployed route matches the request.
 
-Default hint: Check the method and path against the routes that `kronik deploy` printed.
+Default hint: Check the method and path against the routes printed at deployment.
 
 The gateway found no route for the request's method and path. Routes come from the manifests of the current deployments, and a `{name}` segment in a pattern matches one path segment. This code exists, apart from `ACTOR_NOT_FOUND`, because the gateway routes on method and path before any actor is involved.
 
@@ -1490,7 +1493,7 @@ See also: [`UNAUTHENTICATED`](#unauthenticated), [`SCOPE_MISSING`](#scope_missin
 
 HTTP status 500, milestone M1. The turn failed.
 
-Default hint: Inspect the turn with `kronik history <kind/key>`; resend failed messages with `kronik dead-letters resend`.
+Default hint: Inspect the turn with `kronik history <kind/key>`; resend failed messages with `kronik dead-letters resend <id> --reason '...'`.
 
 The turn trapped, ran out of fuel or returned a `handler-error`, and a failed turn record was written with the input, the effects that already happened and the error. Its buffered state writes, SQL changes, messages and timers were discarded, but compensation messages for successful calls (M2) are delivered, and external effects that already happened stand. There is no automatic retry, since the outcome would then depend on time. An HTTP client gets 500 with this code and the turn id (also in the `Kronik-Turn-Id` header), and a failed message or timer ends up in dead letters. Deploy gives this code when `describe` traps.
 
@@ -1527,7 +1530,7 @@ Default hint: Split the work over several turns, or fetch and write less in one 
 
 Everything a turn records must fit in one log record of at most 128 MiB: its input, the request and result of every external effect and `call`, its state writes, messages, timers, SQL changes and schema changes, compensations and its output. This turn would have needed more, so it failed instead of writing a record that later reads could not accept. Nothing it buffered was committed (state writes, SQL changes, messages, timers), compensation messages for successful calls are delivered unless this turn began before this release and its budget does not hold them, and external effects that already happened stand and are recorded. A failed message or timer is in dead letters. This code is the error code of the failed turn in `history` and in dead letters; an HTTP client gets `TURN_FAILED`, as for `FUEL_EXHAUSTED`. When the turn also had an effect whose outcome is unknown, its code is `EFFECT_OUTCOME_UNKNOWN` instead and its message says that the record was too large. The limit is the same on every node, so the same input fails the same way again.
 
-A turn also buffers data outside its record: what it logs or writes to stdout/stderr, its state writes, messages and timers. Those buffers share one per-turn budget, the kind's memory limit (64 MiB by default, at most 1 GiB, and set with `kronik limits set <kind> --memory <size>`), counting 128 bytes for each buffered entry, plus the subject copied onto each message, timer, response header and open accept header. A turn that passes it fails with this code before the daemon's memory grows further; nothing it buffered is committed, and the log entries it wrote up to the budget remain for diagnosis. Raise the kind's memory limit for code that legitimately buffers more, or split the work over several turns. One `state.keys` call returns at most 100,000 keys of 16 MiB together, whatever the memory limit: a prefix that matches more fails the turn with this code instead of returning part of the set; list a narrower prefix.
+A turn also buffers data outside its record: what it logs or writes to stdout/stderr, its state writes, messages and timers. Those buffers share one per-turn budget, the kind's memory limit (64 MiB by default, at most 1 GiB, and set with `kronik limits set <kind> --memory <size> --reason '...'`), counting 128 bytes for each buffered entry, plus the subject copied onto each message, timer, response header and open accept header. A turn that passes it fails with this code before the daemon's memory grows further; nothing it buffered is committed, and the log entries it wrote up to the budget remain for diagnosis. Raise the kind's memory limit for code that legitimately buffers more, or split the work over several turns. One `state.keys` call returns at most 100,000 keys of 16 MiB together, whatever the memory limit: a prefix that matches more fails the turn with this code instead of returning part of the set; list a narrower prefix.
 
 A turn that an earlier release began and that was still open when this release started can have an input or recorded compensations that this release's budget does not hold. It is not run again: its re-run closes it with this code, under its own execution id, so that it does not stay open. The closing record keeps the input and leaves out, in order, its effects' requests and responses, its compensations (a call whose callee committed is left uncompensated, and listed as an orphan when its effect stays in the closing record), and its effects. If the input alone is over the turn budget the record is still written when the log's own 128 MiB limit holds it; if the input alone is over that limit, no record of this format can close the turn, and it stays open.
 
@@ -1621,7 +1624,7 @@ See also: [`blob`](concepts/glossary.md#blob).
 
 HTTP status 409, milestone M1. The actor type has history; verify the change first.
 
-Default hint: A kind with history changes through `kronik propose` and `kronik promote`.
+Default hint: A kind with history changes through `kronik propose <wasm> --reason '...'` and `kronik promote <proposal> --reason '...'`.
 
 A direct deploy is allowed only for a new actor type without history. This actor type has history, so new code goes the golden path (M3): propose, review the behavior diff and promote. `--skip-verify`, which deploys without verification if the policy allows it, does not exist yet.
 

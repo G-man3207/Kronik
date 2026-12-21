@@ -1,4 +1,4 @@
-`kronik rollback <deployment>` would lower the schema version of at least one actor type. This can happen if a promotion raised the version while the rollback waited. No actor type is rolled back, even if no actor has run `migrate` yet.
+`kronik rollback <deployment> --reason '...'` would lower the schema version of at least one actor type. This can happen if a promotion raised the version while the rollback waited. No actor type is rolled back, even if no actor has run `migrate` yet.
 
 To fix it, fix forward: propose a corrected version that keeps or raises the current schema version, and promote it after review:
 

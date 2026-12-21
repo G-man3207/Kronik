@@ -5,6 +5,6 @@ Its blobs have a cap too. A preview's uploads, and the blobs its turns write, go
 Delete the preview and create a new one:
 
     kronik preview delete <id> --reason "..."
-    kronik preview create <proposal>
+    kronik preview create <proposal> --reason "..."
 
 See also: `PREVIEW_LIMIT`, `PREVIEW_NOT_FOUND`.

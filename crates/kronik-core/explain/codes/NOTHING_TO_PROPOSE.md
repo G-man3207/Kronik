@@ -6,8 +6,11 @@ Change a component and build it again, then propose:
 
     kronik propose <wasm>... --reason "..."
 
-To replay the code main already runs, use a fork instead:
+To replay the code main already runs, choose a retained LSN after deployment
+and before the inputs you want to replay. Use the fork name printed by the
+first command in the second:
 
-    kronik fork create --reason "..." then kronik replay <fork> --reason "..."
+    kronik fork create --at <lsn> --reason "..."
+    kronik replay <fork> --reason "..."
 
 See also: `proposal`.

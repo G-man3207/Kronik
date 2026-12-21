@@ -206,11 +206,9 @@ fn unchanged_components_are_skipped_and_nothing_changed_is_refused() {
     let err = try_propose(&p, &props, &["counter", "notes"]).unwrap_err();
     assert_eq!(err.code, ErrorCode::NothingToPropose, "{err}");
     assert!(err.message.contains("nothing to propose"), "{err}");
-    assert!(
-        err.hint
-            .as_deref()
-            .is_some_and(|h| h.contains("kronik replay"))
-    );
+    let hint = err.hint.as_deref().unwrap();
+    assert!(hint.contains("kronik fork create --at"), "{hint}");
+    assert!(hint.contains("kronik replay <fork> --reason"), "{hint}");
     assert_eq!(
         p.rt.block_on(props.list()).len(),
         1,

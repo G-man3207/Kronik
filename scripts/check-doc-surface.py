@@ -548,6 +548,59 @@ def unknown_flags(text, helps):
     return sorted(set(FLAG.findall(text)) - known)
 
 
+def recovery_commands(body):
+    """The catalog embeds API hints and the command examples from `kronik explain`."""
+    for line in body.splitlines():
+        if line.startswith("    kronik "):
+            yield from re.split(r" then (?=kronik )", line.strip())
+        for example in re.findall(r"`(kronik [^`]+)`", line):
+            if line.startswith("Default hint: ") or "<" in example:
+                yield example
+
+
+def recovery_errors(body, helps):
+    """Check CLI usage plus the runtime reason requirement (GC dry runs are reads)."""
+    for example in recovery_commands(body):
+        try:
+            words = shlex.split(example)
+        except ValueError as error:
+            yield f"{example}: {error}"
+            continue
+        if words == ["kronik", "--version"]:
+            continue
+        command = next((name for name in helps if tuple(words[1:1 + len(name)]) == name), None)
+        if not command:
+            yield f"{example}: unknown command"
+            continue
+        help_text = helps[command]
+        usage = re.search(r"^Usage: (.+)$", help_text, re.MULTILINE)
+        if not usage:
+            raise InvalidSurface(f"missing CLI usage for {' '.join(command)}")
+        syntax = re.sub(r"(--[\w-]+) <[^>]+>", r"\1", usage[1])
+        required = [word.strip("<>") for word in syntax.split() if word.startswith(("--", "<--"))]
+        positional = re.findall(r"<(?!-)[^>]+>", syntax)
+        options = set(re.findall(r"^ +(--[\w-]+) <", help_text, re.MULTILINE))
+        if "--reason" in options and not (command == ("blobs", "gc") and "--dry-run" in words):
+            required.append("--reason")
+        supplied = set()
+        args = iter(words[1 + len(command):])
+        for arg in args:
+            flag, equals, value = arg.partition("=")
+            if flag in options:
+                if not equals:
+                    value = next(args, "")
+                if not value.strip() or value.startswith("--"):
+                    yield f"{example}: missing value for {flag}"
+            elif not arg.startswith("-") and arg.strip() and positional:
+                positional.pop(0)
+            supplied.add(flag)
+        for option in required:
+            if supplied.isdisjoint(option.split("|")):
+                yield f"{example}: missing {option}"
+        for argument in positional:
+            yield f"{example}: missing {argument}"
+
+
 def actual_api(root):
     source_root = root / "crates/kronik-api/src"
     operations = set()
@@ -623,8 +676,9 @@ def check(root, binary):
     m25 = (root / "docs/design/m25-streaming-bodies.md").read_text()
     missing.extend("Unknown M25 metric: " + name for name in unknown_metrics(
         m25, catalog, workspace_crates(root)))
+    helps = {tuple(command): help_output(binary, command) for command in cli}
     missing.extend("Unknown M25 flag: " + flag for flag in unknown_flags(
-        m25, [help_output(binary, command) for command in [[], *cli]]))
+        m25, [help_output(binary, []), *helps.values()]))
     examples = set()
     for command in cli:
         name = " ".join(command)
@@ -685,6 +739,7 @@ def check(root, binary):
     error_examples = sections((root / "docs/reference/error-examples.md").read_text())
     for error in errors:
         body = error_docs.get(error, "")
+        missing.extend(f"Error recovery {error}: {problem}" for problem in recovery_errors(body, helps))
         example_body = error_examples.get(error, "")
         action = any(command != ["explain"] and command_example(example_body, command, binary)
                      for command in cli)
