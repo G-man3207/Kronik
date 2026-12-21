@@ -8,8 +8,10 @@ pub mod cluster;
 mod settle_tests;
 
 use std::collections::{BTreeMap, HashMap};
+use std::future::poll_fn;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 
 use kronik_core::authority::AuthLease;
 use kronik_core::causal;
@@ -421,6 +423,8 @@ struct Pending {
 /// What the scheduler runs next at its order key.
 enum Queued {
     Turn(Box<Pending>),
+    /// Start the turn at this LSN early enough to run its first synchronous call.
+    StartCaller(Lsn),
     /// Production's `Erasure` of a subject through a key version, at its
     /// place: continuous replay deletes what production deleted there.
     Erasure(String, u32),
@@ -441,6 +445,8 @@ struct Runner {
     counter: AtomicU64,
     turns: Mutex<Vec<ForkTurn>>,
     queue: Mutex<BTreeMap<Vec<u64>, Queued>>,
+    /// While polling a caller, the LSN it may reach, or the next one it needs.
+    call_position: AtomicU64,
     outgoing: Mutex<Vec<cluster::Send>>,
     /// Queued fork timers: (actor, id) -> order key.
     timers: Mutex<BTreeMap<(ActorRef, u64), Vec<u64>>>,
@@ -509,6 +515,7 @@ impl Runner {
             counter: AtomicU64::new(0),
             turns: Mutex::new(Vec::new()),
             queue: Mutex::new(BTreeMap::new()),
+            call_position: AtomicU64::new(Lsn::MAX),
             outgoing: Mutex::new(Vec::new()),
             timers: Mutex::new(BTreeMap::new()),
             timer_seq: AtomicU64::new(0),
@@ -532,7 +539,15 @@ impl Runner {
     }
 
     fn push(&self, order: Vec<u64>, p: Pending) {
-        lock(&self.queue).insert(order, Queued::Turn(Box::new(p)));
+        let mut queue = lock(&self.queue);
+        if !self.isolated
+            && self.setup.cluster.is_none()
+            && let [lsn] = order.as_slice()
+            && let Some(&first) = self.setup.index.call_starts.get(lsn)
+        {
+            queue.insert(vec![first], Queued::StartCaller(*lsn));
+        }
+        queue.insert(order, Queued::Turn(Box::new(p)));
     }
 
     /// After the callee's turn of a call served its recorded timeout is
@@ -612,7 +627,7 @@ impl Runner {
         })
     }
 
-    /// Before a matched turn that production committed after the root, apply
+    /// Before a matched consequence, including a synchronous callee, apply
     /// the records in between that are not this tree. The overlay still
     /// starts at the tree's first record, so a timer (or any later
     /// consequence) would otherwise read state from before later root inputs
@@ -626,27 +641,17 @@ impl Runner {
         if !self.isolated {
             return Ok(());
         }
-        let (root_lsn, prod_lsn) = if self.setup.cluster.is_some() {
-            (self.base, order[0] + u64::from(order.len() > 1))
+        let prod_lsn = if self.setup.cluster.is_some() {
+            order[0] + u64::from(order.len() > 1)
         } else {
+            let [lsn] = order else { return Ok(()) };
             if p.key.path.is_empty() {
                 return Ok(());
             }
-            let Some((prod_lsn, _)) = self.setup.index.turn(&p.key) else {
-                return Ok(());
-            };
-            let Some(root_lsn) = self.setup.index.root_turn_lsn(&p.key.root) else {
-                return Ok(());
-            };
-            (root_lsn, prod_lsn)
+            self.setup.index.call_start(*lsn)
         };
-        // A callee that committed before its caller already belongs to the
-        // state the tree started from, or runs as its own fork turn.
-        if prod_lsn <= root_lsn {
-            return Ok(());
-        }
         let mut caught = lock(&self.caught_up);
-        let from = (*caught).max(root_lsn).saturating_add(1);
+        let from = (*caught).max(self.base).saturating_add(1);
         if from >= prod_lsn {
             return Ok(());
         }
@@ -714,30 +719,84 @@ impl Runner {
         }
     }
 
+    /// Yield a running call chain to `drain` until its next matched turn is due.
+    async fn wait_for_position(&self, at: Lsn) {
+        poll_fn(|_| {
+            if at > self.call_position.load(Ordering::Relaxed) {
+                self.call_position.store(at, Ordering::Relaxed);
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        })
+        .await;
+    }
+
     /// Runs queued turns in order until the queue is empty. A rebase's last
     /// round runs under the pause's deadline (ADR 0018), and a turn that
     /// waits for nothing never lets it pass: a rebase yields before each one.
     async fn drain(self: Arc<Self>, dispatch: ReplayDispatch) -> Result<(), ReplayError> {
+        let mut callers = BTreeMap::new();
         loop {
             if self.setup.rebase {
                 tokio::task::yield_now().await;
             }
-            let next = lock(&self.queue).pop_first();
-            let Some((order, queued)) = next else {
-                return Ok(());
+            let next = {
+                let mut queue = lock(&self.queue);
+                if let Some((&at, _)) = callers.first_key_value()
+                    && queue.first_key_value().is_none_or(|(key, _)| at <= key[0])
+                {
+                    None
+                } else {
+                    queue.pop_first()
+                }
             };
-            self.clone().step(order, queued, dispatch.clone()).await?;
+            let (at, mut caller) = match next {
+                Some((order, queued @ Queued::StartCaller(_))) => {
+                    let at = order[0];
+                    let step = self.clone().step(order, queued, dispatch.clone());
+                    (at, Box::pin(step))
+                }
+                Some((order, queued)) => {
+                    self.clone().step(order, queued, dispatch.clone()).await?;
+                    continue;
+                }
+                None => match callers.pop_first() {
+                    Some(caller) => caller,
+                    None => return Ok(()),
+                },
+            };
+            self.call_position.store(at, Ordering::Relaxed);
+            let resume = poll_fn(|cx| match caller.as_mut().poll(cx) {
+                Poll::Ready(result) => Poll::Ready(result.map(|_| None)),
+                Poll::Pending => match self.call_position.load(Ordering::Relaxed) {
+                    next if next > at => Poll::Ready(Ok(Some(next))),
+                    _ => Poll::Pending,
+                },
+            })
+            .await;
+            self.call_position.store(Lsn::MAX, Ordering::Relaxed);
+            if let Some(next) = resume? {
+                callers.insert(next, caller);
+            }
         }
     }
 
     async fn step(
         self: Arc<Self>,
-        order: Vec<u64>,
+        mut order: Vec<u64>,
         queued: Queued,
         dispatch: ReplayDispatch,
     ) -> Result<Option<ForkTurn>, ReplayError> {
         let mut p = match queued {
             Queued::Turn(p) => *p,
+            Queued::StartCaller(lsn) => {
+                order[0] = lsn;
+                let Some(Queued::Turn(p)) = lock(&self.queue).remove(&order) else {
+                    return Ok(None);
+                };
+                *p
+            }
             Queued::Erasure(subject, key_version) => {
                 self.erase(&subject, key_version, order.first().copied().unwrap_or(0))?;
                 return Ok(None);
@@ -1198,6 +1257,18 @@ impl Runner {
     ) -> BoxFuture<'static, Result<ForkTurn, ReplayError>> {
         Box::pin(async move {
             self.flush_leaves()?;
+            if let [lsn] = order.as_slice()
+                && self.setup.cluster.is_none()
+                && matches!(&p.input.kind, Some(pb::input::Kind::Message(m))
+                    if m.source == pb::MessageSource::Call as i32)
+            {
+                if self.isolated {
+                    self.catch_up(&mut p, &order)?;
+                } else {
+                    self.wait_for_position(self.setup.index.call_start(*lsn))
+                        .await;
+                }
+            }
             // A callee turn production closed without running it (#30) is
             // recorded as production recorded it, without running the guest.
             if let Some((code, message)) = lock(&self.unrun).remove(&causal::encode(&p.key)) {
@@ -1429,6 +1500,9 @@ impl Runner {
                     .map(|host| Arc::new(host) as Arc<dyn kronik_runtime::BlobHost>),
             )
             .await;
+        if let [lsn] = order.as_slice() {
+            self.wait_for_position(*lsn).await;
+        }
         // What the turn's blob reads met (M25 §9): an erased subject's blob
         // makes it unverifiable, a pseudonym in a `--no-pii` fork masked.
         let (blob_erased, blob_masked) = blob_host.as_ref().map_or((false, false), |host| {

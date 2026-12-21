@@ -1,0 +1,38 @@
+# 0222. Order synchronous calls by the callee's commit
+
+- **Status:** Accepted
+- **Date:** 2026-12-21
+
+## Context
+
+A caller can stay open while its callee processes another input. Replaying
+both turns together at the caller's final record lets that input run before
+a write it saw in production (#2224). Moving both to the caller's begin
+instead reverses inputs that committed while the call was waiting.
+
+## Decision
+
+For [single-node replay](../design/m3-fork.md#35-the-deterministic-scheduler-and-matching),
+index the first matched synchronous commit below each caller, including
+nested calls. Start the caller there. A running chain yields to the ordered
+queue before a later matched call or commit. Keep the caller's own position
+for its writes and consequences. A recorded timeout still releases its
+callee independently.
+
+An isolated tree starts before the caller's begin. Merge intervening
+production records outside that tree before a matched callee reads state.
+For windowed checks and proposals, take the earliest start among qualifying
+roots, not the start of the first one to finish.
+
+## Alternatives
+
+Serving production's reply would hide a change to the callee. Running the
+whole tree at the first call would publish the caller's writes too early
+and misorder later calls.
+
+## Consequences
+
+The scheduler polls only one turn at a time. Overlapping callers can retain
+unfinished work, but a guest that has finished running releases its Wasm
+instance before waiting to commit. Neither the log nor the diff format
+changes.
