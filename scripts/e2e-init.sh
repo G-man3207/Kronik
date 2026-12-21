@@ -112,9 +112,22 @@ c = json.load(sys.stdin)
 assert c["kind"] == "shop-go" and c["lang"] == "go" and "go.mod" in c["files"], c
 assert c["next"][2] == "go test ./test", c
 '
-(cd shop-go && KRONIK_BIN="$bin" KRONIK_SDK_TOOLS="$tools" PATH="$tools/bin:$PATH" GOTOOLCHAIN=local \
-    "$scripts/go-test-ran.sh" -count=1 ./test &&
-    KRONIK_SDK_TOOLS="$tools" "$bin" build && test -s dist/shop-go.wasm)
+(
+    export KRONIK_BIN="$PWD/go-host" KRONIK_SDK_TOOLS="$tools" PATH="$tools/bin:$PATH" GOTOOLCHAIN=local
+    ln -s "$bin" "$KRONIK_BIN"
+    cd shop-go
+    "$scripts/go-test-ran.sh" ./test
+
+    rm "$KRONIK_BIN"
+    printf '%s\n' '#!/bin/sh' 'echo "replacement Go host ran" >&2' 'exit 1' >"$KRONIK_BIN"
+    chmod +x "$KRONIK_BIN"
+    if output=$("$scripts/go-test-ran.sh" ./test 2>&1) || [[ $output != *"replacement Go host ran"* ]]; then
+        echo "error: the Go test did not fail against the replacement host: $output" >&2
+        exit 1
+    fi
+    rm "$KRONIK_BIN"
+)
+(cd shop-go && KRONIK_SDK_TOOLS="$tools" "$bin" build && test -s dist/shop-go.wasm)
 fi
 
 echo "PASS: kronik init, the projects' tests and kronik build, for ${langs[*]} (in $dir)"
