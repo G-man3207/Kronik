@@ -55,8 +55,7 @@ case "$guests" in
         ;;
 esac
 
-rm -rf "$dir"
-mkdir -p "$dir"
+acceptance_workdir "$dir"
 
 start() {
     setsid "$bin" serve --data-dir "$dir/data" --http-listen "127.0.0.1:$port" \

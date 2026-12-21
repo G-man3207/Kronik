@@ -48,3 +48,13 @@ first run after the fix refuses it, and the operator removes it or sets
 existing path that passes the checks, a project directory included: the
 operator made that choice explicitly. `scripts/tests/test_demo_workdir.py`
 covers each case.
+
+## Amendment (2026-12-21): acceptance work directories
+
+The four acceptance scripts in #2234 (`scripts/README.md`) share the
+demos' path checks but not their marker or reset switch.
+CI runs these scripts in succession. A rerun may replace its own results,
+not a demo's or another script's. The directory and the script's regular
+marker file must belong to the running user; a symbolic link is not a
+marker. Create the final directory exclusively so a path that appeared
+during setup cannot be marked as ours.

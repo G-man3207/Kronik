@@ -63,6 +63,14 @@ Each installs a pinned version and verifies its checksum.
 
 The acceptance runs that the build brief's milestones name.
 
+`acceptance-m1.sh`, `e2e-m1.sh`, `e2e-init.sh` and `e2e-webhook-relay.sh`
+each take an optional work directory as their first argument. Choose a new
+path. The script marks it with `.kronik-<script-name>` (including `.sh`)
+and deletes everything in it on the next run of the same script. This also
+applies to the defaults in `/var/tmp`. If an earlier version left an unmarked
+directory, move it aside or remove it after saving any results you need.
+`KRONIK_DEMO_RESET` does not override these checks.
+
 | Script | Milestone |
 | --- | --- |
 | `acceptance-m1.sh`, `load-m1.py`, `e2e-m1.sh` | M1: the core runtime |

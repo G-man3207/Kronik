@@ -29,8 +29,8 @@ expect() {
 # json EXPR: print the Python expression EXPR of d, the JSON on standard input.
 json() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
 
-demo_workdir() {
-    local dir=${1:?the demo needs a work directory} real top
+check_workdir() {
+    local dir=${1:?a work directory is required} real top
     real=$(realpath -m -- "$dir")
     case "$real" in
     /*/*) ;;
@@ -40,13 +40,35 @@ demo_workdir() {
         ;;
     esac
     for top in "${HOME:-/}" "$PWD"; do
-        case "$(realpath -m -- "$top")/" in
+        top=$(realpath -m -- "$top")
+        case "$top/" in
         "$real"/*)
             echo "refusing work directory $dir: it is or holds $top" >&2
             exit 2
             ;;
         esac
     done
+}
+
+acceptance_workdir() {
+    local dir=$1 marker=.kronik-${0##*/}
+    check_workdir "$dir"
+    if [[ -e $dir || -L $dir ]]; then
+        if [[ -L $dir || ! -O $dir || ! -f $dir/$marker || -L $dir/$marker || ! -O $dir/$marker ]]; then
+            echo "refusing to delete $dir: choose a new work directory or remove the old one yourself" >&2
+            exit 2
+        fi
+        echo "removing $dir and everything in it" >&2
+        rm -rf -- "$dir"
+    fi
+    mkdir -p -- "$(dirname -- "$dir")"
+    mkdir -m 700 -- "$dir"
+    touch -- "$dir/$marker"
+}
+
+demo_workdir() {
+    local dir=$1
+    check_workdir "$dir"
     if [ -e "$dir" ]; then
         if [ ! -e "$dir/.kronik-demo" ] && [ "${KRONIK_DEMO_RESET:-}" != 1 ]; then
             echo "refusing to delete $dir: no demo made it; remove it or set KRONIK_DEMO_RESET=1 to delete it" >&2
