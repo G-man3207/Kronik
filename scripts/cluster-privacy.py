@@ -27,6 +27,8 @@ shards. Then
 
 The test fails when
 
+- no snapshot contains a row of the first subject within `--wait` before
+  the first erasure;
 - a value is in a file of a member's data directory;
 - `--wait` after an erasure, a member has a row of the subject in a state or a
   snapshot, or a key of it in its keystore, or `kronik privacy status` still
@@ -55,24 +57,31 @@ DATA = "/var/lib/kronik"
 # The rows and keys of a subject in a member's databases: its keystore, and
 # the state and the snapshots of each shard.
 FIND = """
-import glob, json, sqlite3, sys
-data, subject, version = sys.argv[1], sys.argv[2], int(sys.argv[3])
+import glob, json, os, sqlite3, sys
+from contextlib import closing
+
+data, subject = sys.argv[1:3]
 found = []
 def count(path, sql, *args):
     try:
-        db = sqlite3.connect("file:" + path + "?mode=ro", uri=True, timeout=10)
-        n = db.execute(sql, args).fetchone()[0]
+        with closing(sqlite3.connect("file:" + path + "?mode=ro", uri=True, timeout=10)) as db:
+            n = db.execute(sql, args).fetchone()[0]
     except sqlite3.OperationalError as e:
-        # The file was deleted, or is replaced at this moment.
-        n = 0 if "unable to open" in str(e) or "no such table" in str(e) else str(e)
+        n = str(e) if os.path.exists(path) else 0
     if n != 0:
         found.append([path, n])
-for base in [data] + glob.glob(data + "/shards/*"):
-    for branch in glob.glob(base + "/branches/*"):
-        for path in glob.glob(branch + "/state.db") + glob.glob(branch + "/snapshots/*/state.db"):
-            count(path, "SELECT count(*) FROM kv WHERE subject = ?", subject)
-count(data + "/keys/keystore.db",
-      "SELECT count(*) FROM subject_keys WHERE subject = ? AND version <= ?", subject, version)
+
+bases = [data] + glob.glob(data + "/shards/*")
+rows = "SELECT count(*) FROM kv WHERE subject = ?"
+for base in bases:
+    for path in glob.iglob(base + "/snapshots/*/*/state.db"):
+        count(path, rows, subject)
+if len(sys.argv) > 3:
+    for base in bases:
+        for path in glob.iglob(base + "/branches/*/state.db"):
+            count(path, rows, subject)
+    count(data + "/keys/keystore.db",
+          "SELECT count(*) FROM subject_keys WHERE subject = ? AND version <= ?", subject, int(sys.argv[3]))
 print(json.dumps(found))
 """
 
@@ -179,6 +188,22 @@ class Test:
                 self.failures.append({what: key, "subject": subject, "got": str(got)[:100]})
         print(f"{what}: {len(self.have) - bad} of {len(self.have)} actors as expected", flush=True)
 
+    def find(self, n, subject, version=""):
+        """Snapshot rows only before erasure; with a key version, live rows and keys too."""
+        return json.loads(ssh(self.ms[n]["host"], f"python3 - {DATA} {subject} {version}", stdin=FIND))
+
+    def wait_for_snapshot(self, subject):
+        deadline = time.time() + self.wait
+        while True:
+            for n in self.ms:
+                for path, rows in self.find(n, subject):
+                    if isinstance(rows, int) and rows > 0:
+                        print(f"member {n}: {path} has {rows} rows of {subject}", flush=True)
+                        return
+            if time.time() >= deadline:
+                raise SystemExit(f"no snapshot contains {subject} after {self.wait}s")
+            time.sleep(1)
+
     def erased(self, subject, version, live):
         """No member has a row or a key of `subject` any more."""
         deadline = time.time() + self.wait
@@ -188,8 +213,7 @@ class Test:
             if pending:
                 left["pending erasures"] = pending
             for n in live:
-                found = json.loads(ssh(self.ms[n]["host"],
-                                       f"python3 - {DATA} {subject} {version}", stdin=FIND))
+                found = self.find(n, subject, version)
                 if found:
                     left[f"member {n}"] = found[:5]
             if not left:
@@ -246,7 +270,7 @@ def main():
     for key in t.keys[:8]:
         t.post(key, "fanout", first, "4")
     t.check("sealed and read back")
-    time.sleep(20)  # snapshots, and segments that close
+    t.wait_for_snapshot(first)
     t.leaks(t.values, "a value in a file of member")
 
     away = next(n for n in sorted(t.ms) if n != t.lead)
