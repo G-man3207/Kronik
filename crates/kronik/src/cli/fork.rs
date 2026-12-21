@@ -1201,8 +1201,13 @@ fn proposal_report(p: &ProposalInfo, diff: &Diff) -> String {
             let _ = writeln!(out, "  {line}");
         }
     }
+    out.push_str(&proposal_next(p));
+    out
+}
+
+fn proposal_next(p: &ProposalInfo) -> String {
     let id = shell_quote(&p.id);
-    let outcome = p.policy["outcome"].as_str().unwrap_or_default();
+    let rebase = p.rebase.is_some();
     let mut cmds = vec![format!("kronik diff show {id} --md")];
     match p.status.as_str() {
         "promoted" => cmds.push("kronik rollback <epoch> --reason \"...\"".to_owned()),
@@ -1212,7 +1217,7 @@ fn proposal_report(p: &ProposalInfo, diff: &Diff) -> String {
         _ => {
             // Catch-up can replace the diff while the proposal still
             // records an approval of the previous one (#1798).
-            if outcome == "require_approval"
+            if (rebase || p.policy["outcome"] == "require_approval")
                 && !p.approvals.iter().any(|a| a.diff_hash == p.diff_hash)
             {
                 cmds.push(if p.cluster.is_some() {
@@ -1224,13 +1229,15 @@ fn proposal_report(p: &ProposalInfo, diff: &Diff) -> String {
                     format!("kronik approve {id} --reason \"...\"")
                 });
             }
-            cmds.push(format!(
-                "kronik promote {id} --reason \"...\"   (catches up to HEAD first)"
-            ));
+            let hint = if rebase {
+                "switches main's state and code"
+            } else {
+                "catches up to HEAD first"
+            };
+            cmds.push(format!("kronik promote {id} --reason \"...\"   ({hint})"));
         }
     }
-    out.push_str(&next(&cmds));
-    out
+    next(&cmds)
 }
 
 /// `kind  before -> after` per changed kind, from the diff's `code`.
@@ -1872,14 +1879,7 @@ fn rollback_by_replay(ctx: &Ctx, a: &RollbackArgs) -> Result<ExitCode, Error> {
     field(&mut out, "Irreversible", &lines, "");
     out.push('\n');
     policy_lines(&mut out, &p.policy);
-    out.push_str(&next(&[
-        format!("kronik diff show {} --md", p.id),
-        format!("kronik approve {} --reason \"...\"", p.id),
-        format!(
-            "kronik promote {} --reason \"...\"   (switches main's state and code)",
-            p.id
-        ),
-    ]));
+    out.push_str(&proposal_next(p));
     ctx.print(&out);
     Ok(ExitCode::SUCCESS)
 }

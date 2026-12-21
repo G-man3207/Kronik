@@ -106,7 +106,7 @@ codes! {
         "The proposal's diff changed since the one the approval names",
         "Read the diff again with `kronik diff show <proposal>`, then `kronik approve <proposal> --diff-hash <hash> --reason '...'`.";
     ApprovalRequired = "APPROVAL_REQUIRED", 403, "M3",
-        "The policy requires an approval first",
+        "The proposal needs approval before promotion",
         "Read the diff, then run `kronik approve <proposal> --reason '...'`.";
     AuditRangeGone = "AUDIT_RANGE_GONE", 410, "M28",
         "The requested log range is before the first retained record",

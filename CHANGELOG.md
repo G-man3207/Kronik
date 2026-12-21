@@ -11,6 +11,11 @@ until the v1.0 compatibility promise takes effect.
   `approved` when promotion requires another review. Earlier approvals
   remain in the history.
 
+- **The CLI shows the approval step for rollbacks by replay (#2390).**
+  `kronik proposal status`, `proposals show` and `proposal wait` now
+  suggest approval even under `ALLOW` until the current diff is approved.
+  They also explain that promotion switches both state and code.
+
 - **GitHub Action approvals cover the verified diff (#2372).** Pass the
   `verify` job's `diff-hash` output to `promote` alongside `proposal`.
   If the diff changes while review is pending, verify again and review
