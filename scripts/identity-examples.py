@@ -8,9 +8,11 @@ example and gives it the secrets and grants it needs. Then it drives
 representative traffic and checks that the traffic did what it should, so
 that an empty diff means something. Last, it forks right after the setup
 and replays every root input since then with the same code, first in
-isolated mode, then in continuous mode. Each replay's diff must be empty:
-nothing changed, no divergent turn, every root input replayed, and every
-effect answered from its recording (exact grounding).
+isolated mode, then in continuous mode. Both must verify through the end
+of traffic and replay exactly as many roots as the distinct turn IDs
+returned by HTTP, operator messages and dead-letter resends. Neither may
+report changes, divergent, masked or unverifiable turns, or effects
+answered other than from their recordings.
 
 The traffic:
 
@@ -75,6 +77,7 @@ class Example:
         self.daemon = Daemon(args.bin, os.path.join(self.dir, "data"), os.path.join(self.dir, "api.sock"),
                              self.port, os.path.join(self.dir, "serve.log"))
         self.services = []
+        self.root_turns = set[str]()
 
     def check(self, what, ok, detail=""):
         if not ok:
@@ -97,6 +100,8 @@ class Example:
                 status, body_bytes, hdrs = r.status, r.read(), r.headers
         except urllib.error.HTTPError as e:
             status, body_bytes, hdrs = e.code, e.read(), e.headers
+        if turn := hdrs.get("kronik-turn-id"):
+            self.root_turns.add(turn)
         if want_raw:
             return status, body_bytes, {k.lower(): v for k, v in hdrs.items()}
         try:
@@ -117,6 +122,7 @@ class Example:
         out = self.api("POST", f"/v1/actors/{kind}/{key}/messages", {"name": name, "text": text, "reason": REASON})
         kind_of = out["outcome"]["kind"]
         self.check(f"message {name} to {actor} ended {kind_of}", (kind_of == "committed") == committed, out)
+        self.root_turns.add(out["turn_id"])
         return out
 
     def secret(self, name, value):
@@ -137,6 +143,7 @@ class Example:
         self.check(f"the rejected {name} to {actor} is a dead letter", letter is not None, letters)
         again = self.api("POST", f"/v1/dead-letters/{turn}/resend", {"reason": REASON})
         self.check(f"the resent {name} to {actor} is rejected again", again["outcome"]["kind"] != "committed", again)
+        self.root_turns.add(again["turn_id"])
 
     def wait_for(self, what, poll, timeout=30.0):
         """Polls until `poll()` returns something true; returns it."""
@@ -627,6 +634,15 @@ CONFIG: dict[str, str] = {
 }
 
 
+def verified_identity(summary: object, roots: int, end_lsn: int) -> bool:
+    counts = {"root_inputs": roots, "replayed": roots, "verified_through_lsn": end_lsn,
+              "divergent_turns": 0, "unverifiable": 0, "pii_masked": 0, "pii_unverified": 0,
+              "approximate": 0, "synthetic": 0, "live": 0, "forked": 0}
+    return (roots > 0 and isinstance(summary, dict) and summary.get("changed") is False
+            and type(summary.get("sample")) in (int, float) and summary["sample"] == 1
+            and all(type(summary.get(k)) is int and summary[k] == v for k, v in counts.items()))
+
+
 def run(args, name):
     # An entry may name a check that runs after the replays (`after`).
     components, setup, traffic, *after = EXAMPLES[name]
@@ -646,19 +662,25 @@ def run(args, name):
         if setup:
             setup(ex)
         fork_lsn = ex.api("GET", "/v1/health")["applied_lsn"]
+        ex.root_turns.clear()
         traffic(ex)
+        end_lsn = ex.api("GET", "/v1/health")["applied_lsn"]
+        roots = len(ex.root_turns)
         coverage = ex.coverage()
+        coverage.update(root_inputs=roots, end_lsn=end_lsn)
         ex.daemon.cli("fork", "create", "--at", str(fork_lsn), "--name", "identity", "--reason", REASON)
         replays, failures = {}, []
         for mode in ("isolated", "continuous"):
-            s = ex.daemon.cli("replay", "identity", "--mode", mode, "--reason", f"{REASON}, {mode}")["summary"]
-            replays[mode] = {k: s[k] for k in ("root_inputs", "replayed", "changed", "divergent_turns", "exact",
-                                               "approximate", "synthetic")}
-            if (s["changed"] or s["divergent_turns"] or s["replayed"] != s["root_inputs"] or s["approximate"]
-                    or s["synthetic"]):
+            s = ex.daemon.cli("replay", "identity", "--mode", mode, "--sample", "100%", "--to", str(end_lsn),
+                              "--reason", f"{REASON}, {mode}").get("summary")
+            if not verified_identity(s, roots, end_lsn):
                 diff = subprocess.run([args.bin, "--socket", ex.daemon.sock, "diff", "show", "identity", "--md"],
                                       capture_output=True, text=True).stdout
-                failures.append(f"the {mode} identity replay is not empty: {json.dumps(s)}\n{diff}")
+                failures.append(f"expected exact {mode} identity replay of {roots} roots through LSN {end_lsn}: "
+                                f"{json.dumps(s)}\n{diff}")
+                continue
+            replays[mode] = {k: s[k] for k in ("root_inputs", "replayed", "verified_through_lsn", "changed",
+                                               "divergent_turns", "exact", "approximate", "synthetic")}
         if failures:
             raise Violation(f"{name}: " + "\n".join(failures))
         for check in after:
