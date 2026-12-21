@@ -44,6 +44,7 @@ mod records;
 mod source_gc;
 #[cfg(test)]
 mod timer_replace;
+pub use ingress::IngressBudget;
 pub use records::{ExportResume, ShardReadPoint, ShardReader, ShardRecordPage};
 
 pub(crate) fn internal(e: impl std::fmt::Display) -> ApiError {
@@ -1406,7 +1407,7 @@ impl Node {
                         );
                         let (tx, rx) = oneshot::channel();
                         reply = Some(tx);
-                        node.complete_later(rx, waiter, Some(entry), None);
+                        node.complete_later(rx, waiter, Some(entry), None, None);
                     }
                 }
                 _ => {}

@@ -62,9 +62,9 @@ pub use node::cluster::{
     Cluster, ClusterLink, RemoteDone, RemoteJob, copied_epoch, forwarded_token,
 };
 pub use node::{
-    BodyPolicy, CodeSwitch, DeployResult, ExportResume, Ingress, IngressExtras, METHODS, Node,
-    NodeParts, Probe, ReplaceSegment, RouteEntry, ShardReadPoint, ShardReader, ShardRecordPage,
-    StartError, SystemAudit, Waiter, body_subject, log_err,
+    BodyPolicy, CodeSwitch, DeployResult, ExportResume, Ingress, IngressBudget, IngressExtras,
+    METHODS, Node, NodeParts, Probe, ReplaceSegment, RouteEntry, ShardReadPoint, ShardReader,
+    ShardRecordPage, StartError, SystemAudit, Waiter, body_subject, log_err,
 };
 pub use privacy::shard::{PrivacyAnswer, PrivacyQuery};
 pub use privacy::{ErasureDone, PrivacyModeChange};
@@ -99,6 +99,8 @@ pub struct NodeConfig {
     pub concurrency: usize,
     /// How long an ingress `Idempotency-Key` is remembered (default 24 h).
     pub ingress_ttl: Duration,
+    /// Outstanding HTTP turns across the shards this member leads.
+    pub ingress_budget: IngressBudget,
     /// Records applied per `state.db` transaction at most.
     pub apply_batch: usize,
     /// File/env or KMS source; the same configuration serves offline readers.
@@ -337,6 +339,7 @@ impl Default for NodeConfig {
             shard: 0,
             concurrency: 64,
             ingress_ttl: Duration::from_secs(24 * 3600),
+            ingress_budget: IngressBudget::default(),
             apply_batch: 512,
             keys: Default::default(),
             secret_settings: Default::default(),

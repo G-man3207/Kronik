@@ -1165,10 +1165,18 @@ impl Gateway {
             body_withheld,
         };
         let main = kronik_blob::Space::Main;
-        let (waiter, joined) = match self.node.ingress_with(actor, http, subject, extras)? {
-            Ingress::Done(r) => return Ok(self.turn_answer(&r, &main).await),
-            Ingress::Started(w) => (w, false),
-            Ingress::Joined(w) => (w, true),
+        let (waiter, joined) = match self.node.ingress_with(actor, http, subject, extras) {
+            Ok(Ingress::Done(r)) => return Ok(self.turn_answer(&r, &main).await),
+            Ok(Ingress::Started(w)) => (w, false),
+            Ok(Ingress::Joined(w)) => (w, true),
+            Err(e) => {
+                let e = self.node.held_error(e);
+                let mut response = error(&e);
+                if e.code == ErrorCode::Unavailable {
+                    response.headers.push(("retry-after".into(), "1".into()));
+                }
+                return Ok(response.into());
+            }
         };
         match self
             .node

@@ -342,6 +342,10 @@ The CLI maps these one-to-one: `kronik deploy`, `send`, `actors list`,
   a different request is 422 `IDEMPOTENCY_KEY_REUSED`.
 - A turn that outlives the gateway timeout (30 s) gives 504
   `GATEWAY_TIMEOUT` and still completes.
+- Only new HTTP turns need admission (ADR 0226). Until completion they
+  count against the actor's and node's turn and input byte limits. A full
+  budget or an actor parked for recovery gives 503 `UNAVAILABLE` with
+  `Retry-After: 1` before the turn is queued.
 
 ### Error codes needed by M1 (for the catalog in `kronik-core::error`)
 

@@ -863,6 +863,18 @@ and [0104](../adr/0104-admin-ui-as-a-public-api-client.md).
 | `upload_rate_window` | `"30s"` | The window `upload_min_rate` averages over | |
 | `upload_rate_grace` | `"30s"` | How long a body is read before `upload_min_rate` applies | |
 
+For HTTP requests to main, a node admits up to 4,096 unfinished turns
+and 256 MiB of inputs at once, with at most 256 turns and 128 MiB for
+one actor. A cluster member shares the limits across the shards it leads.
+The input includes the headers and inline body; for a spooled upload only
+the blob reference counts toward the body size. A `504` ends the client
+wait, not the turn or its share of these limits.
+
+A new request over either limit, or for an actor parked until restart,
+gets `503 UNAVAILABLE` with `Retry-After: 1`. No turn was queued. Retry
+with the same `Idempotency-Key`. A retry that joins a pending turn or
+reads a saved response needs no free slot.
+
 ### [connections]
 
 WebSocket and SSE connections (M24). The gateway holds them, and the actor

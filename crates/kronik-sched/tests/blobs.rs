@@ -614,6 +614,14 @@ fn a_blob_store_give_up_reports_an_open_turn_and_recovers_it_first() {
     );
     let open = p.node.store().db().open_turns().unwrap();
     assert_eq!(open.len(), 1);
+    let actor = ActorRef::parse("media/a").unwrap();
+    for _ in 0..3 {
+        let next = p
+            .node
+            .ingress(actor.clone(), http("info", "", inline(b"x")), None);
+        assert!(matches!(next, Err(e) if e.code == kronik_core::error::ErrorCode::Unavailable));
+    }
+    assert_eq!(p.node.queued_jobs(&actor), 0);
     drop(p);
 
     // With room again, send only a different input, without an idempotency key.
