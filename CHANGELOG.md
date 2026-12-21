@@ -6,6 +6,11 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **A proposal that needs a fresh approval returns to `evaluated`
+  (#2387).** After catch-up on a single node, the API no longer reports
+  `approved` when promotion requires another review. Earlier approvals
+  remain in the history.
+
 - **GitHub Action approvals cover the verified diff (#2372).** Pass the
   `verify` job's `diff-hash` output to `promote` alongside `proposal`.
   If the diff changes while review is pending, verify again and review

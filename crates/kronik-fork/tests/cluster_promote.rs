@@ -214,6 +214,8 @@ async fn check_removals(dir: &Path, node: &Arc<Node>, member: Option<&Arc<Member
     drop(props);
     let props = open();
     let caught = props.get(id).await.unwrap();
+    assert_eq!(caught.status, "evaluated");
+    assert_eq!(caught.approved, Some(approved));
     let (reviewed, _) = props
         .approve(id, audit(), false, Some(&caught.diff_hash), None, owner())
         .await

@@ -2118,6 +2118,7 @@ impl Proposals {
             });
         if !approved {
             if !dry_run {
+                meta.status = "evaluated".into();
                 self.save(meta, Some(&bytes))?;
                 self.save_samples(id, live, &d).await?;
             }

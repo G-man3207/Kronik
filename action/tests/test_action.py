@@ -674,6 +674,20 @@ class PromoteTest(ActionTest):
                 self.assertEqual(self.outputs()["diff-hash"], "")
                 self.assertEqual(self.outputs()["status"], "failed")
 
+    def test_catch_up_needs_fresh_approval_despite_the_previous_review(self):
+        caught = scenario("require_approval", "evaluated")
+        caught["wait"]["stdout"]["approvals"] = [{"diff_hash": "b3:" + "cd" * 32}]
+        p, calls = self.promote(caught)
+        self.assertEqual(p.returncode, 1, p.stdout)
+        self.assertIn("needs an approval", p.stdout)
+        self.assertNotIn("promote", self.subcommands(calls))
+
+        self.gh.approvals = [self.approval("bob")]
+        p, calls = self.promote(caught)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.subcommands(calls)[-2:], ["approve", "promote"])
+        self.assertEqual(calls[-2]["argv"][3:5], ["--diff-hash", DIFF_HASH])
+
     def test_promote_requires_the_verified_hash(self):
         for value in ("", "b3:1234"):
             with self.subTest(value=value):
