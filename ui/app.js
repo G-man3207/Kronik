@@ -650,7 +650,12 @@
     if (!entries.length) area.append(element("p", "No state differences."));
     changeGroups(area, entries, total, {
       one, many, firstLabel: `First ${many}`,
-      change: (entry) => [`${entry.actor.split("/")[0]}/*`, ...entry.keys.map((row) => `${row.op} key ${row.key}`), ...[...new Set(entry.sql.map((row) => `${row.op} ${row.table}`))].sort()],
+      change: (entry) => [
+        `${entry.actor.split("/")[0]}/*`,
+        ...entry.keys.map((row) => `${row.op} key ${row.key}`),
+        ...[...new Set(entry.sql.map((row) => `${row.op} ${row.table}`))].sort(),
+        ...[...new Set((entry.blobs || []).map((row) => `blob ${row.op} in ${row.prod ? "production" : "fork"} only`))].sort(),
+      ],
       first: (entry) => entry.root_lsn === undefined ? entry.actor : `${entry.actor} at root LSN ${entry.root_lsn}`,
       card: (entry) => {
         const actor = element("article");
@@ -658,6 +663,7 @@
         if (entry.root_lsn !== undefined) actor.append(element("p", `Root LSN: ${entry.root_lsn}`));
         comparisons(actor, "Key-value changes", entry.keys, (row) => `${row.op}: ${row.key}`);
         comparisons(actor, "SQL row changes", entry.sql, (row) => `${row.op}: ${row.table} · primary key ${text(row.pk)}`);
+        if (entry.blobs?.length) comparisons(actor, "Blob hold changes", entry.blobs, (row) => `${row.op}: ${row.hash} (${row.size} bytes)`);
         return actor;
       },
     });

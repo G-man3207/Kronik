@@ -16,8 +16,8 @@ crate-type = ["cdylib"]
 wit-bindgen = "=0.63.0"
 
 [features]
-# Another `write` pattern (tests/guests/media-alt.wasm): code that writes
-# other blobs for the same input, as a rolled-back version would.
+# media-alt.wasm writes a different pattern and skips retain and release
+# without changing their replies or KV writes.
 alternate = []
 
 [profile.release]

@@ -16,6 +16,11 @@ until the v1.0 compatibility promise takes effect.
   the new service. Protect the backup and turn shipping off before that
   start, then stop the unit and set its new data aside before restoring.
 
+- **Replay reports changes to actor blob holds (#2218).** A missing
+  `retain` or `release` now counts as a divergent turn even when the reply,
+  keys and SQL rows match. Reviewers and policy can see the operations and
+  final holds by hash and size, without blob contents or subject IDs.
+
 - **Cluster: proposals and promotion review every shard (#2205).** Forks
   and proposals now show the replay window and verified position for each
   shard. `kronik promote` checks new traffic across the cluster and applies

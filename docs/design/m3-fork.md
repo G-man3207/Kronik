@@ -449,6 +449,15 @@ Isolated entries compare the writes of each root input's tree; continuous
 entries compare each actor's final state (fork store vs production cursor at
 `to_lsn`). Values with a subject are redacted as in §5.4.
 
+When blob holds differ, an actor entry also lists `blobs` (at most 200).
+Each item gives the blob's `hash` and `size` in bytes, never its contents
+or subject. In isolated replay `op` is `retain` or `release`: `prod` and
+`fork` say which side committed that net operation in a turn. In continuous
+replay `op` is `held`: the booleans say which side still holds the blob.
+A retain followed by a release in another turn can therefore change the
+isolated diff but not the final state. See the [omitted retain
+example](fixtures/diff-blob-holds.json).
+
 ### 5.7 `cumulative`
 
 Differences visible only in continuous replay: actors whose final state

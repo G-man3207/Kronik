@@ -516,13 +516,18 @@ fn run(op: &str, query: &str, body: HttpBody) -> Result<Output, HandlerError> {
             let HttpBody::Blob(blob) = &body else {
                 return Err(HandlerError::Rejected("retain needs a blob body".into()));
             };
-            let r = blobs::retain(blob);
+            let r = if cfg!(feature = "alternate") {
+                Ok(())
+            } else {
+                blobs::retain(blob)
+            };
             if r.is_ok() {
                 store_ref(blob);
             }
             answer(r, "retained")
         }
         "forged-retain" => answer(blobs::retain(&forged()?), "retained"),
+        "release" if cfg!(feature = "alternate") => text("released".into()),
         "release" => answer(blobs::release(&body_or_stored(&body)?), "released"),
         "remember-text" => {
             let HttpBody::Inline(bytes) = &body else {

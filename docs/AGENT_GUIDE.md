@@ -205,6 +205,9 @@ Call `get_diff` with `{"proposal": "<id>"}` for the whole diff
   own). Gate that absence with a rule on `diff.effects` (the uncapped
   counts, or the capped per-target items), not on grounding (ADR 0147).
 - `state`: values written differently, per root input and per actor.
+  Optional `blobs` lists differing `retain` and `release` operations in
+  `isolated`, and final holds (`held`) in `continuous`. A `held` entry
+  with `prod: true` and `fork: false` means the actor lost a hold.
 - `kinds`: each actor kind on its own, with whether its code changed and its
   share of the divergent turns, responses, effects, changed actors and
   errors. In a system proposal, read it to see which kind a regression is in.

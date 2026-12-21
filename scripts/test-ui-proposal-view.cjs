@@ -106,7 +106,8 @@ const diff = {
   // As many entries as the diff lists at most, one for each actor a root
   // input changed: the first root input changed two.
   state: { isolated: Array.from({ length: 200 }, (_, n) => ({ root_lsn: 10 + Math.max(n, 1), ...counter(n % 6) })),
-    continuous: [...Array.from({ length: 6 }, (_, n) => counter(n)), notes('a', ['insert', 'update']), notes('b', ['update', 'insert'])] },
+    continuous: [...Array.from({ length: 6 }, (_, n) => counter(n)), notes('a', ['insert', 'update']), notes('b', ['update', 'insert']),
+      { actor: 'media/a', keys: [], sql: [], blobs: [{ op: 'held', hash: `b3s:${'a'.repeat(64)}`, size: 8192, prod: true, fork: false }] }] },
   cumulative: { actors_changed: 8, items: Array.from({ length: 6 }, (_, n) => counter(n)) },
   errors: { introduced: 0, fixed: 0, new_orphans: 0, outcome_unknown: 0, items: [] },
   resources: { fuel: { prod: band, fork: band }, memory: { prod: band, fork: band }, fuel_p99_change: 0, memory_p99_change: 0 },
@@ -133,6 +134,7 @@ const READ_GROUPS = `(() => {
     responses: groups('diff-responses'), effects: groups('diff-effects'),
     isolated: [...state[0].querySelectorAll('.change-group h3')].map((h) => h.textContent),
     continuous: [...state[1].querySelectorAll('.change-group h3')].map((h) => h.textContent),
+    hold: [...state[1].querySelectorAll('[aria-label="Blob hold changes"] td')].map((cell) => cell.textContent),
     cumulative: [...document.querySelectorAll('#diff-cumulative .change-group h3')].map((h) => h.textContent),
     articles: document.querySelectorAll('#diff-responses article').length,
     isolatedFirst: state[0].querySelector('.change-group p').textContent,
@@ -232,7 +234,8 @@ async function main() {
     ]);
     assert.deepEqual(shown.isolated, ['200 state changes: counter/* · set key n']);
     assert.equal(shown.isolatedFirst, 'First state changes: counter/k0 at root LSN 11; counter/k1 at root LSN 11; counter/k2 at root LSN 12');
-    assert.deepEqual(shown.continuous, ['6 actors: counter/* · set key n', '2 actors: notes/* · insert notes · update notes']);
+    assert.deepEqual(shown.continuous, ['6 actors: counter/* · set key n', '2 actors: notes/* · insert notes · update notes', '1 actor: media/* · blob held in production only']);
+    assert.deepEqual(shown.hold, [`held: b3s:${'a'.repeat(64)} (8192 bytes)`, 'true', 'false']);
     assert.deepEqual(shown.cumulative, ['6 actors: counter/* · set key n']);
     // 250 changed responses and 8 cumulative actors, more than listed; the
     // isolated state at the diff's limit, with no count; 3 effects and the

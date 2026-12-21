@@ -2507,6 +2507,19 @@ below it was is unknown, and `frames_written` is null.
       "description": "`<kind>/<key>`.",
       "type": "string"
     },
+    "blobs": {
+      "description": "Blob identities held on only one side at the end of replay.",
+      "items": {
+        "$ref": "#/components/schemas/DiffBlobChange",
+        "properties": {
+          "op": {
+            "const": "held"
+          }
+        }
+      },
+      "maxItems": 200,
+      "type": "array"
+    },
     "keys": {
       "items": {
         "$ref": "#/components/schemas/DiffKeyChange"
@@ -2610,6 +2623,47 @@ below it was is unknown, and `frames_written` is null.
     "fork_lsn",
     "from_lsn",
     "to_lsn"
+  ],
+  "type": "object"
+}
+```
+
+### DiffBlobChange
+
+```json
+{
+  "additionalProperties": false,
+  "properties": {
+    "fork": {
+      "description": "The fork performed the operation or holds the blob.",
+      "type": "boolean"
+    },
+    "hash": {
+      "pattern": "^b3s?:[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "op": {
+      "enum": [
+        "retain",
+        "release",
+        "held"
+      ],
+      "type": "string"
+    },
+    "prod": {
+      "description": "Production performed the operation or holds the blob.",
+      "type": "boolean"
+    },
+    "size": {
+      "$ref": "#/components/schemas/DiffCount"
+    }
+  },
+  "required": [
+    "op",
+    "hash",
+    "size",
+    "prod",
+    "fork"
   ],
   "type": "object"
 }
@@ -4302,6 +4356,22 @@ below it was is unknown, and `frames_written` is null.
           "actor": {
             "description": "`<kind>/<key>`.",
             "type": "string"
+          },
+          "blobs": {
+            "description": "Committed net hold operations that differ, by turn in this root input's tree.",
+            "items": {
+              "$ref": "#/components/schemas/DiffBlobChange",
+              "properties": {
+                "op": {
+                  "enum": [
+                    "retain",
+                    "release"
+                  ]
+                }
+              }
+            },
+            "maxItems": 200,
+            "type": "array"
           },
           "keys": {
             "items": {
