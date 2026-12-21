@@ -13,13 +13,17 @@ use std::sync::atomic::AtomicBool;
 use kronik_core::env::Env;
 
 use super::*;
-use crate::test_support::{COUNTER, audit, env, revocable};
+use crate::test_support::{COUNTER, audit, env, revocable, run};
 use crate::{BlobsConfig, SwitchHold, start_local};
 
 #[path = "../../../tests/common/leader.rs"]
 mod leader;
 
 const MEDIA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/guests/media.wasm");
+const COUNTER_BUDGET: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../tests/guests/counter-budget.wasm"
+);
 /// Counter with a later schema version: an actor's first turn migrates it.
 const COUNTER_SCHEMA1: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -517,6 +521,8 @@ struct Port {
     barrier: AtomicU64,
     receiver: Option<Arc<Node>>,
     lose_reply: Mutex<Option<oneshot::Sender<usize>>>,
+    release_reply: Mutex<Option<oneshot::Receiver<()>>>,
+    bytes: AtomicU64,
 }
 
 impl ClusterLink for Port {
@@ -524,8 +530,8 @@ impl ClusterLink for Port {
         2
     }
 
-    fn shard_of(&self, _actor: &ActorRef) -> u32 {
-        1
+    fn shard_of(&self, actor: &ActorRef) -> u32 {
+        u32::from(actor.key != "sender")
     }
 
     fn barrier_epoch(&self) -> u64 {
@@ -537,14 +543,22 @@ impl ClusterLink for Port {
         _shard: u32,
         jobs: Vec<RemoteJob>,
     ) -> BoxFuture<'static, Result<Vec<RemoteDone>, ApiError>> {
+        let n = jobs.len();
+        assert!(n <= BATCH);
+        let bytes = jobs.iter().map(RemoteJob::encoded_len).sum::<usize>();
+        assert!(n == 1 || bytes <= BATCH_BYTES);
+        self.bytes.fetch_add(bytes as u64, Ordering::SeqCst);
         if let Some(receiver) = self.receiver.clone() {
             let lost = lock(&self.lose_reply).take();
+            let release = lock(&self.release_reply).take();
             return Box::pin(async move {
                 let answers = receiver.run_remote(jobs).await;
                 let bytes = answers.iter().map(RemoteDone::encoded_len).sum::<usize>();
                 if let Some(sent) = lost {
                     sent.send(bytes).unwrap();
-                    if bytes <= 64 << 20 {
+                    if let Some(release) = release {
+                        release.await.unwrap();
+                    } else if bytes <= 64 << 20 {
                         return std::future::pending().await;
                     }
                 }
@@ -569,7 +583,6 @@ impl ClusterLink for Port {
             .find(|id| batches.iter().flatten().any(|s| s == *id));
         assert!(again.is_none(), "{again:?} was sent again");
         batches.push(ids);
-        let n = jobs.len();
         Box::pin(async move {
             if body > 64 << 20 {
                 return Err(ApiError::new(
@@ -609,19 +622,24 @@ impl ClusterLink for Port {
     }
 }
 
-async fn promotion(dir: &std::path::Path) -> (Arc<Node>, Arc<Port>, CodeSwitch) {
-    let port = Arc::new(Port::default());
-    let config = NodeConfig {
+fn sender_config(dir: &std::path::Path, port: Arc<Port>) -> NodeConfig {
+    NodeConfig {
         cluster: Some(crate::Cluster {
-            link: port.clone(),
+            link: port,
             code: crate::shared_code(dir, 2).unwrap(),
             permits: Arc::new(Semaphore::new(2)),
             snapshots: Arc::new(Semaphore::new(1)),
             keystore: Arc::default(),
         }),
         ..NodeConfig::default()
-    };
-    let zero = start_local(env(), dir, config).await.unwrap();
+    }
+}
+
+async fn promotion(dir: &std::path::Path) -> (Arc<Node>, Arc<Port>, CodeSwitch) {
+    let port = Arc::new(Port::default());
+    let zero = start_local(env(), dir, sender_config(dir, port.clone()))
+        .await
+        .unwrap();
     zero.deploy(
         &std::fs::read(COUNTER).unwrap(),
         audit(),
@@ -836,27 +854,119 @@ async fn cluster_promotion_requires_authority_current_pins_and_complete_coverage
     assert_eq!(zero.epoch(), epoch + 1);
 }
 
-/// A message of `bytes` bytes to `counter/sink` on shard 1, as the outbox
-/// takes it.
-fn message(id: &str, bytes: usize) -> (RemoteJob, String) {
-    let input = pb::Input {
-        kind: Some(pb::input::Kind::Message(pb::MessageInput {
-            source: pb::MessageSource::Actor as i32,
-            message_id: id.into(),
-            msg: Some(pb::Message {
-                name: "store".into(),
-                body: Some(pb::Sealable::new_plain(None, vec![7; bytes])),
-                ..Default::default()
-            }),
-            ..Default::default()
-        })),
-    };
-    let job = RemoteJob {
-        to: Some(ActorRef::parse("counter/sink").unwrap().to_pb()),
-        input: Some(input),
-        ..RemoteJob::default()
-    };
-    (job, id.to_owned())
+fn pending(node: &Node) -> i64 {
+    node.store
+        .db()
+        .conn()
+        .query_row("SELECT count(*) FROM mailbox", [], |r| r.get(0))
+        .unwrap()
+}
+
+async fn message_ids(node: &Node, sent: bool) -> Vec<String> {
+    let mut ids = Vec::new();
+    node.reader()
+        .read(1, node.applied_lsn(), |c| {
+            if let Record::TurnRecord(t) = c.record {
+                if sent {
+                    ids.extend(t.messages.into_iter().map(|m| m.message_id));
+                } else if let Some(id) = t.input.as_ref().and_then(mailbox_message) {
+                    ids.push(id);
+                }
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    ids
+}
+
+/// #2262: the receiver commits the first batch but withholds its answer.
+/// Ten turns can still commit their sends. A restart loses the answer and
+/// retries that batch against the receiver's delivery records.
+#[test]
+fn a_slow_shard_keeps_the_backlog_in_the_mailbox() {
+    for restart in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let start = |lose_reply, release_reply| async {
+            let one = start_local(env(), &dir.path().join("receiver"), NodeConfig::default())
+                .await
+                .unwrap();
+            let port = Arc::new(Port {
+                receiver: Some(one.clone()),
+                lose_reply: Mutex::new(lose_reply),
+                release_reply: Mutex::new(release_reply),
+                ..Port::default()
+            });
+            let zero = start_local(env(), dir.path(), sender_config(dir.path(), port.clone()))
+                .await
+                .unwrap();
+            (zero, one, port)
+        };
+        let sent = run(async {
+            let (ready, held) = oneshot::channel();
+            let (release, wait) = oneshot::channel();
+            let (zero, one, port) = start(Some(ready), (!restart).then_some(wait)).await;
+            for (node, guest) in [(&one, COUNTER), (&zero, COUNTER_BUDGET)] {
+                node.deploy(
+                    &std::fs::read(guest).unwrap(),
+                    audit(),
+                    false,
+                    node.local_operator_authority().unwrap(),
+                )
+                .await
+                .unwrap();
+            }
+            port.barrier.store(zero.epoch(), Ordering::SeqCst);
+            let send = || async {
+                let result = answer(zero.send(
+                    ActorRef::parse("counter/sender").unwrap(),
+                    pb::Message {
+                        name: "budget".into(),
+                        body: Some(pb::Sealable::new_plain(None, "send 32 65536")),
+                        ..Default::default()
+                    },
+                    audit(),
+                    false,
+                    zero.local_operator_authority().unwrap(),
+                ))
+                .await
+                .unwrap()
+                .unwrap();
+                assert!(result.committed(), "{:?}", result.outcome);
+            };
+            send().await;
+            answer(held).await.unwrap();
+            let first_bytes = port.bytes.load(Ordering::SeqCst);
+            assert!((1..=BATCH_BYTES as u64).contains(&first_bytes));
+            assert_eq!(pending(&zero), 32);
+            for _ in 1..10 {
+                send().await;
+            }
+            assert_eq!(pending(&zero), 320);
+            assert_eq!(port.bytes.load(Ordering::SeqCst), first_bytes);
+            {
+                let outboxes = lock(&zero.outboxes.to);
+                let wake: &mpsc::Sender<()> = &outboxes[&1];
+                assert_eq!(wake.max_capacity(), 1);
+                assert_eq!(wake.capacity(), 0);
+            }
+            let sent = message_ids(&zero, true).await;
+            assert_eq!(sent.len(), 320);
+            if !restart {
+                release.send(()).unwrap();
+                until(|| pending(&zero) == 0).await;
+                assert_eq!(message_ids(&one, false).await, sent);
+            }
+            sent
+        });
+        if restart {
+            run(async {
+                let (zero, one, _) = start(None, None).await;
+                until(|| pending(&zero) == 0).await;
+                assert_eq!(message_ids(&one, false).await, sent);
+            });
+        }
+    }
 }
 
 /// #1646: the cluster port takes a `/run` body of at most 64 MiB. Seventy
@@ -873,22 +983,52 @@ async fn a_burst_for_another_shard_goes_in_batches_the_port_takes() {
         .unwrap();
     let mut sent: Vec<String> = (0..70).map(|i| format!("m{i}")).collect();
     sent.extend(["huge".to_owned(), "last".to_owned()]);
-    let (tx, rx) = mpsc::unbounded_channel();
-    for id in &sent {
-        let bytes = match id.as_str() {
-            "huge" => 64 << 20,
-            "last" => 1,
-            _ => 1 << 20,
-        };
-        tx.send(message(id, bytes)).unwrap();
+    for ids in sent.chunks(70) {
+        let messages = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let bytes = match id.as_str() {
+                    "huge" => 64 << 20,
+                    "last" => 1,
+                    _ => 1 << 20,
+                };
+                pb::OutboundMessage {
+                    message_id: id.clone(),
+                    ordinal: i as u32,
+                    to: Some(ActorRef::parse("counter/sink").unwrap().to_pb()),
+                    msg: Some(pb::Message {
+                        name: "store".into(),
+                        body: Some(pb::Sealable::new_plain(None, vec![7; bytes])),
+                        ..Default::default()
+                    }),
+                }
+            })
+            .collect();
+        node.commit(Record::TurnRecord(pb::TurnRecord {
+            execution_id: ids[0].clone(),
+            actor: Some(ActorRef::parse("counter/sender").unwrap().to_pb()),
+            causal_key: Some(causal::root(ids[0].clone())),
+            input: Some(operator_message("send", "")),
+            outcome: Some(pb::Outcome {
+                kind: pb::OutcomeKind::Committed as i32,
+                ..Default::default()
+            }),
+            messages,
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
     }
-    drop(tx);
 
-    let port = Arc::new(Port::default());
-    let outbox = node.clone().outbox(port.clone(), 1, rx);
+    let port = Port::default();
+    let mut cursor = MailboxCursor::default();
+    let outbox = node.outbox(&port, 1, &mut cursor);
     env.timeout(Duration::from_secs(30), outbox)
         .await
-        .expect("the outbox stalled");
+        .expect("the outbox stalled")
+        .unwrap();
+    assert_eq!(node.store.db().mailbox().unwrap()[0].message_id, "huge");
 
     let batches = lock(&port.batches).clone();
     assert_eq!(batches.concat(), sent, "{batches:?}");

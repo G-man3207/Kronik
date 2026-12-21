@@ -6,6 +6,10 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Slow shards no longer fill the sender's memory with waiting messages
+  (#2262).** Each outbox reads one batch at a time from the durable mailbox,
+  including after a restart. Sending actors do not wait for the other shard.
+
 - **Cluster backups stop at the majority commit (#2258).** A restore no
   longer replays a leader's local writes that the cluster could still
   discard. The next shipping round picks up newly committed entries even

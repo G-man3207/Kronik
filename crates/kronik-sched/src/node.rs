@@ -1042,13 +1042,25 @@ impl Node {
             store.refill_subject_indexes()?;
         }
 
+        let mut remote_mailboxes = std::collections::BTreeSet::new();
+        let mut pending = 0usize;
         let (hwm, epoch, kind_rows, mailbox, config_records, open_turns, erasures) = {
             let db = store.db();
             (
                 db.time_hwm()?,
                 db.config_epoch()?,
                 db.kinds()?,
-                db.mailbox()?,
+                db.mailbox_where(|to| {
+                    pending += 1;
+                    if let Some(cluster) = &config.cluster {
+                        let shard = cluster.link.shard_of(to);
+                        if shard != config.shard {
+                            remote_mailboxes.insert(shard);
+                            return false;
+                        }
+                    }
+                    true
+                })?,
                 db.config_records()?,
                 db.open_turns()?,
                 db.erasure_records()?,
@@ -1430,7 +1442,11 @@ impl Node {
                 w.add(t.actor.clone(), t.timer_id, t.due_ms, now);
             }
         }
-        let pending = mailbox.len();
+        if let Some(cluster) = &node.cfg.cluster {
+            for shard in remote_mailboxes {
+                node.wake_outbox(cluster.link.clone(), shard);
+            }
+        }
         for row in mailbox {
             if rerun_messages.contains(&row.message_id) {
                 continue;
@@ -2441,14 +2457,22 @@ impl Node {
         }
     }
 
-    fn enqueue_mailbox(&self, row: kronik_store::db::MailboxRow) {
-        let (parent_time, subject) = match &row.input.kind {
+    fn mailbox_metadata(input: &pb::Input) -> (u64, Option<String>) {
+        match &input.kind {
             Some(pb::input::Kind::Message(m)) => {
                 (m.sent_logical_time_ms, body_subject(m.msg.as_ref()))
             }
             _ => (0, None),
-        };
-        self.enqueue(
+        }
+    }
+
+    fn enqueue_mailbox(&self, row: kronik_store::db::MailboxRow) {
+        if let Some((link, shard)) = self.remote_shard(&row.to) {
+            self.wake_outbox(link, shard);
+            return;
+        }
+        let (parent_time, subject) = Self::mailbox_metadata(&row.input);
+        self.enqueue_local(
             row.to,
             Job {
                 input: row.input,
@@ -4563,6 +4587,10 @@ impl Node {
         let Some(to) = m.to.as_ref().map(ActorRef::from_pb) else {
             return;
         };
+        if let Some((link, shard)) = self.remote_shard(&to) {
+            self.wake_outbox(link, shard);
+            return;
+        }
         let subject = body_subject(m.msg.as_ref());
         let causal_key = if source == pb::MessageSource::Compensation {
             causal::compensation(key, from, m.ordinal, &to)
@@ -4580,7 +4608,7 @@ impl Node {
                 ..Default::default()
             })),
         };
-        self.enqueue(
+        self.enqueue_local(
             to,
             Job {
                 input,
