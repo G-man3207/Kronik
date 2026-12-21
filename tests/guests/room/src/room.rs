@@ -450,7 +450,19 @@ impl Guest for Refusing {
 
 #[cfg(feature = "refuse")]
 impl ConnectionGuest for Refusing {
-    fn open(_req: OpenRequest) -> Result<OpenReply, HandlerError> {
+    fn open(req: OpenRequest) -> Result<OpenReply, HandlerError> {
+        if query_value(&req.request.query, "deny") == Some("blob") {
+            let blob = kronik::actor::blobs::put(b"<p>closed</p>")
+                .map_err(|e| HandlerError::Failed(format!("put: {e:?}")))?;
+            return Ok(OpenReply::Refuse(HttpResponse {
+                status: 403,
+                headers: vec![Header {
+                    name: "content-type".to_string(),
+                    value: "text/html".to_string(),
+                }],
+                body: HttpBody::Blob(blob),
+            }));
+        }
         Ok(OpenReply::Refuse(HttpResponse {
             status: 403,
             headers: Vec::new(),

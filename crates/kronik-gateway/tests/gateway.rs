@@ -908,6 +908,14 @@ impl kronik_gateway::ShardRouter for Silent {
         u64::MAX
     }
 
+    fn response_blob(
+        &self,
+        _shard: u32,
+        _meta: kronik_blob::BlobMeta,
+    ) -> BoxFuture<'static, Result<kronik_blob::BlobReader, ApiError>> {
+        Box::pin(std::future::pending())
+    }
+
     fn forward(&self, _shard: u32, _req: HttpRequest) -> BoxFuture<'static, HttpResponse> {
         Box::pin(std::future::pending())
     }

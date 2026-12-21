@@ -353,8 +353,10 @@ Every input of a connection is a root input of its owner, with
   event-stream head (SSE), with the actor's headers and `kronik-turn-id`.
   Then come the frames that the open turn itself queued (a welcome), and
   its close when the same turn also closed the connection (§4.3). A
-  refusal is sent as the actor's response. A failed open turn answers 500
-  `TURN_FAILED` with the turn id, or `EFFECT_OUTCOME_UNKNOWN`.
+  refusal sends the actor's HTTP status, headers and body with the turn id,
+  without attaching a transport. A held blob body streams as it does for
+  ordinary HTTP. A failed open turn answers 500 `TURN_FAILED` with the turn
+  id, or `EFFECT_OUTCOME_UNKNOWN`.
 - Failed opens are not dead letters: the client got the error, as with
   HTTP.
 - Opens have no ingress deduplication. `Idempotency-Key` does not apply.

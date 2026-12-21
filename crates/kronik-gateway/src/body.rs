@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
-use kronik_blob::{BlobError, BlobReader, Lease};
+use kronik_blob::{BlobError, BlobReader};
 use kronik_core::env::{BodySource, Env};
 use kronik_core::error::{ApiError, ErrorCode};
 
@@ -157,15 +157,14 @@ pub enum ResponseBody {
 type FrameRead = Pin<Box<dyn Future<Output = Result<Bytes, BlobError>> + Send>>;
 
 /// A blob response body: one 64 KiB frame in memory at a time, checked (and
-/// opened, when sealed) as it is read. Its streaming lease keeps the blob
-/// until the body is dropped. A frame that fails its check after the
+/// opened, when sealed) as it is read. The reader holds the store's lease
+/// or an open copy from another member. A frame that fails its check after the
 /// headers went out ends the response early: the client sees a short body.
 pub struct BlobBody {
     reader: Arc<BlobReader>,
     next: u64,
     size: u64,
     reading: Option<FrameRead>,
-    _lease: Lease,
 }
 
 impl std::fmt::Debug for BlobBody {
@@ -175,14 +174,13 @@ impl std::fmt::Debug for BlobBody {
 }
 
 impl BlobBody {
-    pub(crate) fn new(reader: BlobReader, lease: Lease) -> BlobBody {
+    pub(crate) fn new(reader: BlobReader) -> BlobBody {
         let size = reader.meta().size;
         BlobBody {
             reader: Arc::new(reader),
             next: 0,
             size,
             reading: None,
-            _lease: lease,
         }
     }
 

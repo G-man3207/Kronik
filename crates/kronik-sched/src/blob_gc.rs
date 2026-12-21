@@ -860,26 +860,22 @@ impl Node {
         Ok((row, reader.under(lease)))
     }
 
-    /// A reader of the blob that `row`, another shard's index row, names,
-    /// for `kronik blobs get` of a blob this node does not know (#1622):
-    /// from `file`, a whole copy fetched from that shard's store, opened
+    /// Opens a whole copy of `meta` fetched from another shard's store
     /// with this node's keys (the member's keystore). `None` when that
     /// store has no file. Errors as for [`Node::blob_content`].
     pub async fn blob_copy(
         &self,
-        row: kronik_store::db::BlobRow,
+        meta: &kronik_blob::BlobMeta,
         file: Option<Arc<dyn kronik_core::env::File>>,
-    ) -> Result<(kronik_store::db::BlobRow, BlobReader), ApiError> {
-        let meta = Self::blob_meta(&row)?;
+    ) -> Result<BlobReader, ApiError> {
         let opened = match file {
             Some(file) => {
                 let access = self.sealer().blob_key_access();
-                BlobReader::open(file, &meta, &access).await
+                BlobReader::open(file, meta, &access).await
             }
             None => Err(BlobError::NotFound(meta.id)),
         };
-        let reader = opened.map_err(|e| Self::read_error(&row.hash, e))?;
-        Ok((row, reader))
+        opened.map_err(|e| Self::read_error(&meta.id.to_string(), e))
     }
 
     /// The blob an index row names, to read it: `SUBJECT_ERASED` once its

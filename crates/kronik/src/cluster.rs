@@ -2962,31 +2962,14 @@ fn api_answer(
     }
 }
 
-impl kronik_api::ApiShards for Router {
-    fn count(&self) -> u32 {
-        self.member.shards()
-    }
-
-    fn remote(&self, actor: &kronik_core::ids::ActorRef) -> Option<u32> {
-        let shard = self.member.shard_of(actor);
-        (shard != 0).then_some(shard)
-    }
-
-    fn committed(&self, shard: u32) -> Option<u64> {
-        self.member.group(shard).map(|g| g.status().commit)
-    }
-
-    /// Read here from the shard's node when this member leads it; else from
-    /// a copy of the file that the shard's leader sends (`/blob/<name>`),
+impl Router {
+    /// A copy of the file that the shard's leader sends (`/blob/<name>`),
     /// opened with shard 0's node, whose keystore is the member's (#1622).
-    fn blob(
+    fn fetch_blob(
         &self,
         shard: u32,
-        row: kronik_api::BlobRow,
-    ) -> BoxFuture<'static, Result<(kronik_api::BlobRow, kronik_api::BlobReader), ApiError>> {
-        if let Some(node) = self.running.node(shard) {
-            return Box::pin(async move { node.blob_content(&row.hash).await });
-        }
+        meta: kronik_blob::BlobMeta,
+    ) -> BoxFuture<'static, Result<kronik_blob::BlobReader, ApiError>> {
         let here = self.running.node(0);
         let leader = self
             .member
@@ -3001,11 +2984,10 @@ impl kronik_api::ApiShards for Router {
             let leader = leader.ok_or_else(|| {
                 not_leader(format!("shard {shard} has no leader now; retry shortly"))
             })?;
-            let meta = kronik_sched::Node::blob_meta(&row)?;
             let store = here.blob_store().ok_or_else(|| {
                 ApiError::new(
                     ErrorCode::BlobNotFound,
-                    format!("this node has no blob store to read blob {} with", row.hash),
+                    format!("this node has no blob store to read blob {} with", meta.id),
                 )
             })?;
             let get = blob_from(leader.address, tls);
@@ -3023,8 +3005,39 @@ impl kronik_api::ApiShards for Router {
                     format!("fetching a blob from the leader of shard {shard}: {e}"),
                 )
             })?;
-            here.blob_copy(row, file).await
+            here.blob_copy(&meta, file).await
         })
+    }
+}
+
+impl kronik_api::ApiShards for Router {
+    fn count(&self) -> u32 {
+        self.member.shards()
+    }
+
+    fn remote(&self, actor: &kronik_core::ids::ActorRef) -> Option<u32> {
+        let shard = self.member.shard_of(actor);
+        (shard != 0).then_some(shard)
+    }
+
+    fn committed(&self, shard: u32) -> Option<u64> {
+        self.member.group(shard).map(|g| g.status().commit)
+    }
+
+    fn blob(
+        &self,
+        shard: u32,
+        row: kronik_api::BlobRow,
+    ) -> BoxFuture<'static, Result<(kronik_api::BlobRow, kronik_api::BlobReader), ApiError>> {
+        if let Some(node) = self.running.node(shard) {
+            return Box::pin(async move { node.blob_content(&row.hash).await });
+        }
+        let meta = match kronik_sched::Node::blob_meta(&row) {
+            Ok(meta) => meta,
+            Err(e) => return Box::pin(std::future::ready(Err(e))),
+        };
+        let reader = self.fetch_blob(shard, meta);
+        Box::pin(async move { Ok((row, reader.await?)) })
     }
 
     fn resend(
@@ -3178,6 +3191,20 @@ impl kronik_gateway::ShardRouter for Router {
 
     fn forward_limit(&self) -> u64 {
         FORWARD_BODY
+    }
+
+    fn response_blob(
+        &self,
+        shard: u32,
+        meta: kronik_blob::BlobMeta,
+    ) -> BoxFuture<'static, Result<kronik_blob::BlobReader, ApiError>> {
+        if let Some(node) = self.running.node(shard) {
+            return Box::pin(async move {
+                let (_, reader) = node.blob_content(&meta.id.to_string()).await?;
+                Ok(reader)
+            });
+        }
+        self.fetch_blob(shard, meta)
     }
 
     fn forward(

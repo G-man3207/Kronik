@@ -68,6 +68,10 @@ until the v1.0 compatibility promise takes effect.
   the new service. Protect the backup and turn shipping off before that
   start, then stop the unit and set its new data aside before restoring.
 
+- **WebSocket and SSE refusals keep blob bodies (#2274).** When an actor
+  refuses an open with a held blob, the client now receives its bytes
+  instead of an empty response with the actor's status and headers.
+
 - **Blob collection stops when it cannot read the forks (#2265).**
   Even with `--immediate`, a failed branch listing or an unreadable fork
   no longer puts blobs needed only by that fork at risk of deletion.

@@ -27,7 +27,7 @@ use std::task::{Context, Poll};
 
 use crate::body::{RequestBody, ResponseBody};
 use crate::tls::ACME_TLS_ALPN;
-use crate::{Gateway, HttpRequest, HttpResponse, IpNet, RequestKind};
+use crate::{Answer, Gateway, HttpRequest, HttpResponse, IpNet, RequestKind};
 use kronik_core::env::{BodySource, BoxFuture};
 
 /// How long a client may take to send a request head; a body held in
@@ -168,10 +168,6 @@ impl hyper::body::Body for ResponseBody {
     }
 }
 
-fn to_hyper(r: HttpResponse) -> hyper::Response<ResponseBody> {
-    with_body(r.status, &r.headers, ResponseBody::Inline(r.body))
-}
-
 fn with_body(
     status: u16,
     headers: &[(String, String)],
@@ -207,12 +203,13 @@ async fn open_connection(
     kind: RequestKind,
     upgrade: Option<hyper::upgrade::OnUpgrade>,
     slot: &SlotHandle,
-) -> hyper::Response<ResponseBody> {
-    let answer = gw.open_connection(req).await;
+) -> Answer {
+    let answer = gw.respond_open(req).await;
+    let mut response = answer.response;
+    let Some(conn) = answer.connection else {
+        return response;
+    };
     if kind == RequestKind::Sse {
-        let Some(conn) = answer.connection else {
-            return to_hyper(answer.response);
-        };
         let hub = gw.node.hub().clone();
         // One chunk in flight: the driver learns when hyper took the last.
         let (chunks, body) = tokio::sync::mpsc::channel(1);
@@ -221,15 +218,13 @@ async fn open_connection(
         // [gateway] HTTP connections (review M2); the TCP connection ends
         // with it, so no later request runs without a slot.
         slot.release();
-        let mut headers = answer.response.headers;
-        headers.push(("connection".into(), "close".into()));
-        return with_body(answer.response.status, &headers, ResponseBody::Events(body));
+        response.headers.push(("connection".into(), "close".into()));
+        response.body = ResponseBody::Events(body);
+        return response;
     }
-    let (Some(conn), Some(upgrade)) = (answer.connection.clone(), upgrade) else {
-        if let Some(conn) = &answer.connection {
-            gw.node.hub().abandon(conn);
-        }
-        return to_hyper(answer.response);
+    let Some(upgrade) = upgrade else {
+        gw.node.hub().abandon(&conn);
+        return response;
     };
     let hub = gw.node.hub().clone();
     let cfg = hub.config().clone();
@@ -250,7 +245,7 @@ async fn open_connection(
             }
         }
     });
-    to_hyper(answer.response)
+    response
 }
 
 /// A client connection whose writes may stall at most `limit`: a client
@@ -399,18 +394,18 @@ async fn respond(
     let (parts, body) = req.into_parts();
     let head = head_of(&parts, peer);
     slot.classify(gw.member_client(&head).is_some());
-    let resp = match gw.classify(&head) {
+    let answer = match gw.classify(&head) {
         // The body phase reads the body as it arrives (M25 §6.2).
         RequestKind::Http => {
             let body = RequestBody::Stream(Box::new(IncomingSource(body)));
-            let answer = gw.respond(head, body).await;
-            with_body(answer.status, &answer.headers, answer.body)
+            gw.respond(head, body).await
         }
         kind => match collect_request(head, body, gw.cfg.max_body).await {
             Ok(r) => open_connection(&gw, r, kind, upgrade, &slot).await,
-            Err(resp) => to_hyper(resp),
+            Err(resp) => resp.into(),
         },
     };
+    let resp = with_body(answer.status, &answer.headers, answer.body);
     let code = resp.status();
     let status = code.as_str();
     kronik_metrics::inc("kronik_gateway_requests_total", &[("status", status)]);

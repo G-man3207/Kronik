@@ -17,6 +17,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use common::{audit, code};
 use kronik_core::env::{BodySource, BoxFuture, Env};
+use kronik_core::error::ApiError;
 use kronik_core::ids::ActorRef;
 use kronik_gateway::{
     Gateway, GatewayConfig, HttpRequest, HttpResponse, RequestBody, ResponseBody,
@@ -606,6 +607,7 @@ async fn an_upload_below_the_minimum_rate_is_refused_after_the_grace() {
 /// most `limit` bytes of body.
 struct OtherShard {
     owner: Arc<Gateway>,
+    node: Arc<Node>,
     local: bool,
     limit: u64,
 }
@@ -621,6 +623,18 @@ impl kronik_gateway::ShardRouter for OtherShard {
 
     fn forward_limit(&self) -> u64 {
         self.limit
+    }
+
+    fn response_blob(
+        &self,
+        _shard: u32,
+        meta: kronik_blob::BlobMeta,
+    ) -> BoxFuture<'static, Result<kronik_blob::BlobReader, ApiError>> {
+        let node = self.node.clone();
+        Box::pin(async move {
+            let (_, reader) = node.blob_content(&meta.id.to_string()).await?;
+            Ok(reader)
+        })
     }
 
     fn forward(&self, _shard: u32, req: HttpRequest) -> BoxFuture<'static, HttpResponse> {
@@ -663,6 +677,7 @@ async fn an_upload_for_another_shard_gets_the_kinds_body_phase() {
     let ingress = |cfg: &GatewayConfig, local: bool| {
         Gateway::new(node.clone(), cfg.clone()).with_shards(Arc::new(OtherShard {
             owner: owner.clone(),
+            node: node.clone(),
             local,
             limit: 3 * MIB as u64,
         }))
