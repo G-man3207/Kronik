@@ -56,7 +56,8 @@ Each installs a pinned version and verifies its checksum.
 | `package-release.py`, `licenses/` | Packages a binary with its license notices |
 | `reproduce-release.py` | Builds one source twice and compares the output |
 | `set-version.py` | Moves every version site to a new version |
-| `e2e-install.sh` | Checks a release's `install.sh` and the operations guide's single-node upgrade before restart on a clean Ubuntu, x86_64 or aarch64 |
+| `e2e-install.sh` | Checks a release's `install.sh` as root and as a regular user, then the operations guide's single-node upgrade before restart on a clean Ubuntu, x86_64 or aarch64 |
+| `check-installed-release.sh` | For each install, compares `kronik` and the three files in `kronik-licenses/` with the signed archive and requires `kronik --version` to succeed as the installing user |
 | `e2e-release-signatures.py` | Checks release signatures against a real Sigstore fixture |
 
 ## Milestone acceptance

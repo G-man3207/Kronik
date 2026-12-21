@@ -66,5 +66,57 @@ class E2eInstall(unittest.TestCase):
                 self.assertEqual(list(seen.iterdir()), [])
 
 
+class InstalledRelease(unittest.TestCase):
+    NOTICES = ("LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.txt")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.expected = Path(tmp.name) / "expected"
+        self.bin = Path(tmp.name) / ".local/bin"
+        self.notices = self.bin / "kronik-licenses"
+        self.expected.mkdir()
+        self.notices.mkdir(parents=True)
+        for directory in (self.expected, self.bin):
+            (directory / "kronik").write_text(
+                '#!/bin/sh\n[ "$1" = --version ] || exit 1\necho "kronik test"\nexit "$VERSION_STATUS"\n')
+        (self.bin / "kronik").chmod(0o755)
+        for file in self.NOTICES:
+            (self.expected / file).write_text(file)
+            (self.notices / file).write_text(file)
+
+    def check(self, status=0):
+        return subprocess.run([ROOT / "scripts/check-installed-release.sh", self.expected, self.bin],
+                              env={**os.environ, "VERSION_STATUS": str(status)}, capture_output=True, text=True)
+
+    def test_version_failure_after_printing_is_not_masked(self):
+        result = self.check(status=42)
+        self.assertIn("kronik test", result.stdout)
+        self.assertEqual(result.returncode, 42, result.stderr)
+
+    def test_a_different_working_binary_fails(self):
+        binary = self.bin / "kronik"
+        binary.write_text(binary.read_text() + "\n")
+        self.assertNotEqual(self.check().returncode, 0)
+
+    def test_a_non_executable_binary_fails(self):
+        (self.bin / "kronik").chmod(0o644)
+        self.assertNotEqual(self.check().returncode, 0)
+
+    def test_each_notice_must_be_present_and_match_the_archive(self):
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name in self.NOTICES:
+            with self.subTest(file=name):
+                file = self.notices / name
+                file.unlink()
+                self.assertNotEqual(self.check().returncode, 0)
+                file.write_text("")
+                self.assertNotEqual(self.check().returncode, 0)
+                file.write_text("wrong notice")
+                self.assertNotEqual(self.check().returncode, 0)
+                file.write_text(file.name)
+
+
 if __name__ == "__main__":
     unittest.main()
