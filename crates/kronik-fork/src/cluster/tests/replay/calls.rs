@@ -213,6 +213,47 @@ async fn only_the_remote_callee_changes_and_the_caller_observes_its_fork_reply()
 }
 
 #[tokio::test]
+async fn a_caller_retains_and_reads_a_new_http_body_from_another_shard() {
+    use kronik_blob::{BlobStore, StoreConfig};
+
+    let code = code();
+    let h = media_history("call?to=b&op=write?size=64&keep=1", "held-sum");
+    let fork = h
+        .capture(Start::At(Point::Lsn(0)), Point::Head)
+        .await
+        .into_replay("trial", &code, &[guest(&code, "media")], None, |i| {
+            let path = h.source(&|_| None).data_at(i);
+            Some(BlobStore::replay(
+                h.env.clone(),
+                &path,
+                StoreConfig::default(),
+                path.join("scratch"),
+                None,
+            ))
+        })
+        .unwrap();
+    let shards = fork.continuous().await.unwrap();
+    let call = &shards[1].turns[0];
+    check_source(call, &shards[0].turns[0], 0);
+    let reply = answer(&call.record.effects[0]).reply.unwrap();
+    assert_eq!(reply.name, "http 200");
+    let actor = call.record.actor.as_ref().unwrap();
+    let blob = &reply.blobs[0];
+    let db = shards[1].store.db();
+    let held = db.held(&actor.kind, &actor.key, &blob.hash).unwrap();
+    assert_eq!(held.as_ref(), Some(blob));
+
+    let read = shards[1].turns[1].record.outcome.as_ref().unwrap();
+    let Some(pb::outcome::Output::Http(response)) = &read.output else {
+        panic!("{read:?}")
+    };
+    let Some(pb::body::Value::Inline(sum)) = &response.body.as_ref().unwrap().value else {
+        panic!("{response:?}")
+    };
+    assert_eq!(sum.plain().unwrap(), b"64 65910efaf0f13cbe");
+}
+
+#[tokio::test]
 async fn a_call_waits_for_earlier_receiver_state_and_can_call_back_to_a_different_actor() {
     let code = code();
     let b = actor(2);

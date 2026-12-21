@@ -167,6 +167,11 @@ until the v1.0 compatibility promise takes effect.
   production now copies only the new turns for its log. The records and
   turn IDs are unchanged.
 
+- **Cluster replay carries HTTP response blobs across shards (#2370).**
+  When a called actor returns a blob it created in the fork as an HTTP
+  response body, the caller can now read and retain it. Previously the
+  caller received the reference without the bytes.
+
 - **Replay reports changes to actor blob holds (#2218).** A missing
   `retain` or `release` now counts as a divergent turn even when the reply,
   keys and SQL rows match. Reviewers and policy can see the operations and
