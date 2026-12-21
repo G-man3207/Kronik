@@ -407,8 +407,43 @@ async fn a_lost_answer_does_not_rerun_the_callee_or_release_compensation_for_an_
                 output: None,
             });
         }
-        let h = history_of(logs.clone());
         let turns = logs[2].len();
+        let mut h = history_of(logs.clone());
+        let failed = &logs[0][0];
+        let receipt = pb::CallReceipt {
+            call_message_id: causal::message_id(
+                failed.causal_key.as_ref().unwrap(),
+                failed.effects[0].ordinal,
+            ),
+            callee: Some(b.to_pb()),
+            shard: 2,
+            lsn: 1,
+            state: if ran {
+                pb::call_receipt::State::Committed
+            } else {
+                pb::call_receipt::State::Failed
+            } as i32,
+        };
+        log(
+            h.data.path(),
+            0,
+            &[
+                Record::TurnRecord(failed.clone()),
+                Record::CallReceipt(receipt),
+            ],
+        );
+        h.heads[0] = 2;
+        let window = h.capture(Start::At(Point::Time(20)), Point::Head).await;
+        assert_eq!(window.start.positions, [2, 0, 1]);
+        assert_eq!(window.end.positions, h.heads);
+        if ran {
+            let id = &failed.compensations[0].message_id;
+            assert_eq!(&window.start.pending[0].1.message_id, id);
+            assert_eq!(window.end.unacknowledged, [(0, id.clone())]);
+        } else {
+            assert!(window.start.pending.is_empty());
+            assert!(window.end.unacknowledged.is_empty());
+        }
         for (at, count) in [
             (Point::Lsn(0), turns),
             (Point::Time(10), turns),
