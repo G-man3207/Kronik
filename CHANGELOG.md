@@ -6,6 +6,14 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Steady load no longer starves snapshots, and so retention (#2406).** A
+  snapshot copied `state.db` and each actor database under the apply lock one
+  at a time and started again when an apply had moved the applied LSN in
+  between, at most 128 times. Under steady load every pass could fail with
+  `the applied LSN kept moving during copy`, so no scheduled snapshot was
+  taken and retention deleted no segment. After eight such passes a pass now
+  holds the apply lock across all its copies: turns wait for that copy once.
+
 - **`kronik upgrade roll` and `kronik node drain` refuse members of v0.6.5
   as a version without drains (#2406).** Against a cluster of v0.6.5 both
   stopped with `BAD_REQUEST: this member's status: missing field

@@ -827,3 +827,19 @@ Rejecting the query in the host would also break actors that read both
 columns by position. The host still returns all columns and still denies
 unstable names (§4). Only actors rebuilt with the updated SDKs pick up
 the new mapping.
+
+## Amendment (2026-12-21): a snapshot under steady applies
+
+The amendment of 2026-12-04 lets turns run during a snapshot: each copy takes
+the apply lock on its own, and a pass whose LSN an apply moved starts again.
+Under steady load an apply was nearly always waiting when the copy of
+`state.db` released the lock, so every one of the 128 passes failed with
+"the applied LSN kept moving during copy". No scheduled snapshot was taken,
+and retention, which deletes only segments behind a snapshot, never ran: the
+nightly crash test under retention saw no compaction in 60 cycles (#2406).
+
+The first eight passes still release the lock between databases. A later
+pass holds it from the LSN read through the copy of the last actor database,
+so applies wait for the whole copy once instead of starving it. The hash of
+the copies stays off the lock. A deferred SQL erasure still ends a pass, and
+the lock is released before the pass waits for it.
