@@ -167,6 +167,12 @@ impl Work {
                     .collect();
             }
             replay.check_inputs(&request.secrets, request.sealing)?;
+            tracing::debug!(
+                member = request.member,
+                trees = reply.isolated.len(),
+                shards = reply.continuous.len(),
+                "cluster replay work completed"
+            );
             wire::encode(&reply)
         };
         let result = tokio::select! {
