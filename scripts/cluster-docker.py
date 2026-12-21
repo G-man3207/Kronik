@@ -74,7 +74,7 @@ def on(member, line, stdin=None, check=True):
     return run(cluster_member.argv(f"docker:{member}", line), stdin=stdin, check=check)
 
 
-def config(proxy):
+def config(proxy, history):
     """The members' kronik.toml: the gateway on every address, the master
     key where `serve --init` puts it, and the settings of the scripts' usage
     lines."""
@@ -92,7 +92,7 @@ trusted_proxies = ["{proxy}"]
 subject_from = "header:x-subject"
 
 [retention]
-history = "1m"
+history = "{history}"
 snapshot_interval = "10s"
 
 [log]
@@ -158,13 +158,13 @@ def boot(member, wait=120.0):
         time.sleep(1)
 
 
-def machine(m, binary, proxy):
+def machine(m, binary, proxy, history="1m"):
     """Starts the container `m` with the service installed; its address."""
     run(["docker", "run", "-d", "--name", m, "--hostname", m, "--network", NETWORK,
          "--privileged", "--cgroupns=private", IMAGE])
     run(["docker", "cp", binary, f"{m}:/usr/local/bin/kronik"])
     boot(m)
-    on(m, f"mkdir -p /etc/kronik && cat > {CONFIG}", stdin=config(proxy))
+    on(m, f"mkdir -p /etc/kronik && cat > {CONFIG}", stdin=config(proxy, history))
     on(m, "kronik serve --init --root")
     return run(["docker", "inspect", "-f",
                 f'{{{{(index .NetworkSettings.Networks "{NETWORK}").IPAddress}}}}', m]).strip()
@@ -178,9 +178,9 @@ def spare(binary, proxy):
     return address
 
 
-def form(binary, proxy):
+def form(binary, proxy, history):
     """Starts the members and forms the cluster."""
-    address = {m: machine(m, binary, proxy) for m in MEMBERS}
+    address = {m: machine(m, binary, proxy, history) for m in MEMBERS}
     first, *others = MEMBERS
     at = f"{address[first]}:7480"
     on(first, f"systemctl stop kronik && kronik cluster init --config {CONFIG} "
@@ -250,7 +250,7 @@ def check(name, binary, d, timeout):
         # This machine's address on the bridge, as the members see it.
         proxy = run(["docker", "network", "inspect", "-f",
                      "{{range .IPAM.Config}}{{.Gateway}}{{end}}", NETWORK]).strip()
-        form(binary, proxy)
+        form(binary, proxy, "1h" if name == "cluster-partition.py" else "1m")
         deploy(proxy)
         args = {"cluster-partition.py": ["--out", str(d / "partition-attempts.jsonl")],
                 "cluster-slow-call.py": ["--serve-host", proxy]}.get(name, [])
