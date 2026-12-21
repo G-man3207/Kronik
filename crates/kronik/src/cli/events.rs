@@ -302,9 +302,7 @@ fn tail(
                         .map_err(|_| Error::Local(unavailable("the event stream returned no stable API error")))?;
                     return Err(Error::Local(error));
                 }
-                if !response.content_type.as_deref().is_some_and(|value| {
-                    value.split(';').next().is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
-                }) {
+                if response.content_type != Some(http::StreamType::Events) {
                     return Err(Error::Local(unavailable("the API response is not an event stream")));
                 }
                 follow(response.body, &mut io::stdout().lock(), json, limit, &mut checkpoint, stop.as_ref(), source)
@@ -881,7 +879,7 @@ mod tests {
                     )
                     .unwrap();
                     assert_eq!(response.status, 200);
-                    assert_eq!(response.content_type.as_deref(), Some("text/event-stream"));
+                    assert_eq!(response.content_type, Some(http::StreamType::Events));
                     let mut output = Vec::new();
                     let mut checkpoint = Some(resume.clone());
                     follow(

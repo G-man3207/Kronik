@@ -737,6 +737,76 @@ fn a_proxy_error_page_is_reported_as_error_json() {
     assert_eq!(error_code(&out), "UNAVAILABLE", "{out:?}");
 }
 
+#[test]
+fn blobs_get_refuses_non_blob_success_before_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("report.pdf");
+    std::fs::write(&file, b"original").unwrap();
+    let hash = format!("b3:{}", "ab".repeat(32));
+    for reply in [
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html>maintenance</html>",
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{}",
+        "HTTP/1.1 200 OK\r\n\r\nno type",
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Type: text/html\r\n\r\nambiguous",
+        "HTTP/1.1 204 No Content\r\nContent-Type: application/octet-stream\r\n\r\n",
+        "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\n\r\npart",
+    ] {
+        let url = fake_api_raw(move |_, _| Some(reply.to_owned()));
+        let env = [("KRONIK_URL", url.as_str())];
+        let out = remote(&env, &["blobs", "get", &hash]);
+        assert_eq!(out.status.code(), Some(1), "{reply}: {out:?}");
+        assert!(out.stdout.is_empty(), "{reply}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("application/octet-stream"), "{stderr}");
+
+        let out = remote(
+            &env,
+            &[
+                "--json",
+                "blobs",
+                "get",
+                &hash,
+                "-o",
+                file.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(out.status.code(), Some(1), "{reply}: {out:?}");
+        assert_eq!(error_code(&out), "UNAVAILABLE", "{out:?}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"original", "{reply}");
+    }
+}
+
+#[test]
+fn blobs_get_publishes_only_complete_transfers_including_empty_blobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("report.pdf");
+    let hash = format!("b3:{}", "ab".repeat(32));
+    let args = ["blobs", "get", &hash, "-o", file.to_str().unwrap()];
+    let url = fake_api_raw(|n, _| {
+        let (length, body) = match n {
+            0 => (4, "blob"),
+            1 => (10, "cut"),
+            _ => (0, ""),
+        };
+        Some(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: Application/Octet-Stream; name=report.pdf\r\n\
+             Content-Length: {length}\r\nX-Kronik-Blob-Size: 12\r\n\r\n{body}"
+        ))
+    });
+    let env = [("KRONIK_URL", url.as_str())];
+    let out = remote(&env, &args);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"blob");
+
+    let out = remote(&env, &args);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"blob");
+
+    let out = remote(&env, &args);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"");
+}
+
 /// L8: a failed proposal exits 1 with and without --json, and `proposals
 /// show` works for a running and a failed proposal.
 #[test]
