@@ -750,10 +750,11 @@ move between turn links.
 
 Choosing a dead letter puts its id in the address, for example
 `#deadletters/main%3A52` for `main:52`. You can bookmark the address or
-use Back and Forward to revisit a selection. On opening the link or
-refreshing the view, the UI reads pages of 50 until it finds the letter
-and shows that page and its details. If no page contains the id, the UI
-names the missing letter and shows the first page so you can choose another.
+use Back and Forward to revisit a selection. Opening the link or refreshing
+the view loads a page of up to 50 starting at that letter and shows its
+details. **Next dead letters** continues from there. **First dead letters**
+returns to the start of the list. If the letter is missing, the UI names
+it and shows the first page so you can choose another.
 
 While an actor's turns load, the status line says "Loading turns…" and the
 history section is marked busy, so assistive technology waits for its

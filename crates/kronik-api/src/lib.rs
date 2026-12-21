@@ -2107,11 +2107,30 @@ impl Api {
         ok(&ActorsResponse { actors, next })
     }
 
-    /// `GET /v1/dead-letters` on a cluster of several shards (M16): shard
-    /// 0's dead letters in LSN order, then shard 1's, and so on. A dead
-    /// letter's id names its shard, so `after` (the last id of a page) says
-    /// where the next page goes on: after it on its shard, then from the
-    /// start of each later one.
+    fn dead_letter_cursor(&self, q: &Query) -> Result<(u32, u64)> {
+        let (id, inclusive) = match (q.get("after"), q.get("from")) {
+            (Some(_), Some(_)) => return Err(bad("give after or from, not both")),
+            (Some(id), None) => (id, false),
+            (None, Some(id)) => (id, true),
+            (None, None) => return Ok((0, 0)),
+        };
+        let (shard, lsn) = match self.sharded() {
+            Some(shards) => {
+                let turn = self.cluster_turn_id(shards.count(), id)?;
+                (turn.shard, turn.lsn)
+            }
+            None => (self.node.shard(), self.turn_id(id)?),
+        };
+        let after = if inclusive {
+            lsn.saturating_sub(1)
+        } else {
+            lsn
+        };
+        Ok((shard, after.min(i64::MAX as u64)))
+    }
+
+    /// `GET /v1/dead-letters` starts at `from` or after `after` on the
+    /// named shard, then continues from the start of each later shard.
     async fn cluster_dead_letters(
         &self,
         shards: &Arc<dyn ApiShards>,
@@ -2119,22 +2138,21 @@ impl Api {
         pii: bool,
     ) -> Result<ApiResponse> {
         let limit = q.limit()?;
-        let mut after = q.get("after").map(str::to_owned);
-        let first = match &after {
-            Some(id) => self.cluster_turn_id(shards.count(), id)?.shard,
-            None => 0,
-        };
+        let (first, after) = self.dead_letter_cursor(q)?;
         let secrets = self.node.secret_values()?;
         let mut dead_letters = Vec::new();
         let mut more = false;
         for shard in first..shards.count() {
             let want = limit + 1 - dead_letters.len();
-            let mut page = Query(vec![("limit".into(), want.to_string())]);
-            page.0
-                .extend(after.take().map(|id| ("after".to_owned(), id)));
+            let start = if shard == first { after } else { 0 };
             let page = if shard == self.node.shard() {
-                self.dead_letters_page(&page, pii)?
+                self.dead_letters_page(start, want, pii)?
             } else {
+                let mut page = Query(vec![("limit".into(), want.to_string())]);
+                if start > 0 {
+                    let id = TurnId::on(self.node.branch(), shard, start);
+                    page.0.push(("after".into(), id.to_string()));
+                }
                 let read = shards.read(
                     shard,
                     "/v1/dead-letters".into(),
@@ -3062,15 +3080,16 @@ impl Api {
     }
 
     fn dead_letters(&self, q: &Query, pii: bool) -> Result<ApiResponse> {
-        self.ok_scrubbed(self.dead_letters_page(q, pii)?)
+        let (_, after) = self.dead_letter_cursor(q)?;
+        self.ok_scrubbed(self.dead_letters_page(after, q.limit()?, pii)?)
     }
 
-    fn dead_letters_page(&self, q: &Query, pii: bool) -> Result<DeadLettersResponse> {
-        let after = match q.get("after") {
-            Some(a) => self.turn_id(a)?,
-            None => 0,
-        };
-        let limit = q.limit()?;
+    fn dead_letters_page(
+        &self,
+        after: u64,
+        limit: usize,
+        pii: bool,
+    ) -> Result<DeadLettersResponse> {
         let mut rows = self
             .node
             .store()
@@ -3082,27 +3101,23 @@ impl Api {
         let branch = self.node.branch();
         let id = |lsn| TurnId::on(branch, self.node.shard(), lsn).to_string();
         Ok(DeadLettersResponse {
+            next: more.then(|| rows.last().map(|d| id(d.lsn))).flatten(),
             dead_letters: rows
-                .iter()
-                .map(|d| DeadLetter {
-                    id: id(d.lsn),
-                    actor: d.actor.to_string(),
-                    input: input_summary(
-                        Some(&if pii {
-                            let mut i = d.input.clone();
-                            redact::redact_input(&mut i, self.node.sealer(), true);
-                            i
-                        } else {
-                            d.input.clone()
-                        }),
-                        pii,
-                    ),
-                    error_code: d.error_code.clone(),
-                    message: d.message.clone(),
-                    resent_as: d.resent_as.map(id),
+                .into_iter()
+                .map(|mut d| {
+                    if pii {
+                        redact::redact_input(&mut d.input, self.node.sealer(), true);
+                    }
+                    DeadLetter {
+                        id: id(d.lsn),
+                        actor: d.actor.to_string(),
+                        input: input_summary(Some(&d.input), pii),
+                        error_code: d.error_code,
+                        message: d.message,
+                        resent_as: d.resent_as.map(id),
+                    }
                 })
                 .collect(),
-            next: more.then(|| rows.last().map(|d| id(d.lsn))).flatten(),
         })
     }
 

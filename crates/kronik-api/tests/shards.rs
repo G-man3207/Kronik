@@ -1087,10 +1087,17 @@ async fn lists_and_resends_reach_every_shard() {
     let (_, v) = settled(&api, "GET", "/v1/dead-letters?limit=2", Value::Null).await;
     assert_eq!(ids(&v["dead_letters"], "id"), [failed0.as_str(), &failed1]);
     assert_eq!(v["next"], failed1.as_str(), "{v}");
+    let from = format!("/v1/dead-letters?limit=1&from={failed1}");
+    let (_, page) = settled(&api, "GET", &from, Value::Null).await;
+    assert_eq!(page["dead_letters"], json!([v["dead_letters"][1]]));
+    assert_eq!(page["next"], failed1.as_str());
+    let from = format!("/v1/dead-letters?from={failed2}");
+    let (_, last) = settled(&api, "GET", &from, Value::Null).await;
     let after = format!("/v1/dead-letters?limit=2&after={failed1}");
     let (_, v) = settled(&api, "GET", &after, Value::Null).await;
     assert_eq!(ids(&v["dead_letters"], "id"), [failed2.as_str()]);
     assert_eq!(v["next"], Value::Null, "{v}");
+    assert_eq!(last, v);
     // `next` follows a page that ends with the last of one shard's while a
     // later shard has more, and not a full page that ends the list (#1362).
     let (_, v) = settled(&api, "GET", "/v1/dead-letters?limit=1", Value::Null).await;
@@ -1102,12 +1109,15 @@ async fn lists_and_resends_reach_every_shard() {
     let after = format!("/v1/dead-letters?after={failed0}");
     let (_, v) = settled(&api, "GET", &after, Value::Null).await;
     assert_eq!(ids(&v["dead_letters"], "id"), [failed1.as_str(), &failed2]);
-    let (s, v) = settled(&api, "GET", "/v1/dead-letters?after=main:2:1", Value::Null).await;
-    assert_eq!(
-        (s, v["error"]["code"].as_str()),
-        (404, Some("TURN_NOT_FOUND")),
-        "{v}"
-    );
+    for cursor in ["after=main:2:1", "from=main:2:1", "from=elsewhere:1:1"] {
+        let path = format!("/v1/dead-letters?{cursor}");
+        let (s, v) = settled(&api, "GET", &path, Value::Null).await;
+        assert_eq!(
+            (s, v["error"]["code"].as_str()),
+            (404, Some("TURN_NOT_FOUND")),
+            "{v}"
+        );
+    }
 
     // A resend of shard 1's dead letter runs on shard 1.
     let resend = format!("/v1/dead-letters/{failed1}/resend");
@@ -1285,6 +1295,11 @@ async fn a_resend_on_another_shard_answers_scrubbed() {
     assert_eq!(s, 200, "{v}");
     let (s, v) = settled(&api, "GET", "/v1/dead-letters", Value::Null).await;
     assert_eq!(s, 200, "{v}");
+    let from = format!("/v1/dead-letters?from={dead}");
+    let (s, page) = settled(&api, "GET", &from, Value::Null).await;
+    assert_eq!(s, 200, "{page}");
+    assert_eq!(page, v);
+    assert!(!page.to_string().contains(SECRET), "{page}");
     let resend = format!("/v1/dead-letters/{dead}/resend");
     let (s, v) = call(&api, "POST", &resend, json!({"reason": "retry"})).await;
     assert_eq!(s, 200, "{v}");

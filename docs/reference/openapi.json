@@ -12960,6 +12960,15 @@
             }
           },
           {
+            "description": "Start at or after this turn id in shard and LSN order, e.g. `main:52` or `main:3:52`. Do not combine with `after`.",
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "description": "At most this many; 1 to 1000, 100 when absent.",
             "in": "query",
             "name": "limit",

@@ -578,6 +578,11 @@ pub const OPERATIONS: &[Operation] = &[
                 kind: "string",
                 description: "Start after this dead letter id: the previous page's `next`. A cluster lists shard 0's dead letters, then each later shard's.",
             },
+            Param {
+                name: "from",
+                kind: "string",
+                description: "Start at or after this turn id in shard and LSN order, e.g. `main:52` or `main:3:52`. Do not combine with `after`.",
+            },
             LIMIT,
         ],
         request: None,
