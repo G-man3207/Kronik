@@ -338,7 +338,10 @@ async function main() {
       readBody(req).then((raw) => {
         const dryRun = JSON.parse(raw).dry_run;
         seen[index] += dryRun ? ' dry run' : ' real';
-        json(200, { dry_run: dryRun, ...(url.pathname.endsWith('/resend') && !dryRun ? { turn_id: 'resent-turn' } : {}) });
+        const receipt = { dry_run: dryRun };
+        if (url.pathname.endsWith('/promote')) receipt.deployment = { epoch: 2, lsn: dryRun ? 0 : 3 };
+        if (url.pathname.endsWith('/resend') && !dryRun) receipt.turn_id = 'resent-turn';
+        json(200, receipt);
       });
       return;
     }
