@@ -73,6 +73,11 @@ until the v1.0 compatibility promise takes effect.
   the new service. Protect the backup and turn shipping off before that
   start, then stop the unit and set its new data aside before restoring.
 
+- **Kronik rejects a zero `[blobs] lease_ttl` (#2283).** A zero lease
+  let the collector delete an upload while its turn was queued. Set a
+  positive duration or omit the key for the `"5m"` default. To disable
+  only the collector's timer, set `gc_interval = "0s"` instead.
+
 - **WebSocket and SSE refusals keep blob bodies (#2274).** When an actor
   refuses an open with a held blob, the client now receives its bytes
   instead of an empty response with the actor's status and headers.
