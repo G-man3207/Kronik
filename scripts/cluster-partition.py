@@ -51,6 +51,7 @@ import time
 import cluster_member
 
 CHAIN = "KRONIK-PARTITION"
+MOVING = {"NOT_LEADER", "UNAVAILABLE", "SECRET_UNAVAILABLE"}
 
 
 def ssh(host, cmd, stdin=None):
@@ -96,11 +97,27 @@ def request(gateway, method, path, body=None, key=None, timeout=10.0):
     return rec
 
 
-def api(host, paths):
-    """Batch reads of the leader's local JSON API in one SSH session."""
+def api(host, paths, wait=60.0):
+    """Batch reads of the leader's local JSON API in one SSH session, asked
+    again for up to `wait` seconds while a shard answers one of MOVING, as
+    it does while its leadership moves (ADR 0206). A refusal shows its body."""
     urls = "".join(f'url = {json.dumps("http://localhost/v1/" + path)}\n' for path in paths)
-    out = ssh(host, r"curl -qfsS --fail-early --unix-socket /run/kronik/api.sock -w '\n' -K -", urls)
-    return [json.loads(line) for line in out.splitlines()]
+    cmd = r"curl -qsS --fail-with-body --fail-early --unix-socket /run/kronik/api.sock -w '\n' -K -"
+    deadline = time.time() + wait
+    while True:
+        r = subprocess.run(cluster_member.argv(host, cmd), input=urls, check=False,
+                           capture_output=True, text=True, timeout=60)
+        lines = r.stdout.splitlines()
+        if r.returncode == 0:
+            return [json.loads(line) for line in lines]
+        body = lines[-1] if lines else ""
+        try:
+            code = json.loads(body)["error"]["code"]
+        except (ValueError, KeyError, TypeError):
+            code = None
+        if code not in MOVING or time.time() > deadline:
+            raise SystemExit(f"ssh {host} {cmd!r} failed: {r.stderr.strip()} {body}".rstrip())
+        time.sleep(1)
 
 
 def turns(host, keys):

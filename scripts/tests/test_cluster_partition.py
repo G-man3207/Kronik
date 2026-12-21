@@ -22,7 +22,7 @@ spec.loader.exec_module(partition)
 
 class Partition(unittest.TestCase):
     def run_check(self, *, delay=0, fail=False, setup=0, attempt=(100, 100.5), counter=None,
-                  count=1, duplicate=False, missing_history=False):
+                  count=1, duplicate=False, missing_history=False, moving=0):
         members = {n: {"host": f"m{n}", "gateway": f"m{n}:80", "ip": f"192.0.2.{n}"}
                    for n in (1, 2, 3)}
         cutting = threading.Event()
@@ -51,12 +51,18 @@ class Partition(unittest.TestCase):
                     "outcome": {"kind": "committed"}, "causal_key": {"root": f"root{i}"}}
 
         def command(cmd, **kwargs):
-            nonlocal now
+            nonlocal now, moving
             if cmd[-1] == "kronik cluster status":
                 return subprocess.CompletedProcess(cmd, 0, '{"metadata":{"leader_member_id":1}}')
             if cmd[-1].startswith("curl "):
                 if missing_history:
                     return subprocess.CompletedProcess(cmd, 22, "", "turn unavailable")
+                if moving:
+                    moving -= 1
+                    now += 20
+                    body = '{"error":{"code":"NOT_LEADER","message":"shard 12 has no leader now"}}'
+                    return subprocess.CompletedProcess(cmd, 22, '{"turns":[]}\n' + body + "\n",
+                                                       "curl: (22) The requested URL returned error: 503")
                 paths = [json.loads(line.split(" = ")[1]).split("/v1/")[1]
                          for line in kwargs["input"].splitlines()]
                 return subprocess.CompletedProcess(cmd, 0, "\n".join(json.dumps(read(p)) for p in paths))
@@ -104,6 +110,15 @@ class Partition(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertFalse(report["exactly_once"])
         self.assertIn("turn unavailable", report["delivery_errors"][0])
+
+    def test_history_is_asked_again_while_a_shard_has_no_leader(self):
+        code, report = self.run_check(moving=2)
+        self.assertEqual(code, 0, report)
+        self.assertTrue(report["exactly_once"])
+        code, report = self.run_check(moving=10)
+        self.assertEqual(code, 1)
+        self.assertFalse(report["exactly_once"])
+        self.assertIn("shard 12 has no leader now", report["delivery_errors"][0])
 
     def test_isolation_failure_reaches_the_report_despite_perfect_counters(self):
         code, report = self.run_check(fail=True)
