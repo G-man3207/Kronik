@@ -185,6 +185,7 @@ pub struct ProductionIndex {
     /// Turn LSNs by root id, in LSN order.
     trees: BTreeMap<String, Vec<Lsn>>,
     pub roots: Vec<RootInput>,
+    root_time_highs: std::sync::OnceLock<Vec<(u64, usize)>>,
     /// Turn LSNs whose guest read a value whose subject was erased: in its
     /// input, or in an effect's request or response. Identity replay cannot
     /// verify such a turn against its input; it reports it as unverifiable
@@ -389,6 +390,7 @@ impl ProductionIndex {
             turns,
             trees,
             roots,
+            root_time_highs: std::sync::OnceLock::new(),
             erased_turns: BTreeSet::new(),
             erased_outputs: BTreeMap::new(),
             erased_effects: BTreeMap::new(),
@@ -692,8 +694,25 @@ impl ProductionIndex {
         kinds
     }
 
-    /// The first root input whose logical time is at least `due`.
+    /// The first root in LSN order whose logical time is at least `due`.
+    /// Logical times can repeat or go backwards across actors (ADR 0006).
     pub fn first_root_at_or_after(&self, due: u64) -> Option<&RootInput> {
-        self.roots.iter().find(|r| r.logical_time_ms >= due)
+        let highs = self.root_time_highs.get_or_init(|| {
+            let mut highs = Vec::new();
+            for (i, root) in self.roots.iter().enumerate() {
+                if highs
+                    .last()
+                    .is_none_or(|&(time, _)| root.logical_time_ms > time)
+                {
+                    highs.push((root.logical_time_ms, i));
+                }
+            }
+            highs
+        });
+        if due > highs.last()?.0 {
+            return None;
+        }
+        let pos = highs.partition_point(|&(time, _)| time < due);
+        self.roots.get(highs[pos].1)
     }
 }

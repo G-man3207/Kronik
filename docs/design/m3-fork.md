@@ -168,8 +168,11 @@ the root id).
 - **Fork-only timers** (continuous): a timer due at `d` fires at the first
   production position whose logical time is ≥ `d`, before that root input:
   its order key is `[that root input's LSN - 1, u64::MAX, seq]`, which sorts
-  after everything at the previous LSN and before the root input. Timers
-  still pending at the end of the window stay pending.
+  after everything at the previous LSN and before the root input. The first
+  qualifying root is the earliest in LSN order, even when actors commit
+  with equal or decreasing logical times (ADR 0006). A timer still pending
+  at the end of the window is considered again on catch-up; a recorded
+  firing then takes precedence over placement by deadline.
 - **Effect matching**, per external effect of a fork turn (`http.fetch`,
   `foreign.http`, `crypto.*`, `secret.reveal`; `connection.send-now` is
   matched outside `grounding`, ADR 0116):
