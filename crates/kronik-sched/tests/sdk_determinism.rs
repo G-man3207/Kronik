@@ -9,12 +9,16 @@
 //! applied to the world's store as the scheduler applies them. Every turn's
 //! outcome, writes, messages, timers, SQL changes, fuel and logs, and the
 //! effects it asked for, must be byte-identical between the two runs. The
-//! sequence must also get somewhere: turns commit, GETs by a created id
-//! answer 200, and an effect that fails is retried by a timer. Without the
-//! variable there is nothing to check.
+//! sequence must also get somewhere: turns commit, notes and relays answer
+//! GETs by the id returned by POST, and each relay retries its failed POST
+//! by timer. When set, the variable must include all six M15 examples.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kronik_core::env::BoxFuture;
@@ -32,12 +36,21 @@ use kronik_store::Store;
 use kronik_store::sql::TurnOpts;
 use prost::Message as _;
 
+#[derive(Debug, PartialEq, Eq)]
+struct Fetch {
+    ordinal: u32,
+    request: FetchRequest,
+    status: u16,
+}
+
 /// Answers effects without a network and records what they asked: the
 /// first fetch fails with 503 (a relay retries it by timer), later ones get
 /// 200.
 #[derive(Default)]
 struct StubGate {
     calls: Mutex<Vec<String>>,
+    fetches: Mutex<Vec<Fetch>>,
+    fetched: AtomicBool,
 }
 
 impl EffectGate for StubGate {
@@ -46,12 +59,19 @@ impl EffectGate for StubGate {
         ordinal: u32,
         req: FetchRequest,
     ) -> BoxFuture<'static, Result<FetchOutcome, GateError>> {
-        let mut calls = self.calls.lock().unwrap();
-        let first = !calls.iter().any(|c| c.starts_with("fetch"));
-        calls.push(format!("fetch #{ordinal} {req:?}"));
+        let status = if self.fetched.swap(true, Ordering::Relaxed) {
+            200
+        } else {
+            503
+        };
+        self.fetches.lock().unwrap().push(Fetch {
+            ordinal,
+            request: req,
+            status,
+        });
         Box::pin(async move {
             Ok(FetchOutcome::Ok(FetchResponse {
-                status: if first { 503 } else { 200 },
+                status,
                 headers: vec![("content-type".into(), "application/json".into())],
                 body: FetchResponseBody::Inline(br#"{"ok":true}"#.to_vec()),
             }))
@@ -104,7 +124,14 @@ struct Turn {
     bytes: Vec<u8>,
     logs: String,
     calls: Vec<String>,
+    fetches: Vec<Fetch>,
     record: pb::TurnRecord,
+}
+
+impl Turn {
+    fn input(&self) -> &pb::input::Kind {
+        self.record.input.as_ref().unwrap().kind.as_ref().unwrap()
+    }
 }
 
 /// A fresh store the committed turns are applied to, and a stub gate.
@@ -151,7 +178,6 @@ impl World {
             actor: actor.clone(),
             sealer: Arc::new(kronik_privacy::sealer::Sealer::plain()),
         });
-        let before = self.gate.calls.lock().unwrap().len();
         let key = kronik_core::causal::root(format!("root{i}"));
         let mut out = program
             .run(
@@ -218,11 +244,11 @@ impl World {
                 }])
                 .unwrap();
         }
-        let calls = self.gate.calls.lock().unwrap()[before..].to_vec();
         Turn {
             bytes: record.encode_to_vec(),
             logs: format!("{:?}", out.logs),
-            calls,
+            calls: std::mem::take(&mut *self.gate.calls.lock().unwrap()),
+            fetches: std::mem::take(&mut *self.gate.fetches.lock().unwrap()),
             record,
         }
     }
@@ -250,15 +276,19 @@ fn message(name: &str, body: &[u8]) -> pb::Input {
 }
 
 /// An HTTP input for `pattern`, as the gateway builds it: `{key}` is
-/// `alice`, `{id}` the newest id a response gave (else `1`).
-fn http(method: &str, pattern: &str, id: &str, body: &[u8]) -> pb::Input {
+/// `alice`, `{id}` the id returned by creation.
+fn http(method: &str, pattern: &str, id: Option<&str>, body: &[u8]) -> pb::Input {
     let mut params = Vec::new();
     let path: Vec<String> = pattern
         .split('/')
         .map(
             |seg| match seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
                 Some(name) => {
-                    let value = if name == "key" { "alice" } else { id };
+                    let value = match name {
+                        "key" => "alice",
+                        "id" => id.expect("route needs an id from a committed POST"),
+                        _ => panic!("unexpected route parameter {name}"),
+                    };
                     params.push(pb::Param {
                         name: name.into(),
                         value: value.into(),
@@ -316,29 +346,114 @@ fn committed(r: &pb::TurnRecord) -> bool {
         .is_some_and(|o| o.kind == pb::OutcomeKind::Committed as i32)
 }
 
+fn response_id(body: &serde_json::Value) -> Option<String> {
+    match &body["id"] {
+        serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+        n => n.as_i64().map(|n| n.to_string()),
+    }
+}
+
+fn check_relay_retry(name: &str, turns: &[Turn], id: &str) {
+    let mut attempts = turns
+        .iter()
+        .flat_map(|t| t.fetches.iter().map(move |f| (t, f)));
+    let (post, first) = attempts
+        .next()
+        .unwrap_or_else(|| panic!("{name}: relay never fetched"));
+    assert!(
+        matches!(post.input(), pb::input::Kind::Http(h) if h.method == "POST"),
+        "{name}: first fetch was not in the relay POST"
+    );
+    assert_eq!(first.status, 503, "{name}: initial fetch");
+
+    let (retry, second) = attempts
+        .next()
+        .unwrap_or_else(|| panic!("{name}: relay did not retry"));
+    let pb::input::Kind::Timer(timer) = retry.input() else {
+        panic!("{name}: second fetch was not in a timer turn");
+    };
+    assert!(committed(&retry.record), "{name}: retry did not commit");
+    assert!(
+        post.record.timers.iter().any(|op| {
+            op.kind == pb::TimerOpKind::Schedule as i32
+                && op.ordinal > first.ordinal
+                && op.timer_id == timer.timer_id
+                && op.due_ms == timer.due_ms
+                && op.msg == timer.msg
+        }),
+        "{name}: retry timer was not scheduled after the failed fetch"
+    );
+    let msg = timer.msg.as_ref().unwrap();
+    assert_eq!(msg.name, "retry", "{name}: wrong timer");
+    let body: serde_json::Value =
+        serde_json::from_slice(msg.body.as_ref().unwrap().plain().unwrap()).unwrap();
+    assert_eq!(body["id"], id, "{name}: retry for another webhook");
+    assert_eq!(second.request, first.request, "{name}: retry request");
+    assert_eq!(second.status, 200, "{name}: retry fetch");
+    assert!(attempts.next().is_none(), "{name}: unexpected extra fetch");
+}
+
+fn component_paths(paths: &OsStr) -> Vec<PathBuf> {
+    let paths: Vec<_> = std::env::split_paths(paths)
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+    assert!(!paths.is_empty(), "KRONIK_DETERMINISM_COMPONENTS is empty");
+    for kind in ["counter", "notes", "webhook-relay"] {
+        for lang in ["py", "go"] {
+            let file = format!("{kind}-{lang}.wasm");
+            assert!(paths.iter().any(|p| p.ends_with(&file)), "missing {file}");
+        }
+    }
+    paths
+}
+
+#[test]
+#[should_panic(expected = "KRONIK_DETERMINISM_COMPONENTS is empty")]
+fn separators_are_not_components() {
+    component_paths(OsStr::new("::"));
+}
+
+#[test]
+#[should_panic(expected = "missing webhook-relay-go.wasm")]
+fn repeating_a_relay_does_not_cover_both_languages() {
+    component_paths(OsStr::new(
+        "counter-py.wasm:counter-go.wasm:notes-py.wasm:notes-go.wasm:webhook-relay-py.wasm:webhook-relay-py.wasm:",
+    ));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sdk_components_give_byte_identical_outcomes() {
     let Some(paths) = std::env::var_os("KRONIK_DETERMINISM_COMPONENTS") else {
         eprintln!("KRONIK_DETERMINISM_COMPONENTS is not set: no SDK components to check");
         return;
     };
+    let mut hashes = BTreeSet::new();
     let engine = build_engine(PoolSize { concurrency: 2 }).unwrap();
     let code = CodeStore::new(engine, None).unwrap();
     const BODY: &[u8] = br#"{"title":"t","body":"b","event":"paid","amount":42}"#;
     // A trailing `:` (as `printf '%s:'` writes the list) is no component.
-    for path in std::env::split_paths(&paths).filter(|p| !p.as_os_str().is_empty()) {
+    for path in component_paths(&paths) {
         let name = path.display().to_string();
         let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
-        let (_, program) = code.add(&bytes).unwrap();
+        let (hash, program) = code.add(&bytes).unwrap();
+        assert!(hashes.insert(hash), "{name}: duplicate component");
         let manifest = program.describe(TurnLimits::default()).await.unwrap();
+        if let Some((kind, "py" | "go")) = path
+            .file_stem()
+            .and_then(OsStr::to_str)
+            .and_then(|s| s.rsplit_once('-'))
+        {
+            assert_eq!(manifest.kind, kind, "{name}: wrong actor kind");
+        }
         let actor = ActorRef::parse(&format!("{}/alice", manifest.kind)).unwrap();
+        let needs_id = matches!(manifest.kind.as_str(), "notes" | "webhook-relay");
 
         // The first run picks the inputs (ids from responses, timers from
         // turns); the second runs the same inputs in a fresh world.
         let mut world = World::new();
         let mut inputs = Vec::new();
         let mut first = Vec::new();
-        let mut id = "1".to_string();
+        let mut id = None;
         let mut by_id_ok = 0;
         let mut planned: Vec<pb::Input> = vec![
             pb::Input {
@@ -352,7 +467,7 @@ async fn sdk_components_give_byte_identical_outcomes() {
                 br#"{"target":"https://webhooks.example.com/relay"}"#,
             ),
         ];
-        let mut routes = manifest.routes.clone();
+        let mut routes = manifest.routes;
         routes.sort_by_key(|r| match r.method.as_str() {
             "POST" | "PUT" => 0,
             "GET" => 1,
@@ -365,22 +480,41 @@ async fn sdk_components_give_byte_identical_outcomes() {
             let input = if !planned.is_empty() {
                 planned.remove(0)
             } else if let Some(r) = pending_routes.next() {
-                http(&r.method, &r.pattern, &id, BODY)
+                http(&r.method, &r.pattern, id.as_deref(), BODY)
             } else if !tail.is_empty() {
                 tail.remove(0)
             } else {
                 break;
             };
+            if let Some(pb::input::Kind::Timer(timer)) = &input.kind
+                && !world
+                    .store
+                    .db()
+                    .timer_pending_at(&actor.kind, &actor.key, timer.timer_id, timer.due_ms)
+                    .unwrap()
+            {
+                continue;
+            }
             let t = world.turn(&program, &actor, i, &input).await;
-            if let Some((status, body)) = response(&t.record) {
-                if let Some(new) = body["id"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .or_else(|| body["id"].as_i64().map(|n| n.to_string()))
-                {
-                    id = new;
-                }
-                if status == 200 && t.record.input.as_ref().is_some_and(|i| matches!(&i.kind, Some(pb::input::Kind::Http(h)) if h.method == "GET" && h.route.contains("{id}"))) {
+            if let pb::input::Kind::Http(h) = t.input() {
+                if h.method == "POST" && needs_id {
+                    assert!(committed(&t.record), "{name}: creation did not commit");
+                    let (status, body) = response(&t.record).expect("missing creation response");
+                    if manifest.kind == "webhook-relay" {
+                        assert_eq!(status, 502, "{name}: relay POST");
+                        assert_eq!(body["target_status"], 503, "{name}: target response");
+                        assert_eq!(body["status"], "retrying", "{name}: relay delivery");
+                    } else {
+                        assert_eq!(status, 201, "{name}: create note");
+                    }
+                    id = Some(
+                        response_id(&body).unwrap_or_else(|| panic!("{name}: POST returned no id")),
+                    );
+                } else if h.method == "GET" && h.route.contains("{id}") {
+                    assert!(committed(&t.record), "{name}: GET by id did not commit");
+                    let (status, body) = response(&t.record).expect("missing GET response");
+                    assert_eq!(status, 200, "{name}: GET by id");
+                    assert_eq!(response_id(&body), id, "{name}: GET returned another id");
                     by_id_ok += 1;
                 }
             }
@@ -414,23 +548,14 @@ async fn sdk_components_give_byte_identical_outcomes() {
             );
             assert_eq!(a.logs, b.logs, "{name}: input {i} logs differ");
             assert_eq!(a.calls, b.calls, "{name}: input {i} effects differ");
+            assert_eq!(a.fetches, b.fetches, "{name}: input {i} fetches differ");
         }
 
         let commits = first.iter().filter(|t| committed(&t.record)).count();
-        let fetches = first
-            .iter()
-            .flat_map(|t| &t.calls)
-            .filter(|c| c.starts_with("fetch"))
-            .count();
+        let fetches: usize = first.iter().map(|t| t.fetches.len()).sum();
         let timers = first
             .iter()
-            .filter(|t| {
-                matches!(
-                    t.record.input.as_ref().and_then(|i| i.kind.as_ref()),
-                    Some(pb::input::Kind::Timer(_))
-                )
-            })
-            .filter(|t| committed(&t.record))
+            .filter(|t| matches!(t.input(), pb::input::Kind::Timer(_)) && committed(&t.record))
             .count();
         let fuel: Vec<String> = first
             .iter()
@@ -442,14 +567,11 @@ async fn sdk_components_give_byte_identical_outcomes() {
             fuel.join(" ")
         );
         assert!(commits >= 3, "{name}: only {commits} turns committed");
-        if manifest.routes.iter().any(|r| r.pattern.contains("{id}")) {
+        if needs_id {
             assert!(by_id_ok > 0, "{name}: no GET by a created id answered 200");
         }
-        if fetches > 0 {
-            assert!(
-                fetches >= 2 && timers > 0,
-                "{name}: the failed fetch was not retried by a committed timer"
-            );
+        if manifest.kind == "webhook-relay" {
+            check_relay_retry(&name, &first, id.as_deref().unwrap());
         }
     }
 }
