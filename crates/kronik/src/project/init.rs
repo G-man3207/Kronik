@@ -22,6 +22,19 @@ pub const RUST: &str = "1.99.1";
 /// The checksums of the Go SDK's one dependency, for a new project's go.sum.
 const GO_SUM: &str = include_str!("../../../../sdk/go/go.sum");
 
+const GITIGNORE: &str = "dist/
+.kronik/
+
+.env
+.env.*
+!.env*.example
+!.env*.sample
+!.env*.template
+cloudflare.env
+ship.env
+**/keys/master.key
+";
+
 const TS_PACKAGE: &str = r#"{
   "name": "{name}",
   "version": "0.1.0",
@@ -100,8 +113,6 @@ test("every key counts on its own", async (t) => {
 });
 "#;
 
-const TS_GITIGNORE: &str = "node_modules/\ndist/\n.kronik/\n";
-
 const RUST_CARGO: &str = r#"[package]
 name = "{name}"
 version = "0.1.0"
@@ -176,8 +187,6 @@ fn every_key_counts_on_its_own() {
 }
 "#;
 
-const RUST_GITIGNORE: &str = "target/\ndist/\n.kronik/\n";
-
 const PY_PROJECT: &str = r#"[project]
 name = "{name}"
 version = "0.1.0"
@@ -235,8 +244,6 @@ class ActorTest(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 "#;
-
-const PY_GITIGNORE: &str = "dist/\n.kronik/\n__pycache__/\n";
 
 const GO_MOD: &str = r#"module {name}
 
@@ -310,8 +317,6 @@ func TestEveryKeyCountsOnItsOwn(t *testing.T) {
 	}
 }
 "#;
-
-const GO_GITIGNORE: &str = "dist/\n.kronik/\n";
 
 /// What `kronik init` made: its `--json` output.
 #[derive(Debug, Serialize, JsonSchema)]
@@ -456,7 +461,7 @@ fn templates(
                 ("tsconfig.json", TS_CONFIG.to_string()),
                 ("src/actor.ts", fill(TS_ACTOR)),
                 ("test/actor.test.ts", fill(TS_TEST)),
-                (".gitignore", TS_GITIGNORE.to_string()),
+                (".gitignore", format!("node_modules/\n{GITIGNORE}")),
             ],
             TS_SDK,
         ),
@@ -466,7 +471,7 @@ fn templates(
                 ("rust-toolchain.toml", fill(RUST_TOOLCHAIN)),
                 ("src/lib.rs", fill(RUST_ACTOR)),
                 ("tests/actor.rs", fill(RUST_TEST)),
-                (".gitignore", RUST_GITIGNORE.to_string()),
+                (".gitignore", format!("target/\n{GITIGNORE}")),
             ],
             RUST_SDK,
         ),
@@ -475,7 +480,7 @@ fn templates(
                 ("pyproject.toml", fill(PY_PROJECT)),
                 ("src/actor.py", fill(PY_ACTOR)),
                 ("tests/test_actor.py", fill(PY_TEST)),
-                (".gitignore", PY_GITIGNORE.to_string()),
+                (".gitignore", format!("__pycache__/\n{GITIGNORE}")),
             ],
             PY_SDK,
         ),
@@ -485,7 +490,7 @@ fn templates(
                 ("go.sum", GO_SUM.to_string()),
                 ("main.go", fill(GO_ACTOR)),
                 ("test/actor_test.go", fill(GO_TEST)),
-                (".gitignore", GO_GITIGNORE.to_string()),
+                (".gitignore", GITIGNORE.to_owned()),
             ],
             GO_SDK,
         ),

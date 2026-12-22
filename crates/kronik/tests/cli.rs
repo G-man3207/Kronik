@@ -343,6 +343,67 @@ fn init_and_build_print_json() {
     );
 }
 
+#[test]
+fn init_and_the_repository_ignore_credentials_but_keep_examples_and_fixtures() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let git = || {
+        let mut cmd = Command::new("git");
+        cmd.env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .current_dir(root);
+        cmd
+    };
+    assert!(git().args(["init", "-q"]).status().unwrap().success());
+    let check = |project: &Path| {
+        let ignored = [
+            ".env",
+            "app/.env.production.local",
+            "cloudflare.env",
+            "app/ship.env",
+            "keys/master.key",
+            "app/data/keys/master.key",
+        ];
+        let out = git()
+            .current_dir(project)
+            .arg("check-ignore")
+            .args(ignored)
+            .args([
+                ".env.example",
+                "app/.env.local.sample",
+                "app/.env.template",
+                "cloudflare.env.example",
+                "tests/fixtures/example.key",
+                "tests/fixtures/keys/keystore.db",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{project:?}: {out:?}");
+        let paths = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(paths.lines().collect::<Vec<_>>(), ignored, "{project:?}");
+    };
+
+    for lang in ["ts", "rust", "python", "go"] {
+        let out = Command::new(KRONIK)
+            .current_dir(root)
+            .args(["init", "--lang", lang, lang])
+            .env_remove("KRONIK_URL")
+            .env_remove("KRONIK_API_SOCKET")
+            .env_remove("KRONIK_TOKEN")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        check(&root.join(lang));
+    }
+
+    std::fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../.gitignore"),
+        root.join(".gitignore"),
+    )
+    .unwrap();
+    check(root);
+}
+
 /// I12: `kronik build` of a package.json with no name prints the stable
 /// code, a hint and the documentation command. `--json` stays the standard
 /// error object.

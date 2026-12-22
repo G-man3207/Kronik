@@ -1832,9 +1832,9 @@ that waits for propagation itself can set `"0s"`. These are the arguments
 of lego's `exec` provider, so a lego script works with little or no change.
 
 For Cloudflare, put `CF_API_TOKEN=...` (allowed to edit the zone's DNS)
-and `CF_ZONE_ID=...` in a private `cloudflare.env`. The hook runs as the
-daemon, not as the installer. As root, install the file for the default
-service and check that `kronik` can read it:
+and `CF_ZONE_ID=...` in a private `cloudflare.env` outside your Git checkout.
+The hook runs as the daemon, not as the installer. As root, install the file
+for the default service and check that `kronik` can read it:
 
 ```sh
 install -o kronik -g kronik -m 0600 ./cloudflare.env /etc/kronik/
