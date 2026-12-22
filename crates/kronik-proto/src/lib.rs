@@ -80,6 +80,13 @@ macro_rules! records {
                 }
             }
 
+            /// Appends the protobuf body to an existing buffer, without an envelope.
+            pub fn encode_into(&self, out: &mut Vec<u8>) {
+                match self {
+                    $(Record::$variant(m) => m.encode_raw(out),)*
+                }
+            }
+
             /// The length of [`Record::encode`], without encoding.
             pub fn encoded_len(&self) -> usize {
                 match self {

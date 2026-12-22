@@ -946,6 +946,23 @@ async fn every_segment_reader_reports_the_same_header_errors() {
     );
 }
 
+#[test]
+fn direct_encoding_preserves_every_v1_envelope() {
+    let mut image = segment_header("main", 42);
+    for (lsn, record) in (42_u64..).zip(samples()) {
+        let start = image.len();
+        encode_entry(lsn, &record, &mut image);
+        let payload = record.encode();
+        let mut body = lsn.to_le_bytes().to_vec();
+        body.push(record.kind());
+        body.extend_from_slice(&payload);
+        let entry = &image[start..];
+        assert_eq!(u32_at(entry, 0), Some(payload.len() as u32));
+        assert_eq!(u32_at(entry, 4), Some(crc32c::crc32c(&body)));
+        assert_eq!(&entry[8..], body);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn lsn_strictly_increases_across_all_record_kinds() {
     let h = harness();
@@ -1282,6 +1299,143 @@ async fn header_only_active_segment_reports_the_previous_record() {
         "open rewrote the empty segment"
     );
     assert_eq!(log.append(samples()[4].clone()).await.unwrap(), next);
+}
+
+type Fsync = (usize, oneshot::Sender<io::Result<()>>);
+
+fn delayed_writer() -> (Harness, mpsc::UnboundedReceiver<Fsync>) {
+    let mut h = harness();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let written = std::sync::atomic::AtomicUsize::new(0);
+    h.env.fs = hooked(h.env.fs.clone(), move |call| {
+        match call {
+            FsCall::WriteAt { offset, len, .. } if *offset != 0 => {
+                written.store(*len, Ordering::Relaxed);
+            }
+            FsCall::SyncData(_) => {
+                let bytes = written.swap(0, Ordering::Relaxed);
+                if bytes != 0 {
+                    let (release, wait) = oneshot::channel();
+                    tx.send((bytes, release)).unwrap();
+                    return Then::Wait(Box::pin(async move { wait.await.unwrap() }));
+                }
+            }
+            _ => {}
+        }
+        Then::Forward
+    });
+    (h, rx)
+}
+
+#[tokio::test]
+async fn group_bytes_include_envelopes_and_a_large_record_goes_alone() {
+    let (h, mut syncs) = delayed_writer();
+    let (log, _, mut committed) = h.open().await.unwrap();
+    let medium = effect_result_with(vec![1; MAX_BATCH_BYTES / 2 - 128]);
+    let large = effect_result_with(vec![2; IN_FLIGHT_BYTES]);
+    let m = medium.encoded_len() + ENVELOPE_LEN;
+    let l = large.encoded_len() + ENVELOPE_LEN;
+    let mut records = vec![medium; 3];
+    records.push(large);
+    records.push(begin("last"));
+    let tail = records[4].encoded_len() + ENVELOPE_LEN;
+    let write = log.append_all(records);
+    let release = async {
+        for (size, before) in [(2 * m, 0), (m, 2), (l, 3), (tail, 4)] {
+            let (bytes, sync) = syncs.recv().await.unwrap();
+            assert_eq!(bytes, size);
+            assert_eq!(log.committed_head(), before);
+            assert_eq!(committed.len(), before as usize);
+            sync.send(Ok(())).unwrap();
+        }
+    };
+    let (last, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(write, release)
+    })
+    .await
+    .unwrap();
+    assert_eq!(last.unwrap(), Some(5));
+    for lsn in 1..=5 {
+        let entry = committed.try_recv().unwrap();
+        assert_eq!(entry.lsn, lsn);
+        if lsn == 5 {
+            assert_eq!(entry.record, begin("last"));
+            assert_eq!(entry.pos.offset, (header_len("main") + 3 * m + l) as u64);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_full_group_blocks_admission_and_preserves_a_barriers_position() {
+    let (h, mut syncs) = delayed_writer();
+    let (log, _, mut committed) = h.open().await.unwrap();
+    let count = MAX_BATCH_RECORDS as u64;
+    let record = begin("first");
+    let size = ENVELOPE_LEN + record.encoded_len();
+    let run = async {
+        let write = log.append_all(vec![record; MAX_BATCH_RECORDS + 2]);
+        let release = async {
+            let (bytes, sync) = syncs.recv().await.unwrap();
+            assert_eq!(bytes, size * MAX_BATCH_RECORDS);
+            tokio::select! {
+                biased;
+                result = log.append(begin("cancelled")) => panic!("{result:?}"),
+                () = std::future::ready(()) => {}
+            }
+            assert!(committed.try_recv().is_err());
+            sync.send(Ok(())).unwrap();
+            let (bytes, sync) = syncs.recv().await.unwrap();
+            assert_eq!(bytes, 2 * size);
+            sync.send(Ok(())).unwrap();
+        };
+        let (last, ()) = tokio::join!(write, release);
+        assert_eq!(last.unwrap(), Some(count + 2));
+        let (left, head, right, ()) = tokio::join!(
+            biased;
+            log.append(begin("left")),
+            log.barrier(),
+            log.append(begin("right")),
+            async { syncs.recv().await.unwrap().1.send(Ok(())).unwrap() }
+        );
+        assert_eq!(left.unwrap(), count + 3);
+        assert_eq!(head.unwrap(), count + 3);
+        assert_eq!(right.unwrap(), count + 4);
+    };
+    tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .unwrap();
+    let all = h.read_all().await.unwrap();
+    assert_eq!(all.len() as u64, count + 4);
+    assert_eq!(all.last().unwrap().record, begin("right"));
+}
+
+#[tokio::test]
+async fn a_failed_group_stops_queued_and_capacity_blocked_appends() {
+    let (h, mut syncs) = delayed_writer();
+    let (log, _, mut committed) = h.open().await.unwrap();
+    let fail = async {
+        let (_, sync) = syncs.recv().await.unwrap();
+        sync.send(Err(io::Error::other("delayed fsync failed")))
+            .unwrap();
+    };
+    let (bulk, single, barrier, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            biased;
+            log.append_all(vec![begin("bulk"); MAX_BATCH_RECORDS + 1]),
+            log.append(begin("later")),
+            log.barrier(),
+            fail
+        )
+    })
+    .await
+    .unwrap();
+    for err in [bulk.unwrap_err(), single.unwrap_err(), barrier.unwrap_err()] {
+        assert!(matches!(err, LogError::Stopped(Stop::Failed(_))));
+        assert!(err.to_string().contains("delayed fsync failed"), "{err}");
+    }
+    assert_eq!(log.committed_head(), 0);
+    assert!(committed.try_recv().is_err());
+    assert!(syncs.try_recv().is_err());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1839,10 +1993,9 @@ async fn an_append_over_the_limit_is_refused_and_writes_nothing() {
     );
     assert!(err.is_refusal(), "{err}");
     // A batch with one record over the limit writes none of them.
-    let err = log
-        .append_all(vec![samples()[4].clone(), big])
-        .await
-        .unwrap_err();
+    let mut records = vec![begin("valid"); MAX_BATCH_RECORDS + 1];
+    records.push(big);
+    let err = log.append_all(records).await.unwrap_err();
     assert!(err.is_refusal(), "{err}");
     assert_eq!(
         std::fs::read(&seg).unwrap(),

@@ -43,6 +43,11 @@ until the v1.0 compatibility promise takes effect.
   network frame alive, well beyond the shard's cache budget. Entries
   evicted from the cache are still available from the log.
 
+- **A log backlog no longer becomes one large write (#2562).** On slow
+  storage or during fork catch-up, the writer limits each group commit
+  to 64 requests or 8 MiB. Larger records still fit up to the existing
+  record limit and are written alone. The log format is unchanged.
+
 - **`kronik restore --allow-missing-blobs` counts only installed blobs
   (#2542).** A blob that fails verification with its subject's key appears
   in the missing list, not in the restored count or byte total.

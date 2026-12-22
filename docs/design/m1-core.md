@@ -71,6 +71,21 @@ enforcement in CI.
   record: it is a torn create, or a header-sized file whose check failed,
   and is rewritten, unless its start LSN is at or below the applied LSN.
 
+### Group commit
+
+The writer groups up to 64 requests or 8 MiB of entries, including
+envelopes, whichever comes first. A larger legal record is written alone.
+Replicated configuration changes still have a group of their own.
+The segment size is a roll threshold, not a hard limit: a group that
+crosses it stays in that segment.
+
+Appends and barriers wait for space before entering the writer. Each log
+admits at most 64 requests and 16 MiB of encoded entries at a time, or
+one larger record. That includes writes waiting for a majority. A single
+`append_all` checks all records before submitting any, then feeds the same
+queue as individual appends. No acknowledgement precedes the group's
+fsync or, in a cluster, its commit.
+
 ### Record size
 
 A writer appends a record body of at most `MAX_RECORD` (128 MiB). `Log`
