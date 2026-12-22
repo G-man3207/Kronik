@@ -2106,9 +2106,17 @@ four cloud provider tables and bootstrap credentials.
 `--master-key-file`, else `KRONIK_MASTER_KEY_FILE`, else
 `<data-dir>/keys/master.key`; alternatively give the old 64-character hex
 seed with `KRONIK_MASTER_KEY`, not both. Unset both old-key environment
-variables before starting with the target KMS configuration; the printed
-start command does so. A relative `wrapped_file` selects the encrypted
-envelope; its default is `keys/master.wrapped` under the data directory.
+variables in the shell and service before starting with the target KMS
+configuration. A relative `wrapped_file` selects the encrypted envelope;
+its default is `keys/master.wrapped` under the data directory.
+
+`keys wrap` does not update `kronik.service`. Follow the
+[migration steps](../guides/operations.md#migration-and-rewrap): keep the
+old file, then rerun `kronik serve --init` as root with the target
+`--config` and the existing mode (`--rootless` or `--root`). A foreground
+daemon instead starts as the data directory owner. Verify the loaded
+source, key, version and check result with `kronik --socket <PATH> keys
+status` before removing the old key file.
 
 The command validates the existing encrypted stores, wraps the same seed,
 unwraps it to check the result, then atomically persists the envelope.
