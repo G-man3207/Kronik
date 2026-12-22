@@ -2,9 +2,8 @@
 //! §9.6): every (subject, key version) that a restored blob reference names
 //! must have its key in the installed keystore backup, or the subject must be
 //! erased through that version; otherwise the restore fails with
-//! `KEYSTORE_INCOMPLETE` before anything is installed. Privacy mode is off,
-//! so the subject's blob is keyed but nothing is sealed: the blob is the only
-//! thing that needs the key.
+//! `KEYSTORE_INCOMPLETE` before anything is installed. With privacy mode on,
+//! the restored keys also authenticate the sealed blobs.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
 
@@ -14,7 +13,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{audit, destination, guest, rt, tempdir};
+use common::{audit, destination, guest, restore_main, rt, tempdir};
+use kronik_blob::format::{HEADER_LEN, Header};
+use kronik_blob::{BlobMeta, NoKeys, Space};
 use kronik_core::env::Env;
 use kronik_core::ids::ActorRef;
 use kronik_proto::log::v1 as pb;
@@ -45,11 +46,11 @@ fn start(rt: &Runtime, dir: &Path) -> Arc<Node> {
 }
 
 /// A subject's blob of `size` bytes: the response of a request of `subject`.
-fn subject_blob(rt: &Runtime, node: &Node, subject: &str) -> pb::BlobRef {
+fn subject_blob(rt: &Runtime, node: &Node, subject: &str, size: u64) -> pb::BlobRef {
     let input = pb::HttpInput {
         method: "POST".into(),
         path: "/media/a/write".into(),
-        query: "size=100000&chunk=65536".into(),
+        query: format!("size={size}&chunk=65536"),
         body: Some(pb::Body {
             value: Some(pb::body::Value::Inline(pb::Sealable::new_plain(
                 Some(subject.into()),
@@ -81,6 +82,41 @@ fn subject_blob(rt: &Runtime, node: &Node, subject: &str) -> pb::BlobRef {
     }
 }
 
+fn source(rt: &Runtime, dir: &Path) -> Arc<Node> {
+    let node = start(rt, dir);
+    rt.block_on(node.deploy(
+        &guest("media"),
+        audit(),
+        false,
+        node.local_operator_authority().unwrap(),
+    ))
+    .unwrap();
+    node
+}
+
+fn ship(rt: &Runtime, node: &Node, dir: &Path, remote: &Remote) -> Vec<u8> {
+    rt.block_on(node.snapshot("manual", node.local_operator_authority().unwrap()))
+        .unwrap();
+    let mut state = ShipState::load(dir).unwrap();
+    let env = Env::real(rt.handle().clone());
+    rt.block_on(ship_once(&env, remote, dir, "main", &mut state))
+        .unwrap();
+    // The keystore backup, with the subject's key the blob was keyed with.
+    rt.block_on(ship_keystore(
+        &env,
+        remote,
+        dir,
+        &mut state,
+        1_700_000_000_000,
+        Duration::from_secs(30 * 86_400),
+        [7; 24],
+        node.key_source().unwrap(),
+        node.sealer().keystore().unwrap(),
+    ))
+    .unwrap();
+    std::fs::read(dir.join("keys/master.key")).unwrap()
+}
+
 /// §9.6: with the bucket's keystore backups, the subject's blob restores;
 /// without them, the key its reference names is nowhere, and the restore
 /// fails with `KEYSTORE_INCOMPLETE` naming the subject and installs nothing,
@@ -91,41 +127,10 @@ fn a_restored_blob_reference_needs_its_subjects_key() {
     let bucket = tempdir("blob-keys-bucket-");
     let remote = Remote::open(&format!("file://{}", bucket.path().display()), None).unwrap();
     let rt = rt();
-    let node = start(&rt, src.path());
-    rt.block_on(node.deploy(
-        &guest("media"),
-        audit(),
-        false,
-        node.local_operator_authority().unwrap(),
-    ))
-    .unwrap();
-    let blob = subject_blob(&rt, &node, "user:1");
+    let node = source(&rt, src.path());
+    let blob = subject_blob(&rt, &node, "user:1", 100_000);
     assert!(blob.hash.starts_with("b3s:"), "{blob:?}");
-    rt.block_on(node.snapshot("manual", node.local_operator_authority().unwrap()))
-        .unwrap();
-    let mut state = ShipState::load(src.path()).unwrap();
-    rt.block_on(ship_once(
-        &Env::real(rt.handle().clone()),
-        &remote,
-        src.path(),
-        "main",
-        &mut state,
-    ))
-    .unwrap();
-    // The keystore backup, with the subject's key the blob was keyed with.
-    rt.block_on(ship_keystore(
-        &Env::real(rt.handle().clone()),
-        &remote,
-        src.path(),
-        &mut state,
-        1_700_000_000_000,
-        Duration::from_secs(30 * 86_400),
-        [7; 24],
-        node.key_source().unwrap(),
-        node.sealer().keystore().unwrap(),
-    ))
-    .unwrap();
-    let key = std::fs::read(src.path().join("keys/master.key")).unwrap();
+    let key = ship(&rt, &node, src.path(), &remote);
     drop(node);
 
     let restore_into = |mode: KeystoreMode| {
@@ -165,4 +170,79 @@ fn a_restored_blob_reference_needs_its_subjects_key() {
     drop(dst);
     let (_dst, r) = restore_into(KeystoreMode::AllowMissingKeys);
     r.unwrap();
+}
+
+#[test]
+fn restore_excludes_a_blob_that_fails_header_authentication() {
+    let src = tempdir("sealed-src-");
+    let bucket = tempdir("sealed-bucket-");
+    let remote = Remote::open(&format!("file://{}", bucket.path().display()), None).unwrap();
+    let rt = rt();
+    let node = source(&rt, src.path());
+    rt.block_on(node.set_privacy_mode(
+        pb::PrivacyState::On,
+        audit(),
+        false,
+        node.local_operator_authority().unwrap(),
+    ))
+    .unwrap();
+    let bad = subject_blob(&rt, &node, "user:1", 100_000);
+    let good = subject_blob(&rt, &node, "user:1", 70_000);
+    let key = ship(&rt, &node, src.path(), &remote);
+    drop(node);
+
+    let meta = BlobMeta::from_pb(&bad).unwrap();
+    let object = bucket
+        .path()
+        .join("blobs")
+        .join(meta.id.shard())
+        .join(meta.id.file_name());
+    let mut bytes = std::fs::read(&object).unwrap();
+    let mut header = Header::decode(&bytes[..HEADER_LEN]).unwrap();
+    assert!(header.sealed);
+    header.tag[0] ^= 1;
+    bytes[..HEADER_LEN].copy_from_slice(&header.encode());
+    std::fs::write(&object, bytes).unwrap();
+    kronik_ship::check_file(&object, &meta, &NoKeys).unwrap();
+
+    let dst = destination("sealed-dst-", &key);
+    let err = restore_main(&remote, dst.path()).unwrap_err();
+    assert!(
+        matches!(&err, ShipError::BlobMissing(why) if why.contains(&bad.hash)),
+        "{err}"
+    );
+    assert!(!dst.path().join("branches/main/state.db").exists());
+    assert!(!dst.path().join("blobs").exists());
+
+    let report = rt
+        .block_on(restore(
+            &remote,
+            dst.path(),
+            "main",
+            false,
+            &Env::real(rt.handle().clone()),
+            &Default::default(),
+            KeystoreMode::Require,
+            true,
+            &|_| Ok(()),
+        ))
+        .unwrap();
+    assert_eq!(report.blobs.missing, [bad.hash]);
+    assert_eq!(report.blobs.erased, 0);
+    assert_eq!(report.blobs.restored, 1);
+    assert_eq!(report.blobs.bytes, good.size);
+
+    let restored = start(&rt, dst.path());
+    let store = restored.blob_store().unwrap();
+    assert!(
+        !store
+            .object_path(&Space::Main, &meta.id)
+            .try_exists()
+            .unwrap()
+    );
+    let neighbor = rt
+        .block_on(restored.blob_inspect(&good.hash, true))
+        .unwrap();
+    assert_eq!(neighbor.sealed, Some(true));
+    assert_eq!(neighbor.verified, Some(Ok(())));
 }
