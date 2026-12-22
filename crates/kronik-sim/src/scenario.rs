@@ -1560,10 +1560,11 @@ impl World {
         let (Some(fx), Some(svc)) = (self.cfg.effects, &self.service) else {
             return;
         };
+        let to = node.applied_lsn();
         let mut records = Vec::new();
         if let Err(e) = node
             .reader()
-            .read(1, node.applied_lsn(), |c| {
+            .read(1, to, |c| {
                 records.push((c.lsn, c.record));
                 Ok(())
             })
@@ -1660,7 +1661,7 @@ impl World {
                 }
             }
             self.event(format!("turn records {}", hash.finalize().to_hex()));
-            self.check_identity_replay("wasi:http", node, &records)
+            self.check_identity_replay("wasi:http", node, &records, to)
                 .await;
         }
         if let Some(rate) = fx.rate {

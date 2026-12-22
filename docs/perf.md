@@ -1119,6 +1119,12 @@ acceptance scripts at the end of the list with the commands below. It does not r
   - `--twice` runs every seed twice and compares the traces.
   - `--scenario wasi-http`, part of the default, is the effects workload
     through `wasi:http` (ADR 0070). It replays every run's log.
+  - `--scenario connections` replays every tenth seed, or every seed with
+    `--identity-replay`. For both this workload and `wasi-http`, isolated
+    and continuous replay must each verify every recorded root and turn
+    through the final applied LSN. No roots, skipped inputs, masked or
+    unverifiable turns, non-exact HTTP answers and modeled `send-now`
+    answers all fail the check, even if the diff reports no change.
   - `--scenario sql` writes to two `notes` actors. Each seed crashes twice:
     first `state.db` is ahead of both actors' applied LSNs, then behind both.
     Each database survives at a different commit at or after the
