@@ -45,7 +45,7 @@ function answer(post) {
     }
     // Catch-up built another diff and saved it before this refusal.
     held = CAUGHT_UP;
-    return refusal(403, 'APPROVAL_REQUIRED', `proposal ${ID} needs an approval for this diff (fired: any-change); run: kronik approve ${ID} --reason '...'`, 'Read the diff, then run `kronik approve <proposal> --reason \'...\'`.');
+    return refusal(403, 'APPROVAL_REQUIRED', `proposal ${ID} needs an approval for this diff (fired: any-change)`, `Review kronik diff show ${ID}, then run kronik approve ${ID} --diff-hash ${held} --reason '...'`);
   }
   assert.equal(post.route, 'approve');
   if (body.diff_hash !== undefined && body.diff_hash !== held) {
@@ -187,7 +187,7 @@ async function main() {
     // keeps the session and the refusal, and keeps what was typed.
     await submit('promote', { dryRun: false, reason: 'ship it' });
     let error = await errorText();
-    assert.ok(error.includes('APPROVAL_REQUIRED') && error.includes('Read the diff, then run') && error.includes('docs: kronik explain APPROVAL_REQUIRED'), error);
+    assert.ok(error.includes('APPROVAL_REQUIRED') && error.includes(`kronik approve ${ID} --diff-hash ${CAUGHT_UP}`) && error.includes('docs: kronik explain APPROVAL_REQUIRED'), error);
     assert.equal(await evaluate(SHOWN_HASH), CAUGHT_UP, 'the page still shows the diff read before the promote');
     assert.deepEqual({ ...gets }, { proposal: 2, diff: 2 }, 'the proposal and its diff were not reloaded');
     assert.ok((await session()).startsWith('Authenticated session.'), 'the refusal signed out');

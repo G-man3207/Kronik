@@ -6,9 +6,11 @@ On a single node or a one-shard cluster, you can undo the newest deployment by r
 
 Use the returned proposal ID below. Review the diff, especially the external effects that cannot be undone. Approval (scope `approve`) is always required, even if policy says `allow`. Only promotion (scope `promote`) switches main to the old code and the state it would have produced.
 
-    kronik diff show r-470545e1b8f2 --md
-    kronik approve r-470545e1b8f2 --reason "reviewed the rollback diff"
+    kronik diff show r-470545e1b8f2
+    kronik approve r-470545e1b8f2 --diff-hash b3:... --reason "reviewed the rollback diff"
     kronik promote r-470545e1b8f2 --reason "undo the schema change"
+
+Replace `b3:...` with the full hash of the diff you reviewed. If it changed, review the new diff before approving.
 
 With more than one shard, Kronik refuses `--by-replay` with `NOT_IMPLEMENTED`. If replay is unavailable, propose a corrected version that keeps or raises the current schema version and promote it after review:
 

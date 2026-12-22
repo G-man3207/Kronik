@@ -864,6 +864,7 @@ async fn m3_endpoints() {
     assert!(id.starts_with("p-"));
     assert_eq!(v["proposal"]["policy"]["outcome"], "require_approval");
     assert!(v["proposal"].get("cluster").is_none());
+    let hash = v["proposal"]["diff_hash"].as_str().unwrap();
     let (s, v) = call(
         &api,
         "POST",
@@ -872,9 +873,10 @@ async fn m3_endpoints() {
     )
     .await;
     assert_eq!(s, 200, "{v}");
+    assert_eq!(v["request"]["diff_hash"], hash);
     assert_eq!(
         v["request"]["command"],
-        format!("kronik approve {id} --reason '...'")
+        format!("kronik approve {id} --diff-hash {hash} --reason '...'")
     );
     let (_, v) = call(&api, "GET", &format!("/v1/proposals/{id}"), Value::Null).await;
     assert_eq!(v["approval_requests"][0]["pending"], true, "{v}");

@@ -1296,6 +1296,16 @@ fn approve_names_the_diff_it_read() {
     // which is the proposal's, in full, with the command that approves it.
     let read = diff_hash();
     assert!(read.starts_with("b3:") && read.len() == 67, "{read}");
+    let approve = o
+        .stdout
+        .lines()
+        .map(str::trim_start)
+        .find(|line| line.starts_with("kronik approve "))
+        .unwrap();
+    assert_eq!(
+        approve,
+        format!("kronik approve {id} --diff-hash {read} --reason \"...\"")
+    );
     let o = d.run(&["diff", "show", &id]);
     assert_eq!(o.code, 0, "{o:?}");
     assert!(
@@ -1319,16 +1329,21 @@ fn approve_names_the_diff_it_read() {
     // Traffic arrives, and a real promote catches up and is refused: the
     // proposal's diff is another one now.
     traffic();
-    assert_error(
-        &d.run(&["promote", &id, "--reason", "ship it"]),
-        "APPROVAL_REQUIRED",
-    );
+    let refused = d.run(&["promote", &id, "--reason", "ship it"]);
+    assert_error(&refused, "APPROVAL_REQUIRED");
     let current = diff_hash();
     assert_ne!(current, read, "catch-up did not change the diff");
+    assert!(
+        refused.stderr.contains(&format!(
+            "kronik approve {id} --diff-hash {current} --reason"
+        )),
+        "{refused:?}"
+    );
 
     // An approval for the diff read before that promote: refused, and it
     // says the diff changed and which one the proposal holds now.
-    let stale = d.run(&["approve", &id, "--reason", "reviewed", "--diff-hash", &read]);
+    let args = approve.replace("\"...\"", "reviewed");
+    let stale = d.run(&args.split_whitespace().skip(1).collect::<Vec<_>>());
     assert_error(&stale, "APPROVAL_DIFF_MISMATCH");
     assert!(
         stale.stderr.contains("the diff of proposal ") && stale.stderr.contains(" changed: "),
@@ -1443,10 +1458,9 @@ fn proposal_status_suggests_approval_for_the_current_diff() {
     let info = || run(&["--json", "proposal", "wait", id]).json();
     approve();
     traffic();
-    assert_error(
-        &d.run(&["promote", id, "--reason", "ship", "--dry-run"]),
-        "APPROVAL_REQUIRED",
-    );
+    let dry = d.run(&["promote", id, "--reason", "ship", "--dry-run"]);
+    assert_error(&dry, "APPROVAL_REQUIRED");
+    assert!(!dry.stderr.contains("kronik approve"), "{dry:?}");
     let original = info();
     assert_eq!(original["status"], "approved");
     assert_eq!(original["diff_hash"], made["proposal"]["diff_hash"]);
@@ -1460,14 +1474,15 @@ fn proposal_status_suggests_approval_for_the_current_diff() {
     assert_ne!(caught["diff_hash"], original["diff_hash"]);
     assert_eq!(caught["approvals"][0]["diff_hash"], original["diff_hash"]);
     let status = || run(&["proposal", "status", id]).stdout;
-    let hint = format!("kronik approve {id} --reason");
+    let hash = caught["diff_hash"].as_str().unwrap();
+    let hint = format!("kronik approve {id} --diff-hash {hash} --reason");
     let before = status();
     assert!(before.contains("APPROVAL REQUIRED"), "{before}");
     assert!(before.contains(&hint), "{before}");
     approve();
     assert_eq!(info()["status"], "approved");
     let after = status();
-    assert!(!after.contains(&hint), "{after}");
+    assert!(!after.contains("kronik approve"), "{after}");
     assert!(after.contains(&format!("kronik promote {id}")), "{after}");
 }
 
@@ -2780,7 +2795,9 @@ fn rollback_by_replay_against_a_daemon() {
     assert_eq!(o.code, 0, "{o:?}");
     let rid = o.stdout.split_whitespace().nth(2).unwrap().to_owned();
     assert!(rid.starts_with("r-"), "{o:?}");
-    let approve = format!("         kronik approve {rid} --reason \"...\"\n");
+    let v = d.run(&["--json", "proposals", "show", &rid]).json();
+    let hash = v["diff_hash"].as_str().unwrap();
+    let approve = format!("         kronik approve {rid} --diff-hash {hash} --reason \"...\"\n");
     let promote = format!(
         "         kronik promote {rid} --reason \"...\"   (switches main's state and code)\n"
     );
@@ -2801,7 +2818,6 @@ fn rollback_by_replay_against_a_daemon() {
     ] {
         assert!(o.stdout.contains(&want), "{want}: {o:?}");
     }
-    let v = d.run(&["--json", "proposals", "show", &rid]).json();
     assert_eq!(v["rebase"]["rolled_back_epoch"].to_string(), epoch, "{v}");
     let check_status = |approval: &str| {
         for [noun, verb] in [

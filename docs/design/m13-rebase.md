@@ -29,8 +29,8 @@ record. Main's history stays as it was.
    code's state per actor against main's) plus `irreversible` (§5): main's
    external effects since the deployment that the old code would not have
    made in the same way. The policy is evaluated as for any proposal.
-3. `kronik approve r-...` is required: the switch needs an approval for the
-   diff even when the policy outcome is `allow`.
+3. `kronik approve r-... --diff-hash <hash> --reason "..."` is required:
+   the switch needs approval of the reviewed diff even when policy says `allow`.
 4. `kronik promote r-...` does the switch (§3): catch-up as promote does,
    then the fork's turns are written into main's log, then main pauses new
    turns for at most `rebase.max_pause` (2 s), the last root inputs are

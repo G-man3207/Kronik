@@ -67,6 +67,11 @@ until the v1.0 compatibility promise takes effect.
   instead of getting lost on the disabled button. A dry run returns
   focus to the button. Neither moves focus back if you moved away.
 
+- **Approval commands pin the reviewed diff (#2549).**
+  The CLI, MCP and approval requests now include `--diff-hash` even on
+  one shard. If catch-up changes the diff, the command records no approval
+  and returns `APPROVAL_DIFF_MISMATCH`. Review the new diff before retrying.
+
 - **The admin UI shows approval requests on the proposal (#2484).**
   Reviewers can see who requested approval, the full reason and whether
   each request is pending or answered without opening the JSON.

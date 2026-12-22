@@ -1219,14 +1219,10 @@ fn proposal_next(p: &ProposalInfo) -> String {
             if (rebase || p.policy["outcome"] == "require_approval")
                 && !p.approvals.iter().any(|a| a.diff_hash == p.diff_hash)
             {
-                cmds.push(if p.cluster.is_some() {
-                    format!(
-                        "kronik approve {id} --diff-hash {} --reason \"...\"",
-                        shell_quote(&p.diff_hash)
-                    )
-                } else {
-                    format!("kronik approve {id} --reason \"...\"")
-                });
+                cmds.push(format!(
+                    "kronik approve {id} --diff-hash {} --reason \"...\"",
+                    shell_quote(&p.diff_hash)
+                ));
             }
             let hint = if rebase {
                 "switches main's state and code"

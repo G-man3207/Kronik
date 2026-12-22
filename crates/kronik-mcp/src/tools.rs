@@ -361,7 +361,7 @@ const SPECS: &[Spec] = &[
             the model simulator can POST request data and examples to its provider even with \
             an empty live allowlist, except in a dry run. \
             Returns the proposal with its diff summary and policy outcome, and in `next` the exact \
-            commands that follow: a human runs `kronik approve` when the policy requires approval. \
+            commands that follow: keep `--diff-hash` on the human's approval command. \
             Without pii:read, turns that ran on pseudonyms are counted in `summary.pii_masked` \
             (differing) and `summary.pii_unverified` (identical, of changed code): they are not \
             verified, so the policy then requires approval (rule pii-masked-needs-approval).",
@@ -432,8 +432,8 @@ const SPECS: &[Spec] = &[
         title: "Ask a human to approve a proposal",
         scope: "propose",
         description: "Record a pending request for a human's approval of a proposal, with your \
-            reason as the evidence. Returns `request.command`, the exact command the human runs \
-            to approve; give it to them with the proposal id and a summary of the diff.",
+            reason as the evidence. Check `request.diff_hash` against the diff you reviewed \
+            before giving the human `request.command` and a summary. If it changed, review again.",
         mutates: true,
         dry_run: true,
         destructive: false,
@@ -979,23 +979,16 @@ fn with_next_commands(mut value: Value) -> Value {
         }
         (Some(id), Some(outcome)) => {
             let mut next = vec![format!("kronik diff show {id} --md")];
-            match outcome {
-                "allow" => next.push(format!("kronik promote {id} --reason '...'")),
-                "require_approval" => {
+            match (outcome, proposal["diff_hash"].as_str()) {
+                ("allow", _) => next.push(format!("kronik promote {id} --reason '...'")),
+                ("require_approval", Some(hash)) if !hash.is_empty() => {
                     let summary = &proposal["summary"];
                     let masked = ["pii_masked", "pii_unverified"]
                         .iter()
                         .map(|k| summary[*k].as_u64().unwrap_or(0))
                         .sum::<u64>();
-                    let mut approve = match (
-                        proposal["cluster"].is_object(),
-                        proposal["diff_hash"].as_str(),
-                    ) {
-                        (true, Some(hash)) => {
-                            format!("kronik approve {id} --diff-hash {hash} --reason '...'")
-                        }
-                        _ => format!("kronik approve {id} --reason '...'"),
-                    };
+                    let mut approve =
+                        format!("kronik approve {id} --diff-hash {hash} --reason '...'");
                     if masked > 0 {
                         approve.push_str(&format!("  # {masked} pii-masked turns were not verified: re-run the proposal with a pii:read token first"));
                     }
@@ -1235,10 +1228,11 @@ mod tests {
     #[test]
     fn a_dry_run_proposal_is_proposed_again_not_promoted() {
         let id = "p-7h3k2a9c1d0e";
+        let hash = format!("b3:{}", "ab".repeat(32));
         let next = |dry_run: bool, outcome: &str| {
             with_next_commands(json!({
                 "dry_run": dry_run,
-                "proposal": {"id": id, "policy": {"outcome": outcome}, "summary": {}}
+                "proposal": {"id": id, "policy": {"outcome": outcome}, "summary": {}, "diff_hash": hash}
             }))["next"]
                 .clone()
         };
@@ -1255,7 +1249,7 @@ mod tests {
             assert!(!step.contains(id), "{outcome}: {step}");
         }
         let show = format!("kronik diff show {id} --md");
-        let approve = format!("kronik approve {id} --reason '...'");
+        let approve = format!("kronik approve {id} --diff-hash {hash} --reason '...'");
         let promote = format!("kronik promote {id} --reason '...'");
         assert_eq!(next(false, "allow"), json!([show, promote]));
         assert_eq!(
@@ -1263,5 +1257,15 @@ mod tests {
             json!([show, approve, promote])
         );
         assert_eq!(next(false, "deny"), json!([show]));
+    }
+
+    #[test]
+    fn no_approval_command_without_a_reviewable_diff_hash() {
+        for hash in [Value::Null, json!("")] {
+            let result = with_next_commands(json!({
+                "proposal": {"id": "p-1", "policy": {"outcome": "require_approval"}, "diff_hash": hash}
+            }));
+            assert_eq!(result["next"], json!(["kronik diff show p-1 --md"]));
+        }
     }
 }

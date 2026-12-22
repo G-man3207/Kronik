@@ -225,6 +225,26 @@ impl Proposal {
         self.decode(&self.unchanged)
     }
 
+    fn approval_required(&self, dry_run: bool) -> ApiError {
+        let id = &self.id;
+        let need = if self.rebase.is_some() {
+            format!("a rollback via replay switches main's state and needs an approval for {id}")
+        } else {
+            format!(
+                "proposal {id} needs an approval for this diff ({})",
+                fired_names(&self.policy)
+            )
+        };
+        ApiError::new(ErrorCode::ApprovalRequired, need).with_hint(if dry_run {
+            "Run promote without --dry-run to save the updated diff for review.".to_owned()
+        } else {
+            format!(
+                "Review kronik diff show {id}, then run kronik approve {id} --diff-hash {} --reason '...'",
+                self.diff_hash
+            )
+        })
+    }
+
     fn changed_targets(&self, d: &diff::Diff, hash: &str) -> BTreeSet<String> {
         let mut out: BTreeSet<String> = d
             .grounding
@@ -2181,19 +2201,7 @@ impl Proposals {
                 self.save(meta, Some(&bytes))?;
                 self.save_samples(id, live, &d).await?;
             }
-            let need = if rebase {
-                "a rollback via replay switches main's state and needs an approval for this diff"
-                    .to_owned()
-            } else {
-                format!(
-                    "proposal {id} needs an approval for this diff ({})",
-                    fired_names(&policy)
-                )
-            };
-            return Err(ApiError::new(
-                ErrorCode::ApprovalRequired,
-                format!("{need}; run: kronik approve {id} --reason '...'"),
-            ));
+            return Err(meta.approval_required(dry_run));
         }
         Ok((d, bytes, policy))
     }
@@ -3008,14 +3016,10 @@ impl Proposals {
         meta.diff_hash = diff::diff_hash(&bytes);
         meta.verified_through_lsn = d.summary.verified_through_lsn;
         meta.cluster = d.base.cluster;
-        let mut command = if meta.cluster.is_some() {
-            format!(
-                "kronik approve {id} --diff-hash {} --reason '...'",
-                meta.diff_hash
-            )
-        } else {
-            format!("kronik approve {id} --reason '...'")
-        };
+        let mut command = format!(
+            "kronik approve {id} --diff-hash {} --reason '...'",
+            meta.diff_hash
+        );
         let masked = ["pii_masked", "pii_unverified"]
             .iter()
             .map(|k| meta.summary[*k].as_u64().unwrap_or(0))

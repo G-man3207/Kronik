@@ -101,10 +101,10 @@ An agent can record a pending request and hand the returned exact human command
 to an approver. This does not itself approve/promote the proposal or bypass
 policy. Inspect the real diff first and give the observed evidence in `reason`.
 Replace the illustrative proposal id with one from the actual installation.
-On a multi-shard proposal, compare `request.diff_hash` and
-`request.cluster.windows` with the proposal you reviewed. If the hash
-changed, read the diff again. Use the returned `request.command` with
-its `--diff-hash`, not an approval of whichever diff is current later.
+Compare `request.diff_hash` with the hash you reviewed and, on a multi-shard
+proposal, compare `request.cluster.windows` too. If either changed, review
+the new diff before handing it over. Keep `--diff-hash` in `request.command`.
+On `APPROVAL_DIFF_MISMATCH`, review the diff again before approving the new hash.
 
 ```http
 POST /v1/proposals/p-7h3k2a9c1d0e/request-approval HTTP/1.1
