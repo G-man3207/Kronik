@@ -6,6 +6,11 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Replay keeps the cause of a failed actor call (#2541).** A replay
+  stopped by a missing prerequisite, a missing key, erased data or corrupt
+  state now reports the same error code and recovery hint whether the
+  failure happened in the first actor or one it called.
+
 - **Kronik rejects invalid `[gateway] idempotency_header` names (#2466).**
   A name with a trailing space or colon could silently disable retry
   protection. `kronik serve` now stops with `BAD_REQUEST`. Use the header

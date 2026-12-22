@@ -1550,6 +1550,20 @@ impl Runner {
         if let [lsn] = order.as_slice() {
             self.wait_for_position(*lsn).await;
         }
+        let mut out = match run {
+            Ok(out) if out.pool_exhausted => {
+                let _ = lock(&sql).end(false, &[] as &[(&str, &[u8])]);
+                return Err(ReplayError::Unavailable(out.outcome.message));
+            }
+            Ok(out) => out,
+            Err(e) => {
+                let _ = lock(&sql).end(false, &[] as &[(&str, &[u8])]);
+                return Err(lock(&gate.state)
+                    .callee_stopped
+                    .take()
+                    .unwrap_or_else(|| run_error(e, &self.setup.privacy.sealer)));
+            }
+        };
         // What the turn's blob reads met (M25 §9): an erased subject's blob
         // makes it unverifiable, a pseudonym in a `--no-pii` fork masked.
         let (blob_erased, blob_masked) = blob_host.as_ref().map_or((false, false), |host| {
@@ -1565,28 +1579,6 @@ impl Runner {
                 "naming the fork turn's blobs: {e}"
             )));
         }
-        // The engine's instance pool had no room for the turn, or for a
-        // callee it called: the turn did not run, so its outcome is not the
-        // code's. The replay stops as one that could not run, never with a
-        // difference. So does a callee that read a missing blob.
-        let callee = lock(&gate.state).callee_stopped.take();
-        let stopped = callee.or_else(|| match &run {
-            Ok(out) if out.pool_exhausted => {
-                Some(ReplayError::Unavailable(out.outcome.message.clone()))
-            }
-            _ => None,
-        });
-        if let Some(error) = stopped {
-            let _ = lock(&sql).end(false, &[] as &[(&str, &[u8])]);
-            return Err(error);
-        }
-        let mut out = match run {
-            Ok(o) => o,
-            Err(e) => {
-                let _ = lock(&sql).end(false, &[] as &[(&str, &[u8])]);
-                return Err(run_error(e, &self.setup.privacy.sealer));
-            }
-        };
         drop(out.sql.take());
         let mut gs = std::mem::take(&mut *lock(&gate.state));
         let secrets = &gs.secrets;
@@ -2083,9 +2075,7 @@ struct GateState {
     /// A callee the replay could not verify ([`ForkTurn::erased`]): what it
     /// answered need not be what production's answered.
     unverified_callee: bool,
-    /// Why a callee could not run ([`ReplayError::Unavailable`],
-    /// [`ReplayError::BlobMissing`]): the caller could not either, and the
-    /// replay stops with that.
+    /// The original error to return when a callee stops the replay.
     callee_stopped: Option<ReplayError>,
 }
 
@@ -3887,11 +3877,8 @@ impl ReplayGate {
             .map_err(|e| {
                 // A callee that could not run: neither can its caller,
                 // whose turn stops here (`Runner::run_turn`).
-                let host = GateError::Host(e.to_string());
-                if matches!(e, ReplayError::Unavailable(_) | ReplayError::BlobMissing(_)) {
-                    lock(&self.state).callee_stopped = Some(e);
-                }
-                host
+                lock(&self.state).callee_stopped = Some(e);
+                GateError::Host("replay stopped in a callee".into())
             })?;
             let o =
                 turn.record.outcome.take().ok_or_else(|| {

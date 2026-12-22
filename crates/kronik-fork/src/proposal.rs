@@ -523,6 +523,9 @@ fn replay_error(e: replay::ReplayError) -> ApiError {
                  it persists.",
             )
         }
+        e @ replay::ReplayError::Store(kronik_store::StoreError::Corrupt(_)) => {
+            ApiError::new(ErrorCode::StorageCorrupt, e.to_string())
+        }
         e => internal(e),
     }
 }

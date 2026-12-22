@@ -15,6 +15,7 @@ use std::time::Duration;
 use common::*;
 use kronik_blob::{BlobId, Space, SweepOptions};
 use kronik_core::env::test_fs::{FsCall, Then, hooked};
+use kronik_core::error::ErrorCode;
 use kronik_core::ids::ActorRef;
 use kronik_fork::diff::{DiffOptions, Mode};
 use kronik_fork::proposal::{Proposals, ProposeRequest};
@@ -1020,6 +1021,60 @@ fn the_upgrade_check_replays_blob_turns_and_leaves_no_space_behind() {
         .filter(|name| name.starts_with("upgrade-"))
         .collect();
     assert!(spaces.is_empty(), "the check left {spaces:?}");
+}
+
+#[test]
+fn fork_calls_preserve_key_erasure_and_storage_errors() {
+    let dir = tempdir();
+    let p = blob_node(dir.path());
+    let props = Arc::new(Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap());
+    new_fork(&p, &props, "probe", p.settle(), false, None);
+    let send = |name: &str, blob: &pb::BlobRef| {
+        let actor = ActorRef::parse("media/a").unwrap();
+        let mut message = msg(name, "");
+        message.blobs.push(blob.clone());
+        p.rt.block_on(props.fork_send("probe", actor, message, p.owner()))
+    };
+
+    let source_dir = tempdir();
+    let source = Proc::open(source_dir.path(), NodeConfig::default());
+    source
+        .rt
+        .block_on(source.node.set_privacy_mode(
+            pb::PrivacyState::On,
+            audit(),
+            false,
+            source.owner(),
+        ))
+        .unwrap();
+    let sealed = subject_upload(&source, dir.path(), "user:1", b"sealed");
+    let missing = send("sum", &sealed).unwrap_err();
+    assert_eq!(missing.code, ErrorCode::KeystoreIncomplete);
+    assert!(
+        missing
+            .hint
+            .as_deref()
+            .unwrap()
+            .contains("kronik integrity")
+    );
+    assert_eq!(send("call?op=sum", &sealed).unwrap_err(), missing);
+
+    p.node.sealer().erase("user:1", 2).unwrap();
+    let erased = send("sum", &sealed).unwrap_err();
+    assert_eq!(erased.code, ErrorCode::SubjectErased);
+    assert!(erased.hint.as_deref().unwrap().contains("cannot be read"));
+    assert_eq!(send("call?op=sum", &sealed).unwrap_err(), erased);
+
+    let mut blob = upload(&p, dir.path(), b"plain");
+    send("info", &blob).unwrap();
+    blob.size += 1;
+    let corrupt = send("info", &blob).unwrap_err();
+    assert_eq!(corrupt.code, ErrorCode::StorageCorrupt);
+    assert_eq!(
+        corrupt.hint.as_deref(),
+        Some(ErrorCode::StorageCorrupt.hint())
+    );
+    assert_eq!(send("call?op=info", &blob).unwrap_err(), corrupt);
 }
 
 /// A node that ran `op` with an upload as its body, and the LSN before that
