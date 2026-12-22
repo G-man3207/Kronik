@@ -252,6 +252,9 @@ fn simulators_label_every_synthetic_answer() {
     check_fallback(|schema| *schema = json!(false));
     check_fallback(|schema| schema["properties"]["amount"]["enum"] = json!([-2, -1]));
     check_fallback(|schema| {
+        *schema = json!({"type": "array", "minItems": 5000, "items": {"required": ["id"]}});
+    });
+    check_fallback(|schema| {
         *schema = json!({"allOf": [
             schema, {"type": "object", "properties": {"amount": {"const": -1}}}
         ]});

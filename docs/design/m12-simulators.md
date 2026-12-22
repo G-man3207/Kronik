@@ -126,7 +126,10 @@ with it, so `trace` and `GET /v1/turns/<fork>:<lsn>` show it.
 - An `object` fills every property in name order (required ones
   and optional ones alike, except an optional property that refers back to
   a `$ref` being generated) and gives a `required` name without a property
-  schema an empty object, `array` gives `minItems` items, or one when
+  schema an empty object. The name counts toward the byte limit and the
+  empty object toward the value limit. A value already supplied by an
+  `allOf` branch is not counted again just because it is required.
+  An `array` gives `minItems` items, or one when
   `minItems` is absent or 0 (none when `maxItems` is 0 or the items refer
   back to a `$ref` being generated), `string` honors `format` (`date-time`,
   `date`, `uuid`, `email`, `uri`, `url`) and `minLength`/`maxLength`,
