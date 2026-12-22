@@ -413,7 +413,7 @@ A secret handle refers to a secret by its name. The guest names the secret in a 
 
 `kronik secret set` reads the value from stdin and never shows it again:
 
-    kronik secret set <name>
+    kronik secret set <name> --reason "rotate the service credential"
     kronik secret list
 
 See also: [`capability`](#capability), [`effect`](#effect).
@@ -464,7 +464,7 @@ Privacy mode is a switch that the operator controls; turning it on writes a `Pri
 
     kronik privacy mode on --reason "..."
     kronik privacy erase user:123 --reason "..."
-    kronik privacy reseal
+    kronik privacy reseal --reason "seal history written before privacy mode"
 
 See also: [`subject`](#subject), [`sealed-value`](#sealed-value), [`SUBJECT_ERASED`](../errors.md#subject_erased).
 
@@ -524,7 +524,7 @@ On a single node, a data directory written by another engine starts only after `
 
     kronik upgrade check --window 6h --config /etc/kronik/kronik.toml
 
-On a cluster member, the check replays this member's copy of every shard and writes one report for each. A shard's node starts on another engine's history only with the passing report of that shard, and records its own `engine upgrade`; a member without it does not run that shard. The reports are local, not replicated, and each is of one shard and one log. `kronik upgrade roll --binary <PATH>` changes a cluster's members in turn, the leader of shard 0 last: it drains each one, runs this check on it with the new binary, switches it and checks its health before the next, and rolls back the members it switched when a step fails.
+On a cluster member, the check replays this member's copy of every shard and writes one report for each. A shard's node starts on another engine's history only with the passing report of that shard, and records its own `engine upgrade`; a member without it does not run that shard. The reports are local, not replicated, and each is of one shard and one log. `kronik upgrade roll --binary <PATH> --reason "upgrade the cluster engine"` changes a cluster's members in turn, the leader of shard 0 last: it drains each one, runs this check on it with the new binary, switches it and checks its health before the next, and rolls back the members it switched when a step fails.
 
 See also: [`snapshot`](#snapshot), [`ENGINE_VERSION_MISMATCH`](../errors.md#engine_version_mismatch), [`ENGINE_UPGRADE_DIVERGED`](../errors.md#engine_upgrade_diverged).
 

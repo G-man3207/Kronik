@@ -278,7 +278,7 @@ class DocumentationSurfaceTest(unittest.TestCase):
     kronik fork create --reason "..." then kronik replay <fork> --reason "..."
     kronik preview delete --reason "  "
 """
-        errors = list(SURFACE["recovery_errors"](body, helps))
+        errors = list(SURFACE["explain_errors"](body, helps))
         self.assertIn("kronik preview delete <id>: missing --reason", errors)
         self.assertIn("kronik preview create <proposal>: missing --reason", errors)
         self.assertIn('kronik fork create --reason "...": missing --at', errors)
@@ -295,7 +295,45 @@ The `kronik fork create` command starts a fork:
 
     kronik fork create --at <lsn> --reason "replay inputs"
 """
-        self.assertEqual(list(SURFACE["recovery_errors"](body, helps)), [])
+        self.assertEqual(list(SURFACE["explain_errors"](body, helps)), [])
+
+    def test_concept_examples_need_reasons_even_without_placeholders(self):
+        helps = {
+            ("secret", "set"): "Usage: kronik secret set [OPTIONS] <NAME>\n  --reason <REASON>",
+            ("privacy", "reseal"): "Usage: kronik privacy reseal [OPTIONS]\n  --reason <REASON>",
+            ("upgrade", "roll"): "Usage: kronik upgrade roll [OPTIONS] --binary <PATH>\n  --binary <PATH>\n  --reason <REASON>",
+        }
+        body = """`kronik secret set` reads the value from stdin:
+
+    kronik secret set <name>
+    kronik privacy reseal
+
+Run `kronik upgrade roll --binary <PATH>` on the leader.
+"""
+        self.assertCountEqual(SURFACE["explain_errors"](body, helps), [
+            "kronik secret set <name>: missing --reason",
+            "kronik privacy reseal: missing --reason",
+            "kronik upgrade roll --binary <PATH>: missing --reason",
+        ])
+
+    def test_agent_guide_checks_wrapped_inline_and_fenced_commands(self):
+        helps = {
+            ("replay",): "Usage: kronik replay [OPTIONS] <FORK>\n  --reason <REASON>",
+            ("promote",): "Usage: kronik promote [OPTIONS] <PROPOSAL>\n  --reason <REASON>",
+        }
+        body = """Run `kronik replay
+<name>` or `kronik replay trial` to see the diff.
+
+```text
+kronik replay trial --reason 'review changes'
+kronik promote p-1
+```
+"""
+        self.assertCountEqual(SURFACE["explain_errors"](body, helps), [
+            "kronik replay <name>: missing --reason",
+            "kronik replay trial: missing --reason",
+            "kronik promote p-1: missing --reason",
+        ])
 
     def test_recovery_requires_one_limit_not_every_limit(self):
         helps = {("limits", "set"): """Usage: kronik limits set [OPTIONS] <--fuel <N>|--memory <SIZE>> <KIND>
@@ -303,9 +341,9 @@ The `kronik fork create` command starts a fork:
   --memory <SIZE>
   --reason <REASON>"""}
         valid = '    kronik limits set billing --memory 64Mi --reason "larger reports"'
-        self.assertEqual(list(SURFACE["recovery_errors"](valid, helps)), [])
+        self.assertEqual(list(SURFACE["explain_errors"](valid, helps)), [])
         invalid = valid.replace(" --memory 64Mi", "")
-        self.assertEqual(list(SURFACE["recovery_errors"](invalid, helps)),
+        self.assertEqual(list(SURFACE["explain_errors"](invalid, helps)),
                          [f"{invalid.strip()}: missing --fuel|--memory"])
 
     def test_cluster_security_guide_identifies_credentials_written_at_join(self):

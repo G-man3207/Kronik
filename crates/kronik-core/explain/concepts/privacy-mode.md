@@ -2,6 +2,6 @@ Privacy mode is a switch that the operator controls; turning it on writes a `Pri
 
     kronik privacy mode on --reason "..."
     kronik privacy erase user:123 --reason "..."
-    kronik privacy reseal
+    kronik privacy reseal --reason "seal history written before privacy mode"
 
 See also: `subject`, `sealed-value`, `SUBJECT_ERASED`.

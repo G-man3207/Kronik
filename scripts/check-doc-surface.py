@@ -170,9 +170,12 @@ def help_output(binary, arguments):
         return help_bytes.decode("utf-8")
 
 
+CLI_FENCES = ("", "sh", "bash", "shell", "text", "console")
+
+
 def command_example(body, command, binary=None):
     for language, example in fences(body):
-        if language not in ("", "sh", "bash", "shell", "text", "console"):
+        if language not in CLI_FENCES:
             continue
         for line in example.replace("\\\n", " ").splitlines():
             try:
@@ -548,19 +551,27 @@ def unknown_flags(text, helps):
     return sorted(set(FLAG.findall(text)) - known)
 
 
-def recovery_commands(body):
-    """The catalog embeds API hints and the command examples from `kronik explain`."""
+def explain_commands(body):
+    """Yield each command and whether it is a code span in prose rather than a hint or block."""
+    body = body.replace("\\\n", " ")
     for line in body.splitlines():
         if line.startswith("    kronik "):
-            yield from re.split(r" then (?=kronik )", line.strip())
-        for example in re.findall(r"`(kronik [^`]+)`", line):
-            if line.startswith("Default hint: ") or "<" in example:
-                yield example
+            for example in re.split(r" then (?=kronik )", line.strip()):
+                yield example, False
+    for language, block in fences(body):
+        if language in CLI_FENCES:
+            for line in block.splitlines():
+                command = line.strip().removeprefix("$ ")
+                if command.startswith("kronik "):
+                    yield command, False
+    for span in re.finditer(r"`(kronik\s+[^`]+)`", body):
+        start = body.rfind("\n", 0, span.start()) + 1
+        yield span[1].replace("\n", " "), not body.startswith("Default hint: ", start)
 
 
-def recovery_errors(body, helps):
+def explain_errors(body, helps):
     """Check CLI usage plus the runtime reason requirement (GC dry runs are reads)."""
-    for example in recovery_commands(body):
+    for example, prose in explain_commands(body):
         try:
             words = shlex.split(example)
         except ValueError as error:
@@ -571,6 +582,9 @@ def recovery_errors(body, helps):
         command = next((name for name in helps if tuple(words[1:1 + len(name)]) == name), None)
         if not command:
             yield f"{example}: unknown command"
+            continue
+        arguments = words[1 + len(command):]
+        if prose and all(FLAG.fullmatch(arg) for arg in arguments):
             continue
         help_text = helps[command]
         usage = re.search(r"^Usage: (.+)$", help_text, re.MULTILINE)
@@ -583,7 +597,7 @@ def recovery_errors(body, helps):
         if "--reason" in options and not (command == ("blobs", "gc") and "--dry-run" in words):
             required.append("--reason")
         supplied = set()
-        args = iter(words[1 + len(command):])
+        args = iter(arguments)
         for arg in args:
             flag, equals, value = arg.partition("=")
             if flag in options:
@@ -731,6 +745,9 @@ def check(root, binary):
             token = re.escape(interface.replace("-", "_")) + r"(?:::|\.)" + re.escape(function.replace("-", "_")) + r"\s*\("
         if not any(language != "wit" and re.search(token, example) for language, example in fences(body)):
             missing.append("WIT usage example: " + interface + "." + function)
+    for document in ("docs/concepts/glossary.md", "docs/AGENT_GUIDE.md"):
+        missing.extend(f"{document}: {problem}" for problem in explain_errors(
+            (root / document).read_text(), helps))
     error_source = (root / "crates/kronik-core/src/error.rs").read_text()
     errors = re.findall(r'^\s+[A-Za-z][A-Za-z0-9]*\s*=\s*"([A-Z][A-Z0-9_]*)",\s*\d+,', error_source, re.MULTILINE)
     if not errors or len(errors) != len(set(errors)):
@@ -739,7 +756,7 @@ def check(root, binary):
     error_examples = sections((root / "docs/reference/error-examples.md").read_text())
     for error in errors:
         body = error_docs.get(error, "")
-        missing.extend(f"Error recovery {error}: {problem}" for problem in recovery_errors(body, helps))
+        missing.extend(f"Error recovery {error}: {problem}" for problem in explain_errors(body, helps))
         example_body = error_examples.get(error, "")
         action = any(command != ["explain"] and command_example(example_body, command, binary)
                      for command in cli)
