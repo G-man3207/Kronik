@@ -308,11 +308,9 @@ impl Two {
             }),
             ..NodeConfig::default()
         };
-        // Shard 0's node starts without waiting for a barrier.
-        link.shards.store(1, Ordering::SeqCst);
+        link.shards.store(2, Ordering::SeqCst);
         let env = Env::real(tokio::runtime::Handle::current());
         let zero = kronik_sched::start_local(env.clone(), dir, config.clone()).await?;
-        link.shards.store(2, Ordering::SeqCst);
         let one = kronik_sched::start_shard(
             env,
             &dir.join("shards/1"),

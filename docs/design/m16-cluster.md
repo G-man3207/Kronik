@@ -606,6 +606,11 @@ ADR 0171 records the decisions; this is how they run.
    shard leaves the compensation held. A committed call releases it once;
    a failed call or a durable decision not to run it drops it. The caller
    records the decision, not a turn for the other shard's actor (ADR 0225).
+   On startup the caller looks up unresolved compensations by index.
+   Later passes pick up only new releases, including those for older
+   calls that timed out. Only remote compensations stay on the retry
+   list. A dead letter stays there until a resend succeeds, even if the
+   caller was offline when it succeeded.
 
    `GET /v1/orphans` lists the callers' orphans across the shards.
    A compensation stays `pending` until its outcome reaches the caller.
