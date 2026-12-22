@@ -3152,6 +3152,12 @@ Replaces the policy rules with the rules in a TOML file. Rules that do not
 parse are refused with `BAD_REQUEST`. It replaces every rule: `strict.toml`
 below has only `any-change`, so the default rules no longer apply.
 
+The file may contain at most 64 KiB of UTF-8, including comments and
+whitespace, and 64 `[[rule]]` and `[[guard]]` entries in total. These
+limits also apply to `policy test` and to policies set by older versions.
+If the recorded policy is too large, replace it with a smaller file;
+Kronik never drops entries or falls back to the defaults.
+
 ```text
 $ cat strict.toml
 [[rule]]

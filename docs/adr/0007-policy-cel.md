@@ -133,3 +133,13 @@ reruns this evaluation. `kronik-policy` fills the gaps:
 - The `cel` version is part of how policies behave. Upgrading it means
   rerunning `crates/kronik-policy/tests` and the stack measurements behind
   the limits, and amending this ADR.
+
+## Amendment: bound the whole policy file (#2607)
+
+`policy test` accepts caller-supplied TOML with the `read` scope. A limit
+on each `when` alone does not bound how many expressions a request can
+compile. Reject more than 64 KiB before parsing TOML and more than 64
+rules and guards combined before compiling any `when`. That leaves room
+for several times the six default rules and two default guards. The same
+limits apply to recorded policies: refuse an oversized policy rather than
+silently dropping a rule. This does not meter evaluation within a rule.

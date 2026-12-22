@@ -178,6 +178,11 @@ until the v1.0 compatibility promise takes effect.
   a member received a new subject's key while replaying its part of the
   window. Erasures still invalidate the result.
 
+- **Policy files are limited to 64 KiB and 64 rules and guards combined
+  (#2607).** `policy test` and `policy set` return `BAD_REQUEST` before
+  compiling any expression if either limit is exceeded. The limits also
+  apply to recorded policies. Replace a larger policy before upgrading.
+
 - **The API hides recorded credential headers from every caller (#2545).**
   `pii:read`, `admin` and the local socket no longer reveal them in turns,
   diffs or `policy test`. WebSocket accepts show the selected position,

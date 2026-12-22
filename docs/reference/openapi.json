@@ -6805,6 +6805,7 @@
             "description": "Required: missing or blank answers REASON_REQUIRED."
           },
           "rules_toml": {
+            "description": "At most 64 KiB of UTF-8 and 64 rules and guards combined.",
             "type": "string"
           }
         },
@@ -6845,7 +6846,7 @@
           },
           "rules_toml": {
             "default": null,
-            "description": "Rules to test; the rules in force when absent.",
+            "description": "Rules to test; the rules in force when absent.\nAt most 64 KiB of UTF-8 and 64 rules and guards combined.",
             "type": [
               "string",
               "null"

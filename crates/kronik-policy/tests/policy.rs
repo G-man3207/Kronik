@@ -5,7 +5,7 @@
 
 use kronik_policy::{
     Action, DEFAULT_GUARDS_TOML, DEFAULT_RULES_TOML, Evaluation, Fired, FiredGuard, GuardAction,
-    PII_MASKED_RULE, PolicyError, Rule, RuleSet,
+    MAX_POLICY_BYTES, MAX_POLICY_ENTRIES, PII_MASKED_RULE, PolicyError, Rule, RuleSet,
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -517,6 +517,41 @@ name = "changed"
     );
     let diff = fixture_named("diff-introduced-error.json");
     assert_eq!(fired(&set.evaluate(&diff)), [("changed", Action::Allow)]);
+}
+
+#[test]
+fn policy_size_is_checked_in_bytes_before_parsing_toml() {
+    let mut text = format!("#{}\n", "é".repeat(MAX_POLICY_BYTES / 2 - 1));
+    assert_eq!(text.len(), MAX_POLICY_BYTES);
+    assert!(RuleSet::parse_toml(&text).unwrap().rules.is_empty());
+    text.push('[');
+    let error = parse_error(&text);
+    assert!(error.limit_exceeded, "{error}");
+    assert!(
+        error
+            .message
+            .contains(&format!("at most {MAX_POLICY_BYTES}"))
+    );
+}
+
+#[test]
+fn rules_and_guards_share_one_limit_checked_before_the_first_when() {
+    let rules: String = (0..MAX_POLICY_ENTRIES)
+        .map(|i| format!("[[rule]]\nname = 'r{i}'\nwhen = 'true'\naction = 'deny'\n"))
+        .collect();
+    let set = RuleSet::parse_toml(&rules).unwrap();
+    assert_eq!(set.evaluate(&json!({})).fired.len(), MAX_POLICY_ENTRIES);
+
+    let invalid = rules.replacen("'true'", "'('", 1);
+    assert!(parse_error(&invalid).message.starts_with("invalid `when`"));
+    let guard = "guard = [{ name = 'g', when = 'true', action = 'alert' }]\n";
+    let error = parse_error(&format!("{guard}{invalid}"));
+    assert!(error.limit_exceeded, "{error}");
+    assert!(
+        error
+            .message
+            .contains(&format!("at most {MAX_POLICY_ENTRIES}"))
+    );
 }
 
 #[test]

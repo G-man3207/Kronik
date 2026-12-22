@@ -625,6 +625,59 @@ fn old_partial_approvals_do_not_acquire_cluster_coverage() {
     assert!(status["approvals"][0].get("cluster").is_none());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_policies_are_refused_before_diff_lookup_or_storage() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = start_node(dir.path()).await;
+    let proposals =
+        kronik_fork::proposal::Proposals::open(node.clone(), dir.path().to_path_buf()).unwrap();
+    let reader = Api::new(node.clone())
+        .with_authenticator(Arc::new(common::Reader(node.clone())))
+        .with_proposals(Arc::new(proposals));
+    let admin = Api::new(node.clone());
+    let guards: String = (0..=kronik_policy::MAX_POLICY_ENTRIES)
+        .map(|i| format!("[[guard]]\nname = 'g{i}'\nwhen = 'true'\naction = 'alert'\n"))
+        .collect();
+    let oversized = " ".repeat(kronik_policy::MAX_POLICY_BYTES + 1);
+    for text in [&guards, &oversized] {
+        let test = json!({"proposal": "missing", "rules_toml": text});
+        let set = json!({"reason": "replace", "rules_toml": text});
+        for (s, v) in [
+            call(&reader, "POST", "/v1/policy/test", test).await,
+            call(&admin, "PUT", "/v1/policy", set).await,
+        ] {
+            assert_eq!(
+                (s, &v["error"]["code"]),
+                (400, &json!("BAD_REQUEST")),
+                "{v}"
+            );
+        }
+    }
+    let (_, v) = call(&admin, "GET", "/v1/policy", Value::Null).await;
+    assert_eq!(v["default"], true, "{v}");
+
+    node.set_policy(
+        &guards,
+        Default::default(),
+        false,
+        node.local_operator_authority().unwrap(),
+    )
+    .await
+    .unwrap();
+    let test = json!({"proposal": "missing"});
+    for (s, v) in [
+        call(&reader, "GET", "/v1/policy", Value::Null).await,
+        call(&reader, "POST", "/v1/policy/test", test).await,
+    ] {
+        assert_eq!(
+            (s, &v["error"]["code"]),
+            (400, &json!("BAD_REQUEST")),
+            "{v}"
+        );
+        assert!(v["error"]["hint"].as_str().unwrap().contains("policy set"));
+    }
+}
+
 /// The M3 endpoints (m3-fork §9): forks, replay, diffs, proposals,
 /// approval, promote, rollback and policy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
