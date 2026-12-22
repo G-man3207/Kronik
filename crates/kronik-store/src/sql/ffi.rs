@@ -27,6 +27,8 @@ use kronik_core::sync::lock;
 use rusqlite::Connection;
 use rusqlite::ffi;
 
+use super::ApplyError;
+
 /// Milliseconds between the Julian-day epoch and the Unix epoch, as used by
 /// SQLite's `xCurrentTimeInt64` (`24405875 * 8640000`).
 const UNIX_EPOCH_JULIAN_MS: i64 = 210_866_760_000_000;
@@ -456,7 +458,7 @@ pub fn split<K: Ord + Clone>(
 /// Combines changesets into one. Applying that once checks foreign keys
 /// after every part, which separate applies do not. Changes of one primary
 /// key are merged; a turn's split never puts one row in two parts.
-pub fn combine(parts: &[&[u8]]) -> Result<Vec<u8>, String> {
+pub fn combine(parts: &[&[u8]]) -> rusqlite::Result<Vec<u8>> {
     struct Group(*mut ffi::sqlite3_changegroup);
     impl Drop for Group {
         fn drop(&mut self) {
@@ -472,7 +474,7 @@ pub fn combine(parts: &[&[u8]]) -> Result<Vec<u8>, String> {
         let mut raw = ptr::null_mut();
         let rc = ffi::sqlite3changegroup_new(&mut raw);
         if rc != ffi::SQLITE_OK {
-            return Err(format!("sqlite3changegroup_new: {rc}"));
+            return Err(rc_err(rc, "sqlite3changegroup_new"));
         }
         let group = Group(raw);
         for part in parts {
@@ -482,20 +484,20 @@ pub fn combine(parts: &[&[u8]]) -> Result<Vec<u8>, String> {
                 part.as_ptr().cast_mut().cast(),
             );
             if rc != ffi::SQLITE_OK {
-                return Err(format!("sqlite3changegroup_add: {rc}"));
+                return Err(rc_err(rc, "sqlite3changegroup_add"));
             }
         }
         let (mut n, mut p) = (0, ptr::null_mut());
         let rc = ffi::sqlite3changegroup_output(group.0, &mut n, &mut p);
         if rc != ffi::SQLITE_OK {
-            return Err(format!("sqlite3changegroup_output: {rc}"));
+            return Err(rc_err(rc, "sqlite3changegroup_output"));
         }
         Ok(take_buffer(p, n))
     }
 }
 
 struct ApplyCtx {
-    conflicts: Vec<String>,
+    conflict: Option<(c_int, String)>,
     /// A foreign-key violation is left in place. The caller checks it.
     /// Other conflicts still abort: the omitted changeset of an erased
     /// subject cannot be applied (ADR 0160).
@@ -532,7 +534,7 @@ unsafe extern "C" fn on_conflict(
                 .map(|c| format!("{} {:?}", c.table, c.op))
                 .unwrap_or_default()
         };
-        ctx.conflicts.push(format!("{what} on {detail}"));
+        ctx.conflict = Some((kind, format!("{what} on {detail}")));
         // The target must be in exactly the expected state (production
         // apply, rebuild, roll-forward): any conflict is divergence.
         ffi::SQLITE_CHANGESET_ABORT
@@ -542,7 +544,7 @@ unsafe extern "C" fn on_conflict(
 /// Applies a changeset inside the caller's transaction. Foreign-key actions
 /// are suppressed (their effects are already in the changeset). Any
 /// conflict aborts the apply and is returned as an error.
-pub fn apply(conn: &Connection, cs: &[u8]) -> Result<(), String> {
+pub fn apply(conn: &Connection, cs: &[u8]) -> Result<(), ApplyError> {
     apply_in(conn, cs, false)
 }
 
@@ -550,13 +552,13 @@ pub fn apply(conn: &Connection, cs: &[u8]) -> Result<(), String> {
 /// other conflict still aborts. `sqlite3changeset_apply` turns
 /// `defer_foreign_keys` off before it returns, which clears the counters
 /// the caller's commit would otherwise reject.
-pub fn apply_keeping_foreign_keys(conn: &Connection, cs: &[u8]) -> Result<(), String> {
+pub fn apply_keeping_foreign_keys(conn: &Connection, cs: &[u8]) -> Result<(), ApplyError> {
     apply_in(conn, cs, true)
 }
 
-fn apply_in(conn: &Connection, cs: &[u8], keep_foreign_key: bool) -> Result<(), String> {
+fn apply_in(conn: &Connection, cs: &[u8], keep_foreign_key: bool) -> Result<(), ApplyError> {
     let mut ctx = ApplyCtx {
-        conflicts: Vec::new(),
+        conflict: None,
         keep_foreign_key,
     };
     // SAFETY: `conn` is valid; `cs` and `ctx` outlive the call.
@@ -573,13 +575,17 @@ fn apply_in(conn: &Connection, cs: &[u8], keep_foreign_key: bool) -> Result<(), 
             ffi::SQLITE_CHANGESETAPPLY_FKNOACTION as c_int,
         )
     };
-    if rc != ffi::SQLITE_OK {
-        return Err(format!(
-            "changeset apply failed (rc {rc}): {:?}",
-            ctx.conflicts
-        ));
+    if rc == ffi::SQLITE_OK {
+        return Ok(());
     }
-    Ok(())
+    let code = ffi::Error::new(rc);
+    if let Some((kind, detail)) = ctx.conflict {
+        return Err(ApplyError::Conflict { code, kind, detail });
+    }
+    Err(ApplyError::sqlite(
+        "changeset apply",
+        rusqlite::Error::SqliteFailure(code, None),
+    ))
 }
 
 /// `last_insert_rowid()` is per-connection state; reset it at turn start so

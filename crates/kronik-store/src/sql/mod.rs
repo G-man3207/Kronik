@@ -25,6 +25,54 @@ use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
 use rusqlite::types::Value;
 
+#[derive(Debug, thiserror::Error)]
+pub enum ApplyError {
+    #[error("{operation}: {source}")]
+    Sqlite {
+        operation: Cow<'static, str>,
+        source: rusqlite::Error,
+    },
+    #[error("changeset apply failed (rc {}): {detail}", .code.extended_code)]
+    Conflict {
+        code: rusqlite::ffi::Error,
+        kind: i32,
+        detail: String,
+    },
+    #[error("{0}")]
+    Blocked(String),
+    #[error("{0}")]
+    Invalid(String),
+}
+
+impl ApplyError {
+    fn sqlite(operation: impl Into<Cow<'static, str>>, source: rusqlite::Error) -> Self {
+        Self::Sqlite {
+            operation: operation.into(),
+            source,
+        }
+    }
+
+    pub fn is_constraint(&self) -> bool {
+        matches!(self, Self::Blocked(_))
+            || matches!(self, Self::Sqlite { source, .. }
+                if source.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation))
+    }
+
+    pub(crate) fn is_storage(&self) -> bool {
+        use rusqlite::ErrorCode::*;
+        matches!(self, Self::Sqlite { source, .. } if matches!(
+            source.sqlite_error_code(),
+            Some(DiskFull | SystemIoFailure | CannotOpen | ReadOnly | DatabaseBusy | DatabaseLocked)
+        ))
+    }
+}
+
+impl From<rusqlite::Error> for ApplyError {
+    fn from(source: rusqlite::Error) -> Self {
+        Self::sqlite("SQLite", source)
+    }
+}
+
 /// The id used for indexing, replay and privacy operations. A sealed value
 /// keeps its key id. Older writers filed a blob under its debug spelling
 /// (#1759); recover the id from the original bytes, not by parsing the tag.

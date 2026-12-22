@@ -256,6 +256,11 @@ impl Drop for SqlCutGuard {
 pub enum StoreError {
     #[error("state.db: {0}")]
     Sqlite(#[from] rusqlite::Error),
+    #[error("UNAVAILABLE: {context}: {source}")]
+    SqlStorage {
+        context: String,
+        source: sql::ApplyError,
+    },
     /// Maps to `STORAGE_CORRUPT`: the materialized state disagrees with the
     /// log (e.g. a changeset conflict).
     #[error("STORAGE_CORRUPT: {0}")]
@@ -286,12 +291,19 @@ pub struct IdleRaise {
     pub blocked: Vec<String>,
 }
 
-fn erasure_store_error(context: &str, err: String) -> StoreError {
-    let msg = format!("{context}: {err}");
-    if err.starts_with("constraint:") {
-        StoreError::Constraint(msg)
+fn sql_store_error(context: String, source: sql::ApplyError) -> StoreError {
+    if source.is_storage() {
+        StoreError::SqlStorage { context, source }
     } else {
-        StoreError::Corrupt(msg)
+        StoreError::Corrupt(format!("{context}: {source}"))
+    }
+}
+
+fn erasure_store_error(context: String, err: sql::ApplyError) -> StoreError {
+    if err.is_constraint() {
+        StoreError::Constraint(format!("{context}: constraint: {err}"))
+    } else {
+        sql_store_error(context, err)
     }
 }
 
@@ -819,7 +831,7 @@ impl Store {
         } else {
             db.apply(&turn, lsn, &omitted)
         };
-        applied.map_err(|e| StoreError::Corrupt(format!("SQL apply of {name} at lsn {lsn}: {e}")))
+        applied.map_err(|e| sql_store_error(format!("SQL apply of {name} at lsn {lsn}"), e))
     }
 
     /// A turn's SQL as it is applied, and the subjects whose changesets were
@@ -882,7 +894,7 @@ impl Store {
         let db = self.sql.get(&name)?;
         lock(&db)
             .apply_error(&turn)
-            .map_err(|e| StoreError::Corrupt(format!("trying the SQL of a turn of {name}: {e}")))
+            .map_err(|e| sql_store_error(format!("trying the SQL of a turn of {name}"), e))
     }
 
     /// Why `privacy erase` of `subject` must not append an `Erasure`
@@ -896,7 +908,7 @@ impl Store {
             let db = lock(&db);
             if let Some(blocked) = db
                 .erasure_blocked_by(subject)
-                .map_err(|e| StoreError::Corrupt(format!("erasure check in {name}: {e}")))?
+                .map_err(|e| sql_store_error(format!("erasure check in {name}"), e))?
             {
                 return Ok(Some(format!("{name}: {blocked}")));
             }
@@ -930,7 +942,7 @@ impl Store {
             }
             let (_n, needs) = db
                 .erase_subject_at(subject, lsn)
-                .map_err(|e| erasure_store_error(&format!("erasure in {name} at lsn {lsn}"), e))?;
+                .map_err(|e| erasure_store_error(format!("erasure in {name} at lsn {lsn}"), e))?;
             // This actor's index row stays until its delete commits, so a
             // crash replays the record onto the actor (#1277, #1562).
             if db.erasure_queued(subject) {
@@ -991,7 +1003,7 @@ impl Store {
             }
             actor
                 .erase_subject_at(&subject, lsn)
-                .map_err(|e| erasure_store_error(&format!("erasure in {name} at lsn {lsn}"), e))?;
+                .map_err(|e| erasure_store_error(format!("erasure in {name} at lsn {lsn}"), e))?;
             // The marker already skips this record. Keep the index entry
             // until the delete itself survives a power loss.
             if actor.checkpoint_durable()? {
@@ -1080,7 +1092,7 @@ impl Store {
                     let applied = db.applied_lsn()?;
                     let (_n, needs) = db
                         .erase_subject_at(subject, applied)
-                        .map_err(|e| erasure_store_error(&format!("erasure in {name}"), e))?;
+                        .map_err(|e| erasure_store_error(format!("erasure in {name}"), e))?;
                     // As in `erase_sql`: the actor stays indexed until this
                     // delete commits, so a stop before the open turn ends
                     // still finds it (#1425, #1562).

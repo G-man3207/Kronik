@@ -2,6 +2,8 @@ The daemon cannot serve the request right now: it is starting or shutting down, 
 
 To fix it, retry shortly. If it persists, read the message and the daemon log. Below the reserve, free disk space (old snapshots, foreign actors' data; `kronik foreign remove` and rollback still work) or lower the reserve. After a fatal error, fix the cause, for example a full disk, and restart the daemon. A `privacy erase` that fails after the subject's keys were deleted stops the daemon this way: the rows are already hidden, `privacy status` still counts the erasure, and the restart records it. Do not erase again before that restart.
 
+If the daemon stops with `SQL apply of <kind/key> at lsn N` and a full database or an I/O error, the turn is already in the log. Free space on the data directory's file system or fix the reported I/O problem, then restart. Kronik applies the recorded changes on startup. Do not resend the turn or restore a backup for this error.
+
 For a cross-shard `kronik send`, if the message says it may have run, **do not retry blindly**. The leader may have committed the turn even though its answer was lost. Check `kronik history <KIND/KEY>`; a new send can repeat the change. If it does not say that, the turn was refused before it was queued, and sending again does not repeat it.
 
 From `kronik fleet enroll`, with a message that the enrollment outcome may be unknown, the daemon recorded its request before it sent the one-time token, and the controller's answer was lost. Run the command again without a token: it resumes the same request and does not send the token again. A failure before the daemon recorded the request says to retry with the same one-time token instead, which was not sent.

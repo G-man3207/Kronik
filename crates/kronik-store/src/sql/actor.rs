@@ -19,6 +19,7 @@ use rusqlite::limits::Limit;
 use rusqlite::types::{Value, ValueRef};
 use rusqlite::{Connection, OpenFlags, StatementStatus};
 
+use super::ApplyError;
 use super::ffi::{self, Change, Op, Val};
 
 /// `sql-error` from the WIT, plus fuel exhaustion (a turn-level trap).
@@ -761,7 +762,6 @@ fn sql_err(e: rusqlite::Error, shared: &Mutex<Shared>) -> SqlError {
                 SqlError::Constraint(msg.unwrap_or_default())
             }
             rusqlite::ErrorCode::DiskFull | rusqlite::ErrorCode::TooBig => SqlError::TooLarge,
-            _ if msg.as_deref().is_some_and(|m| m.contains("too big")) => SqlError::TooLarge,
             rusqlite::ErrorCode::OperationInterrupted => SqlError::FuelExhausted,
             rusqlite::ErrorCode::AuthorizationForStatementDenied => {
                 SqlError::Denied(msg.unwrap_or_default())
@@ -860,7 +860,7 @@ impl SqlActor {
                 if n > max_len {
                     return Err(rusqlite::Error::SqliteFailure(
                         rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_TOOBIG),
-                        Some("string or blob too big".into()),
+                        None,
                     ));
                 }
                 let mut b = vec![0u8; n as usize];
@@ -935,12 +935,7 @@ impl SqlActor {
         lock(&shared).host = true;
         // Existing tables gain the erasure index outside the apply lock:
         // the first open is the pin before that lock (#196).
-        ensure_subject_indexes(&conn).map_err(|e| {
-            rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
-                Some(e),
-            )
-        })?;
+        ensure_subject_indexes(&conn)?;
         let seen_secrets = load_scrubbed(&conn)?;
         Ok(Self {
             session: None,
@@ -978,17 +973,25 @@ impl SqlActor {
     }
 
     /// Scrub and erasure must not run guest triggers: they copy a secret or an erased row (#1275).
-    fn set_triggers(&self, enabled: bool) -> Result<(), String> {
+    fn set_triggers(&self, enabled: bool) -> rusqlite::Result<()> {
         use rusqlite::config::DbConfig;
         self.conn
             .set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, enabled)
             .map(|_| ())
-            .map_err(|e| e.to_string())
     }
 
-    fn with_triggers<T>(&self, result: Result<T, String>) -> Result<T, String> {
-        self.set_triggers(true)?;
-        result
+    fn after_cleanup<T>(
+        result: Result<T, ApplyError>,
+        cleanup: rusqlite::Result<()>,
+    ) -> Result<T, ApplyError> {
+        match (result, cleanup) {
+            (Err(error), Err(cleanup)) => {
+                tracing::warn!(%error, %cleanup, "SQL cleanup also failed");
+                Err(error)
+            }
+            (Ok(_), Err(error)) => Err(error.into()),
+            (result, Ok(())) => result,
+        }
     }
 
     pub fn applied_lsn(&self) -> rusqlite::Result<u64> {
@@ -1005,10 +1008,14 @@ impl SqlActor {
     pub fn begin_turn(&mut self, opts: &TurnOpts) -> rusqlite::Result<()> {
         // The turn must not read the rows of an erasure whose delete failed.
         self.retry_deferred_erasures().map_err(|e| {
-            rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
-                Some(e),
-            )
+            if let ApplyError::Sqlite { source, .. } = e {
+                source
+            } else {
+                rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                    Some(e.to_string()),
+                )
+            }
         })?;
         self.vfs.set_time_ms(opts.time_ms);
         {
@@ -1264,7 +1271,7 @@ impl SqlActor {
             self.pending_scrub = None;
         }
         unlimit?;
-        erased?;
+        erased.map_err(|e| e.to_string())?;
         Ok(t)
     }
 
@@ -1279,7 +1286,7 @@ impl SqlActor {
     /// already has the erasure, so the rows still have to go (#1452). Once
     /// the last queued delete of a subject commits, `state.db`'s subject
     /// index drops this actor for it (#1562).
-    fn run_deferred_erasures(&mut self) -> Result<(), String> {
+    fn run_deferred_erasures(&mut self) -> Result<(), ApplyError> {
         if self.deferred_erasures.is_empty() || self.session.is_some() {
             return Ok(());
         }
@@ -1307,7 +1314,7 @@ impl SqlActor {
     /// or overlay has the connection: before the next turn reads the rows,
     /// in the idle raise ([`crate::Store::raise_idle_sql`]), and on the
     /// snapshot interval ([`super::SqlPool::retry_deferred_erasures`]).
-    pub(crate) fn retry_deferred_erasures(&mut self) -> Result<(), String> {
+    pub(crate) fn retry_deferred_erasures(&mut self) -> Result<(), ApplyError> {
         if !self.conn.is_autocommit() {
             return Ok(());
         }
@@ -1371,7 +1378,7 @@ impl SqlActor {
             .iter()
             .copied()
             .partition(|(name, value)| !self.seen_secrets.contains(&secret_id(name, value)));
-        self.set_triggers(false)?;
+        self.set_triggers(false).map_err(|e| e.to_string())?;
         let changed = (|| {
             let mut changed = 0u64;
             if !unseen.is_empty() {
@@ -1389,7 +1396,8 @@ impl SqlActor {
             }
             Ok(changed)
         })();
-        self.with_triggers(changed)
+        self.set_triggers(true).map_err(|e| e.to_string())?;
+        changed
     }
 
     fn note_captured_scrub(&mut self, changesets: &[(Option<String>, Vec<u8>)]) {
@@ -1411,22 +1419,19 @@ impl SqlActor {
         (expected == changeset_hash(changesets)).then(|| pending.secrets.clone())
     }
 
-    fn write_scrubbed(&self, secrets: &[(String, [u8; 32])]) -> Result<(), String> {
+    fn write_scrubbed(&self, secrets: &[(String, [u8; 32])]) -> rusqlite::Result<()> {
         lock(&self.shared).host = true;
-        let (table, _) = host_table(&self.conn, "_kronik_scrubbed").map_err(|e| e.to_string())?;
-        self.conn
-            .execute_batch(&format!(
-                "CREATE TABLE IF NOT EXISTS {table} (
+        let (table, _) = host_table(&self.conn, "_kronik_scrubbed")?;
+        self.conn.execute_batch(&format!(
+            "CREATE TABLE IF NOT EXISTS {table} (
                     name TEXT NOT NULL,
                     value_hash BLOB NOT NULL,
                     PRIMARY KEY (name, value_hash))"
-            ))
-            .map_err(|e| e.to_string())?;
+        ))?;
         let insert = format!("INSERT OR IGNORE INTO {table} (name, value_hash) VALUES (?1, ?2)");
         for (name, hash) in secrets {
             self.conn
-                .execute(&insert, rusqlite::params![name, hash.as_slice()])
-                .map_err(|e| e.to_string())?;
+                .execute(&insert, rusqlite::params![name, hash.as_slice()])?;
         }
         Ok(())
     }
@@ -1906,7 +1911,7 @@ impl SqlActor {
         &mut self,
         changesets: &[(Option<String>, Vec<u8>)],
         rewrite: CellRewrite<'_>,
-    ) -> Result<LoggedChangesets, String> {
+    ) -> Result<LoggedChangesets, ApplyError> {
         let mut out = Vec::with_capacity(changesets.len());
         for (subject, cs) in changesets {
             let Some(subject) = subject else {
@@ -1917,14 +1922,14 @@ impl SqlActor {
                 out.push((Some(subject.clone()), Vec::new()));
                 continue;
             }
-            let changes = ffi::changes(cs).map_err(|e| e.to_string())?;
+            let changes = ffi::changes(cs)?;
             let mut skip = BTreeSet::new();
             let mut seen = BTreeSet::new();
             for change in &changes {
                 if !seen.insert(change.table.clone()) {
                     continue;
                 }
-                if let Some(index) = self.subject_col(&change.table).map_err(|e| e.to_string())? {
+                if let Some(index) = self.subject_col(&change.table)? {
                     skip.insert((change.table.clone(), index));
                 }
             }
@@ -1946,7 +1951,7 @@ impl SqlActor {
         t: &TurnSql,
         lsn: u64,
         erased: &BTreeSet<String>,
-    ) -> Result<(), String> {
+    ) -> Result<(), ApplyError> {
         self.apply_inner(t, lsn, erased, None)
     }
 
@@ -1959,7 +1964,7 @@ impl SqlActor {
         lsn: u64,
         erased: &BTreeSet<String>,
         rewrite: CellRewrite<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<(), ApplyError> {
         self.apply_inner(t, lsn, erased, Some(rewrite))
     }
 
@@ -1969,78 +1974,90 @@ impl SqlActor {
         lsn: u64,
         erased: &BTreeSet<String>,
         rewrite: Option<CellRewrite<'_>>,
-    ) -> Result<(), String> {
+    ) -> Result<(), ApplyError> {
         // A savepoint, not BEGIN: applies nest inside an isolated-replay
         // overlay transaction that is rolled back afterwards.
-        self.host_batch("SAVEPOINT kronik_apply")
-            .map_err(|e| e.to_string())?;
-        // Trigger effects are already in the changeset: applying must not
-        // fire triggers again. Toggling the flag expires every prepared
-        // statement, so only do it when the schema has (or may get) triggers.
-        use rusqlite::config::DbConfig;
-        let schema_triggers = match self.has_triggers {
-            Some(v) => v,
-            None => {
-                let v: bool = self
-                    .conn
-                    .query_row(
-                        "SELECT count(*) > 0 FROM sqlite_schema WHERE type = 'trigger'",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .map_err(|e| e.to_string())?;
-                self.has_triggers = Some(v);
-                v
-            }
-        };
-        let toggle = schema_triggers || !t.ddl.is_empty();
-        if toggle {
-            self.conn
-                .set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false)
-                .map_err(|e| e.to_string())?;
-        }
+        let nested = !self.conn.is_autocommit();
+        self.host_batch("SAVEPOINT kronik_apply")?;
         let pending = if erased.is_empty() {
             self.matching_pending(&t.changesets)
         } else {
             None
         };
-        let mut r = self.replay_logged(t, lsn, erased, rewrite, pending.as_deref(), false);
-        // An earlier turn may have omitted the parent. Checked only after a
-        // foreign-key failure, so a clean apply does not touch the table.
-        if r.as_ref().is_err_and(|e| foreign_key_conflict_only(e))
-            && (!erased.is_empty() || matches!(self.has_omitted(), Ok(true)))
-        {
-            r = match self.host_batch("ROLLBACK TO kronik_apply") {
-                Ok(()) => self.replay_logged(t, lsn, erased, rewrite, pending.as_deref(), true),
-                Err(e) => Err(e.to_string()),
+        // Trigger effects are already in the changeset: applying must not
+        // fire triggers again. Toggling the flag expires every prepared
+        // statement, so only do it when the schema has (or may get) triggers.
+        let mut toggle = false;
+        let result = (|| {
+            let schema_triggers = match self.has_triggers {
+                Some(v) => v,
+                None => {
+                    let v = self.conn.query_row(
+                        "SELECT count(*) > 0 FROM sqlite_schema WHERE type = 'trigger'",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    self.has_triggers = Some(v);
+                    v
+                }
             };
-        }
-        if toggle
-            && let Err(e) = self
-                .conn
-                .set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, true)
-        {
-            return Err(e.to_string());
-        }
+            toggle = schema_triggers || !t.ddl.is_empty();
+            if toggle {
+                self.set_triggers(false)?;
+            }
+            let result = self.replay_logged(t, lsn, erased, rewrite, pending.as_deref(), false);
+            // An earlier turn may have omitted the parent. Checked only after a
+            // foreign-key failure, so a clean apply does not touch the table.
+            if matches!(
+                result,
+                Err(ApplyError::Conflict {
+                    kind: rusqlite::ffi::SQLITE_CHANGESET_FOREIGN_KEY,
+                    ..
+                })
+            ) && (!erased.is_empty() || self.has_omitted()?)
+            {
+                self.host_batch("ROLLBACK TO kronik_apply")?;
+                self.replay_logged(t, lsn, erased, rewrite, pending.as_deref(), true)
+            } else {
+                result
+            }
+        })();
+        let result = if toggle {
+            Self::after_cleanup(result, self.set_triggers(true))
+        } else {
+            result
+        };
         if !t.ddl.is_empty() {
             self.has_triggers = None;
-        }
-        let end = if r.is_ok() {
-            "RELEASE kronik_apply"
-        } else {
-            "ROLLBACK TO kronik_apply; RELEASE kronik_apply"
-        };
-        self.host_batch(end).map_err(|e| e.to_string())?;
-        if !t.ddl.is_empty() {
             self.subject_cols.clear();
         }
-        if r.is_ok()
-            && let Some(secrets) = pending
-        {
+        self.finish_apply(result, nested)?;
+        if let Some(secrets) = pending {
             self.seen_secrets.extend(secrets);
             self.pending_scrub = None;
         }
-        r
+        Ok(())
+    }
+
+    fn finish_apply<T>(
+        &self,
+        result: Result<T, ApplyError>,
+        nested: bool,
+    ) -> Result<T, ApplyError> {
+        let result = result.and_then(|value| {
+            self.host_batch("RELEASE kronik_apply")
+                .map_err(|e| ApplyError::sqlite("release SQL apply", e))?;
+            Ok(value)
+        });
+        if result.is_err() && !self.conn.is_autocommit() {
+            let rollback = if nested {
+                "ROLLBACK TO kronik_apply; RELEASE kronik_apply"
+            } else {
+                "ROLLBACK"
+            };
+            return Self::after_cleanup(result, self.host_batch(rollback));
+        }
+        result
     }
 
     /// DDL, then one combined apply of the changesets `erased` does not name.
@@ -2054,11 +2071,11 @@ impl SqlActor {
         rewrite: Option<CellRewrite<'_>>,
         pending: Option<&[(String, [u8; 32])]>,
         keep_fk: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), ApplyError> {
         for ddl in &t.ddl {
             self.conn
                 .execute_batch(ddl)
-                .map_err(|e| format!("DDL replay: {e}"))?;
+                .map_err(|e| ApplyError::sqlite("DDL replay", e))?;
         }
         if !t.ddl.is_empty() {
             lock(&self.shared).host = true;
@@ -2097,16 +2114,15 @@ impl SqlActor {
             self.remember_omitted(erased)?;
         }
         self.conn
-            .prepare_cached("UPDATE _kronik_meta SET v = ?1 WHERE k = 'applied_lsn'")
-            .and_then(|mut st| st.execute([lsn as i64]))
-            .map_err(|e| e.to_string())?;
+            .prepare_cached("UPDATE _kronik_meta SET v = ?1 WHERE k = 'applied_lsn'")?
+            .execute([lsn as i64])?;
         if let Some(secrets) = pending {
             self.write_scrubbed(secrets)?;
         }
         Ok(())
     }
 
-    fn has_omitted(&self) -> Result<bool, String> {
+    fn has_omitted(&self) -> rusqlite::Result<bool> {
         let Some(table) = self.omitted_table()? else {
             return Ok(false);
         };
@@ -2114,10 +2130,9 @@ impl SqlActor {
             .query_row(&format!("SELECT count(*) > 0 FROM {table}"), [], |r| {
                 r.get(0)
             })
-            .map_err(|e| e.to_string())
     }
 
-    fn omitted_has(&self, subject: &str) -> Result<bool, String> {
+    fn omitted_has(&self, subject: &str) -> rusqlite::Result<bool> {
         let Some(table) = self.omitted_table()? else {
             return Ok(false);
         };
@@ -2128,41 +2143,35 @@ impl SqlActor {
         ) {
             Ok(()) => Ok(true),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(e),
         }
     }
 
-    fn omitted_table(&self) -> Result<Option<String>, String> {
-        let (table, exists) =
-            host_table(&self.conn, "_kronik_omitted").map_err(|e| e.to_string())?;
+    fn omitted_table(&self) -> rusqlite::Result<Option<String>> {
+        let (table, exists) = host_table(&self.conn, "_kronik_omitted")?;
         Ok(exists.then_some(table))
     }
 
     /// Subjects whose changesets this rebuild skipped. Cleared when that
     /// subject's erasure is applied. Not part of the canonical hash.
-    fn remember_omitted(&self, subjects: &BTreeSet<String>) -> Result<(), String> {
+    fn remember_omitted(&self, subjects: &BTreeSet<String>) -> rusqlite::Result<()> {
         if subjects.is_empty() {
             return Ok(());
         }
-        let (table, _) = host_table(&self.conn, "_kronik_omitted").map_err(|e| e.to_string())?;
-        self.conn
-            .execute_batch(&format!(
-                "CREATE TABLE IF NOT EXISTS {table} (subject TEXT PRIMARY KEY)"
-            ))
-            .map_err(|e| e.to_string())?;
-        let mut st = self
-            .conn
-            .prepare_cached(&format!(
-                "INSERT OR IGNORE INTO {table} (subject) VALUES (?1)"
-            ))
-            .map_err(|e| e.to_string())?;
+        let (table, _) = host_table(&self.conn, "_kronik_omitted")?;
+        self.conn.execute_batch(&format!(
+            "CREATE TABLE IF NOT EXISTS {table} (subject TEXT PRIMARY KEY)"
+        ))?;
+        let mut st = self.conn.prepare_cached(&format!(
+            "INSERT OR IGNORE INTO {table} (subject) VALUES (?1)"
+        ))?;
         for subject in subjects {
-            st.execute([subject]).map_err(|e| e.to_string())?;
+            st.execute([subject])?;
         }
         Ok(())
     }
 
-    fn forget_omitted(&self, subject: &str) -> Result<(), String> {
+    fn forget_omitted(&self, subject: &str) -> rusqlite::Result<()> {
         let Some(table) = self.omitted_table()? else {
             return Ok(());
         };
@@ -2172,13 +2181,12 @@ impl SqlActor {
                 [subject],
             )
             .map(|_n| ())
-            .map_err(|e| e.to_string())
     }
 
     /// The omitted changeset cannot be opened, so a missing parent in a
     /// `_subject` table is the row it could have inserted. Any other
     /// violation is a conflict the omission does not explain.
-    fn accept_omitted_fk(&self) -> Result<(), String> {
+    fn accept_omitted_fk(&self) -> Result<(), ApplyError> {
         let violations = foreign_key_violations(&self.conn)?;
         if violations.is_empty() {
             return Ok(());
@@ -2186,9 +2194,9 @@ impl SqlActor {
         let parents = tables_with_subject_column(&self.conn)?;
         for (_, _, parent, _) in &violations {
             if !parents.iter().any(|t| t.eq_ignore_ascii_case(parent)) {
-                return Err(format!(
+                return Err(ApplyError::Invalid(format!(
                     "changeset apply failed: foreign key to {parent} is not an omitted erased subject's row"
-                ));
+                )));
             }
         }
         Ok(())
@@ -2213,7 +2221,7 @@ impl SqlActor {
     /// published in that window: the cut would keep the rows and then skip
     /// the record (issue #1277). A deferred delete that fails stays queued
     /// and runs again when the connection is idle (#1452).
-    pub fn erase_subject(&mut self, subject: &str, lsn: u64) -> Result<u64, String> {
+    pub fn erase_subject(&mut self, subject: &str, lsn: u64) -> Result<u64, ApplyError> {
         let (n, checkpoint) = self.erase_subject_at(subject, lsn)?;
         if checkpoint {
             self.checkpoint_erasure();
@@ -2228,7 +2236,7 @@ impl SqlActor {
         &mut self,
         subject: &str,
         lsn: u64,
-    ) -> Result<(u64, bool), String> {
+    ) -> Result<(u64, bool), ApplyError> {
         if self.session.is_some() {
             self.deferred_erasures.push((subject.to_owned(), lsn));
             return Ok((0, false));
@@ -2248,21 +2256,19 @@ impl SqlActor {
     /// `SET NULL` would change that row, and turning foreign keys off would
     /// leave it dangling. An action that fails on a child row of this subject
     /// runs again once that child is deleted ([`delete_subject_rows`]).
-    fn delete_subject_at(&mut self, subject: &str, lsn: u64) -> Result<(u64, bool), String> {
+    fn delete_subject_at(&mut self, subject: &str, lsn: u64) -> Result<(u64, bool), ApplyError> {
         self.set_triggers(false)?;
         let result = (|| {
             lock(&self.shared).host = true;
             if let Some(why) = other_subject_reference(&self.conn, subject)? {
-                return Err(erasure_constraint(&why));
+                return Err(ApplyError::Blocked(why));
             }
             let tables = tables_with_subject_column(&self.conn)?;
-            self.host_batch("SAVEPOINT kronik_apply")
-                .map_err(|e| e.to_string())?;
-            let deleted: Result<u64, String> = (|| {
+            let nested = !self.conn.is_autocommit();
+            self.host_batch("SAVEPOINT kronik_apply")?;
+            let deleted = (|| {
                 // Deferred until this erasure's deletes finish. The close turns it off.
-                self.conn
-                    .pragma_update(None, "defer_foreign_keys", "ON")
-                    .map_err(|e| e.to_string())?;
+                self.conn.pragma_update(None, "defer_foreign_keys", "ON")?;
                 // Nested RELEASE does not check; a violation already present is not this erasure's.
                 let before = foreign_key_violations(&self.conn)?;
                 lock(&self.shared).erasing = true;
@@ -2270,18 +2276,16 @@ impl SqlActor {
                 lock(&self.shared).erasing = false;
                 let mut n = deleted?;
                 n += rows_without_subject_column(&self.conn, subject)?;
-                self.conn
-                    .execute(
-                        "UPDATE _kronik_meta SET v = max(v, ?1) WHERE k = 'applied_lsn'",
-                        [lsn as i64],
-                    )
-                    .map_err(|e| e.to_string())?;
+                self.conn.execute(
+                    "UPDATE _kronik_meta SET v = max(v, ?1) WHERE k = 'applied_lsn'",
+                    [lsn as i64],
+                )?;
                 if foreign_key_violations(&self.conn)?
                     .difference(&before)
                     .next()
                     .is_some()
                 {
-                    return Err(erasure_constraint("FOREIGN KEY constraint failed"));
+                    return Err(ApplyError::Blocked("FOREIGN KEY constraint failed".into()));
                 }
                 // A parent this rebuild never wrote, because its changeset
                 // was erased. The child has to be gone once no other omitted
@@ -2293,61 +2297,20 @@ impl SqlActor {
                     && !self.has_omitted()?
                     && !foreign_key_violations(&self.conn)?.is_empty()
                 {
-                    return Err(format!(
+                    return Err(ApplyError::Invalid(format!(
                         "foreign key still fails after omitting the erased changeset of {subject}"
-                    ));
+                    )));
                 }
                 Ok(n)
             })();
-            let closed = self.finish_erasure_savepoint(deleted.is_ok());
-            match (deleted, closed) {
-                (Ok(n), Ok(())) => Ok((n, self.conn.is_autocommit())),
-                (Err(e), Ok(())) => Err(e),
-                (Ok(_), Err(e)) => Err(e),
-                (Err(e), Err(close)) => Err(format!("{e}; savepoint: {close}")),
-            }
+            let closed = self.finish_apply(deleted, nested);
+            // Clear after the close. An inner RELEASE does not, and turning the
+            // pragma off zeroes the counters the outermost commit checks.
+            let off = self.conn.pragma_update(None, "defer_foreign_keys", "OFF");
+            let n = Self::after_cleanup(closed, off)?;
+            Ok((n, self.conn.is_autocommit()))
         })();
-        self.with_triggers(result)
-    }
-
-    /// Rolls `kronik_apply` back when `release` is false, or when releasing
-    /// it fails, so a failed statement does not leave the savepoint open.
-    fn finish_erasure_savepoint(&self, release: bool) -> Result<(), String> {
-        let closed = if !release {
-            self.host_batch("ROLLBACK TO kronik_apply; RELEASE kronik_apply")
-                .map_err(|e| e.to_string())
-        } else {
-            match self.host_batch("RELEASE kronik_apply") {
-                Ok(()) => Ok(()),
-                Err(e) => {
-                    let msg = e.to_string();
-                    let why = if msg.contains("FOREIGN KEY") {
-                        erasure_constraint(&msg)
-                    } else {
-                        msg
-                    };
-                    // A failed rollback must not skip turning the pragma off.
-                    match self
-                        .host_batch("ROLLBACK TO kronik_apply; RELEASE kronik_apply")
-                        .map_err(|rb| rb.to_string())
-                    {
-                        Ok(()) => Err(why),
-                        Err(rb) => Err(format!("{why}; savepoint: {rb}")),
-                    }
-                }
-            }
-        };
-        // Clear after the close. An inner RELEASE does not, and turning the
-        // pragma off zeroes the counters the outermost commit checks.
-        let off = self
-            .conn
-            .pragma_update(None, "defer_foreign_keys", "OFF")
-            .map_err(|e| e.to_string());
-        match (closed, off) {
-            (Ok(()), Ok(())) => Ok(()),
-            (Err(e), Ok(())) | (Ok(()), Err(e)) => Err(e),
-            (Err(e), Err(off)) => Err(format!("{e}; {off}")),
-        }
+        Self::after_cleanup(result, self.set_triggers(true))
     }
 
     /// Why erasing `subject` would change or dangle a row that is not
@@ -2357,15 +2320,15 @@ impl SqlActor {
     /// changes, and the erasure's deletes run on the rows without them, right
     /// after the turn's end rolls them back. So a change of the turn that may
     /// hide a reference blocks too, until the turn ends.
-    pub(crate) fn erasure_blocked_by(&self, subject: &str) -> Result<Option<String>, String> {
+    pub(crate) fn erasure_blocked_by(&self, subject: &str) -> Result<Option<String>, ApplyError> {
         lock(&self.shared).host = true;
         if let Some(why) = other_subject_reference(&self.conn, subject)? {
             return Ok(Some(why));
         }
         match &self.session {
             Some(session) if !self.poisoned => {
-                let cs = session.changeset().map_err(|e| e.to_string())?;
-                let changes = ffi::changes(&cs).map_err(|e| e.to_string())?;
+                let cs = session.changeset()?;
+                let changes = ffi::changes(&cs)?;
                 hidden_reference(&self.conn, subject, &changes, &self.ddl)
             }
             _ => Ok(None),
@@ -2374,18 +2337,24 @@ impl SqlActor {
 
     /// Why [`SqlActor::apply`] of `t` would fail on the database as it is.
     /// Changes nothing. Not while a turn has its savepoint open.
-    pub(crate) fn apply_error(&mut self, t: &TurnSql) -> Result<Option<String>, String> {
-        self.host_batch("SAVEPOINT kronik_try")
-            .map_err(|e| e.to_string())?;
+    pub(crate) fn apply_error(&mut self, t: &TurnSql) -> Result<Option<String>, ApplyError> {
+        self.host_batch("SAVEPOINT kronik_try")?;
         // A scan that the apply would confirm is confirmed by the real one.
         let pending = self.pending_scrub.take();
         let tried = self.apply(t, 0, &BTreeSet::new());
         self.pending_scrub = pending;
-        let undone = self.host_batch("ROLLBACK TO kronik_try; RELEASE kronik_try");
+        let undone = if self.conn.is_autocommit() {
+            Ok(())
+        } else {
+            self.host_batch("ROLLBACK TO kronik_try; RELEASE kronik_try")
+        };
         self.subject_cols.clear();
         self.has_triggers = None;
-        undone.map_err(|e| e.to_string())?;
-        Ok(tried.err())
+        let result = match tried {
+            Err(e) if e.is_storage() => Err(e),
+            other => Ok(other.err().map(|e| e.to_string())),
+        };
+        Self::after_cleanup(result, undone)
     }
 
     /// H11: truncate the WAL after an erasure. A caller that holds the apply
@@ -2441,7 +2410,7 @@ impl SqlActor {
         mut rewrite: impl FnMut(&str, &[u8]) -> Vec<u8>,
     ) -> Result<(), String> {
         lock(&self.shared).host = true;
-        let tables = tables_with_subject_column(&self.conn)?;
+        let tables = tables_with_subject_column(&self.conn).map_err(|e| e.to_string())?;
         if tables.is_empty() {
             return Ok(());
         }
@@ -2628,7 +2597,7 @@ impl SqlActor {
     pub(crate) fn distinct_subjects(&mut self) -> Result<Vec<String>, String> {
         lock(&self.shared).host = true;
         let mut out = BTreeSet::new();
-        for table in tables_with_subject_column(&self.conn)? {
+        for table in tables_with_subject_column(&self.conn).map_err(|e| e.to_string())? {
             let sql = format!(
                 "SELECT DISTINCT _subject FROM {} WHERE _subject IS NOT NULL",
                 quote_ident(&table)
@@ -3004,7 +2973,11 @@ pub(crate) fn subject_delete_sql(table: &str) -> String {
 /// ponytail: tables are reordered, rows are not. A cycle of such actions,
 /// or one between rows of one table, still fails; delete row by row if a
 /// real schema needs it.
-fn delete_subject_rows(conn: &Connection, tables: &[String], subject: &str) -> Result<u64, String> {
+fn delete_subject_rows(
+    conn: &Connection,
+    tables: &[String],
+    subject: &str,
+) -> rusqlite::Result<u64> {
     let mut n = 0u64;
     let mut pending: Vec<&String> = tables.iter().collect();
     loop {
@@ -3018,15 +2991,15 @@ fn delete_subject_rows(conn: &Connection, tables: &[String], subject: &str) -> R
                     if e.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation)
                         && !conn.is_autocommit() =>
                 {
-                    why.get_or_insert_with(|| e.to_string());
+                    why.get_or_insert(e);
                     failed.push(t);
                 }
-                Err(e) => return Err(e.to_string()),
+                Err(e) => return Err(e),
             }
         }
         match why {
             None => return Ok(n),
-            Some(why) if failed.len() == pending.len() => return Err(erasure_constraint(&why)),
+            Some(why) if failed.len() == pending.len() => return Err(why),
             Some(_) => pending = failed,
         }
     }
@@ -3035,9 +3008,9 @@ fn delete_subject_rows(conn: &Connection, tables: &[String], subject: &str) -> R
 /// Index `_subject` so that delete is a search (#196). A guest index that
 /// already leads with the column is enough. The name starts with `_kronik`,
 /// so it stays out of the canonical hash.
-fn ensure_subject_indexes(conn: &Connection) -> Result<(), String> {
+fn ensure_subject_indexes(conn: &Connection) -> rusqlite::Result<()> {
     for table in tables_with_subject_column(conn)? {
-        if subject_indexed(conn, &table).map_err(|e| e.to_string())? {
+        if subject_indexed(conn, &table)? {
             continue;
         }
         let name = subject_index_name(&table);
@@ -3048,8 +3021,7 @@ fn ensure_subject_indexes(conn: &Connection) -> Result<(), String> {
                 quote_ident(&table)
             ),
             [],
-        )
-        .map_err(|e| e.to_string())?;
+        )?;
     }
     Ok(())
 }
@@ -3068,22 +3040,19 @@ fn subject_index_name(table: &str) -> String {
     format!("_kronik_subject_{}", &hash.to_hex()[..16])
 }
 
-fn tables_with_subject_column(conn: &Connection) -> Result<Vec<String>, String> {
+fn tables_with_subject_column(conn: &Connection) -> rusqlite::Result<Vec<String>> {
     let guest = not_internal("m.name");
     let sql = format!(
         "SELECT m.name FROM sqlite_schema m, pragma_table_info(m.name) c \
          WHERE m.type = 'table' AND {SUBJECT_COL_EQ} \
          AND {guest} ORDER BY m.name"
     );
-    let mut st = conn.prepare(&sql).map_err(|e| e.to_string())?;
-    st.query_map([], |r| r.get(0))
-        .map_err(|e| e.to_string())?
-        .collect::<rusqlite::Result<_>>()
-        .map_err(|e| e.to_string())
+    let mut st = conn.prepare(&sql)?;
+    st.query_map([], |r| r.get(0))?.collect()
 }
 
 /// Whether `conn` still has a row of `subject` in a table with `_subject`.
-pub(crate) fn connection_holds_subject(conn: &Connection, subject: &str) -> Result<bool, String> {
+pub(crate) fn connection_holds_subject(conn: &Connection, subject: &str) -> rusqlite::Result<bool> {
     for table in tables_with_subject_column(conn)? {
         if has_rows_of(conn, &table, subject)? {
             return Ok(true);
@@ -3098,39 +3067,17 @@ pub(crate) fn connection_holds_subject(conn: &Connection, subject: &str) -> Resu
 /// that decision, and rows whose `_subject` is NULL, belong to nobody and
 /// survive erasure. Erasure of rows that have a `_subject` value is the
 /// `DELETE` in [`SqlActor::erase_subject`], not this function.
-fn rows_without_subject_column(_conn: &Connection, _subject: &str) -> Result<u64, String> {
+fn rows_without_subject_column(_conn: &Connection, _subject: &str) -> rusqlite::Result<u64> {
     Ok(0)
 }
 
-/// Prefix of an erasure error that is a foreign-key constraint, not a
-/// corrupt database. The store maps it off `STORAGE_CORRUPT`.
-pub(crate) fn erasure_constraint(why: &str) -> String {
-    format!("constraint: {why}")
-}
-
 type FkViolation = (String, Option<i64>, String, i64);
-/// `sqlite3changeset_apply` reports every conflict in one list. A retry is
-/// only for a list that is foreign keys and nothing else.
-fn foreign_key_conflict_only(err: &str) -> bool {
-    let Some(list) = err.split("): ").nth(1) else {
-        return false;
-    };
-    list.contains("FOREIGN_KEY")
-        && !list.contains("NOTFOUND")
-        && !list.contains("DATA")
-        && !list.contains("CONFLICT")
-        && !list.contains("CONSTRAINT")
-        && !list.contains("OTHER")
-}
 
-fn foreign_key_violations(conn: &Connection) -> Result<BTreeSet<FkViolation>, String> {
-    let mut st = conn
-        .prepare("SELECT \"table\", rowid, parent, fkid FROM pragma_foreign_key_check")
-        .map_err(|e| e.to_string())?;
-    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-        .map_err(|e| e.to_string())?
-        .collect::<rusqlite::Result<_>>()
-        .map_err(|e| e.to_string())
+fn foreign_key_violations(conn: &Connection) -> rusqlite::Result<BTreeSet<FkViolation>> {
+    let mut st =
+        conn.prepare("SELECT \"table\", rowid, parent, fkid FROM pragma_foreign_key_check")?;
+    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect()
 }
 
 struct ForeignKey {
@@ -3138,13 +3085,11 @@ struct ForeignKey {
     pairs: Vec<(String, String)>,
 }
 
-fn foreign_keys(conn: &Connection, child: &str) -> Result<Vec<ForeignKey>, String> {
-    let mut st = conn
-        .prepare(
-            "SELECT id, \"table\", \"from\", \"to\" FROM pragma_foreign_key_list(?1) \
+fn foreign_keys(conn: &Connection, child: &str) -> Result<Vec<ForeignKey>, ApplyError> {
+    let mut st = conn.prepare(
+        "SELECT id, \"table\", \"from\", \"to\" FROM pragma_foreign_key_list(?1) \
              ORDER BY id, seq",
-        )
-        .map_err(|e| e.to_string())?;
+    )?;
     let rows = st
         .query_map([child], |r| {
             Ok((
@@ -3153,10 +3098,8 @@ fn foreign_keys(conn: &Connection, child: &str) -> Result<Vec<ForeignKey>, Strin
                 r.get::<_, String>(2)?,
                 r.get::<_, Option<String>>(3)?,
             ))
-        })
-        .map_err(|e| e.to_string())?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(|e| e.to_string())?;
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut out = Vec::new();
     let mut start = 0;
     while start < rows.len() {
@@ -3184,7 +3127,7 @@ fn resolve_parent_columns(
     conn: &Connection,
     parent: &str,
     pairs: Vec<(String, Option<String>)>,
-) -> Result<Vec<(String, String)>, String> {
+) -> Result<Vec<(String, String)>, ApplyError> {
     let keys = if pairs.iter().all(|(_, to)| to.is_some()) {
         Vec::new()
     } else {
@@ -3196,25 +3139,20 @@ fn resolve_parent_columns(
         .map(|(i, (from, to))| {
             let to = match to {
                 Some(to) => to,
-                None => keys
-                    .get(i)
-                    .cloned()
-                    .ok_or_else(|| format!("foreign key to {parent} has no parent column {i}"))?,
+                None => keys.get(i).cloned().ok_or_else(|| {
+                    ApplyError::Invalid(format!("foreign key to {parent} has no parent column {i}"))
+                })?,
             };
             Ok((from, to))
         })
         .collect()
 }
 
-fn parent_key_columns(conn: &Connection, parent: &str) -> Result<Vec<String>, String> {
-    let mut st = conn
-        .prepare("SELECT name FROM pragma_table_info(?1) WHERE pk > 0 ORDER BY pk")
-        .map_err(|e| e.to_string())?;
+fn parent_key_columns(conn: &Connection, parent: &str) -> rusqlite::Result<Vec<String>> {
+    let mut st = conn.prepare("SELECT name FROM pragma_table_info(?1) WHERE pk > 0 ORDER BY pk")?;
     let cols = st
-        .query_map([parent], |r| r.get(0))
-        .map_err(|e| e.to_string())?
-        .collect::<rusqlite::Result<Vec<String>>>()
-        .map_err(|e| e.to_string())?;
+        .query_map([parent], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
     if cols.is_empty() {
         Ok(vec!["rowid".into()])
     } else {
@@ -3233,13 +3171,13 @@ fn user_tables(conn: &Connection) -> rusqlite::Result<Vec<String>> {
 /// A row that is not `subject` references a row of `subject` that erasure
 /// would delete. That includes a table with no `_subject` column: its rows
 /// belong to nobody and are not deleted.
-fn other_subject_reference(conn: &Connection, subject: &str) -> Result<Option<String>, String> {
+fn other_subject_reference(conn: &Connection, subject: &str) -> Result<Option<String>, ApplyError> {
     let parents = tables_with_subject_column(conn)?;
     if parents.is_empty() {
         return Ok(None);
     }
     let has = |name: &str| parents.iter().any(|t| t.eq_ignore_ascii_case(name));
-    for child in user_tables(conn).map_err(|e| e.to_string())? {
+    for child in user_tables(conn)? {
         let child_has_subject = has(&child);
         for fk in foreign_keys(conn, &child)? {
             if !has(&fk.parent) || fk.pairs.is_empty() {
@@ -3268,7 +3206,7 @@ fn hidden_reference(
     subject: &str,
     changes: &[Change],
     ddl: &[String],
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, ApplyError> {
     let hides = |s: &String| match first_keyword(s).to_ascii_uppercase().as_str() {
         "DROP" => true,
         "ALTER" => {
@@ -3285,7 +3223,7 @@ fn hidden_reference(
         ));
     }
     let parents = tables_with_subject_column(conn)?;
-    for child in user_tables(conn).map_err(|e| e.to_string())? {
+    for child in user_tables(conn)? {
         for fk in foreign_keys(conn, &child)? {
             if !parents.iter().any(|t| t.eq_ignore_ascii_case(&fk.parent)) {
                 continue;
@@ -3321,7 +3259,7 @@ fn key_changes(
     table: &str,
     key: &[String],
     of: impl Fn(Option<&[u8]>) -> bool,
-) -> Result<bool, String> {
+) -> rusqlite::Result<bool> {
     let mut changes = changes
         .iter()
         .filter(|c| c.op != Op::Insert && c.table.eq_ignore_ascii_case(table))
@@ -3330,9 +3268,9 @@ fn key_changes(
         return Ok(false);
     }
     let names: Vec<String> = conn
-        .prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")
-        .and_then(|mut st| st.query_map([table], |r| r.get(0))?.collect())
-        .map_err(|e| e.to_string())?;
+        .prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")?
+        .query_map([table], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
     Ok(changes.any(|c| {
         // A changeset of a table without a key has the rowid first.
         let first = c.old.len().saturating_sub(names.len());
@@ -3355,13 +3293,12 @@ fn key_changes(
     }))
 }
 
-fn has_rows_of(conn: &Connection, table: &str, subject: &str) -> Result<bool, String> {
+fn has_rows_of(conn: &Connection, table: &str, subject: &str) -> rusqlite::Result<bool> {
     let sql = format!(
         "SELECT EXISTS(SELECT 1 FROM {} WHERE _subject IN {SUBJECT_IDS})",
         quote_ident(table)
     );
     conn.query_row(&sql, [subject], |r| r.get(0))
-        .map_err(|e| e.to_string())
 }
 
 fn references_other(
@@ -3370,7 +3307,7 @@ fn references_other(
     child: &str,
     child_has_subject: bool,
     fk: &ForeignKey,
-) -> Result<bool, String> {
+) -> rusqlite::Result<bool> {
     let on = fk
         .pairs
         .iter()
@@ -3391,7 +3328,7 @@ fn references_other(
     match conn.query_row(&sql, [subject], |_| Ok(())) {
         Ok(()) => Ok(true),
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(e),
     }
 }
 
