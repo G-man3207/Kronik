@@ -33,6 +33,12 @@ until the v1.0 compatibility promise takes effect.
   rebuild its windows after a restart no longer rolls back or reports
   success on partial data. A committed rollback is still reported.
 
+- **The GitHub Action reports `propose` setup failures (#2469).** If a
+  component path matches nothing, `KRONIK_URL` is missing or CLI setup
+  fails, the job summary explains why and the outputs are `status=failed`
+  and `outcome=error`. The pull request gets a failing `Kronik proposal`
+  check on its head commit and an updated comment unless comments are off.
+
 - **The CLI and `kronik mcp` use the socket in `KRONIK_CONFIG` (#2453).**
   Without an endpoint override, `propose` could read replay defaults from
   one installation and submit the proposal to another. The client now
