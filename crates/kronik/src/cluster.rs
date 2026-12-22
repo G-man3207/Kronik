@@ -3327,6 +3327,7 @@ impl Network for Net {
 struct KeystoreSync {
     required: std::sync::Mutex<std::collections::HashMap<NodeId, (u64, u64)>>,
     synced: std::sync::Mutex<std::collections::HashMap<NodeId, (u64, u64)>>,
+    installed: tokio::sync::Notify,
 }
 
 impl KeystoreSync {
@@ -3348,6 +3349,24 @@ impl KeystoreSync {
         locked(&self.synced)
             .get(&from)
             .is_none_or(|(s, r)| *s != store || *r < revision)
+    }
+
+    fn installed(&self, from: NodeId, store: u64, revision: u64) {
+        locked(&self.synced).insert(from, (store, revision));
+        self.installed.notify_waiters();
+    }
+
+    async fn wait_for_copy(&self, from: NodeId) -> anyhow::Result<()> {
+        let deadline = tokio::time::Instant::now() + transport::REQUEST_TIMEOUT;
+        loop {
+            let installed = self.installed.notified();
+            if !self.behind(from) {
+                return Ok(());
+            }
+            tokio::time::timeout_at(deadline, installed)
+                .await
+                .context("the follower's keystore did not catch up for replay")?;
+        }
     }
 }
 
@@ -4569,7 +4588,7 @@ impl Prerequisites {
                 .map_err(|e| format!("installing the keystore: {e:#}"))?;
             self.slot.set(Arc::new(copy));
         }
-        locked(&self.keystore.synced).insert(from, (store, revision));
+        self.keystore.installed(from, store, revision);
         tracing::info!(leader = from, revision, "keystore synced from the leader");
         Ok(())
     }
@@ -6397,23 +6416,31 @@ mod tests {
     /// #1070: a follower copies a keystore when the leader it follows has
     /// another one than it copied, also one that has reached no more than
     /// the same revision.
-    #[test]
-    fn a_follower_copies_each_keystore_of_a_leader() {
+    #[tokio::test]
+    async fn a_follower_copies_each_keystore_of_a_leader() {
         let sync = KeystoreSync::default();
         assert!(!sync.behind(1), "nothing announced");
         sync.announce(1, 10, 3);
         sync.announce(1, 10, 2);
         assert!(sync.behind(1));
-        locked(&sync.synced).insert(1, (10, 3));
+        sync.installed(1, 10, 3);
         assert!(!sync.behind(1));
         assert!(!sync.behind(2), "another leader's");
         sync.announce(1, 10, 4);
         assert!(sync.behind(1));
-        locked(&sync.synced).insert(1, (10, 5));
+        sync.installed(1, 10, 5);
         assert!(!sync.behind(1), "copied after more keys were made");
         sync.announce(1, 11, 5);
         assert!(sync.behind(1), "the leader's node has its own store now");
-        locked(&sync.synced).insert(1, (11, 5));
+        let ready = sync.wait_for_copy(1);
+        tokio::pin!(ready);
+        tokio::select! {
+            biased;
+            result = &mut ready => panic!("accepted the previous store: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        sync.installed(1, 11, 5);
+        ready.await.unwrap();
         assert!(!sync.behind(1));
     }
 

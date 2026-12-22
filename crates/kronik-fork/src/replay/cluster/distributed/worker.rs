@@ -60,6 +60,11 @@ impl Work {
         self.request.sealing
     }
 
+    /// The coordinator's privacy stamp, for checking a replica refreshed before reply.
+    pub fn privacy_stamp(&self) -> Result<blake3::Hash, ReplayError> {
+        blake3::Hash::from_slice(&self.request.privacy).map_err(unavailable)
+    }
+
     /// Continuous assignments, in shard order. Isolated jobs take entire trees.
     pub fn shards(&self) -> &[u32] {
         &self.request.shards

@@ -2047,6 +2047,12 @@ shards is not counted again as new root inputs. Multi-shard replay uses
 recordings, not live GETs, stubs, simulators or copies of foreign actors.
 You cannot send a manual message into a multi-shard replay fork.
 
+With privacy mode on, a new subject can receive a key while members
+replay a proposal. The new input stays outside the saved window. An
+erasure, a change of privacy mode or a different pseudonym key for
+`--no-pii` invalidates the replay. Run `kronik propose` again once the
+members agree.
+
 Read **every** `Shard` line in `kronik proposal status <id>` or `kronik
 diff show <id>`. The JSON proposal's `cluster` and the diff's
 `base.cluster` give the same `windows`, in shard order, including idle

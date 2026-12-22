@@ -455,6 +455,89 @@ fn fork_modes(socket: &Path, at: &str, heads: [u64; 2]) {
     }
 }
 
+#[test]
+fn a_follower_can_finish_with_a_new_subject_key_but_not_after_a_privacy_change() {
+    let root = tempfile::Builder::new()
+        .prefix("kronik-replay-privacy-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let mut members = three_members_with(
+        root.path(),
+        "2",
+        "",
+        &["--test-hold", "replay-reply", "--concurrency", "24"],
+    );
+    inputs(&mut members);
+    let socket = members[0].dir.join("api.sock");
+    let follower = members[1].dir.join("data");
+    let armed = follower.join("test-hold-armed");
+    let reached = follower.join("test-hold-reached");
+    run(&socket, &["privacy", "mode", "on", "--reason", "test"]);
+    let note = |subject: &str| {
+        let turn = api(
+            &socket,
+            "POST",
+            &format!("/v1/actors/{}/messages", counters(0).next().unwrap()),
+            json!({"name":"note", "text":"private", "subject":subject, "reason":"test"}),
+        );
+        assert_eq!(turn["outcome"]["kind"], "committed", "{turn}");
+        TurnId::parse(turn["turn_id"].as_str().unwrap())
+            .unwrap()
+            .lsn
+    };
+    let first = note("user:1");
+    replicated(&mut members, [first, 0]);
+    let held = |members: &mut [Member]| {
+        fs::write(&armed, "").unwrap();
+        let job = run(
+            &socket,
+            &[
+                "propose",
+                STEP2,
+                "--window",
+                "1h",
+                "--threads",
+                "2",
+                "--mode",
+                "continuous",
+                "--async",
+                "--reason",
+                "test",
+            ],
+        );
+        until(members, "the follower has replayed its assignment", |_| {
+            fs::remove_file(&reached).map_err(|e| e.to_string())
+        });
+        job["proposal"]["id"].as_str().unwrap().to_owned()
+    };
+    let id = held(&mut members);
+    let next = note("user:2");
+    replicated(&mut members, [next, 0]);
+    fs::remove_file(&armed).unwrap();
+    let done = run(&socket, &["proposal", "wait", &id, "--timeout", "30s"]);
+    assert_eq!(done["status"], "evaluated", "{done}");
+    assert_eq!(done["summary"]["root_inputs"], 3);
+    assert!(ends(&done["cluster"], true)[0] < next);
+
+    let id = held(&mut members);
+    let erased = run(&socket, &["privacy", "erase", "user:1", "--reason", "test"]);
+    assert_eq!(erased["key_version"], 1);
+    let heads = leader_heads(&members);
+    replicated(&mut members, heads);
+    fs::remove_file(&armed).unwrap();
+    refused(&socket, &["proposal", "wait", &id], "UNAVAILABLE");
+    assert!(
+        fs::read_to_string(members[1].dir.join("serve.log"))
+            .unwrap()
+            .contains("cluster replay privacy changed")
+    );
+
+    let id = held(&mut members);
+    run(&socket, &["privacy", "mode", "off", "--reason", "test"]);
+    fs::remove_file(&armed).unwrap();
+    refused(&socket, &["proposal", "wait", &id], "UNAVAILABLE");
+}
+
 fn disconnected_job(members: &mut [Member], at: &str, permits: &Path) -> Value {
     let socket = members[0].dir.join("api.sock");
     let dry = run(
