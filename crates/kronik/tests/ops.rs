@@ -155,6 +155,12 @@ fn a_bad_configuration_stops_serve_with_the_file_and_line() {
     assert!(!out.status.success());
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(
+        stderr
+            .lines()
+            .any(|l| l.contains("ERROR") && l.contains("kronik serve stopped")),
+        "{stderr}"
+    );
+    assert!(
         stderr.contains(&format!("{}:3:", config.display())),
         "{stderr}"
     );

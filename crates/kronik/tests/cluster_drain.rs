@@ -394,6 +394,15 @@ fn a_drained_member_leads_nothing_until_the_end_and_no_increment_is_lost() {
         "{drained}"
     );
     member_1_leads_nothing(&mut members, Duration::from_secs(3));
+    let log = std::fs::read_to_string(members[0].dir.join("serve.log")).unwrap();
+    let stopped = log
+        .lines()
+        .find(|line| line.contains("kronik serve stopped"))
+        .expect("the old leader of shard 0 logged its restart");
+    assert!(
+        stopped.contains("INFO") && stopped.contains("shard 0"),
+        "{stopped}"
+    );
 
     members[0].kill();
     let before = traffic.answered.load(Ordering::SeqCst);

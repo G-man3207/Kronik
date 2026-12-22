@@ -1840,9 +1840,10 @@ Each member needs:
   takes shard 0;
 - a service manager that restarts the daemon on failure (the systemd unit
   above does): a member that loses its leadership of shard 0 exits non-zero,
-  and comes back as a follower. Losing the leadership of another shard does
-  not end the process: that shard's node stops, and the member follows the
-  shard in place while it goes on serving.
+  logs `kronik serve stopped` at INFO and comes back as a follower.
+  Losing the leadership of another shard does not end the process: that
+  shard's node stops, and the member follows the shard in place while it
+  goes on serving.
 
 ```sh
 # On the first member, with the daemon stopped. Its log and history stay,
@@ -2258,6 +2259,11 @@ once for each entry that a member waits at. `reading entries for a follower`
 says that reading them failed, with the error. A checksum failure or a hole
 in that range is `STORAGE_CORRUPT` on that line, not the dropped-append
 line: the entries are in the file and do not check.
+
+During a handover the member that loses the shard logs `raft group stopped`
+at INFO, with the shard number in `group` and the reason in `error`. This
+is expected even if the shard's node was still starting. At ERROR the same
+message means the group failed. Check the reported cause.
 
 If the journal says `starting a shard's node failed; refusing leadership`,
 check the `shard` and `error` on that line. The member still replicates and

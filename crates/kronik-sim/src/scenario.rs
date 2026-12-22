@@ -2298,7 +2298,7 @@ mod tests {
                 "recording the engine upgrade: log writer stopped: {writer}"
             )),
             // A step that failed after the injected fsync stopped the node.
-            StartError::Fatal(writer.clone()),
+            StartError::Fatal(writer.into()),
         ] {
             assert!(injected_start_failure(&error).is_some(), "{error}");
         }

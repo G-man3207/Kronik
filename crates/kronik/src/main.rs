@@ -19,6 +19,7 @@ use std::process::ExitCode;
 use std::sync::LazyLock;
 
 use clap::{CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
+use kronik_log::Stop;
 use kronik_runtime::{ENGINE_VERSION, KRONIK_VERSION, WASMTIME_VERSION};
 
 /// Printed by `kronik --version`: the Kronik, Wasmtime and engine versions.
@@ -148,7 +149,18 @@ fn run() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            tracing::error!(error = format!("{e:#}"), "kronik serve stopped");
+            let error = format_args!("{e:#}");
+            if e.downcast_ref::<Stop>()
+                .is_some_and(Stop::is_lost_leadership)
+                || matches!(
+                    e.downcast_ref::<kronik_sched::StartError>(),
+                    Some(kronik_sched::StartError::Fatal(Stop::LostLeadership(_)))
+                )
+            {
+                tracing::info!(%error, "kronik serve stopped");
+            } else {
+                tracing::error!(%error, "kronik serve stopped");
+            }
             ExitCode::FAILURE
         }
     }
