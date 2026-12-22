@@ -98,6 +98,126 @@ fn a_default_window_still_covers_the_newest_root_after_an_idle_stretch() {
     );
 }
 
+fn held_node(dir: &std::path::Path, guest: &str) -> (Proc, Arc<kronik_sched::SwitchHold>) {
+    let hold = Arc::new(kronik_sched::SwitchHold::default());
+    hold.release.add_permits(2);
+    let p = Proc::open(
+        dir,
+        NodeConfig {
+            concurrency: 8,
+            test_hold_switch: Some(hold.clone()),
+            ..NodeConfig::default()
+        },
+    );
+    p.deploy(guest);
+    (p, hold)
+}
+
+fn check_in_flight(p: &Proc, dir: &std::path::Path, turns: u64) -> (Arc<Proposals>, Proposal) {
+    let check =
+        p.rt.block_on(kronik_fork::upgrade::check(
+            p.node.env(),
+            dir,
+            Duration::from_secs(3600),
+            2,
+            None,
+        ))
+        .unwrap();
+    assert!(check.report.passed, "{:?}", check.diff);
+    assert_eq!(check.report.turns, turns);
+    let props = Arc::new(Proposals::open(p.node.clone(), dir.to_path_buf()).unwrap());
+    let prop = propose(p, &props, "notes", DiffOptions::default());
+    assert_eq!(prop.summary["changed"], false, "{}", prop.summary);
+    assert_eq!(prop.summary["turns_prod"], turns);
+    assert_eq!(prop.summary["turns_fork"], turns);
+    assert_eq!(check.report.checked_through_lsn, prop.verified_through_lsn);
+    let hash =
+        p.rt.block_on(kronik_sched::upgrade::hash_at(
+            p.node.reader(),
+            prop.verified_through_lsn,
+        ))
+        .unwrap();
+    assert_eq!(hash.as_ref(), Some(&check.report.checked_through_hash));
+    (props, prop)
+}
+
+fn promote_completed(p: &Proc, props: &Arc<Proposals>, prop: &Proposal, turns: u64) {
+    let head = p.settle();
+    p.rt.block_on(props.promote(&prop.id, audit(), false, p.owner()))
+        .unwrap();
+    let diff = diff_json(p, props, &prop.id);
+    let summary = &diff["summary"];
+    assert_eq!(summary["verified_through_lsn"], head);
+    assert_eq!(summary["turns_prod"], turns);
+    assert_eq!(summary["turns_fork"], turns);
+    assert_eq!(summary["changed"], false, "{diff}");
+}
+
+#[test]
+fn a_send_in_flight_waits_for_its_recording_at_promote() {
+    let dir = tempdir();
+    let (p, hold) = held_node(dir.path(), "counter-relay");
+    let (addr, hits) = server();
+    p.grant("http:127.0.0.1");
+    hold.park_turn_commit.store(true, Ordering::SeqCst);
+    p.http_detached("busy", "get", "");
+    wait_until("the receiver to park", || {
+        hold.turn_commit_parked.load(Ordering::SeqCst) == 1
+    });
+    hold.park_turn_commit.store(false, Ordering::SeqCst);
+    let sent = p.send(
+        "counter/src",
+        "relay",
+        &format!("counter/busy fetch GET http://{addr}/queued"),
+    );
+    assert!(sent.committed());
+    let (props, prop) = check_in_flight(&p, dir.path(), 1);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    hold.turn_commit_release.add_permits(1);
+    wait_until("the queued fetch to finish", || {
+        p.node.store().db().mailbox().unwrap().is_empty()
+    });
+    promote_completed(&p, &props, &prop, 3);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_call_in_flight_keeps_the_callee_and_later_reads_for_promote() {
+    let dir = tempdir();
+    let (p, hold) = held_node(dir.path(), "counter");
+    hold.park_turn_commit.store(true, Ordering::SeqCst);
+    p.http_detached("a", "call", "counter/b increment");
+    wait_until("the callee to park", || {
+        hold.turn_commit_parked.load(Ordering::SeqCst) == 1
+    });
+    hold.turn_commit_release.add_permits(1);
+    wait_until("the caller to park after the callee committed", || {
+        hold.turn_commit_parked.load(Ordering::SeqCst) == 2
+    });
+    hold.park_turn_commit.store(false, Ordering::SeqCst);
+    assert_eq!(reply(&p.send("counter/b", "get", "").outcome), "1");
+    let (props, prop) = check_in_flight(&p, dir.path(), 0);
+    assert!(prop.verified_through_lsn < p.node.applied_lsn());
+    hold.turn_commit_release.add_permits(1);
+    wait_until("the caller to finish", || {
+        p.node.store().db().open_turns().unwrap().is_empty()
+    });
+    promote_completed(&p, &props, &prop, 3);
+}
+
+#[test]
+fn a_send_only_in_the_proposal_is_not_in_flight() {
+    let dir = tempdir();
+    let p = Proc::open(dir.path(), NodeConfig::default());
+    p.deploy("counter-relay");
+    assert!(p.send("counter/src", "fanout", "1").committed());
+    let props = Arc::new(Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap());
+    let prop = propose(&p, &props, "counter", DiffOptions::default());
+    assert_eq!(prop.summary["turns_prod"], 1);
+    assert_eq!(prop.summary["turns_fork"], 2);
+    assert_eq!(prop.summary["changed"], true);
+}
+
 /// Issue #75: a replay asking for more workers than the node's one instance
 /// pool has room for is clamped to that room rather than run at 64 and answer
 /// `UNAVAILABLE` when a chain of calls finds no instance.

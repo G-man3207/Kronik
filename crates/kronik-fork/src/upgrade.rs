@@ -227,13 +227,7 @@ async fn run_check(
         view.as_ref(),
     )
     .await?;
-    let fork_lsn = match found.roots.last() {
-        Some(newest) => {
-            let since = newest.logical_time_ms.saturating_sub(window_ms);
-            found.first_start(since).map_or(head, |lsn| lsn - 1)
-        }
-        None => head,
-    };
+    let fork_lsn = found.fork_lsn(head);
     let from_engine = found.engine.unwrap_or_else(|| ENGINE_VERSION.to_owned());
     let base = pick_base(data, branch, fork_lsn, false, rebase)?;
     let shard_id = view.as_ref().map_or(0, |v| v.shard);
@@ -243,6 +237,16 @@ async fn run_check(
         Mode::Both
     };
     let mut index = ProductionIndex::load_shard(&reader, base, fork_lsn, head, view).await?;
+    index.close_calls();
+    let head_hash = if index.to_lsn == head {
+        head_hash
+    } else {
+        let last = index.records.last().ok_or_else(|| {
+            LogError::Corrupt("missing record at the end of the replay window".into())
+        })?;
+        kronik_sched::upgrade::record_hash(&last.record)
+    };
+    let head = index.to_lsn;
     let privacy = sealer.map(|sealer| crate::privacy::ForkPrivacy {
         sealer,
         no_pii: false,

@@ -124,6 +124,10 @@ the root id).
   always runs the pending turn with the smallest key; per actor, turns are
   serialized in that order. So matched turns run in production order and
   new turns run right after their causal parent.
+  A send that matches production by causal key, destination and message
+  but has no delivery in the window stays pending. A send only the fork
+  made still runs as new. Catch-up queues pending messages at their
+  recorded deliveries.
 - **Calls** run the callee's turn in the fork (re-executed, not taken from
   the recording); its result is internal. On a single node and within each
   cluster shard, continuous replay starts a matched caller at the first
@@ -632,14 +636,18 @@ This section is the contract for `kronik-policy`.
 ## 8. Proposals, approval, promote, rollback
 
 - **`propose`** (`wasm` per kind, `window` default 1 h of logical time
-  back from the newest root input (HEAD when there are none; the window
-  always contains that input), or `at <lsn>` for an explicit fork point,
+  back from the newest completed root input, or `at <lsn>` for an
+  explicit fork point,
   `mode` default `both`, `sample` default 100 %, noise filters, stub
   rules; components whose code main already runs are skipped, M9):
   creates the fork `p-<12 hex>` at the fork point, writes a `Deployment`
   (cause `DEPLOY`) with the new code in the fork's log, runs replay over
-  `(fork_lsn, HEAD]`, writes the diff and evaluates the policy. Its state
-  lives in the fork (BranchCreated with `proposal_id`, diff file) and in
+  `(fork_lsn, HEAD]`, writes the diff and evaluates the policy. On one
+  node the window starts before any overlapping open root and ends before
+  the first committed callee of an unfinished synchronous call, moving
+  back over any other calls that would straddle that end. Catch-up
+  includes the deferred suffix once the callers finish. The proposal lives
+  in the fork (BranchCreated with `proposal_id`, diff file) and in
   main's `state.db` table `proposals (id, fork, status,
   verified_through_lsn, diff_hash, policy, created_lsn)` rebuilt from the
   fork directories at startup.

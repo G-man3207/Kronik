@@ -67,6 +67,11 @@ until the v1.0 compatibility promise takes effect.
   The idle checkpoint pass skips empty or missing WALs and leaves recently
   used connections in the pool.
 
+- **Single-node replay waits for work in flight (#2460).** `propose` and
+  `upgrade check` no longer report a queued message or an unfinished
+  caller's committed callee as a behavior change. Promotion checks them
+  against their recordings once they finish.
+
 - **Promotion accounts for timers that fired after a proposal (#2461).**
   On a single node, `kronik promote` no longer reports an unchanged
   timer's effects as removed or asks for another approval on that basis.

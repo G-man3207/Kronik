@@ -30,6 +30,8 @@ pub struct WindowFound {
     pub roots: Vec<FoundRoot>,
     /// Newest engine version in the tail, if the tail named one.
     pub engine: Option<String>,
+    /// An unfinished root can already have committed callees.
+    pub(crate) open_start: Option<Lsn>,
 }
 
 impl WindowFound {
@@ -40,6 +42,14 @@ impl WindowFound {
             .filter(|r| r.logical_time_ms >= since)
             .map(|r| r.start_lsn)
             .min()
+    }
+
+    pub(crate) fn fork_lsn(&self, head: Lsn) -> Lsn {
+        self.first_start(0)
+            .into_iter()
+            .chain(self.open_start)
+            .min()
+            .map_or(head, |lsn| lsn - 1)
     }
 }
 
@@ -84,20 +94,24 @@ pub async fn discover_shard_window(
         return Ok(WindowFound {
             roots: Vec::new(),
             engine: None,
+            open_start: None,
         });
     }
     let starts = reader.starts().await?;
     let (newest, engine) = newest_root(reader, &starts, head, shard).await?;
-    let Some((_, newest_time, newest_segment)) = newest else {
-        return Ok(WindowFound {
-            roots: Vec::new(),
-            engine,
-        });
+    let (start_time, jump) = match newest {
+        Some((_, time, segment)) => {
+            let since = time.saturating_sub(window_ms);
+            (since, jump_lsn(segments, since, segment, &starts))
+        }
+        None => (0, floor_lsn + 1),
     };
-    let start_time = newest_time.saturating_sub(window_ms);
-    let jump = jump_lsn(segments, start_time, newest_segment, &starts);
-    let roots = roots_from(reader, jump, head, start_time, floor_lsn, shard).await?;
-    Ok(WindowFound { roots, engine })
+    let (roots, open_start) = roots_from(reader, jump, head, start_time, floor_lsn, shard).await?;
+    Ok(WindowFound {
+        roots,
+        engine,
+        open_start,
+    })
 }
 
 /// The last LSN whose turn ran at or before `ms`. Segments older than the
@@ -272,11 +286,11 @@ async fn roots_from(
     start_time: u64,
     floor_lsn: Lsn,
     shard: Option<&ShardView>,
-) -> Result<Vec<FoundRoot>, LogError> {
+) -> Result<(Vec<FoundRoot>, Option<Lsn>), LogError> {
     let mut begins: HashMap<Vec<u8>, Lsn> = HashMap::new();
     let mut roots = Vec::new();
     if from > head {
-        return Ok(roots);
+        return Ok((roots, None));
     }
     reader
         .read(from, head, |c| {
@@ -288,13 +302,14 @@ async fn roots_from(
                         begins.entry(causal::encode(key)).or_insert(c.lsn);
                     }
                 }
-                Record::TurnRecord(t)
-                    if starts_replay(t, shard) && t.logical_time_ms >= start_time =>
-                {
+                Record::TurnRecord(t) => {
                     let begin = t
                         .causal_key
                         .as_ref()
-                        .and_then(|key| begins.get(&causal::encode(key)).copied());
+                        .and_then(|key| begins.remove(&causal::encode(key)));
+                    if !starts_replay(t, shard) || t.logical_time_ms < start_time {
+                        return Ok(());
+                    }
                     // A begin at or before the snapshot was not in the old
                     // load, which started after it. Ignore that begin.
                     let start_lsn = match begin {
@@ -313,5 +328,6 @@ async fn roots_from(
             Ok(())
         })
         .await?;
-    Ok(roots)
+    let open_start = begins.into_values().filter(|&b| b > floor_lsn).min();
+    Ok((roots, open_start))
 }
