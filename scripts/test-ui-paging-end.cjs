@@ -31,6 +31,7 @@ const pad = (n) => String(n).padStart(3, '0');
 const deadId = (i) => `main:${i + 1}`;
 let deadReads = 0;
 const actorReads = [];
+const missingActor = `counter/${'a'.repeat(256)}`;
 
 function page(total, start, limit, row, cursor) {
   const rows = [];
@@ -102,8 +103,8 @@ async function main() {
       return reply(200, { authenticated: true, oidc_enabled: false, scopes: ['read'], principal: 'fixture-reader', csrf_token: null, expires_at_ms: null });
     }
     if (url.pathname.startsWith('/v1/actors')) actorReads.push(url.pathname);
-    if (url.pathname === '/v1/actors/counter/missing/history') {
-      return reply(404, { error: { code: 'ACTOR_NOT_FOUND', message: 'actor counter/missing has no turns' } });
+    if (url.pathname === `/v1/actors/${missingActor}/history`) {
+      return reply(404, { error: { code: 'ACTOR_NOT_FOUND', message: `actor ${missingActor} has no turns` } });
     }
     const body = answer(url);
     if (body) return reply(200, body);
@@ -318,12 +319,16 @@ async function main() {
       assert.equal(await evaluate('location.href'), `${origin}/ui/#history`);
       assert.equal(await evaluate('localStorage.length + sessionStorage.length'), 0);
     }
-    await lookup('counter/missing');
+    await page.send('Emulation.setDeviceMetricsOverride', { width: 320, height: 640, deviceScaleFactor: 1, mobile: false });
+    await lookup(missingActor);
     v = await shown('actor-history', (x) => x.error.includes('ACTOR_NOT_FOUND'), 'unknown actor');
-    assert.match(v.error, /counter\/missing/);
+    assert.ok(v.error.includes(missingActor));
     assert.equal(await evaluate('document.activeElement.id'), 'error');
     assert.deepEqual(v.rows, []);
     assert.doesNotMatch(v.text, /counter\/%2F\./);
+    assert.ok(v.text.includes(missingActor));
+    assert.deepEqual(v.buttons, ['history-retry']);
+    assert.ok(await evaluate('document.documentElement.scrollWidth <= innerWidth'), 'failed history load overflows at 320 CSS px');
   } finally {
     page.close();
     try { process.kill(-child.pid, 'SIGKILL'); } catch {}
