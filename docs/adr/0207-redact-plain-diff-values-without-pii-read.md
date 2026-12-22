@@ -22,7 +22,7 @@ redacted after it is read, without the records it came from.
 
 ## Decision
 
-For a caller without `pii:read`, `Diff::redact_credentials` also
+For a caller without `pii:read`, the API also
 redacts the following, in the JSON, the Markdown and the diff that
 `policy test` evaluates:
 
@@ -62,5 +62,11 @@ rule that reads bodies or URL queries gives the same outcome for such a
 caller whatever the values are; the proposal's own evaluation runs on the
 stored diff and is unchanged. The redacted diff does not hash to
 `diff_hash`, as before. Tests: `diff::tests::redacted_diffs_hide_plain_bodies_json_keys_and_url_queries`
-and the robustness tests `credentials_in_a_diff_need_pii_read` and
+and the robustness tests `credential_headers_stay_hidden_in_diffs` and
 `policy_test_cannot_guess_hidden_credentials`.
+
+## Amendment 2026-12-22: credential headers
+
+[ADR 0230](0230-credential-headers-are-not-personal-data-access.md) extends
+credential header redaction to every caller. `pii:read` still reveals an
+effect's secret handles and the plain body and URL parts described above.

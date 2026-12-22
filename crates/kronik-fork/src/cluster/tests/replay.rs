@@ -756,7 +756,7 @@ async fn the_fork_never_uses_live_effects_or_a_recorded_remote_call_answer() {
     );
     assert!(crate::markdown::render(&d, None).contains("protected-query"));
     assert!(!crate::markdown::summary(&d, None, &[]).contains("protected-query"));
-    d.redact_credentials();
+    d.redact_for_read(true);
     assert!(
         !String::from_utf8(d.to_bytes())
             .unwrap()

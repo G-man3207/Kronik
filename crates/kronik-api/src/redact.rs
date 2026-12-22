@@ -2,7 +2,8 @@
 //! [`render_sealable`], so the JSON API, MCP (which calls the API) and the
 //! CLI agree.
 //!
-//! - Plain values are shown as recorded: `off` protects nothing.
+//! - Credential headers read `[redacted]` for everyone, even in `off` mode.
+//!   Other plain values are shown as recorded.
 //! - Sealed values are unsealed for callers with `pii:read`; others see
 //!   `[sealed]`.
 //! - Values of an erased subject are `[erased]` for every caller; a value
@@ -69,6 +70,39 @@ pub fn is_erased(s: &pb::Sealable, sealer: &Sealer) -> bool {
         && matches!(sealer.open(s), Opened::Erased { .. })
 }
 
+fn redact_headers(headers: &mut [pb::Header], mut copied_key: Option<&mut String>) {
+    for h in headers {
+        if kronik_core::http::credential_header(&h.name)
+            && let Some(s) = &mut h.value
+        {
+            if let Some(key) = copied_key.as_deref_mut()
+                && !key.is_empty()
+                && s.plain() == Some(key.as_bytes())
+            {
+                *key = "[redacted]".into();
+            }
+            s.value = Some(pb::sealable::Value::Plain(b"[redacted]".to_vec()));
+        }
+    }
+}
+
+fn redact_request(i: &mut pb::Input) {
+    match &mut i.kind {
+        Some(pb::input::Kind::Http(h)) => {
+            redact_headers(&mut h.headers, Some(&mut h.idempotency_key));
+        }
+        Some(pb::input::Kind::Connection(pb::ConnectionInput {
+            event: Some(pb::connection_input::Event::Open(o)),
+            ..
+        })) => {
+            if let Some(h) = &mut o.request {
+                redact_headers(&mut h.headers, None);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// [`redact`] for every value of a turn record; without `pii` the blob
 /// references and a connection accept lose their subject too, as the
 /// connections API drops it (#1517).
@@ -78,6 +112,14 @@ pub fn redact_turn(t: &mut pb::TurnRecord, sealer: &Sealer, pii: bool) {
         if h.subject().is_some() && (!pii || sealer.migrate_ingress_key(h).is_err()) {
             h.idempotency_key.clear();
         }
+    }
+    if let Some(i) = &mut t.input {
+        redact_request(i);
+    }
+    match t.outcome.as_mut().and_then(|o| o.output.as_mut()) {
+        Some(pb::outcome::Output::Http(h)) => redact_headers(&mut h.headers, None),
+        Some(pb::outcome::Output::Accept(a)) => redact_headers(&mut a.headers, None),
+        _ => {}
     }
     kronik_proto::sealables::turn_mut(t, &mut |s| redact(s, sealer, pii));
     if !pii {
@@ -92,6 +134,7 @@ pub fn redact_turn(t: &mut pb::TurnRecord, sealer: &Sealer, pii: bool) {
 
 /// [`redact`] for every value of an input.
 pub fn redact_input(i: &mut pb::Input, sealer: &Sealer, pii: bool) {
+    redact_request(i);
     kronik_proto::sealables::input_mut(Some(i), &mut |s| redact(s, sealer, pii));
 }
 

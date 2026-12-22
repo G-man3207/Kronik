@@ -247,9 +247,13 @@ Call `get_diff` with `{"proposal": "<id>"}` for the whole diff
 - `options.no_pii`: `true` when the fork ran without personal data, as
   yours do unless your token has `pii:read`.
 
-Unless your token has `pii:read`, the diff shows `[redacted]` for:
+Recorded credential headers such as `Authorization`, `Cookie`, `Set-Cookie`
+and `Sec-WebSocket-Protocol` read `[redacted]` for every caller. With
+`pii:read` you can still see an effect's secret name and version hash.
+Use `proposal.diff_hash` for approval, not a hash of the redacted view.
 
-- Credential header values.
+Unless your token has `pii:read`, the diff also shows `[redacted]` for:
+
 - Values in response bodies, frame data and HTTP effect bodies. Blob
   references, sealed markers and a subject's already redacted value stay
   visible.

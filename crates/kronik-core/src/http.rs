@@ -23,8 +23,8 @@ pub fn hop_by_hop(name: &str) -> bool {
 /// `X-Auth`, a cookie, an API or access key, a session id, a JWT, a
 /// password, a token or a secret, and `Sec-WebSocket-Protocol`, where
 /// browsers' WebSocket clients put bearer tokens because they cannot set
-/// `Authorization` (M24). The API shows their values only to callers with
-/// `pii:read`. It over-matches on purpose (`x-session-affinity`).
+/// `Authorization` (M24). The API redacts their values for every caller.
+/// It over-matches on purpose (`x-session-affinity`).
 pub fn credential_header(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     [

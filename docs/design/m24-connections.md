@@ -1459,13 +1459,11 @@ diffs with 1, 4 and 16 workers.
   - diffs redact as `DiffValue`;
   - the `connections` API shows `subject` only with `pii:read`;
   - `Sec-WebSocket-Protocol` is a credential header
-    (`kronik_core::http::credential_header`), so the turn JSON, history and
-    MCP show it only with `pii:read`. The accept records the selected
-    subprotocol only as its position in that list (§6.1), so the record
-    holds no copy of the header's values outside the header itself, which
-    is sealed like every header. The turn JSON shows the position, and with
-    `pii:read` also the value, resolved from the open's request in the
-    same record.
+    (`kronik_core::http::credential_header`). No API or MCP caller sees
+    its values, even with `pii:read`. The accept records only the selected
+    position (§6.1). Turn JSON shows that position as `subprotocol_index`
+    and always returns `null` for `subprotocol`. Only the live handshake
+    resolves the position to the selected value.
 - The `connections` table holds no personal data beyond the subject id,
   which `kv.subject` and the SQL `_subject` column hold already.
 

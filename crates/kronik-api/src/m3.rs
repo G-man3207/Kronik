@@ -374,10 +374,10 @@ impl Api {
 
     async fn diff(&self, name: &str, q: &Query, caller: &Caller) -> Result<ApiResponse> {
         let props = self.proposals()?;
-        let hide_credentials = !caller.has(Scope::PiiRead);
+        let hide_pii = !caller.has(Scope::PiiRead);
         let (body, md) = match q.get("format") {
-            None | Some("json") => (props.diff(name, false, hide_credentials).await?, false),
-            Some("md") => (props.diff(name, true, hide_credentials).await?, true),
+            None | Some("json") => (props.diff(name, false, hide_pii).await?, false),
+            Some("md") => (props.diff(name, true, hide_pii).await?, true),
             Some("summary") => (props.diff_summary(name).await?, true),
             Some(other) => {
                 return Err(bad(format!(
@@ -636,14 +636,12 @@ impl Api {
         let pii = caller.has(Scope::PiiRead);
         let hide = !pii && crate::input_has_sealed(tree.target.input.as_ref());
         crate::redact::redact_turn(&mut tree.target, self.node.sealer(), pii);
-        crate::redact_credentials(&mut tree.target, pii);
         let lsn = tree
             .turns
             .iter()
             .find(|(i, _, _)| i == id)
             .map_or(0, |t| t.1);
         let mut v = crate::turn_json(branch, lsn, &tree.target);
-        crate::accept_subprotocol(&mut v.0, &tree.target, pii);
         if hide {
             crate::hide_http_identity(&mut v);
         }
@@ -1127,11 +1125,8 @@ impl Api {
         };
         // The diff the caller may read: rules of its own would otherwise
         // guess hidden credentials value by value.
-        let hide_credentials = !caller.has(Scope::PiiRead);
-        let bytes = self
-            .proposals()?
-            .diff(&r.proposal, false, hide_credentials)
-            .await?;
+        let hide_pii = !caller.has(Scope::PiiRead);
+        let bytes = self.proposals()?.diff(&r.proposal, false, hide_pii).await?;
         let diff: serde_json::Value = serde_json::from_slice(&bytes).map_err(internal)?;
         ok(&rules.evaluate(&diff))
     }

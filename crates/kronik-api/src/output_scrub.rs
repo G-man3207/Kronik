@@ -665,8 +665,6 @@ impl ScrubbedOutput for TurnJson {
             }
             if let Some(accept) = value.get_mut("accept") {
                 headers(accept, secrets)?;
-                // Resolved from the client's Sec-WebSocket-Protocol list.
-                text_fields(accept, &["subprotocol"], secrets);
             }
         }
         if let Some(ops) = turn.get_mut("connection_ops").and_then(Value::as_array_mut) {
@@ -1573,7 +1571,6 @@ mod tests {
         let mut missing = Vec::new();
         for record in [&open, &frame, &close, &blob] {
             let mut view = crate::turn_json("main", 7, record);
-            crate::accept_subprotocol(&mut view.0, record, true);
             let before = view.0.clone();
             view.scrub_free(&secrets()).unwrap();
             let mut was = Vec::new();
@@ -1619,7 +1616,6 @@ mod tests {
         }
 
         let mut view = crate::turn_json("main", 7, &open);
-        crate::accept_subprotocol(&mut view.0, &open, true);
         view.scrub_free(&secrets()).unwrap();
         let request = &view["input"]["request"];
         assert_eq!(request["path"], MARKER);
@@ -1636,7 +1632,7 @@ mod tests {
         assert_eq!(request["route"], format!("/room/{{{SECRET}}}"));
         assert_eq!(view["input"]["reason"], kronik_sched::scrub::WITHHELD);
         assert_eq!(view["input"]["connection"], format!("c-{SECRET}"));
-        assert_eq!(view["output"]["accept"]["subprotocol"], MARKER);
+        assert_eq!(view["output"]["accept"]["subprotocol"], Value::Null);
         assert_eq!(view["output"]["accept"]["subprotocol_index"], 0);
         assert_eq!(
             view["output"]["accept"]["subject"],
@@ -2062,6 +2058,7 @@ mod tests {
             | "connection_ops[].code"
             | "connection_ops[].reason"
             | "connection_ops[].reason.subject"
+            | "output.accept.subprotocol"
             | "output.accept.subprotocol_index"
             | "output.accept.subject"
             | "output.accept.headers[].value.subject" => Keep,
@@ -2087,7 +2084,6 @@ mod tests {
             | "connection_ops[].frame.data.value.base64"
             | "connection_ops[].reason.value.text"
             | "connection_ops[].reason.value.base64"
-            | "output.accept.subprotocol"
             | "output.accept.headers[].name"
             | "output.accept.headers[].value.value.text"
             | "output.accept.headers[].value.value.base64" => Scrub,
@@ -2114,7 +2110,6 @@ mod tests {
         "connection_ops[].reason.value.text",
         "output.accept.headers[].name",
         "output.accept.headers[].value.value.text",
-        "output.accept.subprotocol",
     ];
 
     const MUST_KEEP: &[&str] = &[
