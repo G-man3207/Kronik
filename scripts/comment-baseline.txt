@@ -14,7 +14,7 @@
 3 9e94dfdf5b0f9d2b4d5f crates/kronik-api/src/fleet/tests/control.rs
 57 c79941fb96a890982703 crates/kronik-api/src/lib.rs
 21 9b3e39205418f105ce56 crates/kronik-api/src/m3.rs
-10 a3cbc1f7dddc3787196f crates/kronik-api/src/m6.rs
+8 d9d5a1abad2cdafbb274 crates/kronik-api/src/m6.rs
 4 f59852ff7ed09441b6f7 crates/kronik-api/src/m7.rs
 25 42baf95af0a27bf02ad9 crates/kronik-api/src/oidc.rs
 1 1fd12de57b6f7065c783 crates/kronik-api/src/oidc_crypto.rs

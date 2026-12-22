@@ -3573,6 +3573,13 @@ node gives the source's log hash, its state hash is the source's, and
 `through_lsn` in the JSON). Log first LSN is the oldest
 record retention has kept. The window is `[retention] history` back from
 the newest logical time; a fork point before the cutoff is refused.
+
+The state hash needs temporary space for the databases and their WALs
+above `[log] disk_reserve`. If a file will not fit or the copy fails, the
+command stops and reports `UNAVAILABLE` with the cause. Free space or fix
+the reported I/O error before retrying. If the applied state kept moving,
+retry during quieter traffic. Neither failure means the data is corrupt.
+
 While an erasure's deletes wait for an open SQL turn, the state hash is
 not taken: the command answers `UNAVAILABLE` and says to run it again once
 that turn has ended (#1459), or, when those deletes failed as the turn

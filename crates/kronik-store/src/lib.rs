@@ -258,11 +258,10 @@ pub enum StoreError {
     /// `Erasure` record must not be appended.
     #[error("{0}")]
     Constraint(String),
-    /// A snapshot or a state hash cannot be cut while an erasure's deletes
-    /// wait for an open SQL turn, or for the retry of one that failed at the
-    /// turn's end (#1662). Retry once the turn has ended or the delete has
-    /// committed; not a corrupt store. Snapshots and `GET /v1/integrity`
-    /// answer it as `UNAVAILABLE` (#1459).
+    #[error("state hash copy: {0}")]
+    HashCopy(#[source] std::io::Error),
+    /// No stable cut for a snapshot or state hash: an erasure is waiting
+    /// for a SQL turn or a failed delete, or the applied state kept moving.
     #[error("{0}")]
     Busy(String),
 }

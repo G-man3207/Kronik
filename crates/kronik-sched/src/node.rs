@@ -655,6 +655,7 @@ pub struct Node {
     /// Where turns start: the switch gate and the drain (crate::gate).
     pub(crate) gate: crate::gate::TurnGate,
     pub(crate) snapshot_lock: Arc<tokio::sync::Mutex<()>>,
+    integrity_lock: tokio::sync::Mutex<()>,
     /// File position of the applied head, so export does not walk to find it.
     pub(crate) applied_cut: Arc<records::AppliedCut>,
     event_offsets: Arc<Mutex<records::EventOffsets>>,
@@ -1227,6 +1228,7 @@ impl Node {
             deploy_lock: Arc::new(tokio::sync::Mutex::new(())),
             gate: crate::gate::TurnGate::default(),
             snapshot_lock: Arc::new(tokio::sync::Mutex::new(())),
+            integrity_lock: tokio::sync::Mutex::new(()),
             applied_cut: applied_cut.clone(),
             event_offsets: Arc::default(),
             group_commit_window,
@@ -1707,6 +1709,30 @@ impl Node {
 
     pub fn store(&self) -> &Arc<Store> {
         &self.store
+    }
+
+    /// Only one integrity copy at a time may spend the space above the log reserve.
+    pub async fn integrity_state_hash(&self) -> Result<String, ApiError> {
+        use rusqlite::ErrorCode as Sqlite;
+
+        let _one = self.integrity_lock.lock().await;
+        self.store
+            .state_hash_with_reserve(self.cfg.disk_reserve)
+            .map_err(|e| match &e {
+                StoreError::Busy(_) | StoreError::HashCopy(_) => {
+                    ApiError::new(ErrorCode::Unavailable, e.to_string())
+                }
+                StoreError::Sqlite(err) => match err.sqlite_error_code() {
+                    Some(Sqlite::DatabaseCorrupt | Sqlite::NotADatabase) => {
+                        ApiError::new(ErrorCode::StorageCorrupt, e.to_string())
+                    }
+                    Some(Sqlite::DiskFull | Sqlite::SystemIoFailure | Sqlite::CannotOpen) => {
+                        ApiError::new(ErrorCode::Unavailable, e.to_string())
+                    }
+                    _ => internal(e),
+                },
+                _ => store_err(e),
+            })
     }
 
     /// The log's group-commit window (fork logs use the same).

@@ -76,3 +76,19 @@ process disagreed with a fresh mix of the log and with a restarted node
 keeps the count it was mixed under: a different count drops the cache, as a
 moved log start does, and the next request reads the log from its first
 record. A reseal that rewrites nothing leaves the count, and the cache resumes.
+
+## Amendment (2026-12-22): the integrity copy leaves room for the log
+
+The node admits one integrity copy at a time. It checks the space above
+`[log] disk_reserve` on the staging file system before creating the staging
+directory, before each file and again every 8 MiB of a large file. The
+node's once-a-second reading can predate an entire copy. Each copy stops
+at the size it checked, even if a WAL grows. The hash reads the copies
+read-only with exclusive locking so SQLite needs neither a shared-memory
+file nor a checkpoint that could grow a copied database. Other writers can
+still consume space between readings.
+
+Only a changed WAL header retries a database copy. A moving apply or SQL
+cut still retries the whole set. An I/O error ends the request immediately;
+it and an exhausted retry budget answer `UNAVAILABLE`, not a finding of
+corruption (#2467).
