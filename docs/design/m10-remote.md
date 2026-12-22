@@ -63,8 +63,8 @@ approvals. Requiring a Kronik approval before merge takes a separate
 GitHub App check ([ADR 0227](../adr/0227-pre-merge-approval.md)).
 
 The v0.7.0 Action is the first release to bind approval to the reviewed
-diff. The [source workflow](../examples/kronik-ci-source.yml) shows how
-to pass the hash between jobs.
+diff. Both the [release workflow](../examples/kronik-ci.yml) and the
+[source workflow](../examples/kronik-ci-source.yml) pass the hash between jobs.
 An Action pinned to v0.6.5 approves by proposal ID alone, does not check
 the deployment receipt and counts even a failed or cancelled newer push
 run for a different commit on the branch as a successor.
@@ -99,11 +99,12 @@ GitHub API call fails. The step keeps `proposal-id` and any `diff-hash` it
 verified, and the job summary says why promotion failed. A `propose` step
 still reports the policy's own outcome, including `deny`.
 
-This checkout's `install` downloads the licensed release archive
-and its per-archive `.sha256` sidecar from `https://`, `file://` or loopback
-`http://`, refuses a mismatch or missing notices, and atomically replaces the
-executable from a private destination-side file. Historical Action pins keep
-their original raw-binary/checksum path. Token: `KRONIK_TOKEN` only in the
+The release workflow's `install` downloads the licensed release archive
+and its `.tar.gz.sigstore.json` bundle from `https://`, `file://` or loopback
+`http://`. It verifies the attestation against the exact release tag
+([ADR 0100](../adr/0100-signed-reproducible-releases.md)), refuses missing
+notices and atomically replaces the executable from a private destination-side
+file. Token: `KRONIK_TOKEN` only in the
 environment, masked; `read,propose` for `propose` and `verify`,
 `read,approve,promote` in the environment.
 

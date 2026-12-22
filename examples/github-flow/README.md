@@ -6,9 +6,9 @@ This directory is what goes in a repository that runs Kronik's
 - the reference workflow in `.github/workflows/kronik.yml`.
 
 The workflow posts a comment and a check on pull requests from the same
-repository. After a merge to `main`, a reviewer approves the `promote` job.
-**A successful `v0.6.5` job does not prove that `main` was deployed.**
-Check the deployment as described in [step 4](#4-a-change-end-to-end).
+repository. After a merge to `main`, the `verify` job proposes the merged
+code. A reviewer checks the proposal ID, full diff hash and summary before
+approving the `promote` job. Use a `v0.7.0` daemon with this workflow.
 
 > The maintainers accepted [M10 criterion 4](https://github.com/G-man3207/Kronik/issues/2004)
 > on a real pull request with human approval through Kronik Cloud. That approval
@@ -25,17 +25,11 @@ The files are kept in step with Kronik itself:
 
 ## Bind approval to the reviewed diff (source builds)
 
-The signed `v0.6.5` example passes only the proposal ID. To bind approval
-to a particular diff, use the
-[verified promotion workflow](../../docs/examples/kronik-ci-source.yml)
-**instead of** the release workflow for pushes to `main`. Its pinned Action
-also checks two things that `v0.6.5` does not:
-
-- A promotion reply must confirm a real deployment with an epoch and LSN.
-  Otherwise the job fails without retrying.
-- If `main` has moved, the job skips promotion only when a newer push run
-  of the same workflow **for the current head** is pending, running or
-  completed successfully. Otherwise the job fails.
+The signed release workflow and the
+[source workflow](../../docs/examples/kronik-ci-source.yml) both pass the
+verified proposal ID and diff hash to `promote`. If you build Kronik from
+source, use the source workflow **instead of** the release workflow for
+pushes to `main`.
 
 Copy it to `.github/workflows/kronik.yml`. Use the tokens, secrets and
 protected `kronik-production` environment below, but omit `KRONIK_BASE_URL`.
@@ -44,14 +38,6 @@ each job a fresh, isolated Linux runner with Python 3 and `kronik` on
 `PATH`, and the verify runner the actor build tools. Build the CLI and
 daemon from the same commit pinned by both `uses: G-man3207/Kronik/action@`
 steps. The promote job does not check out or build actor code.
-
-Review the proposal ID, full `b3:` diff hash and summary in `verify` before
-approving the environment. The workflow passes `proposal-id` and `diff-hash`
-from that job to `promote` as `proposal` and `diff-hash`. Do not look up a
-fresh hash in the promote job. If the hash changed, **rerun verification
-and review the new diff**, not just the failed job. On a rerun, name the
-new proposal ID in the review comment. The Action and the manual command it
-prints both pass `--diff-hash` to `kronik approve`.
 
 ## This repository's bounded proof
 
@@ -165,7 +151,7 @@ cargo test                         # the actor in a test host (kronik on PATH)
 git add . && git commit -m 'counter' && git push -u origin main
 ```
 
-The copied workflow pins the Kronik action to the commit tagged `v0.6.5`.
+The copied workflow pins the Kronik action to the commit tagged `v0.7.0`.
 The `Build` steps run `kronik build`. On GitHub's Ubuntu runners rustup
 installs the toolchain and the `wasm32-wasip2` target that
 `rust-toolchain.toml` pins, on first use.
@@ -176,7 +162,7 @@ In the repository's settings:
 
 | Where | Name | Value |
 | --- | --- | --- |
-| Variables → Actions | `KRONIK_BASE_URL` | `https://github.com/G-man3207/Kronik/releases/download/v0.6.5` or a mirror containing `kronik-x86_64-unknown-linux-musl.tar.gz` and `kronik-x86_64-unknown-linux-musl.tar.gz.sigstore.json` |
+| Variables → Actions | `KRONIK_BASE_URL` | `https://github.com/G-man3207/Kronik/releases/download/v0.7.0` or a mirror containing `kronik-x86_64-unknown-linux-musl.tar.gz` and `kronik-x86_64-unknown-linux-musl.tar.gz.sigstore.json` |
 | Secrets → Actions | `KRONIK_URL` | `https://kronik.example.com:7443` |
 | Secrets → Actions | `KRONIK_TOKEN` | The `ci-propose` token (`read`, `propose`) |
 | Environments | `kronik-production` | Required reviewers, "Prevent self-review" on, administrators may not bypass, deployment branches: `main` only |
@@ -186,7 +172,7 @@ In the repository's settings:
 The promote token lives only in the environment. So a job reaches it only
 after a reviewer approves, and only on main.
 
-Each install step passes the workflow's `env.KRONIK_VERSION` (`0.6.5`) as
+Each install step passes the workflow's `env.KRONIK_VERSION` (`0.7.0`) as
 `version`. The action verifies the archive's attestation against that exact
 tag before installing it. To use another [signed release](https://github.com/G-man3207/Kronik/wiki/Installing),
 update `KRONIK_BASE_URL`, `env.KRONIK_VERSION` and every
@@ -206,22 +192,22 @@ A successful run shows:
      policy (`success` for `allow`, `neutral` with a note for
      `require_approval`, `failure` for `deny`);
    - one comment from `github-actions[bot]` with the proposal's summary
-     (`kronik diff show --summary`). That summary has counts, routes and
+     (`kronik diff show --summary`). That summary has counts, methods and
      hosts, but no bodies and no state values.
 
    A later push updates the same comment.
-2. **After the merge**, the `verify` job proposes main's components again and
-   puts the summary in its job summary. Its output `proposal-id` is the
-   proposal, `p-…`.
-3. The `promote` job waits for a reviewer of `kronik-production`. The
-   reviewer reads `verify`'s summary and approves the run in GitHub. On a
-   re-run of the workflow (run attempt 2 or later), the approval's comment
-   must name the proposal id.
-4. `promote` approves the proposal in Kronik when the policy asks for it,
-   naming the GitHub reviewers, then runs `kronik promote`. The `v0.6.5`
-   Action can report `promoted` even if the CLI returns a JSON object with
-   no deployment, epoch or LSN. If the summary shows `None` for either
-   number, check `kronik proposal status <id>` before retrying.
+2. **After the merge**, `verify` proposes main's components again. It passes
+   `proposal-id` and the full `b3:` `diff-hash` to `promote` as `proposal`
+   and `diff-hash`. Never fetch a fresh hash in `promote`.
+3. The `promote` job waits for a reviewer of `kronik-production`. Check
+   both values and the summary in `verify` before approving the run. On a
+   re-run, name the proposal ID in the approval comment.
+4. If the policy requires approval, the Action runs `kronik approve` with
+   `--diff-hash` and a reason naming the reviewers. If the diff changed,
+   **rerun verification and review the new diff**. `kronik promote` must
+   return a deployment with an epoch and LSN. Without a valid receipt the
+   job fails and the outcome is unknown. Check `kronik proposal status <id>`
+   and `kronik deployments list` before retrying.
 5. On the server, confirm the `promote` deployment with
    `kronik deployments list` and check that `POST /counter/a/increment`
    now counts by 2.
@@ -230,8 +216,8 @@ What does not happen:
 - A pull request from a fork is not proposed. The job's `if:` skips it, and
   so does the action.
 - If `main` has moved, the Action does not promote the old commit.
-  `v0.6.5` reports `skipped` if it finds any newer push run of this workflow
-  on `main` at a different commit, even if that run failed, was cancelled
-  or was not for the current head. Without such a run the job fails.
+  It reports `skipped` only if a newer push run of the same workflow for
+  the current head is pending, running or completed successfully. Otherwise
+  the job fails.
   After a skip, check the run for the current head and rerun it if needed.
 - Without the reviewer's approval, nothing is approved or promoted.
