@@ -813,7 +813,9 @@ use Back and Forward to revisit a selection. Opening the link or refreshing
 the view loads a page of up to 50 starting at that letter and shows its
 details. **Next dead letters** continues from there. **First dead letters**
 returns to the start of the list. If the letter is missing, the UI names
-it and shows the first page so you can choose another.
+it and shows the first page so you can choose another. Focus moves to the
+missing letter's notice unless you moved to a control while the link was
+loading. In that case the status line announces the missing letter instead.
 
 While an actor's turns load, the status line says "Loading turns…" and the
 history section is marked busy, so assistive technology waits for its
