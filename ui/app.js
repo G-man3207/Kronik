@@ -399,6 +399,24 @@
     };
   }
 
+  function receiptValue(key, value, context) {
+    if (key !== "epoch" && key !== "lsn" && key !== "verified_through_lsn") return value;
+    if (typeof value !== "number" || !context?.source) return value;
+    if (!/^\d{1,20}$/.test(context.source)) return null;
+    if (Number.isSafeInteger(value)) return value;
+    return "rawJSON" in JSON ? BigInt(context.source) : null;
+  }
+
+  function validU64(value, minimum) {
+    return (Number.isSafeInteger(value) || typeof value === "bigint") && value >= minimum && value < 2n ** 64n;
+  }
+
+  function validResendTurn(id) {
+    if (typeof id !== "string") return false;
+    const turn = /^main:(?:([1-9]\d{0,9}):)?([1-9]\d{0,19})$/.exec(id);
+    return turn !== null && (turn[1] === undefined || Number(turn[1]) < 2 ** 32) && validU64(BigInt(turn[2]), 1);
+  }
+
   // `options.fields` joins the request body. `options.onError(error)` sees
   // the refusal of a real request while its form is still on the page, before
   // the error is shown, and `options.refresh` says which view to refresh when
@@ -408,7 +426,7 @@
   // `onSuccess(data, away)` runs after a real request succeeds, also when its
   // form has left the page meanwhile (`away`), so the page can still show what
   // the change made stale (#1722).
-  function mutation(parent, name, label, scope, path, description, onSuccess, realLabel, options = {}) {
+  function mutation(parent, name, label, scope, path, description, onSuccess, realLabel, options) {
     const detachedLabel = options.detachedLabel || label;
     const area = section(parent, label, `${name}-section`);
     area.className = "mutation";
@@ -453,12 +471,15 @@
         else options.onStart?.();
         let lost;
         result.setAttribute("aria-busy", "true");
+        result.replaceChildren();
         try {
           // The view signal aborts on Refresh. A real POST must finish: the server may already have accepted it.
           const data = await request(path, { method: "POST", body, signal: body.dry_run ? controller?.signal : null, reviver: options.reviver });
           if (body.dry_run && retired) return;
-          result.replaceChildren();
-          options.checkReceipt?.(data, body.dry_run);
+          if (data?.dry_run !== body.dry_run || !options.validReceipt(data)) {
+            const kind = { approve: "approval", promote: "promotion", resend: "resend" }[name];
+            throw Object.assign(new Error(`The API returned an invalid ${kind} receipt.`), { unanswered: `the API did not return a valid ${kind} receipt` });
+          }
           if (!body.dry_run && !form.isConnected) {
             const status = `${detachedLabel} completed.`;
             keepMutation({ status });
@@ -467,8 +488,8 @@
             return;
           }
           result.append(element("h3", body.dry_run ? "Dry run result — nothing changed" : `${label} result`, { tabindex: "-1" }));
-          result.append(fields(data || {}));
-          if (data?.turn_id) result.append(turnLink(data.turn_id));
+          result.append(fields(data));
+          if (name === "resend" && !body.dry_run) result.append(turnLink(data.turn_id));
           $("status").textContent = body.dry_run ? `${label} dry run completed. Nothing changed.` : `${label} completed.`;
           if (!body.dry_run) {
             completed = true;
@@ -478,13 +499,16 @@
         } catch (error) {
           if (body.dry_run && retired) return;
           const action = form.isConnected ? label : detachedLabel;
-          if (!body.dry_run && error.turnId && options.onReplyError) {
-            completed = true;
-            const status = `${action} completed as ${error.turnId}. Reply unavailable.`;
-            if (form.isConnected) report(error, status);
-            else keepMutation({ status, error });
-            options.onReplyError(error.turnId);
-            return;
+          if (!body.dry_run && error.turnId != null && options.onReplyError) {
+            if (validResendTurn(error.turnId)) {
+              completed = true;
+              const status = `${action} completed as ${error.turnId}. Reply unavailable.`;
+              if (form.isConnected) report(error, status);
+              else keepMutation({ status, error });
+              options.onReplyError(error.turnId);
+              return;
+            }
+            error.unanswered = "the API returned an invalid resend turn ID";
           }
           // A real request without an answer may have changed production, so
           // its form is not offered again until the view is refreshed: a
@@ -979,6 +1003,13 @@
         fields: { diff_hash: proposal.diff_hash },
         done: "Your approval of this diff has been recorded.",
         refresh,
+        reviver: receiptValue,
+        validReceipt({ approval, dry_run }) {
+          return approval?.proposal_id === id && proposal.id === id
+            && typeof approval.diff_hash === "string" && approval.diff_hash.length > 0 && approval.diff_hash === proposal.diff_hash
+            && validU64(approval.verified_through_lsn, 0) && approval.verified_through_lsn === proposal.verified_through_lsn
+            && (dry_run ? approval.lsn === 0 : validU64(approval.lsn, 1));
+        },
         onError: (error) => { if (error.code === "APPROVAL_DIFF_MISMATCH") return reloadProposal(); },
       });
     } else if (proposal.rebase && outcome === "allow" && !approved) {
@@ -987,19 +1018,10 @@
     mutation(content, "promote", "Promote proposal", "promote", `/v1/proposals/${encodeURIComponent(id)}/promote`, "Promotion catches up to main and atomically switches code. The server enforces policy, approval and freshness; a real promotion changes production.", undefined, `Promote ${proposal.id}: production will change`, {
       done: "This proposal has been promoted.",
       refresh,
-      reviver(key, value, context) {
-        if (key !== "epoch" && key !== "lsn") return value;
-        if (typeof value !== "number" || !context?.source) return value;
-        if (!/^\d{1,20}$/.test(context.source)) return null;
-        if (Number.isSafeInteger(value)) return value;
-        return "rawJSON" in JSON ? BigInt(context.source) : null;
-      },
-      checkReceipt(data, dryRun) {
-        const valid = (n) => (Number.isSafeInteger(n) || typeof n === "bigint")
-          && n >= (dryRun ? 0 : 1) && n < 2n ** 64n;
-        if (data?.dry_run !== dryRun || !valid(data.deployment?.epoch) || !valid(data.deployment?.lsn)) {
-          throw Object.assign(new Error("The API returned an invalid promotion receipt."), { unanswered: "the API did not return a valid deployment receipt" });
-        }
+      reviver: receiptValue,
+      validReceipt({ deployment, dry_run }) {
+        const minimum = dry_run ? 0 : 1;
+        return validU64(deployment?.epoch, minimum) && validU64(deployment?.lsn, minimum);
       },
       onError: (error) => { if (["APPROVAL_REQUIRED", "POLICY_DENIED", "PROPOSAL_STALE"].includes(error.code)) return reloadProposal(); },
     });
@@ -1017,6 +1039,7 @@
   }
 
   const resends = new Map();
+  const turnOutcomes = ["committed", "rejected", "failed", "trap", "fuel_exhausted", "memory_limit", "effect_outcome_unknown"];
   let updateResend = null;
 
   async function deadlettersView(requestedId, signal) {
@@ -1111,12 +1134,16 @@
         notice(selected, resends.get(letter.id).note);
       } else {
         retireDryRun = mutation(selected, "resend", "Resend dead letter", "operate", `/v1/dead-letters/${encodeURIComponent(letter.id)}/resend`, "Resend the original input as a new root input. A real resend may perform production effects.", async (data, away) => {
-          if (data?.turn_id) letter.resent_as = data.turn_id;
+          letter.resent_as = data.turn_id;
           await updateResend(letter, { replaceForm: away, reload: true });
         }, `Resend ${letter.id}: production effects may run`, {
           detachedLabel: `Resend dead letter ${letter.id}`,
           done: "This input has been resent. Select its new turn to inspect the outcome.",
           refresh: "Refresh the Dead letters view to see whether the letter is marked resent.",
+          validReceipt({ dry_run, turn_id, outcome, reply }) {
+            if (dry_run) return turn_id == null && outcome == null && reply == null;
+            return validResendTurn(turn_id) && turn_id !== letter.id && turnOutcomes.includes(outcome?.kind);
+          },
           onStart() {
             resends.set(letter.id, { note: "Resend in progress. Wait for the result." });
           },

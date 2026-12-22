@@ -124,10 +124,10 @@ function answer(req, url, body) {
   }
   const resend = url.pathname.match(/^\/v1\/dead-letters\/(dl\d+)\/resend$/);
   if (resend && req.method === 'POST') {
-    if (JSON.parse(body).dry_run) return { status: 200, body: { dry_run: true } };
+    if (JSON.parse(body).dry_run) return { status: 200, body: { dry_run: true, turn_id: null, outcome: null, reply: null } };
     const turn = `main:${900 + resent.size}`;
     resent.set(resend[1], turn);
-    return { status: 200, body: { dry_run: false, turn_id: turn } };
+    return { status: 200, body: { dry_run: false, turn_id: turn, outcome: { kind: 'committed' } } };
   }
   return { status: 404, body: { error: { code: 'NOT_FOUND', message: url.pathname } } };
 }
@@ -665,11 +665,15 @@ async function main() {
       hidden: false, focus: 'error', status: `${prefix}${label}. ${REFRESH} See the error above.`,
     });
     await openLetter('dl019');
+    await resendNow(true);
+    await until(`document.getElementById('resend-result').textContent`, (text) => text.includes('nothing changed'), 'successful dry run');
     post = drop('POST /v1/dead-letters/dl019/resend');
     await resendNow();
     await post.arrived;
+    assert.equal(await evaluate(`document.getElementById('resend-result').textContent`), '', 'dry run still shown during a real resend');
     await post.release();
     assert.deepEqual(await until(REPORT, (x) => !x.hidden, 'a resend whose answer was lost'), lostReport(LOST));
+    assert.equal(await evaluate(`document.getElementById('resend-result').textContent`), '', 'lost resend still says nothing changed');
     assert.equal(await evaluate(`document.getElementById('resend-button').disabled`), true, 'the form offers the resend again');
     assert.equal(await evaluate(`document.getElementById('resend-scope').textContent`), `${LOST}. ${REFRESH}`, 'the disabled button does not say why');
     assert.equal((await evaluate(READ('deadletter-list'))).rows[19][4], '—');
@@ -763,6 +767,44 @@ async function main() {
     assert.equal((await evaluate(RESEND)).disabled, false);
     await resendNow();
     await shown('deadletter-list', (x) => x.rows?.[26]?.[4] === resent.get('dl026') && x.busy === 'false', 'retry after a refusal');
+
+    const receipt = { dry_run: false, turn_id: 'main:927', outcome: { kind: 'committed' } };
+    const invalid = [
+      { status: 204 },
+      { status: 200, body: {} },
+      { status: 200, body: { ...receipt, dry_run: true } },
+      { status: 200, body: { ...receipt, turn_id: null } },
+      { status: 200, body: { ...receipt, turn_id: 'main:0' } },
+      { status: 200, body: { ...receipt, turn_id: 'main:18446744073709551616' } },
+      { status: 200, body: { ...receipt, outcome: null } },
+      { status: 200, body: { ...receipt, outcome: { kind: 'unspecified' } } },
+      { status: 500, headers: { 'Kronik-Turn-Id': 'not-a-turn' }, body: { error: { code: 'INTERNAL' } } },
+    ];
+    for (const [index, reply] of invalid.entries()) {
+      const letter = `dl${pad(27 + index)}`;
+      await openLetter(letter);
+      post = hold(`POST /v1/dead-letters/${letter}/resend`, reply);
+      await resendNow();
+      await post.arrived;
+      post.release();
+      const report = await until(REPORT, (x) => !x.hidden, `invalid receipt for ${letter}`);
+      assert.equal(report.status, `${LOST}. ${REFRESH} See the error above.`);
+      assert.equal(report.focus, 'error');
+      assert.equal(await displayedResend(letter), '—');
+      assert.deepEqual(await evaluate(RESEND), { result: [], explanation: `${LOST}. ${REFRESH}`, disabled: true });
+      await reopen(letter);
+      await blocked(letter, `${LOST}. ${REFRESH}`);
+    }
+    await openLetter('dl040');
+    for (const dry_run of [false, true]) {
+      post = hold('POST /v1/dead-letters/dl040/resend', { status: 200, body: { ...receipt, dry_run } });
+      await resendNow(true);
+      await post.arrived;
+      post.release();
+      const report = await until(REPORT, (x) => !x.hidden, 'invalid dry-run resend receipt');
+      assert.match(report.error, /invalid resend receipt/);
+      assert.equal((await evaluate(RESEND)).disabled, false);
+    }
     const replacedPage = failing('GET /v1/dead-letters?limit=50&after=dl049', 'a dead-letter page another replaced');
     await press(`document.getElementById('deadletters-next')`);
     await replacedPage.arrived;
