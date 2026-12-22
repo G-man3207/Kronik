@@ -673,6 +673,21 @@ decides what the turn does; the request is not answered 503.
 kronik audit show --from 1
 ```
 
+`foreign add --secret` and each subsequent actor start resolve a linked
+name through the node's cache. If the backend is down and no usable cached
+value remains, the add or start fails with `SECRET_UNAVAILABLE`. After a
+failed restart, calls report `FOREIGN_UNAVAILABLE` with the cause in the
+message. If the backend reports that the secret no longer exists, the
+start fails with `SECRET_NOT_FOUND` instead.
+Check `kronik secret backends` for the last error and uncached names.
+
+A fork never fetches a secret. It reuses a matching recording. For an
+unmatched `crypto.*` call, `--in-forks recorded` denies the call with
+`replay: no recording`. With `--in-forks compute`, a name linked at the
+fork point requires a still-authorized value the node already holds for
+that link. Without one, the call is denied with `SECRET_UNAVAILABLE`.
+Neither a fork nor a foreign actor falls back to an older built-in value.
+
 ## STORAGE_CORRUPT
 
 A fixture log/store fails its integrity checks. Preserve evidence and restore
@@ -826,24 +841,18 @@ kronik propose fixture-https.wasm --window 1h --reason "send the fixture API key
 
 ## SECRET_EXTERNAL
 
-A built-in value mutation targets a name linked to an external manager.
-Change that provider's value through its separately approved procedure;
-then preview a refresh of the actual existing fixture link. This preview
-does not claim a committed rotation or alter historical version identities.
+The fixture's `stripe` name is already linked to an external secret manager.
+`secret set` and `secret delete` change only built-in values, so even this
+dry run fails with `SECRET_EXTERNAL` (HTTP 409) and leaves the link intact:
 
 ```sh
-kronik --socket /owned/fixture/api.sock secret refresh demo-api-key \
-  --reason "preview separately approved provider change" --dry-run
+kronik --json secret delete stripe --reason decommission --dry-run
 ```
 
-A foreign actor or a fork meets the same code when it needs a linked name: the
-built-in store holds an older value of it or none, so `foreign add --secret`
-refuses it, and so does the next start of an actor declared before the link.
-Bind a name that Kronik stores itself.
-
-```sh
-kronik foreign add echo --image oci-layout:/owned/fixture/echo.oci --port 8080 --secret API_KEY=fixture-key --reason "bind a name that is stored in Kronik" --dry-run
-```
+To rotate the value, change it in the external manager, then run
+`kronik secret refresh stripe --reason "observe provider rotation"`.
+Foreign actors and forks can use linked secrets. If they cannot get a
+usable value, see [`SECRET_UNAVAILABLE`](#secret_unavailable).
 
 ## SECRET_REF_NOT_ALLOWED
 

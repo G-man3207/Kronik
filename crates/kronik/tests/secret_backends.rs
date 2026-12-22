@@ -604,6 +604,19 @@ fn the_needle_search_works() {
     }
 }
 
+#[test]
+fn the_secret_external_example_refuses_a_built_in_change_to_a_linked_name() {
+    let linked = linked();
+    let (_, section) = include_str!("../../../docs/reference/error-examples.md")
+        .split_once("\n## SECRET_EXTERNAL\n")
+        .unwrap();
+    let (_, example) = section.split_once("```sh\nkronik ").unwrap();
+    let (args, _) = example.split_once("\n```").unwrap();
+    let out = linked.d.cli(&args.split_whitespace().collect::<Vec<_>>());
+    assert_eq!(out.code, 1, "{out:?}");
+    assert_eq!(out.json()["error"]["code"], "SECRET_EXTERNAL", "{out:?}");
+}
+
 /// Criterion 2.
 #[test]
 fn an_external_secret_gets_the_built_in_version_hash_and_its_value_stays_out_of_every_view() {
