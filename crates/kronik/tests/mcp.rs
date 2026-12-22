@@ -668,17 +668,17 @@ impl Bridge {
 
     /// `kronik mcp` with `$KRONIK_TOKEN` set to `token`.
     fn start_with_token(socket: &Path, token: Option<&str>) -> Bridge {
-        let mut command = Command::new(KRONIK);
-        command
-            .arg("--socket")
-            .arg(socket)
-            .arg("mcp")
-            .env_remove("KRONIK_API_SOCKET")
-            .env_remove("KRONIK_TOKEN");
+        let mut command = common::command();
+        command.arg("--socket").arg(socket);
         if let Some(token) = token {
             command.env("KRONIK_TOKEN", token);
         }
+        Bridge::spawn(&mut command)
+    }
+
+    fn spawn(command: &mut Command) -> Bridge {
         let mut child = command
+            .arg("mcp")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -739,7 +739,13 @@ impl Bridge {
 fn the_stdio_bridge_forwards_to_the_daemon() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = Daemon::start(dir.path());
-    let mut bridge = Bridge::start(&daemon.socket());
+    let config = dir.path().join("staging.toml");
+    std::fs::write(
+        &config,
+        format!("[server]\napi_socket = {:?}", daemon.socket()),
+    )
+    .unwrap();
+    let mut bridge = Bridge::spawn(common::command().env("KRONIK_CONFIG", config));
 
     let init = bridge.request(
         1,

@@ -19,7 +19,7 @@ except where a sample names another address.
 
 | Option | Meaning |
 | --- | --- |
-| `--socket <PATH>` | The daemon's API socket. Default: `$KRONIK_API_SOCKET`, else `server.api_socket` in `/etc/kronik/kronik.toml` when that file exists, else `/run/kronik/api.sock` (the same as `kronik serve`). Not with `--url`. |
+| `--socket <PATH>` | The daemon's Unix API socket. Overrides `$KRONIK_URL` and `$KRONIK_API_SOCKET`. Not with `--url`. |
 | `--url <URL>` | A remote API (M10): `https://host:port`, the daemon's `server.api_listen` with TLS on. The port is required: 443 or 80 is usually the gateway, which would record the token with the request. Default: `$KRONIK_URL`. Plain `http://` is accepted only to `localhost` or a loopback address; anything else is refused before a connection is made, so a token never crosses a network in the clear. `localhost` is never looked up: the CLI dials `[::1]`, then `127.0.0.1` (RFC 6761), and over plain HTTP it dials only loopback addresses. The scheme is lower case. An error about the URL names only its scheme, host and port, never user info, a path or a query. |
 | `--token <TOKEN>` | The ordinary API bearer. Default: `$KRONIK_TOKEN`, preferred because flags appear in shell history and process listings. A blank explicit bearer is refused. Within `fleet`, use `--api-token` for this bearer; `fleet enroll --token` is the distinct one-time enrollment credential. `kronik mcp` also accepts the ordinary bearer. |
 | `--json` | Print the unchanged API response or local result, and stable error JSON on failure. `events tail` instead writes NDJSON event envelopes and a final typed resume checkpoint. Other commands print one object; non-API error responses become `UNAVAILABLE`. [JSON output](json.md) gives the schemas and [openapi.json](openapi.json) the API. A command that reports an outcome that is not an error with exit 1, such as `upgrade check`, `doctor`, `send` or `integrity`, prints its own object, not the error JSON; [JSON output](json.md) lists them. |
@@ -36,8 +36,16 @@ is a line of text, and a failure is the error text. `cluster status` and
 `node drain` take `--json`; like the other `cluster` commands they ask the
 members over the cluster port and refuse `--url` and `--token`.
 
-The CLI talks to `--url`, else `--socket`, else `$KRONIK_URL`, else the
-socket. Over TLS it trusts the system's root certificates; for a private
+The CLI uses `--url` or `--socket` first. With neither flag, it uses
+`$KRONIK_URL` if nonblank, otherwise `$KRONIK_API_SOCKET`, then
+`server.api_socket` from the configuration (default `/run/kronik/api.sock`).
+For the socket and the `[replay]` defaults of `propose` and `replay`, the
+CLI reads `$KRONIK_CONFIG` if set, otherwise `/etc/kronik/kronik.toml` if
+it exists. A missing or invalid file named by `$KRONIK_CONFIG` gives
+`BAD_REQUEST`, not a fallback to another installation. An explicit endpoint
+skips the file for socket lookup, but `propose` and `replay` still read it.
+
+Over TLS the CLI trusts the system's root certificates; for a private
 CA, point `SSL_CERT_FILE` at its bundle. A certificate the CLI does not
 trust, or one for another name, fails with `UNAVAILABLE` ("TLS to … failed")
 before anything is sent ([ADR 0021](../adr/0021-remote-cli.md)). Plain
@@ -4198,7 +4206,7 @@ Historical native scenario receipts do not establish this newer source cohort.
 
 Serves the Model Context Protocol on stdin and stdout for an agent's MCP
 client, and forwards each request to the daemon's MCP endpoint, `/mcp` on
-the API socket (`--socket` and `$KRONIK_API_SOCKET` apply). With `--token`
+the API socket (see [Global options](#global-options)). With `--token`
 or `$KRONIK_TOKEN`, the agent acts as that token, with its scopes; an
 agent's token has `read`, `fork` and `propose`. Without a token, it acts as
 the socket's caller, with every scope. The same endpoint answers over TCP

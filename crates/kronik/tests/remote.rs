@@ -109,6 +109,93 @@ fn error_code(out: &Output) -> String {
 }
 
 #[test]
+fn a_proposal_uses_one_configuration_for_the_socket_and_replay_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let (d, _) = Daemon::start(dir.path(), false, &[]);
+    let config = dir.path().join("staging.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[server]\napi_socket = {:?}\n[replay]\ndefault_mode = \"isolated\"\nsample = \"50%\"\n",
+            d.socket()
+        ),
+    )
+    .unwrap();
+    d.local_json(&["deploy", &guest("counter"), "--reason", "first deploy"]);
+    d.local_json(&[
+        "send",
+        "counter/staging",
+        "increment",
+        "--reason",
+        "traffic",
+    ]);
+    let token = d.token();
+    let env = [
+        ("KRONIK_CONFIG", config.to_str().unwrap()),
+        ("KRONIK_TOKEN", token.as_str()),
+    ];
+    let list: common::Out = remote(&env, &["--json", "actors", "list"]).into();
+    assert_eq!(list.json()["actors"][0]["key"], "staging", "{list:?}");
+    let proposed: common::Out = remote(
+        &env,
+        &[
+            "--json",
+            "propose",
+            &guest("counter-step2"),
+            "--reason",
+            "check staging",
+        ],
+    )
+    .into();
+    assert_eq!(proposed.code, 0, "{proposed:?}");
+    let proposal = proposed.json();
+    let id = proposal["proposal"]["id"].as_str().unwrap();
+    let diff = d.local_json(&["diff", "show", id]);
+    assert_eq!(diff["options"]["mode"], "isolated", "{diff}");
+    assert_eq!(diff["options"]["sample"], 0.5, "{diff}");
+}
+
+#[test]
+fn local_clients_require_the_selected_file_only_for_socket_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    let (d, _) = Daemon::start(dir.path(), false, &[]);
+    let missing = dir.path().join("missing.toml");
+    let invalid = dir.path().join("invalid.toml");
+    std::fs::write(&invalid, "[server").unwrap();
+    for args in [&["actors", "list"][..], &["mcp"]] {
+        let client = || {
+            let mut cmd = command();
+            cmd.args(args)
+                .args(["--json", "--token", "not_a_live_token"]);
+            cmd
+        };
+        for path in [&missing, &invalid] {
+            let out = client().env("KRONIK_CONFIG", path).output().unwrap();
+            assert_eq!(error_code(&out), "BAD_REQUEST", "{out:?}");
+            assert!(String::from_utf8_lossy(&out.stdout).contains(path.to_str().unwrap()));
+        }
+
+        for cmd in [
+            client()
+                .env_remove("KRONIK_CONFIG")
+                .env("KRONIK_API_SOCKET", d.socket()),
+            client()
+                .env("KRONIK_CONFIG", &invalid)
+                .env("KRONIK_API_SOCKET", d.socket()),
+            client()
+                .env("KRONIK_CONFIG", &missing)
+                .env("KRONIK_API_SOCKET", dir.path().join("other.sock"))
+                .env("KRONIK_URL", "https://example.invalid:7443")
+                .arg("--socket")
+                .arg(d.socket()),
+        ] {
+            let out = cmd.output().unwrap();
+            assert_eq!(error_code(&out), "UNAUTHENTICATED", "{out:?}");
+        }
+    }
+}
+
+#[test]
 fn a_dry_run_reminds_of_the_socket_that_overrode_the_url() {
     let dir = tempfile::tempdir().unwrap();
     let staging = dir.path().join("team's staging");
@@ -286,7 +373,12 @@ fn plain_http_is_accepted_to_this_machine() {
     let port = api.rsplit(':').next().unwrap().to_owned();
     for url in [format!("http://{api}"), format!("http://localhost:{port}")] {
         let out = remote(
-            &[("KRONIK_URL", &url), ("KRONIK_TOKEN", &token)],
+            &[
+                ("KRONIK_URL", &url),
+                ("KRONIK_TOKEN", &token),
+                ("KRONIK_CONFIG", "missing.toml"),
+                ("KRONIK_API_SOCKET", "unused.sock"),
+            ],
             &["--json", "actors", "list"],
         );
         assert!(out.status.success(), "{url}: {out:?}");

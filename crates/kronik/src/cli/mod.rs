@@ -58,9 +58,10 @@ use render::TurnContext;
 /// Options of every client command.
 #[derive(Debug, Args)]
 pub struct Global {
-    /// The daemon's API socket [default: $KRONIK_API_SOCKET, else
-    /// server.api_socket in /etc/kronik/kronik.toml, else
-    /// /run/kronik/api.sock]. Not for `serve`, which takes --api-socket.
+    /// The daemon's API socket. Overrides $KRONIK_URL. Local default:
+    /// $KRONIK_API_SOCKET, else server.api_socket in $KRONIK_CONFIG
+    /// or /etc/kronik/kronik.toml, else /run/kronik/api.sock.
+    /// Not for `serve`, which takes --api-socket.
     #[arg(long, global = true, value_name = "PATH", conflicts_with = "url")]
     pub socket: Option<PathBuf>,
     /// A remote API, `https://host:port` [default: $KRONIK_URL]; plain
