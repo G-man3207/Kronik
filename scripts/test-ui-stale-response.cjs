@@ -463,6 +463,19 @@ async function main() {
     await until(HISTORY, (x) => x.heading === 'Actor history: fast/a1' && x.buttons.includes('history-next'), 'a history load after another failure');
     assert.deepEqual(await evaluate(REPORT), { ...reported('the first actor after a filter'), status: 'Loaded 1 turns.', focus: 'actor-history' }, 'a history load hid the failure of something else');
 
+    const firstPage = hold('GET /v1/dead-letters?limit=50');
+    await evaluate(`location.hash = '#deadletters/dl051'`);
+    await firstPage.arrived;
+    await evaluate(`document.getElementById('logout-reason').focus()`);
+    await type('end ');
+    await release(firstPage, '/v1/dead-letters?limit=50');
+    assert.deepEqual(await named('deadletter-detail'), { role: 'region', name: 'Dead letter dl051 not found' });
+    const missing = await evaluate(REPORT);
+    assert.equal(missing.focus, 'logout-reason', 'a missing dead letter took focus from Logout reason');
+    assert.match(missing.status, /Dead letter not found/);
+    await type('shift');
+    assert.equal(await evaluate(`document.getElementById('logout-reason').value`), 'end shift');
+
     // A Next in flight while a resend reloads the first page.
     await evaluate(`location.hash = '#deadletters'`);
     v = await shown('deadletter-list', loaded, 'dead letters');

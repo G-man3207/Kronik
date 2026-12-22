@@ -185,10 +185,11 @@ async function main() {
     counts.dead = 52;
     deadReads = 0;
     await evaluate('location.reload()');
-    v = await shown('deadletter-list', (x) => x.status === 'Dead letters loaded.' && x.rows[0] === 'main:52', 'reloaded selection');
+    v = await shown('deadletter-list', (x) => deadReads > 0 && x.status === 'Dead letters loaded.' && x.rows[0] === 'main:52', 'reloaded selection');
     assert.deepEqual(v.rows, ['main:52']);
     await selected('main:52');
     assert.equal(deadReads, 1);
+    assert.equal(await evaluate('document.activeElement.id'), 'deadletter-detail');
     assert.deepEqual(await accessible(page.send, `document.getElementById('deadletter-detail')`), { role: 'region', name: 'Dead letter main:52' });
 
     counts.dead = 10050;

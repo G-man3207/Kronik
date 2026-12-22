@@ -110,6 +110,10 @@ until the v1.0 compatibility promise takes effect.
   previous dry-run result when you submit and asks you to refresh if it
   cannot confirm a real change.
 
+- **A missing dead letter no longer takes keyboard focus (#2618).** If
+  you start typing while the admin UI opens a bookmark, the status line
+  reports the missing letter and you can keep typing in the same field.
+
 - **The admin UI remembers pending dead-letter resends (#2547).** Opening
   the letter again no longer offers a second resend. After a lost answer,
   refresh the view to check whether the resend was recorded. Background

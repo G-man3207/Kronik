@@ -1134,15 +1134,14 @@
       if (after || match) listing.append(button("First dead letters", () => load(), { id: "deadletters-first" }));
       if (data.next) listing.append(button("Next dead letters", () => load(data.next), { id: "deadletters-next" }));
       restore();
-      if (requestedId) {
-        if (match) select(match, document.activeElement === document.body);
-        else {
-          selected.replaceChildren(heading(selected, `Dead letter ${requestedId} not found`));
-          notice(selected, "Check the link or choose a dead letter from the list." + (data.next ? " Use Next dead letters to see more." : ""));
-          selected.focus();
-        }
-        requestedId = null;
-      }
+      if (!requestedId) return;
+      const id = requestedId;
+      requestedId = null;
+      if (match) return select(match, document.activeElement === document.body);
+      selected.replaceChildren(heading(selected, `Dead letter ${id} not found`));
+      notice(selected, "Check the link or choose a dead letter from the list." + (data.next ? " Use Next dead letters to see more." : ""));
+      if (document.activeElement === document.body || document.activeElement === $("view-title")) selected.focus();
+      else return "Dead letter not found. First page loaded.";
     }
     function choose(letter) {
       const hash = `#deadletters/${encodeURIComponent(letter.id)}`;
@@ -1208,7 +1207,7 @@
       if (reload) return load(undefined, true);
     };
     if (!requestedId) selected.append(element("p", "Select a dead letter to review it."));
-    await load();
+    return load();
   }
 
   async function deploymentsView(signal) {
@@ -1286,13 +1285,14 @@
         return;
       }
       content.append(button("Refresh view", () => navigate(), { id: "refresh-button" }));
+      let announcement;
       if (view === "history") await historyView(signal);
       else if (view === "turn") await turnView(id, signal);
       else if (view === "proposals") await proposalView(id, signal);
-      else if (view === "deadletters") await deadlettersView(id, signal);
+      else if (view === "deadletters") announcement = await deadlettersView(id, signal);
       else if (view === "deployments") await deploymentsView(signal);
       else if (view === "cluster") await clusterView(signal);
-      if (!signal.aborted) $("status").textContent = `${titles[view]} loaded.`;
+      if (!signal.aborted) $("status").textContent = announcement ?? `${titles[view]} loaded.`;
     } finally {
       if (!signal.aborted) content.setAttribute("aria-busy", "false");
       if (navRunning === gen) navRunning = 0;
