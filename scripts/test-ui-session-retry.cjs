@@ -510,8 +510,11 @@ async function run() {
       assert(document.getElementById('error').hidden, 'enter showed an error');
       assert(!document.getElementById('promote-result').textContent, 'enter wrote a result');
     } else {
+      button.focus();
       button.click();
+      refresh().focus();
       await waitFor(() => document.getElementById('promote-result').textContent.includes('Promote proposal result'), 'result');
+      assert(document.activeElement === refresh(), 'promotion took focus back from Refresh');
       assert(document.getElementById('status').textContent === 'Promote proposal completed.', 'same-view status');
       assert(document.getElementById('promote-result').textContent.includes('18446744073709551615'), 'receipt rounded the deployment LSN');
     }
@@ -635,6 +638,7 @@ async function run() {
     document.getElementById('promote-reason').value = 'Synthetic held promote';
     button.focus();
     button.click();
+    assert(document.activeElement === document.getElementById('promote-section-title'), 'lost focus when disabling Promote');
     await held('promote');
     assertPending(result);
     assert(button.disabled, 'pending button enabled');

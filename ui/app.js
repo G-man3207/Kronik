@@ -411,6 +411,8 @@
   function mutation(parent, name, label, scope, path, description, onSuccess, realLabel, options = {}) {
     const area = section(parent, label, `${name}-section`);
     area.className = "mutation";
+    const title = area.firstElementChild;
+    title.setAttribute("tabindex", "-1");
     const warning = element("p", description, { id: `${name}-effect` });
     area.append(warning);
     const form = element("form", null, { id: `${name}-form` });
@@ -441,6 +443,7 @@
       perform(async () => {
         if (!has(scope)) throw new Error(`Missing ${scope} scope.`);
         const body = { reason: reasonValue(reason), dry_run: dry.checked, ...options.fields };
+        if (document.activeElement === submit) title.focus();
         submit.disabled = true;
         $("error").hidden = true;
         $("status").textContent = "Working…";
@@ -502,9 +505,9 @@
           submit.disabled = completed || !has(scope);
           result.setAttribute("aria-busy", "false");
         }
-        // Disabling the button dropped its focus to the document (#1182). Give it back,
-        // or to the result when the form is done. Focus the user moved meanwhile stays.
-        if (document.activeElement === document.body) (submit.disabled ? result.firstChild : submit).focus();
+        if (document.activeElement === title || document.activeElement === document.body) {
+          (submit.disabled ? result.firstChild : submit).focus();
+        }
       });
     });
     return () => {

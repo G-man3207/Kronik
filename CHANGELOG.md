@@ -36,6 +36,11 @@ until the v1.0 compatibility promise takes effect.
   to load, you can read the full key and reach **Retry loading turns**
   without scrolling sideways at 320 CSS pixels.
 
+- **Keyboard focus follows the result in the admin UI (#2490).** After
+  you approve, promote or resend, focus moves to the result heading
+  instead of getting lost on the disabled button. A dry run returns
+  focus to the button. Neither moves focus back if you moved away.
+
 - **The admin UI shows approval requests on the proposal (#2484).**
   Reviewers can see who requested approval, the full reason and whether
   each request is pending or answered without opening the JSON.
