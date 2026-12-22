@@ -462,16 +462,18 @@ fn a_legacy_store_with_a_reveal_grant_certifies_a_compacted_log_its_watermark_co
         let node = crate::start_local(env(), data.path(), config())
             .await
             .unwrap();
-        // The start read the retained log once for the certification that
-        // failed, not once for each retry (#1119); the secret cycle has made
-        // one pass of its own at most, as it waits seconds after a failure.
         let scans = node
             .runtime()
             .unwrap()
             .stats
             .scans
             .load(std::sync::atomic::Ordering::Relaxed);
-        assert!((1..=2).contains(&scans), "{scans} scans");
+        assert!(
+            (1..=3).contains(&scans),
+            "{scans} scans: the start reads the retained log once for the certification \
+             that failed, not once for each retry (#1119), and reads that wait for the \
+             coverage wake the secret cycle for at most two passes of its own"
+        );
         let refused = node
             .refresh_secret_inventory(node.local_operator_authority().unwrap())
             .await

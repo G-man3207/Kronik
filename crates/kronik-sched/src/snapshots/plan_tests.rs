@@ -294,6 +294,8 @@ fn the_floors_of_an_unreadable_state_db_are_errors() {
 /// state names an earlier erasure. A member with `state.db` reads it alone.
 /// Here the newest snapshot is at 2 and has its own erasure there; the log
 /// after it has a switch at 3 and erasures at 5 and 6, in the next segment.
+/// A segment after those that its writer is creating, with no more than
+/// part of its header yet, holds no record (#2406).
 #[test]
 fn a_member_without_state_db_has_the_floors_of_its_snapshot_and_the_log() {
     let dir = tempfile::tempdir().unwrap();
@@ -348,6 +350,15 @@ fn a_member_without_state_db_has_the_floors_of_its_snapshot_and_the_log() {
     segment(1, &[&marker, &erasure("user:0"), &switch]);
     segment(4, &[&marker, &erasure("user:1"), &erasure("user:2")]);
     assert_eq!(floors(), (Some(5), Some((3, 1))));
+    let created = log.join(kronik_log::segment_name(7));
+    let header = kronik_log::segment_header("main", 7);
+    for part in [&header[..0], &header[..9], &header[..]] {
+        std::fs::write(&created, part).unwrap();
+        assert_eq!(floors(), (Some(5), Some((3, 1))), "{} bytes", part.len());
+    }
+    std::fs::write(&created, b"KRNX").unwrap();
+    assert!(erasure_floor(data, "main").is_err(), "not a header");
+    std::fs::remove_file(&created).unwrap();
     segment(4, &[&marker]);
     assert_eq!(floors(), (Some(2), Some((3, 1))), "no erasure after it");
     segment(1, &[&marker, &erasure("user:0"), &marker]);
@@ -357,4 +368,51 @@ fn a_member_without_state_db_has_the_floors_of_its_snapshot_and_the_log() {
     )
     .unwrap();
     assert_eq!(floors(), (None, None), "the state.db of a leader");
+}
+
+/// #2406: a shard's leader whose node does not run lists the window that
+/// its node would: from the base before the history window, which ends at
+/// the high-water mark of its newest snapshot's state, and from the erasure
+/// floor. Snapshots at 10, 20 and 30 of hours 1, 2 and 3, the high-water
+/// mark at hour 3 and a history of 30 minutes: 20 is the base. An erasure
+/// at 25 leaves 30 alone.
+#[test]
+fn a_window_at_rest_starts_at_the_base_and_the_erasure_floor() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    for (lsn, hour) in [(10, 1), (20, 2), (30, 3)] {
+        let path = bare_snapshot(data, lsn).join("manifest.json");
+        let mut manifest: Manifest =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        manifest.logical_time_ms = hour * HOUR;
+        std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    }
+    let state = snapshots_dir(data, "main")
+        .join(dir_name(30))
+        .join("state.db");
+    kronik_store::StateDb::open(rusqlite::Connection::open(&state).unwrap()).unwrap();
+    let sql = |q: &str| {
+        rusqlite::Connection::open(&state)
+            .unwrap()
+            .execute_batch(q)
+            .unwrap()
+    };
+    sql(&format!(
+        "INSERT OR REPLACE INTO meta (k, v) VALUES ('time_hwm', {})",
+        3 * HOUR
+    ));
+    let storage = StorageConfig {
+        history: Duration::from_secs(30 * 60),
+        ..StorageConfig::new(data.to_owned())
+    };
+    let window = || -> Vec<Lsn> {
+        window_at_rest(&storage, "main")
+            .unwrap()
+            .iter()
+            .map(|p| p.lsn)
+            .collect()
+    };
+    assert_eq!(window(), [20, 30]);
+    sql("INSERT INTO erasures (subject, key_version, lsn, epoch) VALUES ('user:0', 1, 25, 0)");
+    assert_eq!(window(), [30]);
 }

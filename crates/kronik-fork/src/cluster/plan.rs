@@ -404,28 +404,28 @@ impl Plan {
         self.close(self.point(to)?)
     }
 
-    pub(super) fn within_gap(
-        &self,
-        verified: &Boundary,
-        max_gap: std::time::Duration,
-    ) -> Result<bool, ApiError> {
+    /// The shard whose head is furthest ahead of `verified` in the logical
+    /// time of root inputs, and by how many ms; `None` when no gap allows a
+    /// switch: the head's cut is not closed, or an erasure or another
+    /// configuration epoch came after a verified position.
+    pub(super) fn gap(&self, verified: &Boundary) -> Result<Option<(u32, u64)>, ApiError> {
         if self.end(Point::Head)?.shortened {
-            return Ok(false);
+            return Ok(None);
         }
-        Ok(self
-            .lines
-            .iter()
-            .zip(&verified.positions)
-            .all(|(line, &pos)| {
-                if pos == line.head {
-                    return true;
-                }
-                let previous = at(&line.roots, pos);
-                let latest = at(&line.roots, line.head);
-                line.erasure <= pos
-                    && at(&line.epochs, pos) == at(&line.epochs, line.head)
-                    && std::time::Duration::from_millis(latest.saturating_sub(previous)) <= max_gap
-            }))
+        let mut widest = (0, 0);
+        for (shard, (line, &pos)) in (0..).zip(self.lines.iter().zip(&verified.positions)) {
+            if pos == line.head {
+                continue;
+            }
+            if line.erasure > pos || at(&line.epochs, pos) != at(&line.epochs, line.head) {
+                return Ok(None);
+            }
+            let behind = at(&line.roots, line.head).saturating_sub(at(&line.roots, pos));
+            if behind > widest.1 {
+                widest = (shard, behind);
+            }
+        }
+        Ok(Some(widest))
     }
 
     pub(super) fn select(&self, start: Start, to: Point) -> Result<(Boundary, Boundary), ApiError> {

@@ -683,6 +683,10 @@ This section is the contract for `kronik-policy`.
      validates the stored cuts and recomputes from the same start through
      the new closed end, including sends across the previous end. The gap
      bound applies to each shard, not the cluster's busiest or oldest clock.
+     A round so ends about as far behind as it takes: when one ends no
+     closer than the round before, `PROPOSAL_STALE` names the gap and
+     `max_gap` at once. A round that a member or a shard's leadership could
+     not run (`UNAVAILABLE`) runs again until the timeout.
   2. The policy is evaluated again on the whole diff (isolated part plus
      catch-up). If the outcome is `deny`: refused with `POLICY_DENIED`. If
      it is `require_approval` and there is no approval for this diff's

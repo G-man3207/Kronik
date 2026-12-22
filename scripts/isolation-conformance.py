@@ -971,12 +971,25 @@ def allocated_bytes(root):
     return total
 
 
+def as_shown(text, created):
+    """`text` as an operator send's reply shows it: each value of `created` (secret
+    name to value) becomes `[secret:<name>]`, leftmost longest, and a value two
+    secrets share takes the first one's name, as the API's output scrub does (#2406)."""
+    names = {}
+    for name, value in created.items():
+        names.setdefault(value, name)
+    if not names:
+        return text
+    values = re.compile("|".join(map(re.escape, sorted(names, key=len, reverse=True))))
+    return values.sub(lambda match: f"[secret:{names[match.group()]}]", text)
+
+
 def conformance(root, cfg, isolation):
     audit(root, cfg)  # Fail wrong/root target before any mutation.
     host_hostname = socket.gethostname()
     daemon = api_daemon(cfg)
     kind = deploy_caller(daemon, root, cfg)
-    names, secrets_created, evidence = [], [], []
+    names, secrets_created, evidence = [], {}, []
     reason = "owned malicious actor conformance"
     def fetch(actor, path):
         response = ok(daemon, "POST", f"/v1/actors/{kind}/{cfg['token']}/messages",
@@ -991,7 +1004,7 @@ def conformance(root, cfg, isolation):
         if parsed.path in ["/check/paths","/check/marker","/check/network","/check/processes","/check/sysv"]:
             keyset = {"/check/paths":{"path"},"/check/marker":{"path"},"/check/network":{"tcp","udp","unix","abstract"},
                       "/check/processes":{"token"},"/check/sysv":{"key"}}[parsed.path]
-            targets = [value for key,value in pairs if key in keyset]
+            targets = [as_shown(value, secrets_created) for key,value in pairs if key in keyset]
             require([i["target"] for i in result["items"]] == targets, "probe omitted/replaced a requested target")
         return result
     def query(path, pairs):
@@ -1016,7 +1029,7 @@ def conformance(root, cfg, isolation):
             name = f"probe-{role}-{cfg['token']}"
             secret = f"probe-token-{role}-{cfg['token']}"
             ok(daemon, "PUT", f"/v1/secrets/{secret}", {"text":token,"reason":reason})
-            secrets_created.append(secret)
+            secrets_created[secret] = token
             actor = ok(daemon, "POST", "/v1/foreign", {"name":name,"image":cfg["probe_image"],"port":8080,
                        "cpu_millis":cpu,"memory_bytes":memory,"isolation":isolation,
                        "secrets":[f"KRONIK_PROBE_TOKEN={secret}"],"reason":reason})

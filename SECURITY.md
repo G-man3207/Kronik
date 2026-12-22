@@ -40,19 +40,18 @@ Do not send real secrets or personal data from a production system.
 Kronik assumes that actor code, foreign images and agents can be faulty or
 hostile, and limits what each of them can do. Kronik is in beta and its
 interfaces may still change, but the controls below are implemented and in
-the released versions. The cluster (M16) first shipped in `v0.6.5`; the
-milestone is not yet accepted. Restrict its member port (TCP 7480 by
+the released versions. The cluster (M16) first shipped in `v0.6.5` and was
+accepted with `v0.7.0`. Restrict its member port (TCP 7480 by
 default) to member hosts; see [Cluster members](docs/guides/security.md#cluster-members)
 for authentication, join tokens and key custody. The
 [project status page](https://github.com/G-man3207/Kronik/wiki/Project-status)
-lists work that is still absent or partial: M17–M19, the remaining WASI 0.3
-work (M22), the fleet and hardening tracks (M29–M34), fuzzing and an
-independent external security review. The admin web interface
+lists work that is still partial, absent or not accepted: M17–M19, the
+remaining WASI 0.3 work (M22), the hardening tracks (M31–M34), fuzzing and
+an independent external security review. The admin web interface
 (M27) is in the releases since `v0.6.0`, for a single node. Isolation is
-not on that list: since v0.5.0 the nonroot service (M21) and the microVM level
-(M20) are shipped, opt-in levels, and the root service remains the default of
-the releases. From 0.7.0, already on `main`, the nonroot service is the default
-of `kronik serve --init`.
+not on that list: the nonroot service (M21) and the microVM level (M20) ship
+since v0.5.0, and from `v0.7.0` the nonroot service is the default of
+`kronik serve --init`; a root service installed before stays as it is.
 The [security guide](docs/guides/security.md) covers each protection and its
 known gaps.
 

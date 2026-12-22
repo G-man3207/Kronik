@@ -1386,6 +1386,10 @@ impl Gateway {
             kronik_blob::BlobError::StoreFull { .. } => {
                 ApiError::new(ErrorCode::BlobStoreFull, e.to_string())
             }
+            kronik_blob::BlobError::Erased => ApiError::new(
+                ErrorCode::SubjectErased,
+                "the request's subject was erased while its body was stored",
+            ),
             other => ApiError::new(
                 ErrorCode::Internal,
                 format!("storing the request body: {other}"),

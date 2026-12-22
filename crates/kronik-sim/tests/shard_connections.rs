@@ -65,6 +65,9 @@ const FSYNC_ERROR: f64 = 0.0005;
 /// Rooms per shard.
 const ROOMS: usize = 2;
 const CLIENTS: u64 = 6;
+/// The wall clock at the run's start: a turn's logical time is the run's
+/// time on top of it.
+const WALL_BASE_MS: u64 = 1_700_000_000_000;
 
 fn log_dir() -> PathBuf {
     PathBuf::from("/shard/log")
@@ -139,6 +142,8 @@ struct World {
     sessions: Mutex<Vec<Session>>,
     /// When the processes died.
     died: Mutex<BTreeMap<Pid, Duration>>,
+    /// When the processes' nodes took calls, and their shards.
+    up: Mutex<BTreeMap<Pid, (u32, Duration)>>,
     breaches: Mutex<Vec<String>>,
     events: Mutex<Vec<String>>,
     quiet: AtomicBool,
@@ -301,7 +306,7 @@ impl World {
     fn env(&self, s: u32, pid: Pid) -> Env {
         let clock: Arc<dyn Clock> = Arc::new(SimClock {
             exec: self.handle.clone(),
-            wall_base_ms: 1_700_000_000_000,
+            wall_base_ms: WALL_BASE_MS,
             wall_offset_ms: Arc::new(AtomicI64::new(0)),
         });
         Env {
@@ -396,11 +401,27 @@ impl World {
                     seat.node = Some(node.clone());
                     seat.gateway = Some(gateway);
                 }
+                w.up.lock().unwrap().insert(pid, (s, w.handle.now()));
                 let why = node.wait_fatal().await;
                 w.event(format!("shard {s} stopped: {why}"));
                 w.kill(s, false);
             }),
         );
+    }
+
+    /// How long nodes of shard `s` took calls between `from` and `to`: a
+    /// gateway takes a connection's close only to a node of its owner, so
+    /// the time it has for that passes only while one runs.
+    fn led(&self, s: u32, from: Duration, to: Duration) -> Duration {
+        let died = self.died.lock().unwrap();
+        let up = self.up.lock().unwrap();
+        up.iter()
+            .filter(|(_, (shard, _))| *shard == s)
+            .map(|(pid, (_, start))| {
+                let end = died.get(pid).map_or(to, |d| (*d).min(to));
+                end.saturating_sub((*start).max(from))
+            })
+            .sum()
     }
 
     /// Starts the shards that are down.
@@ -760,7 +781,8 @@ fn code() -> Arc<CodeStore> {
 struct Logged {
     accepted: Vec<Lsn>,
     frames: Vec<u64>,
-    closes: Vec<(Lsn, pb::ConnectionClose)>,
+    /// Each close, with when its turn ran.
+    closes: Vec<(Lsn, Duration, pb::ConnectionClose)>,
     /// An input after its close.
     after_close: bool,
     /// The committed frames by seq, and the seqs of its send-nows.
@@ -815,7 +837,11 @@ fn logged(logs: &BTreeMap<u32, Vec<(Lsn, Record)>>) -> BTreeMap<String, Logged> 
                 }
             }
             Some(Event::Frame(f)) => c.frames.push(f.seq),
-            Some(Event::Close(close)) => c.closes.push((*lsn, close.clone())),
+            Some(Event::Close(close)) => {
+                let at = t.logical_time_ms.saturating_sub(WALL_BASE_MS);
+                c.closes
+                    .push((*lsn, Duration::from_millis(at), close.clone()));
+            }
             None => {}
         }
     }
@@ -842,6 +868,7 @@ fn run_seed(seed: u64) -> usize {
         barrier: AtomicU64::new(0),
         sessions: Mutex::new(Vec::new()),
         died: Mutex::new(BTreeMap::new()),
+        up: Mutex::new(BTreeMap::new()),
         breaches: Mutex::new(Vec::new()),
         events: Mutex::new(Vec::new()),
         quiet: AtomicBool::new(false),
@@ -912,7 +939,7 @@ fn run_seed(seed: u64) -> usize {
         let c = facts.get(&s.id).unwrap_or(&none);
         let shard = shard_of(&s.room);
         accepted[shard as usize] += 1;
-        let cause = c.closes.first().map(|(_, c)| c.cause());
+        let cause = c.closes.first().map(|(_, _, c)| c.cause());
         if cause == Some(pb::CloseCause::Restart) && shard > 0 {
             restarted += 1;
         }
@@ -924,11 +951,14 @@ fn run_seed(seed: u64) -> usize {
         // that its shard refused, or whose turn failed there without a
         // record, makes it `unavailable` (ADR 0180, point 2), and the frames
         // after it do not run.
-        let died = w.died.lock().unwrap().get(&s.gateway).copied();
+        let died =
+            (w.died.lock().unwrap().get(&s.gateway).copied()).unwrap_or_else(|| w.handle.now());
         let refused =
             cause == Some(pb::CloseCause::Unavailable) && (c.frames.len() as u64) < s.sent;
+        let at = c.closes.first().map(|(_, at, _)| *at);
         if let Some(closed) = s.closed
-            && died.is_none_or(|d| d > closed + Duration::from_secs(15))
+            && (w.led(shard, closed, died) > Duration::from_secs(15)
+                || at.is_some_and(|t| t < died))
             && cause != Some(pb::CloseCause::Client)
             && !refused
         {
@@ -961,7 +991,7 @@ fn run_seed(seed: u64) -> usize {
         // Nothing before the last frame it got is missing, and nothing at
         // all that its close says was written.
         let written = match c.closes.first() {
-            Some((_, close)) if close.frames_written_known => close.frames_written,
+            Some((_, _, close)) if close.frames_written_known => close.frames_written,
             _ => got.last().map_or(0, |(seq, _)| seq + 1),
         };
         let missing: Vec<u64> = (c.sends.range(..written))
@@ -979,7 +1009,7 @@ fn run_seed(seed: u64) -> usize {
             let closed = facts.get(&before.id).and_then(|c| c.closes.first());
             if before.room == s.room
                 && before.gateway < s.gateway
-                && closed.map(|(lsn, _)| lsn) > opened
+                && closed.map(|(lsn, _, _)| lsn) > opened
             {
                 breaches.push(format!(
                     "{} opened at {opened:?}, before {} of the last gateway closed",

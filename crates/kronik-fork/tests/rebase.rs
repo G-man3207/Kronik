@@ -1179,7 +1179,9 @@ fn the_pause_is_bounded_over_many_short_turns() {
 /// Promotes a rebase while 6 actors run `spin` turns without a break. A
 /// request's wait ends when its turn is admitted: how long the turn then
 /// runs, and how long calls outside the pause take, is the machine's load
-/// and no part of the bound (#1992).
+/// and no part of the bound (#1992). A promote whose pause gave up before
+/// any request was held, because the turns running at its start did not
+/// end in time, proves nothing: it is run again, as its hint says (#2406).
 fn assert_held_at_most_max_pause(spin: &str) {
     let dir = tempdir();
     let max_pause = Duration::from_millis(150);
@@ -1222,7 +1224,7 @@ fn assert_held_at_most_max_pause(spin: &str) {
     let go = AtomicBool::new(true);
     let clock = s.p.node.env().clock.clone();
     let wall_at_zero = Duration::from_millis(clock.wall_ms()) - clock.monotonic();
-    let (answers, result) = std::thread::scope(|scope| {
+    let (answers, results) = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..6)
             .map(|t| {
                 let (p, go, clock) = (&s.p, &go, &clock);
@@ -1241,25 +1243,39 @@ fn assert_held_at_most_max_pause(spin: &str) {
             })
             .collect();
         std::thread::sleep(Duration::from_millis(300));
-        let result =
-            s.p.rt
-                .block_on(s.props.promote(&r.id, audit(), false, s.p.owner()));
+        let mut results = Vec::new();
+        loop {
+            let before = hold.drain_held.load(Ordering::SeqCst);
+            let result =
+                s.p.rt
+                    .block_on(s.props.promote(&r.id, audit(), false, s.p.owner()));
+            let none_held = hold.drain_held.load(Ordering::SeqCst) == before;
+            let again = none_held
+                && results.len() < 2
+                && matches!(&result, Err(e) if e.code == ErrorCode::ProposalStale);
+            results.push(result);
+            if !again {
+                break;
+            }
+        }
         std::thread::sleep(Duration::from_millis(200));
         go.store(false, Ordering::SeqCst);
         let answers: Vec<(Lsn, Duration, Duration)> = workers
             .into_iter()
             .flat_map(|w| w.join().unwrap())
             .collect();
-        (answers, result)
+        (answers, results)
     });
-    if let Err(e) = &result {
+    for e in results.iter().filter_map(|r| r.as_ref().err()) {
         assert_eq!(e.code, ErrorCode::ProposalStale, "{e}");
     }
     let drains = hold.drains.lock().unwrap().clone();
-    let [(closed, reopened)] = drains[..] else {
-        panic!("one promote closes admission once: {drains:?} ({result:?})");
-    };
-    let mut held: Vec<Call> = answers
+    assert_eq!(
+        drains.len(),
+        results.len(),
+        "each promote closes admission once: {drains:?} ({results:?})"
+    );
+    let calls: Vec<Call> = answers
         .into_iter()
         .map(|(lsn, sent, answered)| {
             let record = s.p.rt.block_on(s.p.node.read_record(lsn)).unwrap().unwrap();
@@ -1272,12 +1288,9 @@ fn assert_held_at_most_max_pause(spin: &str) {
                 answered,
             }
         })
-        .filter(|call| call.sent < reopened && call.admitted >= closed)
         .collect();
-    held.sort_by_key(|call| std::cmp::Reverse(call.wait()));
-    let evidence = || {
-        let calls: Vec<String> = held
-            .iter()
+    fn show<'a>(calls: impl Iterator<Item = &'a Call>) -> String {
+        calls
             .map(|call| {
                 format!(
                     "waited {:?}, then worked {:?}: {call:?}",
@@ -1285,18 +1298,51 @@ fn assert_held_at_most_max_pause(spin: &str) {
                     call.own_work()
                 )
             })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+    let mut held: Vec<&Call> = calls
+        .iter()
+        .filter(|call| {
+            drains
+                .iter()
+                .any(|&(closed, reopened)| call.sent < reopened && call.admitted >= closed)
+        })
+        .collect();
+    held.sort_by_key(|call| std::cmp::Reverse(call.wait()));
+    let evidence = || {
+        let pauses: Vec<String> = drains
+            .iter()
+            .zip(&results)
+            .map(|(&(closed, reopened), result)| {
+                format!(
+                    "admission closed at {closed:?} and reopened at {reopened:?}, after {:?}\n\
+                     promote: {result:?}\nturns running when it closed:\n{}",
+                    reopened - closed,
+                    show(
+                        calls
+                            .iter()
+                            .filter(|call| call.admitted < closed && call.answered >= closed)
+                    )
+                )
+            })
             .collect();
         format!(
-            "admission closed at {closed:?} and reopened at {reopened:?}, after {:?}\n\
-             promote: {result:?}\nheld calls:\n{}",
-            reopened - closed,
-            calls.join("\n")
+            "{}\nheld calls:\n{}",
+            pauses.join("\n"),
+            show(held.iter().copied())
         )
     };
     let scheduling_slack = Duration::from_millis(250);
     let bound = max_pause + scheduling_slack;
-    assert!(reopened - closed < bound, "{}", evidence());
-    let longest = held.first().map(Call::wait);
+    assert!(
+        drains
+            .iter()
+            .all(|&(closed, reopened)| reopened - closed < bound),
+        "{}",
+        evidence()
+    );
+    let longest = held.first().map(|call| call.wait());
     assert!(
         longest.is_some_and(|wait| wait < bound),
         "the longest wait for admission was {longest:?}\n{}",

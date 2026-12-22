@@ -1,0 +1,40 @@
+{
+  "format": 1,
+  "id": "main-00000000000000000063",
+  "branch": "main",
+  "lsn": 63,
+  "engine_version": "kronik-0.7.0+wasmtime-50.0.5",
+  "created_wall_ms": 1797938470101,
+  "logical_time_ms": 1797938470042,
+  "segments": [
+    "00000000000000000001.seg"
+  ],
+  "files": [
+    {
+      "path": "state.db",
+      "size": 294912,
+      "blake3": "cc7676f2bcb078b4238a778cda87fd15328fdfd54748bcffe8289544153d9f42"
+    },
+    {
+      "path": "sql/df/notes~a-df924404.db",
+      "size": 20480,
+      "blake3": "51ac69d5215636ea7f6a45de08862814121908a71b47f4c75271954b9e7229cb"
+    },
+    {
+      "path": "secrets.db",
+      "size": 24576,
+      "blake3": "f6019895907b0c5e9954bb98a7aee24a6a5334f433799a5455e63c7f21922e71"
+    },
+    {
+      "path": "blobs.idx",
+      "size": 272,
+      "blake3": "c754c56961a9db43ed870ab8162db70369e039fcb7529157ff11b60fc56f9133"
+    }
+  ],
+  "state_hash": "b3:ae4f6f299a2bafebb6b256a9d157b2b54aa3ed60012c86a04747b66c9dbc71db",
+  "reason": "manual",
+  "blobs": {
+    "count": 4,
+    "bytes": 380000
+  }
+}

@@ -579,7 +579,7 @@ fn settle_replaced(root: &Path, aside: &Path, dest: &Path) {
 }
 
 /// The first LSN `branch`'s log in `data` holds (the first retained record).
-pub(crate) fn log_first_in(data: &Path, branch: &str) -> Result<Lsn, ApiError> {
+pub fn log_first_in(data: &Path, branch: &str) -> Result<Lsn, ApiError> {
     let dir = data.join("branches").join(branch).join("log");
     Ok(kronik_log::segment_starts(&dir)
         .map_err(|e| io_err("log", e))?
@@ -1120,7 +1120,9 @@ fn branch_state(
 }
 
 /// Calls `f` with each record of `branch`'s log after `lsn`, through the
-/// last one on disk, also while a node appends to it.
+/// last one on disk, also while a node appends to it or creates its next
+/// segment: a last segment that holds no more than a prefix of its header
+/// holds no record yet.
 fn log_after(
     data: &Path,
     branch: &str,
@@ -1145,6 +1147,9 @@ fn log_after(
         let path = dir.join(kronik_log::segment_name(start));
         let image = std::fs::read(path).map_err(|e| failed(&e))?;
         let last = i + 1 == starts.len();
+        if last && kronik_log::segment_header(branch, start).starts_with(&image) {
+            break;
+        }
         let scanned =
             kronik_log::scan_segment_image(&image, branch, start, lsn + 1, Lsn::MAX, last, |c| {
                 f(c);
@@ -1201,6 +1206,42 @@ pub fn erasure_floor(data: &Path, branch: &str) -> Result<Option<Lsn>, kronik_st
         }
     })?;
     Ok(first.or(floor))
+}
+
+/// [`Node::window_snapshots`] of a branch whose node does not run: that of
+/// a shard's leader whose node waits for the first entry of its term to
+/// commit, which can wait for a voter that needs one of these snapshots
+/// (#2406). The history ends at the high-water mark of the state that
+/// [`erasure_floor`] reads, which can be older than the node's: the window
+/// keeps as much as the node's would, or more.
+pub fn window_at_rest(
+    storage: &StorageConfig,
+    branch: &str,
+) -> Result<Vec<SnapshotPoint>, ApiError> {
+    let data = &storage.data_dir;
+    let points: Vec<SnapshotPoint> = list(data, branch)
+        .iter()
+        .map(|(_, m)| SnapshotPoint {
+            lsn: m.lsn,
+            logical_time_ms: m.logical_time_ms,
+        })
+        .collect();
+    let first = log_first_in(data, branch)?;
+    let store = crate::node::store_err;
+    let hwm = match branch_state(data, branch).map_err(store)? {
+        Some((db, _)) => db.time_hwm().map_err(store)?,
+        None => 0,
+    };
+    let floor = erasure_floor(data, branch).map_err(store)?;
+    let plan = retention_plan(
+        &points,
+        first,
+        history_cutoff(hwm, storage.history),
+        storage.snapshots_kept,
+        thinning_step(storage),
+        floor,
+    );
+    Ok(window_snapshots(&points, &plan, first, floor))
 }
 
 impl Node {

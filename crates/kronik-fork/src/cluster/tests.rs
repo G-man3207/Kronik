@@ -291,18 +291,7 @@ async fn saved_windows_bind_the_history_and_require_every_group_even_when_idle()
         .capture(Start::At(Point::Time(0)), Point::Time(10))
         .await
         .unwrap();
-    assert!(
-        !history
-            .within_gap(&early.saved, Duration::from_millis(89))
-            .await
-            .unwrap()
-    );
-    assert!(
-        history
-            .within_gap(&early.saved, Duration::from_millis(90))
-            .await
-            .unwrap()
-    );
+    assert_eq!(history.gap(&early.saved).await.unwrap(), Some((1, 90)));
     let reopened = history.reopen(dir.path()).await.unwrap();
     assert_eq!(reopened.end.positions, [0, 2, 0]);
     assert_eq!(reopened.shards[1].roots.len(), 2);

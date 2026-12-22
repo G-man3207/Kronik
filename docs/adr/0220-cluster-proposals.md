@@ -56,3 +56,37 @@ is reproducible after reopening. The catch-up tests compare state hashes
 and canonical diffs with a fresh replay through the same end. Cluster forks
 have no live interactive overlay. The single-shard path and the refusal of
 multi-shard rollback by replay are unchanged.
+
+## Amendment (2026-12-21): catch-up under steady traffic
+
+A round rebuilds the window from the proposal's start on every member, so
+it ends about as far behind the heads as it took. On three local members
+with 16 shards under the M16 epoch check's 20 requests per second, rounds
+took 4 to 11 seconds, and every one of them ended more than the default
+`max_gap` of 2 seconds behind: the catch-up never converged (#2406). It
+ended at the first round that a member refused, with `UNAVAILABLE`, else
+after `catch_up_timeout`.
+
+`max_gap` stays a bound on the logical time between each shard's verified
+end and its head at the switch: a cluster is not promoted further behind
+than it says, as one shard is not. Two rounds in a row show whether
+another rebuild can get closer. When a round ends no closer on its widest
+shard than the round before, promotion fails at once with
+`PROPOSAL_STALE`, naming that shard, its gap and `max_gap`, with a hint to
+raise `[promote] max_gap` above a round. A round after whose end an
+erasure or another configuration epoch came, or whose heads' cut was not
+closed, is no such measurement. `catch_up_timeout` stays the outer bound.
+
+A round that could not run with `UNAVAILABLE`, which covers a member's
+refusal (a shard's leadership moving under it, its files held by a
+snapshot copy or a starting node) and a coordinator that could not sample
+a moving leader's head, runs again a second later. The timeout's message
+names the last such failure, and a refusing member logs its reason at
+WARN. A follower reading its log while it created the next segment was a
+bug, not a reason to retry: a last segment that holds at most part of its
+header now holds no record yet.
+
+Not chosen: switching once a round gets no closer, which would make
+`max_gap` advisory; appending only the suffix to the previous round's
+result, which the alternatives above rule out; pausing production for the
+last round, which would stop every shard for a whole rebuild.

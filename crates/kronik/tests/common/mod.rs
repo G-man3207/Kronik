@@ -286,6 +286,18 @@ pub fn read_head(reader: &mut impl std::io::BufRead) -> Answer {
     }
 }
 
+/// `s` with each byte other than an unreserved one percent-encoded.
+pub fn query_escape(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                char::from(b).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
 /// One HTTP/1.1 answer from `reader`: a chunked body, a `content-length`
 /// one, or everything to the end. Panics on a malformed answer.
 pub fn read_answer(reader: impl std::io::Read) -> Answer {

@@ -1593,7 +1593,9 @@ impl World {
     /// turn or effect) and every blob a committed record at or above the
     /// collector's floor references has its file and reads back with its
     /// digest; every pin is a record's; and the index's pins are what its
-    /// rows say (B16's verify: no drift).
+    /// rows say (B16's verify: no drift). A saved call outcome's pin that a
+    /// retention pass prunes below the floor keeps nothing: a rebuild brings
+    /// it back after the collector deleted the file (M26 §5.4, #2406).
     pub(super) async fn check_blob_refs(&self, node: &Node, when: &str) {
         // The state's roots first, then the log up to what is applied after
         // them: a pin or a hold is written with its record, which is then in
@@ -1609,7 +1611,11 @@ impl World {
                 })
                 .map_err(|e| e.to_string())
         };
-        let pinned = match query("SELECT DISTINCT hash FROM blob_pins ORDER BY hash") {
+        let floor = node.blob_floor().unwrap_or(1);
+        let pinned = match query(&format!(
+            "SELECT DISTINCT hash FROM blob_pins p WHERE NOT ({}) ORDER BY hash",
+            super::pruned_call_pins("p", floor)
+        )) {
             Ok(pinned) => pinned,
             Err(e) => return self.violation(format!("{when}: reading the pins: {e}")),
         };
@@ -1617,7 +1623,6 @@ impl World {
             Ok(held) => held,
             Err(e) => return self.violation(format!("{when}: reading the holds: {e}")),
         };
-        let floor = node.blob_floor().unwrap_or(1);
         let applied = node.applied_lsn();
         // Every reference: its blob, and the last record that references it.
         let mut referenced: BTreeMap<String, (pb::BlobRef, u64)> = BTreeMap::new();

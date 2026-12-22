@@ -309,16 +309,21 @@ impl Cluster {
     }
 
     /// Proposes policies on `leader` until its first segment has closed.
+    /// Time stands still meanwhile: with replicas cut off or held, a slow
+    /// follower's fsync would outlast the election timeout and check-quorum
+    /// would depose the leader.
     async fn close_first_segment(&self, leader: NodeId) -> Closed {
         let g = self.group(leader);
         let log = self.dirs[(leader - 1) as usize].path().join("log");
         let mut last = 0;
         let mut n = 0u32;
+        let still = self.net.still.swap(true, Ordering::Relaxed);
         while kronik_log::segment_starts(&log).unwrap().len() < 2 {
             n += 1;
             last = g.propose(policy(n)).await.unwrap();
             assert!(n < 80, "the segment never closed");
         }
+        self.net.still.store(still, Ordering::Relaxed);
         let starts = kronik_log::segment_starts(&log).unwrap();
         Closed {
             start: starts[0],
@@ -421,6 +426,9 @@ async fn elect_commit_deliver() {
     assert!(c.group(follower).propose(policy(2)).await.is_err());
 }
 
+/// Once two replicas are left, time stands still until the new leader's
+/// proposal commits: a slow fsync of its follower would outlast the
+/// election timeout, and check-quorum would depose it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_nodes_writer_commits_at_a_majority_and_stops_with_its_leadership() {
     within(writer_commits_and_stops()).await.expect("in time");
@@ -484,6 +492,7 @@ async fn writer_commits_and_stops() {
     assert!(held.stop().is_lost_leadership(), "{held}");
     let new = c.leader().await;
     assert_ne!(new, leader);
+    c.net.still.store(true, Ordering::Relaxed);
     let lsn = c.group(new).propose(policy(2000)).await.unwrap();
     assert!(lsn >= 25);
     let after = c.records(new).await;
@@ -534,6 +543,29 @@ async fn follower_drops_a_silent_leader() {
         cut.elapsed() < Duration::from_secs(2),
         "{:?}",
         cut.elapsed()
+    );
+}
+
+/// A group opened again reports the term and voters it saved before its
+/// first tick or message: a restarted member's status does not show every
+/// member as joining a group of no voters in term 0 meanwhile (#2406).
+#[tokio::test]
+async fn a_reopened_group_reports_its_saved_state_before_its_first_step() {
+    let env = Env::real(tokio::runtime::Handle::current());
+    let dir = tempfile::tempdir().unwrap();
+    let saved = Persistent {
+        term: 3,
+        configs: vec![(0, Membership::voters(1..=3))],
+        ..Persistent::default()
+    };
+    wire::save_state(&env, &dir.path().join("raft.state"), &saved)
+        .await
+        .unwrap();
+    let group = open(&env, &Arc::default(), dir.path(), 1, 0, None).await;
+    let status = group.status();
+    assert_eq!(
+        (status.term, status.role, status.membership),
+        (3, Some(Role::Follower), Membership::voters(1..=3))
     );
 }
 
@@ -723,6 +755,8 @@ fn marked() -> Record {
     })
 }
 
+/// Once the fetches go on, time stands still until the proposal commits, as
+/// in [`a_replica_away_past_retention_catches_up_from_a_snapshot`].
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_slow_fetch_holds_its_append_but_not_the_group() {
     within(slow_fetch()).await.expect("in time");
@@ -744,8 +778,10 @@ async fn slow_fetch() {
     for id in (1..=3).filter(|id| *id != leader) {
         assert_eq!(c.group(id).status().live_leader, Some(leader), "{id}");
     }
+    c.net.still.store(true, Ordering::Relaxed);
     f.open.close();
     let lsn = proposal.await.unwrap().unwrap();
+    c.net.still.store(false, Ordering::Relaxed);
     for id in 1..=3 {
         committed_until(&c.group(id), lsn).await;
     }
@@ -858,6 +894,9 @@ async fn failed_fetch() {
     }
 }
 
+/// Time stands still while the leader commits with one follower: on a slow
+/// disk an fsync of that follower can outlast these tests' 100 ms election
+/// timeout, and check-quorum would depose the leader (#2406).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replica_away_past_retention_catches_up_from_a_snapshot() {
     within(past_retention()).await.expect("in time");
@@ -870,9 +909,12 @@ async fn past_retention() {
     let near = 6 - leader - away;
     let g = c.group(leader);
     c.net.cut.lock().unwrap().insert(away);
+    c.net.still.store(true, Ordering::Relaxed);
+    let term = g.status().term;
     for n in 1..=60 {
         g.propose(policy(n)).await.unwrap();
     }
+    c.net.still.store(false, Ordering::Relaxed);
     let commit = g.commit();
     committed_until(&c.group(near), commit).await;
     let had = c.group(away).status().last;
@@ -881,7 +923,10 @@ async fn past_retention() {
     // and never past the commit index.
     let base = g.trim(40).await.unwrap();
     assert!((had + 5..40).contains(&base.index), "{base:?}");
-    assert_eq!((base.term, &base.membership.voters), (1, &[1, 2, 3].into()));
+    assert_eq!(
+        (base.term, &base.membership.voters),
+        (term, &[1, 2, 3].into())
+    );
     assert_eq!(c.group(near).trim(40).await.unwrap(), base);
     assert!(c.group(near).trim(10_000).await.unwrap().index < commit);
     assert_eq!(c.group(away).trim(40).await.unwrap().index, 0);
@@ -988,7 +1033,8 @@ async fn behind_the_cache() {
 /// `MAX_RECORD` is sent that record alone: in one append with them it is
 /// over the `/raft` body limit, the receiver refuses it, and the leader
 /// packs the same append again (#1413). From the leader's disk, and from
-/// a cache that holds the record.
+/// a cache that holds the record. Time stands still from the cut on, as in
+/// [`a_replica_away_past_retention_catches_up_from_a_snapshot`].
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_max_record_behind_other_entries_replicates() {
     for cache in [SMALL_CACHE, 256 << 20] {
@@ -1006,6 +1052,7 @@ async fn max_record_behind_others(cache: usize) {
     committed_until(&c.group(behind), 1).await;
 
     c.net.cut.lock().unwrap().insert(behind);
+    c.net.still.store(true, Ordering::Relaxed);
     let text = |len: usize| {
         Record::Policy(pb::Policy {
             epoch: 1,
@@ -1022,7 +1069,6 @@ async fn max_record_behind_others(cache: usize) {
     // Writing and reading it outlasts these tests' 100 ms election timeout,
     // and check-quorum would depose a busy leader: time stands still while
     // the record moves, and the replies drive the catch-up.
-    c.net.still.store(true, Ordering::Relaxed);
     let last = g.propose(max).await.unwrap();
     committed_until(&g, last).await;
     c.net.cut.lock().unwrap().remove(&behind);
@@ -1041,7 +1087,9 @@ async fn max_record_behind_others(cache: usize) {
 
 /// A follower behind more entries than one append holds catches up without
 /// a refused append after each append that went short: the leader's cursor
-/// follows the entries it sent, not the window it named (#1541).
+/// follows the entries it sent, not the window it named (#1541). Time stands
+/// still from the cut on, as in
+/// [`a_replica_away_past_retention_catches_up_from_a_snapshot`].
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_catch_up_past_one_append_is_not_refused_after_each_short_one() {
     for cache in [SMALL_CACHE, 256 << 20] {
@@ -1059,6 +1107,7 @@ async fn short_appends_catch_up(cache: usize) {
     committed_until(&c.group(behind), 1).await;
 
     c.net.cut.lock().unwrap().insert(behind);
+    c.net.still.store(true, Ordering::Relaxed);
     // About 1 MiB each: seven go in one append.
     let mut last = 0;
     for _ in 0..24 {
@@ -1071,7 +1120,6 @@ async fn short_appends_catch_up(cache: usize) {
     }
     committed_until(&g, last).await;
     // The replies alone drive the catch-up: no heartbeat sends past them.
-    c.net.still.store(true, Ordering::Relaxed);
     c.net.replies.lock().unwrap().clear();
     c.net.cut.lock().unwrap().remove(&behind);
     g.tick();

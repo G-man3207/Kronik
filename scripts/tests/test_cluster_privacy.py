@@ -1,8 +1,11 @@
-"""The cluster erasure check must see snapshots even on a member with no live state."""
+"""The cluster erasure check must see snapshots even on a member with no live state,
+and counts a kill as an interruption only when the erasure was still waiting (#2295)."""
 
 import importlib.util
+import os
 import shlex
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -75,6 +78,80 @@ class Erasure(unittest.TestCase):
         self.assertEqual(self.drill.find(1, "gone", 1), [[str(self.data / "keys/keystore.db"), 1]])
         db.execute("DELETE FROM subject_keys WHERE subject = 'gone' AND version = 1")
         self.assertEqual(self.drill.find(1, "gone", 1), [])
+
+
+class Interruption(unittest.TestCase):
+    """A fake member: `systemctl` and `kronik` on PATH, and a daemon that is a
+    real process, which the fake `systemctl kill` kills unless told not to."""
+
+    def setUp(self):
+        self.dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for name, body in {
+            "kronik": 'if [ -n "$ON_LEADER" ]; then while [ -e "/proc/$(cat "$FAKE/pid")" ]; do sleep 0.05; done; '
+                      'touch "$FAKE/answered"; exit "$ON_LEADER"; fi; sleep "$ERASE_TAKES"; echo "{}"',
+            "systemctl": 'case "$1" in show) cat "$FAKE/pid";; '
+                         'kill) [ "$KILL" = fails ] && exit 1; [ "$KILL" = ok ] && kill -9 "$(cat "$FAKE/pid")"; '
+                         'if [ -n "$ON_LEADER" ]; then until [ -e "$FAKE/answered" ]; do sleep 0.05; done; '
+                         'sleep 0.3; fi; exit 0;; esac',
+        }.items():
+            path = self.dir / name
+            path.write_text(f"#!/bin/sh\n{body}\n")
+            path.chmod(0o755)
+        daemon = subprocess.run(["sh", "-c", "sleep 30 >/dev/null 2>&1 & echo $!"],
+                                capture_output=True, text=True, check=True)
+        self.pid = daemon.stdout.strip()
+        self.addCleanup(subprocess.run, ["kill", "-9", self.pid], capture_output=True)
+        (self.dir / "pid").write_text(self.pid + "\n")
+        self.enterContext(mock.patch.dict(os.environ, {
+            "PATH": f"{self.dir}:{os.environ['PATH']}", "FAKE": str(self.dir),
+            "ERASE_TAKES": "2", "KILL": "ok"}))
+        self.enterContext(mock.patch.object(privacy.cluster_member, "argv",
+                                            lambda host, cmd: ["sh", "-c", cmd]))
+        self.enterContext(mock.patch.object(privacy, "GONE_WITHIN_TENTHS_OF_S", 5))
+        with (mock.patch.object(privacy, "ssh", return_value='{"node":1,"gateway":"local"}'),
+              mock.patch.object(privacy.Test, "find_leader")):
+            self.drill = privacy.Test(SimpleNamespace(hosts=["local"], actors=3, wait=0))
+        self.drill.lead = 1
+
+    def alive(self):
+        return Path(f"/proc/{self.pid}").exists()
+
+    def test_another_members_daemon_killed_while_the_erasure_waits_is_an_interruption(self):
+        self.assertEqual(self.drill.interrupted("user:a", 1, 0.05), "interrupted")
+        self.assertFalse(self.alive())
+
+    def test_the_leaders_erasure_failing_as_its_daemon_dies_is_an_interruption(self):
+        os.environ["ON_LEADER"] = "1"
+        self.assertEqual(self.drill.interrupted("user:a", 1, 0.05), "interrupted")
+
+    def test_an_erasure_that_succeeded_as_the_daemon_died_is_not(self):
+        os.environ["ON_LEADER"] = "0"
+        self.assertEqual(self.drill.interrupted("user:a", 1, 0.05),
+                         "the erasure succeeded while the daemon died")
+
+    def test_an_erasure_that_answered_before_the_kill_is_not(self):
+        os.environ["ERASE_TAKES"] = "0"
+        self.assertEqual(self.drill.interrupted("user:a", 1, 0.5), "the erasure answered before the kill")
+        self.assertTrue(self.alive())
+
+    def test_a_kill_that_failed_is_not(self):
+        os.environ["KILL"] = "fails"
+        self.assertEqual(self.drill.interrupted("user:a", 1, 0.05), "the kill failed")
+
+    def test_a_daemon_that_is_still_the_same_process_is_not(self):
+        os.environ["KILL"] = "keeps"
+        self.assertEqual(self.drill.interrupted("user:a", 1, 0.05), "the daemon's process did not go")
+        self.assertTrue(self.alive())
+
+    def test_a_connection_slower_than_the_erasure_still_interrupts_it(self):
+        os.environ["ERASE_TAKES"] = "0.3"
+        with mock.patch.object(privacy.cluster_member, "argv", lambda host, cmd: ["sh", "-c", f"sleep 0.4; {cmd}"]):
+            self.assertEqual(self.drill.interrupted("user:a", 1, 0.02), "interrupted")
+        self.assertFalse(self.alive())
+
+    def test_a_member_without_a_daemon_is_not(self):
+        (self.dir / "pid").write_text("0\n")
+        self.assertEqual(self.drill.interrupted("user:a", 1, 0.05), "the member had no daemon")
 
 
 if __name__ == "__main__":

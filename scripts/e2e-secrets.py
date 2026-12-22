@@ -1078,6 +1078,20 @@ class Daemon:
         return self.api("POST", f"/v1/actors/{actor}/messages", {"name": name, "text": text_, "reason": REASON},
                         status=status, timeout=timeout)
 
+    def send_committed(self, actor, name, text_, timeout=60):
+        """An operator's send whose turn must commit. A daemon that started during an outage has no values to
+        scrub the answer with, so it answers 503 after the turn has run (#1358); the turn is then read from the
+        log."""
+        status, answer = self.send(actor, name, text_, status=None, timeout=timeout)
+        if status == 200:
+            assert answer["outcome"]["kind"] == "committed", answer
+            return
+        assert status == 503 and answer["error"]["code"] == "SECRET_UNAVAILABLE", answer
+        turn = re.fullmatch(r"turn \w+:(\d+) has run, .*", answer["error"]["message"])
+        assert turn, answer
+        logged = [t for t in turns(self.records()) if t["lsn"] == int(turn[1])]
+        assert [(t["actor"], t["outcome"]) for t in logged] == [(actor, COMMITTED)], (answer, logged)
+
     def gateway_post(self, path, body, key, timeout=60):
         """A request to an actor through the gateway: the status, the body, the seconds it took."""
         started = time.monotonic()
@@ -1299,8 +1313,7 @@ def run_service(service, binary, root, target, evidence):
     try:
         d.start()
         lsn = d.applied_lsn()
-        increment = d.send("counter/a", "increment", "", timeout=30)
-        assert increment["outcome"]["kind"] == "committed", increment
+        d.send_committed("counter/a", "increment", "", timeout=30)
         if mode:
             time.sleep(4)
             assert len(target.requests()) == before + 1, "the re-run went on without the recorded value"
@@ -1324,6 +1337,7 @@ def run_service(service, binary, root, target, evidence):
 
     # Outages: turns without a secret, a cached secret, an uncached one.
     d.quiet()
+    d.get("/v1/secrets/stripe/history")
     warm = d.send("counter/h", "hmac", "stripe\npayload")
     assert warm["reply"]["text"] == hmac_hex(values[2], "payload"), warm
     outages = {}
@@ -1357,12 +1371,12 @@ def run_service(service, binary, root, target, evidence):
                 failed["effects"][0]["error"] == "SECRET_UNAVAILABLE: stripe", failed
             assert open_turns(d.records()) == [], "an open TurnBegin while the daemon runs"
             t0 = time.monotonic()
-            r = d.send("counter/c", "increment", "", timeout=60)
+            d.send_committed("counter/c", "increment", "", timeout=60)
             first_send = time.monotonic() - t0
-            assert r["outcome"]["kind"] == "committed", r
         finally:
             service.recover(mode)
         def back():
+            d.get("/v1/secrets/stripe/history")
             r = d.send("counter/h", "hmac", "stripe\npayload", timeout=60)
             return r if r["outcome"]["kind"] == "committed" else None
         again = wait_for("the secret after the outage", back, 60, 1)

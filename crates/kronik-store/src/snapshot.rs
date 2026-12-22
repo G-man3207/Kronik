@@ -383,6 +383,11 @@ impl SqlActor {
 /// Retries when the applied LSN moves between per-database copies.
 const SNAPSHOT_LSN_RETRIES: usize = 128;
 
+/// Snapshot passes that release the apply lock between databases. Later
+/// passes hold it from the LSN read through the last copy, so that steady
+/// applies cannot move the LSN under every pass.
+const SNAPSHOT_INTERLEAVED_PASSES: usize = 8;
+
 /// Attempts of [`copy_db`] at one database.
 const COPY_RETRIES: usize = 8;
 
@@ -600,7 +605,9 @@ impl Store {
     /// `dir` (created). The apply lock is taken only to read the LSN and for
     /// each database copy, never for the whole-state hash (v0.1 re-review R1
     /// hashes actor copies, not live savepoints). If the applied LSN moves
-    /// during the copies the pass retries. A deferred SQL erasure is the
+    /// during the copies the pass retries; after
+    /// [`SNAPSHOT_INTERLEAVED_PASSES`] such passes, one hold of the lock
+    /// covers every copy of a pass (#2406). A deferred SQL erasure is the
     /// same: the actor file still has the rows, so the pass waits it out
     /// and does not publish that mix (#1277).
     pub fn snapshot_to(&self, dir: &Path) -> Result<SnapshotCopy, StoreError> {
@@ -617,14 +624,16 @@ impl Store {
         std::fs::create_dir_all(dir.join("sql")).map_err(io)?;
         let state_path = dir.join("state.db");
         let mut waiting = false;
-        for _ in 0..SNAPSHOT_LSN_RETRIES {
+        for pass in 0..SNAPSHOT_LSN_RETRIES {
             if self.sql.erasure_deferred() {
                 waiting = true;
                 std::thread::yield_now();
                 continue;
             }
+            let held = (pass >= SNAPSHOT_INTERLEAVED_PASSES).then(|| snapshot_apply_lock(self));
+            let apply_lock = || held.is_none().then(|| snapshot_apply_lock(self));
             let (lsn, logical_time_ms, actors) = {
-                let _apply = snapshot_apply_lock(self);
+                let _apply = apply_lock();
                 if self.sql.erasure_deferred() {
                     waiting = true;
                     continue;
@@ -633,7 +642,7 @@ impl Store {
                 (self.applied.get(), db.time_hwm()?, db.sql_actors()?)
             };
             {
-                let _apply = snapshot_apply_lock(self);
+                let _apply = apply_lock();
                 if self.applied.get() != lsn || self.sql.erasure_deferred() {
                     waiting |= self.sql.erasure_deferred();
                     continue;
@@ -651,7 +660,9 @@ impl Store {
                 db.backup_to(&state_path)?;
             }
             #[cfg(test)]
-            if let Some(hook) = AFTER_STATE_COPY.take() {
+            if held.is_none()
+                && let Some(hook) = AFTER_STATE_COPY.take()
+            {
                 hook(self);
             }
             let mut files = vec![PathBuf::from("state.db")];
@@ -662,7 +673,7 @@ impl Store {
                 if let Some(parent) = dest.parent() {
                     std::fs::create_dir_all(parent).map_err(io)?;
                 }
-                let _apply = snapshot_apply_lock(self);
+                let _apply = apply_lock();
                 if self.applied.get() != lsn {
                     complete = false;
                     break;
@@ -677,6 +688,7 @@ impl Store {
                 actor.backup_to(&dest)?;
                 files.push(rel);
             }
+            drop(held);
             if !complete {
                 remove_snapshot_copies(dir, &actors)?;
                 if waiting {
@@ -2319,6 +2331,26 @@ mod tests {
             assert!(s.db().ingress("notes", "n", "latest").unwrap().is_some());
             assert_eq!(s.state_hash().unwrap(), copy.state_hash);
         }
+    }
+
+    /// #2406: an apply between the copies of every pass that releases the
+    /// apply lock does not starve the snapshot; a later pass holds the lock
+    /// across its copies.
+    #[test]
+    fn applies_between_the_copies_of_every_pass_do_not_starve_a_snapshot() {
+        fn apply_between(s: &Store) {
+            commit_row(s, s.applied.get() + 1, "between");
+            AFTER_STATE_COPY.set(Some(apply_between));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::file_store(dir.path(), 4);
+        notes(&store);
+        commit_row(&store, 2, "first");
+        AFTER_STATE_COPY.set(Some(apply_between));
+        let copy = store.snapshot_to(&dir.path().join("snap")).unwrap();
+        AFTER_STATE_COPY.set(None);
+        assert_eq!(copy.lsn, 2 + SNAPSHOT_INTERLEAVED_PASSES as u64);
+        assert_eq!(copy.state_hash, store.state_hash().unwrap());
     }
 
     static HASH_ENTERED: AtomicBool = AtomicBool::new(false);

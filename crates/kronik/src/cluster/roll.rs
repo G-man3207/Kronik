@@ -1112,7 +1112,7 @@ fn summary(o: &RollOutput) -> String {
 mod tests {
     use std::collections::VecDeque;
 
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::*;
 
@@ -1122,6 +1122,10 @@ mod tests {
     /// `/status` of member `id` of three: `engine` is its own, every shard's
     /// leader is `leaders[shard]`, and every voter has caught up.
     fn view(id: NodeId, engine: &str, drained: &[NodeId], leaders: &[NodeId]) -> View {
+        serde_json::from_value(status(id, engine, drained, leaders)).unwrap()
+    }
+
+    fn status(id: NodeId, engine: &str, drained: &[NodeId], leaders: &[NodeId]) -> Value {
         let shards: Vec<_> = (0..)
             .zip(leaders)
             .map(|(shard, &leader): (u32, _)| {
@@ -1146,8 +1150,7 @@ mod tests {
                 "engine_version": (m == id).then_some(engine),
             })
         });
-        serde_json::from_value(json!({"local_member_id": id, "shards": shards, "members": members}))
-            .unwrap()
+        json!({"local_member_id": id, "shards": shards, "members": members})
     }
 
     fn views(engines: [&str; 3], drained: &[NodeId], leaders: &[NodeId]) -> Vec<View> {
@@ -1183,6 +1186,36 @@ mod tests {
             "/opt/new".into(),
             "/usr/local/bin/kronik".into(),
         )
+    }
+
+    /// #2406: v0.6.5's `/status` names neither a configuration index nor a
+    /// drain. It is read, and the roll refuses it as a version without
+    /// drains instead of failing on the missing field.
+    #[test]
+    fn a_member_of_v0_6_5_is_refused_as_a_version_without_drains() {
+        let seen: Vec<View> = (1..=3)
+            .map(|id| {
+                let mut old = status(id, A, &[], &[1, 2, 3]);
+                for shard in old["shards"].as_array_mut().unwrap() {
+                    shard["local"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("configuration_index");
+                }
+                for member in old["members"].as_array_mut().unwrap() {
+                    let member = member.as_object_mut().unwrap();
+                    member.remove("drained");
+                    member.remove("engine_version");
+                }
+                serde_json::from_value(old).unwrap()
+            })
+            .collect();
+        let refused = refusal(&seen, 3).unwrap();
+        assert_eq!(refused.code, ErrorCode::BadRequest);
+        assert_eq!(
+            refused.message,
+            "member 1 is seen by a version of kronik that does not know drains"
+        );
     }
 
     /// #2003: the members go in the order of their ids and the leader of

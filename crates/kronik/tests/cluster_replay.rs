@@ -340,10 +340,34 @@ fn cli(socket: &Path, args: &[&str]) -> Command {
     cmd
 }
 
+/// Runs a command that must succeed. One that fails with `UNAVAILABLE` or
+/// `NOT_LEADER` runs again, up to five times a second apart, as `kronik
+/// explain` says to: on a busy runner a member can miss shard 0's leader for
+/// an election timeout and refuse its part of a cluster replay (#2491). A
+/// failure prints every member's log, which names the member's reason.
 fn run(socket: &Path, args: &[&str]) -> Value {
-    let out = common::Out::from(cli(socket, args).output().unwrap());
-    assert_eq!(out.code, 0, "{args:?}: {out:?}");
-    out.json()
+    let mut tries = 0;
+    loop {
+        let out = common::Out::from(cli(socket, args).output().unwrap());
+        if out.code == 0 {
+            return out.json();
+        }
+        let code = serde_json::from_str::<Value>(&out.stdout)
+            .ok()
+            .and_then(|v| v["error"]["code"].as_str().map(str::to_owned));
+        tries += 1;
+        if tries < 5 && matches!(code.as_deref(), Some("UNAVAILABLE" | "NOT_LEADER")) {
+            eprintln!("{args:?}: {code:?}, running it again");
+            std::thread::sleep(Duration::from_secs(1));
+            continue;
+        }
+        let root = socket.parent().and_then(Path::parent).unwrap();
+        for member in fs::read_dir(root).unwrap().flatten() {
+            let log = fs::read_to_string(member.path().join("serve.log")).unwrap_or_default();
+            eprintln!("{}:\n{log}", member.path().display());
+        }
+        panic!("{args:?}: {out:?}");
+    }
 }
 
 fn refused(socket: &Path, args: &[&str], code: &str) {

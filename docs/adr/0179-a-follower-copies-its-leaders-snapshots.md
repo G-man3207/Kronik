@@ -116,3 +116,38 @@ positions, so a leader's snapshot is not a follower's as it is.
   shards by `scripts/cluster-retention.py`: a member away past retention of
   every shard catches up, and carries the shards when each other member
   fails.
+
+## Amendment (2026-12-21): a new leader serves its snapshots before its node runs
+
+A shard's leader answered `/snapshots/<s>` and `/snapshot` only while its
+node ran, and a new leader's node starts once the first entry of its term
+has committed (ADR 0169). Of three voters, when the leader fails while
+another needs a snapshot to go on (it came back after the leader's
+retention trimmed past it), the new leader's first entry can commit only
+on that voter, and that voter only asked the new leader for the snapshot.
+The shard then had no leader until the third voter came back (#2406).
+
+A member that leads a shard whose node does not run now answers both from
+its files: the snapshots it holds, as a follower adopted them, and the
+window that its node would list
+(`kronik_sched::snapshots::window_at_rest`). That window reads the
+high-water mark and the erasure floor from the newest snapshot's state, or
+the `state.db` that the member's last node of the shard left, and the log
+after it, as a member reads them for a shard it follows (ADR 0203, point 6).
+Its high-water mark can be older than the node's would be, so it keeps as
+much as the node's window, or more: a follower then copies a snapshot it
+later deletes, never deletes one it would keep. The leader reads its files
+without holding them (point 7): the copying stops when the member leads,
+and a file that a starting node changes under a fetch fails the follower's
+check against its manifest, so the follower asks again.
+A leader without a running node whose window is empty, as after an erasure
+later than its newest snapshot, still leaves such a voter waiting, as one
+with a node does until its next snapshot.
+
+Verified by `a_leader_serves_its_snapshots_before_its_node_runs`
+(`crates/kronik/src/cluster/snapshots.rs`),
+`a_window_at_rest_starts_at_the_base_and_the_erasure_floor`
+(`crates/kronik-sched`), and on three members in containers: a member away
+past retention for 95 seconds under load comes back, the leader of eight
+shards fails four seconds later, and every one of them has a leader again
+within about 15 seconds, where none had one after 75 seconds before.

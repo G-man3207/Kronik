@@ -565,10 +565,15 @@ A turn that runs across the erasure (m8-privacy §6.8) neither reads nor
 writes a blob of the subject from then on: `get` and a `wasi:http` body
 answer `erased`, as does a writer of the subject, which stores nothing. A
 new blob would need a key version newer than the erased ones and could hold
-what the turn read before. A blob of the subject stored before the erasure
-but first referenced by a record applied after it (an upload whose turn came
-later, a turn across the erasure) is erased when that record is applied, and
-its file goes then.
+what the turn read before. A writer that began before the erasure (a guest's,
+an upload's or an effect response's) and finishes after it names no file and
+claims none: its finish fails as erased (an upload with `SUBJECT_ERASED`). The
+store asks whether the blob's subject is erased through its key version under
+the claim lock that the erasure's deletion takes, so the writer cannot name a
+file again that the deletion took, under an erased blob's name (#2406). A
+blob of the subject stored before the erasure but first referenced by a
+record applied after it (an upload whose turn came later, a turn across the
+erasure) is erased when that record is applied, and its file goes then.
 
 A *loose* file has no row, so the erasure cannot find it through the index:
 a blob a turn wrote and did not commit (it failed, or kept nothing), an

@@ -556,9 +556,10 @@ fn the_first_pass_after_an_erasure_deletes_the_subjects_loose_plain_files() {
 
 /// The erasure is pending in `privacy status` until a collector pass after
 /// it is done with the subject's loose files: a writer of the subject that
-/// began before the erasure and still writes may yet leave one, so it
-/// holds the erasure back; once it ended, the next pass deletes its file
-/// and the erasure is done. The node remembers that over a restart.
+/// began before the erasure and still writes has a part file, so it holds
+/// the erasure back. Its finish names no blob and answers `erased` (#2406);
+/// once its part file went, the next pass is done with the erasure. The
+/// node remembers that over a restart.
 #[test]
 fn an_erasure_is_pending_until_the_collector_is_done_with_its_subjects_loose_files() {
     let dir = tempfile::tempdir().unwrap();
@@ -589,9 +590,17 @@ fn an_erasure_is_pending_until_the_collector_is_done_with_its_subjects_loose_fil
     };
     pass();
     assert_eq!(pending(), 1, "a writer of the subject still writes");
-    // It ends with a blob no record references, sealed under the erased key.
-    let meta = p.rt.block_on(writer.finish()).unwrap();
-    assert_eq!(meta.subject.as_deref(), Some("user:1"));
+    assert_eq!(
+        p.rt.block_on(writer.finish()).unwrap_err(),
+        kronik_blob::BlobError::Erased
+    );
+    for _ in 0..200 {
+        if store.live_writers().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(store.live_writers().is_empty());
     pass();
     assert_eq!(files_of(dir.path(), "user:1"), Vec::<bool>::new());
     assert_eq!(pending(), 0);

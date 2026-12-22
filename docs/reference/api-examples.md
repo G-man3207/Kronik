@@ -138,13 +138,12 @@ document/schema checks remain required: this checker does not replace them or
 exercise every endpoint's runtime behavior. Final API/WIT integration must
 rerun it against the actual integrated binary and source.
 
-## Fleet and event operations (M29-M30, not accepted)
+## Fleet and event operations (M29-M30)
 
 These operations are in the binary since `v0.4.1`. M29 (fleet control) and M30
-(operational events and webhooks) are not accepted milestones (see the wiki's
-Project status), so their requests and responses may still change. These
-examples do not claim M29/M30 acceptance or independently verify the
-controller, streaming authority or webhook delivery.
+(operational events and webhooks) are accepted since `v0.7.0` (see the wiki's
+Project status). These examples do not independently verify the controller,
+streaming authority or webhook delivery.
 
 Use a configured owned fixture. A preview is not permission to send a real
 one-time enrollment credential to an example URL. For shell request examples,

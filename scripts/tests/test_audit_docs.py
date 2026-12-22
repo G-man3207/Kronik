@@ -10,6 +10,7 @@ OPERATIONS = (DOCS / "guides/operations.md").read_text()
 SECURITY = (DOCS / "guides/security.md").read_text()
 DESIGN = (DOCS / "design/m28-otel.md").read_text()
 AUDIT = OPERATIONS.split("### The audit log\n", 1)[1].split("\n### ", 1)[0]
+RETENTION = OPERATIONS.split("### Secret retention\n", 1)[1].split("\n### ", 1)[0]
 GOLDEN = ROOT / "crates/kronik-otel/tests/golden/audit.jsonl"
 LINES = [json.loads(line) for line in GOLDEN.read_text().splitlines()]
 
@@ -33,7 +34,7 @@ class AuditDocsTest(unittest.TestCase):
         reasons = (line["reason"] for line in LINES)
         withheld = next(reason for reason in reasons if reason.startswith("[withheld:"))
         sections = {
-            "operations": AUDIT,
+            "operations": RETENTION,
             "security": SECURITY.split("- **Audit.**", 1)[1].split("\n- **", 1)[0],
             "M28": DESIGN.split("### 4.3 ", 1)[1].split("\n### ", 1)[0],
         }

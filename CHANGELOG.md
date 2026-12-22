@@ -14,6 +14,116 @@ until the v1.0 compatibility promise takes effect.
   must restart` or `a start step failed after a storage failure` while it
   goes on as a follower. A node logs why it stopped once.
 
+## v0.7.0 — 2026-12-22
+
+"Controllable from outside", v0.7 of the build brief. The maintainers
+accepted its milestones on three VPSs, along with the cluster (M16): fleet
+control (M29) and the event stream with webhooks (M30). Earlier releases
+shipped both in part. An installation enrolls with a controller over mTLS. It
+takes commands over a connection it opens itself, so it can sit behind NAT,
+and those commands go through the same scopes, policy and audit as a local
+operator's. Operational records reach `GET /v1/events`, SSE, WebSocket,
+`kronik events tail` and signed, retried webhooks, which keep their event
+IDs when shard 0's leader changes. The cluster also gains placement by load
+and failure zones (M17), cluster-wide forks and promotes (M18), and a check
+of every shard with `kronik upgrade roll` (M19); the maintainers have not
+accepted those three yet. Wasmtime moves to 50.0.5, so the engine is now
+`kronik-0.7.0+wasmtime-50.0.5`. Data written by v0.6.5 needs `kronik upgrade
+check` before the new binary starts on it, and a v0.6.5 cluster changes all
+its members at once
+([Upgrading from v0.6.5](docs/guides/operations.md#upgrading-from-v065)).
+`kronik serve --init` now installs the nonroot service; existing root
+services stay as they are. The log format stays v1, with the new record
+`CallReceipt` (kind 54) and fields that v0.6.5 does not know. The actor WIT
+stays `kronik:actor@0.1.1`. API `/v1` gains no operation. It gains the
+error codes `APPROVAL_DIFF_MISMATCH`, `HTTP_HOST_REFUSED` and
+`METHOD_NOT_ALLOWED`, and its OpenAPI requires a nonblank `reason` on
+mutations.
+
+- **An erased blob's file stays deleted when a writer of its subject ends
+  after the erasure (#2406).** A guest's writer, an upload or an effect
+  response of a subject that began before the subject's erasure and
+  finished just after it still named its blob. When its bytes were those of
+  a blob the erasure had just deleted, the file came back under the same
+  name: `privacy erase` answered with the erased blob's file on disk, and
+  `privacy status` reported the erasure pending until something deleted it
+  again. The store now checks the erasure under the lock that the erasure's
+  deletion takes, and such a writer names no file: its finish answers
+  `erased`, and an upload `SUBJECT_ERASED`.
+
+- **A shard gets a leader again when its leader fails while a member catches
+  up by snapshot (#2406).** A member that comes back after the shard's
+  leader trimmed its log past it copies a snapshot from that leader. When
+  the leader then failed, the member voted for the next one, whose first
+  entry could commit only with that member, and whose node, which served
+  the snapshots, starts only once that entry commits. Until another member
+  came back, the shard had no leader: requests for its actors failed with
+  `NOT_LEADER: shard N has no leader now`. A shard's leader now serves its
+  snapshots from its files before its node runs, so the member catches up
+  and the shard has a leader again within about 15 seconds.
+
+- **A cluster promote under steady traffic says why it cannot catch up
+  (#2406).** Each catch-up round rebuilds the proposal's window on every
+  member, so it ends about as far behind as it takes, often more than the
+  default `[promote] max_gap` of 2 seconds: promote then ran rounds until a
+  member refused one, failing with `UNAVAILABLE: member N refused cluster
+  replay (status 503)` and no reason anywhere, or until `catch_up_timeout`.
+  A round that a member or a shard's leadership could not run now runs
+  again, the member logs its reason at WARN, and once a round ends no
+  closer than the one before, promote fails at once with `PROPOSAL_STALE`
+  naming the shard, its gap and `max_gap`, which must exceed a round under
+  steady traffic. A follower that read its log while creating the next
+  segment no longer reports `STORAGE_CORRUPT`.
+
+- **A member that has led shard 0 copies its snapshots again (#2406).** A
+  node writes `secret-coverage.json` with the service's umask, so under the
+  root unit's `UMask=0007` a member that had led shard 0 kept it
+  group-readable. Once it followed again, each copy of the leader's
+  snapshots stopped at that file (`insecure private file`, logged at every
+  try): the member took no snapshot from the leader and did not trim its
+  copy of the log. The leader's watermark is now written privately beside
+  the file and renamed over it.
+
+- **A member that has just started no longer shows every member as joining
+  (#2406).** Until each of its shards' groups handled a first tick or
+  message, `kronik cluster status` on a member that had just started showed
+  every shard in term 0 with no voters and nothing committed, and so every
+  member, itself included, as `JOINING`. It now shows the term, voters and
+  indexes the member saved from its first answer.
+
+- **Steady load no longer starves snapshots, and so retention (#2406).** A
+  snapshot copied `state.db` and each actor database under the apply lock one
+  at a time and started again when an apply had moved the applied LSN in
+  between, at most 128 times. Under steady load every pass could fail with
+  `the applied LSN kept moving during copy`, so no scheduled snapshot was
+  taken and retention deleted no segment. After eight such passes a pass now
+  holds the apply lock across all its copies: turns wait for that copy once.
+
+- **`kronik upgrade roll` and `kronik node drain` refuse members of v0.6.5
+  as a version without drains (#2406).** Against a cluster of v0.6.5 both
+  stopped with `BAD_REQUEST: this member's status: missing field
+  configuration_index`, and a member of v0.6.5 among newer ones looked as if
+  it did not answer. Now the roll refuses with `BAD_REQUEST`: the member "is
+  seen by a version of kronik that does not know drains", and the drain with
+  `UNAVAILABLE`: the member "runs a version of kronik that does not know
+  drains". Neither changes anything; [Upgrading from
+  v0.6.5](docs/guides/operations.md#upgrading-from-v065) says how to change
+  the binaries by hand. `kronik cluster leave` still takes no such member's
+  status as confirming its removal.
+
+- **A start that loses a shard's leadership no longer reports a storage
+  failure (#2406).** When a cluster member's start lost a shard's leadership
+  while it recorded the switch to a new engine, it logged `a start step failed
+  after a storage failure` at ERROR. It now logs `a start step stopped: its
+  log's leadership went` at INFO, as the node already did for a leadership it
+  lost after its start; the next leader records the switch.
+
+- **The event schema no longer constrains record kinds that do not exist
+  (#2406).** `docs/reference/events.schema.json`, which `GET
+  /v1/events/schemas` serves, had branches for record kinds 20 to 25, which
+  no record has; no event matched them. Every event the daemon emits still
+  matches the schema, and tests now check the real feed against it.
+
 - **The admin UI checks promotion receipts (#2389).** If the API does not
   confirm a real deployment, the UI asks you to refresh the proposal
   instead of reporting that production changed.

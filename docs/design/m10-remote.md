@@ -158,6 +158,6 @@ environment, masked; `read,propose` for `propose` and `verify`,
   response; it explicitly is not GitHub approval.
 - `action/tests/test_github_fixture.py`: strict component selection, secret
   exclusion, safe bounded archive extraction, composite identity and log decoding.
-- The [public exercise](../../examples/github-flow/README.md) remains optional.
+- The [public exercise](https://github.com/G-man3207/Kronik/blob/main/examples/github-flow/README.md) remains optional.
   Its App-authored push, GitHub Environment review, stale-head rejection and
   promotion on `main` were not part of the accepted run.

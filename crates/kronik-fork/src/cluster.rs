@@ -287,14 +287,11 @@ impl ClusterHistory<'_> {
         self.load(saved, &plan).await
     }
 
-    pub(crate) async fn within_gap(
-        &self,
-        saved: &Saved,
-        max_gap: Duration,
-    ) -> Result<bool, ApiError> {
+    /// How far the heads are ahead of `saved`'s end, as `Plan::gap` measures it.
+    pub(crate) async fn gap(&self, saved: &Saved) -> Result<Option<(u32, u64)>, ApiError> {
         let plan = Plan::read(self).await?;
         plan.verify(&saved.start, &saved.end)?;
-        plan.within_gap(&saved.end, max_gap)
+        plan.gap(&saved.end)
     }
 
     async fn load(&self, mut saved: Saved, plan: &Plan) -> Result<ClusterWindow, ApiError> {

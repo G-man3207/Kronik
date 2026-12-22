@@ -24,7 +24,7 @@ use kronik_cluster::transport;
 use kronik_core::ids::Lsn;
 use kronik_proto::log::v1 as pb;
 use kronik_sched::secrets::coverage;
-use kronik_sched::snapshots::{self, Manifest, SnapshotFile, SnapshotPoint};
+use kronik_sched::snapshots::{self, Manifest, SnapshotFile, SnapshotPoint, StorageConfig};
 use prost::Message as _;
 
 use super::{Ctx, Running, blobs, locked, shard_dir};
@@ -104,16 +104,34 @@ pub(super) fn data_of(data: &Path, s: u32) -> PathBuf {
     }
 }
 
-/// `/snapshots/<shard>`, on the shard's leader.
+/// `/snapshots/<shard>`, on the shard's leader: from its node, or from its
+/// files with `retention`'s settings while its node does not run. The node
+/// starts once the first entry of the leader's term commits, which can wait
+/// for a voter that needs one of these snapshots (#2406).
 pub(super) async fn serve_list(
     member: &Member,
     running: &Running,
     windows: &Windows,
+    data: &Path,
+    retention: Option<&StorageConfig>,
     shard: &str,
 ) -> anyhow::Result<(u16, Bytes)> {
     let shard: u32 = shard.parse().context("shard")?;
     let Some(node) = running.node(shard) else {
-        return Ok((503, Bytes::from_static(b"not the shard's leader")));
+        let Some(retention) = retention.filter(|_| leads(member, shard)) else {
+            return Ok((503, Bytes::from_static(b"not the shard's leader")));
+        };
+        let storage = StorageConfig {
+            data_dir: data_of(data, shard),
+            ..retention.clone()
+        };
+        let first = snapshots::log_first_in(&storage.data_dir, BRANCH)?;
+        let base = member
+            .trim(shard, first)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        let window = snapshots::window_at_rest(&storage, BRANCH)?;
+        return listing(member, shard, &storage, base, window).await;
     };
     let storage = node.storage_config().context("no snapshots")?;
     // The log's start before the snapshots: a pass in between leaves an
@@ -136,6 +154,23 @@ pub(super) async fn serve_list(
             window
         }
     };
+    listing(member, shard, storage, base, window).await
+}
+
+/// Whether this member leads `shard`, its node running or not.
+fn leads(member: &Member, shard: u32) -> bool {
+    member.group(shard).is_some_and(|g| g.status().leads())
+}
+
+/// The answer to `/snapshots/<shard>` of a leader whose log starts after
+/// `base` and whose followers choose from `window`.
+async fn listing(
+    member: &Member,
+    shard: u32,
+    storage: &StorageConfig,
+    base: Base,
+    window: Vec<SnapshotPoint>,
+) -> anyhow::Result<(u16, Bytes)> {
     let coverage = match shard {
         0 => std::fs::read(storage.data_dir.join(coverage::FILE)).unwrap_or_default(),
         _ => Vec::new(),
@@ -163,9 +198,10 @@ pub(super) async fn serve_list(
 }
 
 /// `/snapshot`: up to [`blobs::CHUNK`] bytes of a file of one of the
-/// shard's snapshots, on its leader; 404 when there is none. Fewer bytes end
-/// the file.
+/// shard's snapshots, on its leader, its node running or not; 404 when
+/// there is none. Fewer bytes end the file.
 pub(super) fn serve_file(
+    member: &Member,
     data: &Path,
     running: &Running,
     body: Bytes,
@@ -175,7 +211,7 @@ pub(super) fn serve_file(
     if !path.components().all(|c| matches!(c, Component::Normal(_))) {
         return Ok((400, Bytes::new()));
     }
-    if running.node(r.shard).is_none() {
+    if running.node(r.shard).is_none() && !leads(member, r.shard) {
         return Ok((503, Bytes::from_static(b"not the shard's leader")));
     }
     let dir = snapshots::snapshots_dir(&data_of(data, r.shard), BRANCH);
@@ -371,7 +407,7 @@ impl Ctx {
         if !listing.coverage.is_empty()
             && !std::fs::read(&known).is_ok_and(|b| b == listing.coverage)
         {
-            super::write_private(&known, &listing.coverage).map_err(|e| format!("{e:#}"))?;
+            replace_coverage(&data, &listing.coverage).map_err(|e| format!("{e:#}"))?;
         }
         let fetch = async |lsn: Lsn| {
             let reader = Reader(|path: String, offset| {
@@ -466,6 +502,18 @@ impl Ctx {
     }
 }
 
+/// Replaces the shard's secret-coverage watermark with the leader's. Its
+/// node writes the file with the service's umask, group-readable under the
+/// root unit's `UMask=0007`, which `write_private` refuses to replace: a
+/// member that had led the shard could copy no snapshot of it again
+/// (#2406). The copy is written privately beside it and renamed over it.
+fn replace_coverage(data: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let copy = data.join(format!("{}.copy", coverage::FILE));
+    super::write_private(&copy, bytes)?;
+    std::fs::rename(&copy, data.join(coverage::FILE))?;
+    std::fs::File::open(data)?.sync_all()
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -473,6 +521,22 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
+
+    /// #2406: the node's own watermark, group-readable, is replaced by the
+    /// leader's, which is private.
+    #[test]
+    fn a_group_readable_coverage_watermark_is_replaced() {
+        let data = tempfile::tempdir().unwrap();
+        let known = data.path().join(coverage::FILE);
+        std::fs::write(&known, b"mine").unwrap();
+        std::fs::set_permissions(&known, std::fs::Permissions::from_mode(0o660)).unwrap();
+        assert!(super::super::write_private(&known, b"leader's").is_err());
+        replace_coverage(data.path(), b"leader's").unwrap();
+        assert_eq!(std::fs::read(&known).unwrap(), b"leader's");
+        let mode = std::fs::metadata(&known).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(std::fs::read_dir(data.path()).unwrap().count(), 1);
+    }
 
     /// #2048: the answer of `/snapshots/<shard>` and the body of `/snapshot`
     /// as v0.6.5 encoded them.
@@ -596,11 +660,30 @@ mod tests {
         assert_eq!(snapshots::held(data, BRANCH), BTreeSet::from([7]));
     }
 
-    /// Only the files in a snapshot are asked for, and only a shard's node
-    /// answers.
-    #[test]
-    fn a_request_names_a_file_of_a_snapshot() {
+    /// Only the files in a snapshot are asked for, and only the shard's
+    /// leader answers, also before its node runs (#2406): the node starts
+    /// once the first entry of the leader's term commits, which can wait for
+    /// a voter that needs one of these snapshots. A member whose group of
+    /// the shard stopped answers 503.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_leader_serves_its_snapshots_before_its_node_runs() {
         let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let (member, _) = super::super::tests::first_member(data).await;
+        let (running, windows) = (Running::default(), Windows::default());
+        let retention = StorageConfig::new(PathBuf::new());
+        let list = || serve_list(&member, &running, &windows, data, Some(&retention), "0");
+        let (status, body) = list().await.unwrap();
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        let listing = Listing::decode(body).unwrap();
+        assert!(listing.snapshots.is_empty(), "{listing:?}");
+        assert_eq!(listing.step_ms, snapshots::thinning_step(&retention));
+        snapshot(
+            &snapshots::snapshots_dir(data, BRANCH),
+            7,
+            "state.db",
+            b"state",
+        );
         let asked = |path: &str| {
             let r = FileRequest {
                 shard: 0,
@@ -609,11 +692,16 @@ mod tests {
                 offset: 0,
             };
             let body = Bytes::from(r.encode_to_vec());
-            serve_file(dir.path(), &Running::default(), body).unwrap().0
+            serve_file(&member, data, &running, body).unwrap()
         };
         for path in ["../../../keys/keystore.db", "/etc/hostname", "./state.db"] {
-            assert_eq!(asked(path), 400, "{path}");
+            assert_eq!(asked(path).0, 400, "{path}");
         }
-        assert_eq!(asked("state.db"), 503);
+        assert_eq!(asked("state.db"), (200, Bytes::from_static(b"state")));
+        let group = member.group(0).unwrap();
+        group.stop();
+        group.wait_for(|s| s.fatal.is_some()).await;
+        assert_eq!(asked("state.db").0, 503);
+        assert_eq!(list().await.unwrap().0, 503);
     }
 }
