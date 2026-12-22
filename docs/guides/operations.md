@@ -1844,10 +1844,10 @@ member. Restore communication between a majority of shard 0's voters. Once
 they elect a leader, retry `join` with a valid token. This timeout does not
 reserve the joining member's address.
 
-`init`, `join` and `leave` require `--reason`: the record that adds or
-removes the member keeps it, with `unix:uid=<n>` of the user who ran the
-command, and `kronik audit` shows it as a `cluster.init`, `cluster.join` or
-`cluster.leave` line. Each supports `--dry-run`, which writes nothing and
+Since `v0.7.0`, `init`, `join` and `leave` require `--reason`. The record
+that adds or removes the member keeps it and the caller's `unix:uid=<n>`.
+`kronik audit` shows the change as `cluster.init`, `cluster.join` or
+`cluster.leave`. Each command supports `--dry-run`, which writes nothing and
 asks nothing to change. `join` refuses a `master_key_file` that holds another
 key, after the leader has added the member. If a failed join reserved an
 address but left no usable member, retire that id as for a [lost disk](#replacing-a-lost-disk)
@@ -2685,10 +2685,10 @@ once, from the `audit` cursor in `<data_dir>/export.json`: configuration
 changes, operator sends and resends (of a message, or of a connection's
 frame or close), each `secret.reveal`, guards that
 fired (`watch.guard`), the switch of a rollback via replay
-(`rollback.rebase`), the membership commands of a cluster (`cluster.init`,
-`cluster.join` and `cluster.leave`), the drain of a member and its end
-(`node.drain` and `node.drain.end`), and the mutations recorded as
-`AuditEvent`s
+(`rollback.rebase`), cluster membership changes since `v0.7.0`
+(`cluster.init`, `cluster.join` and `cluster.leave`), the drain of a
+member and its end (`node.drain` and `node.drain.end`), and the mutations
+recorded as `AuditEvent`s
 (secrets, tokens, forks, proposals, a rollback via replay's proposal
 (`rebase.create`), watch start and stop, preview create and delete,
 snapshots, reseal, export rewinds, and the node's own `restore`,
@@ -2702,6 +2702,10 @@ entries), drops lost-tail trace resume state, resets the lost-tail
 audit-configuration hash, preserves/clamps pending replay and assigns a
 new applied generation. Only then is the restore marker removed and its
 parent synced, with exports on or off.
+
+**Cluster membership in `v0.6.5`.** A membership change made with that
+release has no audit line, even after an upgrade. Neither `kronik audit show`
+nor the sink can tell you who made the change, when or why.
 
 - **A directory** (`file:///var/log/kronik/audit/`): lines go to
   `audit-v2-<sequence:020>.jsonl` files (mode 0640; the `v2` names the

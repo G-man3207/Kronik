@@ -39,8 +39,8 @@ Do not send real secrets or personal data from a production system.
 
 Kronik assumes that actor code, foreign images and agents can be faulty or
 hostile, and limits what each of them can do. Kronik is in beta and its
-interfaces may still change, but the controls below are implemented and in
-the released versions. The cluster (M16) first shipped in `v0.6.5` and was
+interfaces may still change. The controls below describe the latest release
+and `main`. The cluster (M16) first shipped in `v0.6.5` and was
 accepted with `v0.7.0`. Restrict its member port (TCP 7480 by
 default) to member hosts; see [Cluster members](docs/guides/security.md#cluster-members)
 for authentication, join tokens and key custody. The
@@ -68,8 +68,18 @@ known gaps.
   gets such a fork. A caller on the Unix socket without a token has every
   scope, including `pii:read`, so `kronik fork create` keeps production
   subject values unless `--no-pii`. That flag is how a local operator opts
-  into a fork without personal data. Every mutation requires a reason and
-  is recorded.
+  into a fork without personal data.
+- **Audit.** Every mutation requires a reason and is recorded, except for
+  cluster membership changes made with `v0.6.5`. In that release,
+  `kronik cluster init`, `cluster join` and `cluster leave` accepted neither
+  `--reason` nor `--dry-run`. Even a change recorded in the cluster log
+  produced no audit line. The export cannot tell you who ran the command,
+  when or why. Upgrading does not fill that gap.
+
+  From `v0.7.0` and on `main`, all three commands require `--reason` and
+  support `--dry-run`. The audit export lists committed changes as
+  `cluster.init`, `cluster.join` and `cluster.leave`, respectively, with
+  the caller's local uid (`unix:uid=<n>`), wall-clock time and reason.
 - **Secrets are handles.** The host inserts a secret value at the effect
   boundary, so it never reaches guest code or the log. Revealing a raw value
   requires the capability `secret-reveal:<name>`; exact occurrences are then
