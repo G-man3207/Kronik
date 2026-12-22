@@ -950,6 +950,105 @@ fn a_failed_manifest_put_and_each_interrupted_prefix_delete_leave_a_restorable_b
 }
 
 #[test]
+fn a_damaged_actor_database_keeps_the_previous_backup_and_its_log() {
+    let src = tempdir("ship-damaged-");
+    let bucket = tempdir("ship-damaged-bucket-");
+    let remote = Remote::open(&format!("file://{}", bucket.path().display()), None).unwrap();
+    let p = start(src.path(), Some(Duration::ZERO));
+    p.deploy("notes");
+    p.deploy("counter");
+    p.send("notes/a", "add", "first");
+    let old = p.snapshot();
+    turns(&p, 40);
+    p.send("notes/a", "add", "later");
+    p.ship(&remote, src.path());
+    let before = bucket_segments(bucket.path());
+    let new = p.snapshot();
+    p.age_and_compact();
+    let latest = p.snapshot();
+    assert!(log_first(&p) > old.lsn + 1);
+    assert!(p.node.snapshots().unwrap().iter().all(|m| m.lsn != old.lsn));
+
+    let file = new
+        .files
+        .iter()
+        .find(|f| f.path.starts_with("sql/"))
+        .unwrap();
+    let local = src.path().join(format!("snapshots/main/{:020}", new.lsn));
+    let path = local.join(&file.path);
+    let original = std::fs::read(&path).unwrap();
+    let mut corrupt = original.clone();
+    corrupt[0] ^= 1;
+    let key = std::fs::read(src.path().join("keys/master.key")).unwrap();
+    let check_restore = |lsn| {
+        let dst = destination("ship-damaged-dst-", &key);
+        assert_eq!(restore_main(&remote, dst.path()).unwrap().snapshot_lsn, lsn);
+        assert_eq!(state(&start(dst.path(), None)), state(&p));
+    };
+    for damaged in [&original[..original.len() - 1], &corrupt[..]] {
+        std::fs::write(&path, damaged).unwrap();
+        let mut shipped = ShipState::load(src.path()).unwrap();
+        let result = p.rt.block_on(kronik_ship::ship_once(
+            &Env::real(p.rt.handle().clone()),
+            &remote,
+            src.path(),
+            "main",
+            &mut shipped,
+        ));
+        assert!(
+            matches!(&result, Err(ShipError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData),
+            "{result:?}"
+        );
+        assert_eq!(shipped.snapshots, [old.lsn].into());
+        assert_eq!(
+            ShipState::load(src.path()).unwrap().snapshots,
+            shipped.snapshots
+        );
+        let manifest = format!("main/snapshots/{:020}/manifest.json", new.lsn);
+        assert!(!bucket.path().join(manifest).exists());
+        assert!(bucket_segments(bucket.path()).starts_with(&before));
+        check_restore(old.lsn);
+    }
+
+    std::fs::write(path, original).unwrap();
+    p.ship(&remote, src.path());
+    assert_eq!(bucket_first(bucket.path()), log_first(&p));
+    assert!(snapshot_objects(&p.rt, &remote, old.lsn).is_empty());
+    check_restore(latest.lsn);
+}
+
+#[test]
+fn a_manifest_changed_after_listing_is_not_published() {
+    let src = tempdir("ship-manifest-");
+    let bucket = tempdir("ship-manifest-bucket-");
+    let remote = Remote::open(&format!("file://{}", bucket.path().display()), None).unwrap();
+    let p = start(src.path(), None);
+    p.deploy("counter");
+    let mut snapshot = p.snapshot();
+    let path = src
+        .path()
+        .join(format!("snapshots/main/{:020}/manifest.json", snapshot.lsn));
+    snapshot.files[0].size += 1;
+    let result = p.rt.block_on(kronik_ship::ship_once_with_fault(
+        &Env::real(p.rt.handle().clone()),
+        &remote,
+        src.path(),
+        "main",
+        &mut ShipState::default(),
+        &|step| {
+            if step == "segment" {
+                std::fs::write(&path, serde_json::to_vec(&snapshot)?)?;
+            }
+            Ok(())
+        },
+    ));
+    assert!(matches!(result, Err(ShipError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData));
+    assert!(ShipState::load(src.path()).unwrap().snapshots.is_empty());
+    let files = snapshot_objects(&p.rt, &remote, snapshot.lsn);
+    assert!(!files.iter().any(|name| name == "manifest.json"));
+}
+
+#[test]
 fn retention_deletes_remote_segments_and_snapshots() {
     let src = tempdir("ship-ret-");
     let bucket = tempdir("ship-ret-bucket-");

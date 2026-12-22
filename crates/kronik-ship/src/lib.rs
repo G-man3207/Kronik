@@ -18,7 +18,7 @@ use std::time::Duration;
 use kronik_core::env::Env;
 use kronik_core::ids::{CodeHash, Lsn};
 use kronik_privacy::key_source::{KeySource, KeySourceError, Keys, Wrapped};
-use kronik_sched::snapshots::{self, Manifest};
+use kronik_sched::snapshots::{self, Manifest, SnapshotFile};
 use object_store::aws::{AmazonS3ConfigKey, AwsCredential, AwsCredentialProvider};
 use object_store::path::Path as Key;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutPayload, StaticCredentialProvider};
@@ -827,7 +827,8 @@ impl ShipState {
             return Ok(());
         }
         let path = data.join("code").join(name);
-        report.bytes += put_compressed(env, remote, &format!("code/{name}.zst"), &path).await?;
+        report.bytes +=
+            put_compressed(env, remote, &format!("code/{name}.zst"), path, None).await?;
         report.objects += 1;
         self.code.insert(name.to_owned());
         self.save(data)
@@ -1061,6 +1062,36 @@ async fn blocking_ship<T: Send + 'static>(
     }
 }
 
+fn matches_manifest(file: &SnapshotFile, hash: &blake3::Hasher) -> bool {
+    hash.count() == file.size && hash.finalize().to_hex().as_str() == file.blake3
+}
+
+struct UploadReader {
+    file: std::fs::File,
+    snapshot: Option<(SnapshotFile, blake3::Hasher)>,
+}
+
+impl std::io::Read for UploadReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.file.read(buf)?;
+        if let Some((expected, hash)) = &mut self.snapshot {
+            hash.update(&buf[..n]);
+            if hash.count() > expected.size
+                || (n == 0 && !buf.is_empty() && !matches_manifest(expected, hash))
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "snapshot file {} does not match the manifest",
+                        expected.path
+                    ),
+                ));
+            }
+        }
+        Ok(n)
+    }
+}
+
 /// A zstd stream of `reader`'s bytes, which reads them in zstd's own input
 /// chunk size (`ZSTD_CStreamInSize`, 128 KiB).
 fn compressing<R: std::io::Read>(
@@ -1090,11 +1121,14 @@ async fn put_compressed(
     env: &Env,
     remote: &Remote,
     rel: &str,
-    path: &Path,
+    path: PathBuf,
+    snapshot: Option<SnapshotFile>,
 ) -> Result<u64, ShipError> {
-    let path = path.to_owned();
     let (mut stream, mut part) = blocking_ship(env, "ship-compress", move || {
-        let mut stream = compressing(std::fs::File::open(path)?)?;
+        let mut stream = compressing(UploadReader {
+            file: std::fs::File::open(path)?,
+            snapshot: snapshot.map(|file| (file, blake3::Hasher::new())),
+        })?;
         let part = next_part(&mut stream)?;
         Ok((stream, part))
     })
@@ -1340,12 +1374,19 @@ async fn ship_round(
             )
             .await?;
         let base = format!("{branch}/snapshots/{:020}", m.lsn);
-        for (f, path) in m.files.iter().zip(&paths) {
-            report.bytes +=
-                put_compressed(env, remote, &format!("{base}/{}.zst", f.path), path).await?;
+        for (f, path) in m.files.iter().zip(paths) {
+            let rel = format!("{base}/{}.zst", f.path);
+            report.bytes += put_compressed(env, remote, &rel, path, Some(f.clone())).await?;
             report.objects += 1;
         }
         let manifest = std::fs::read(dir.join("manifest.json"))?;
+        if serde_json::from_slice::<Manifest>(&manifest).map_err(std::io::Error::from)? != *m {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("snapshot {} manifest changed during shipping", m.lsn),
+            )
+            .into());
+        }
         report.bytes += manifest.len() as u64;
         report.objects += 1;
         remote
@@ -3201,7 +3242,7 @@ async fn download_snapshot(
             .create_new(true)
             .open(dest)?;
         let decoded = get_decoded(remote, &rel, f.size, file).await?;
-        if decoded.len != f.size || decoded.hash.finalize().to_hex().as_str() != f.blake3 {
+        if !matches_manifest(f, &decoded.hash) {
             return Err(ShipError::Damaged(format!(
                 "{} does not match the manifest",
                 f.path

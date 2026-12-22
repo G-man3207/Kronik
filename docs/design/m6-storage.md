@@ -237,7 +237,10 @@ before anything moves into place.
   file is compressed as it is read, in zstd's 128 KiB input chunks, and goes
   up in 8 MiB parts of the compressed stream (a multipart upload above one
   part), so a round holds neither the whole file nor its compressed form
-  (#1379). A segment
+  (#1379). The shipper checks the uncompressed byte count and BLAKE3 of
+  each file as it reads it. A mismatch or a change to the listed manifest
+  stops the round before publishing that manifest, recording its LSN in
+  `ship.json` or pruning the bucket (#2608). A segment
   that retention deletes after the listing does not fail the round. The active
   segment is uploaded again
   whenever it grew since the last round (the object is replaced; a torn

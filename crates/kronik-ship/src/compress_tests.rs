@@ -8,7 +8,7 @@ use std::io::Read;
 
 use kronik_core::env::Env;
 use kronik_privacy::key_source::Keys;
-use kronik_sched::snapshots::{BlobTotals, Manifest};
+use kronik_sched::snapshots::{BlobTotals, Manifest, SnapshotFile};
 
 use super::blobs::PART_BYTES;
 use super::{
@@ -106,8 +106,26 @@ fn put_compressed_stores_what_decompresses_to_the_file() {
         let path = files.path().join(name);
         std::fs::write(&path, &bytes).unwrap();
         let rel = format!("main/snapshots/1/{name}.zst");
+        let file = SnapshotFile {
+            path: name.into(),
+            size: bytes.len() as u64,
+            blake3: blake3::hash(&bytes).to_hex().to_string(),
+        };
+        let mut wrong = file.clone();
+        wrong.size += 1;
+        let result = rt.block_on(put_compressed(
+            &env,
+            &remote,
+            &rel,
+            path.clone(),
+            Some(wrong),
+        ));
+        assert!(
+            matches!(result, Err(ShipError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData)
+        );
+        assert!(!rt.block_on(remote.exists(&rel)).unwrap());
         let size = rt
-            .block_on(put_compressed(&env, &remote, &rel, &path))
+            .block_on(put_compressed(&env, &remote, &rel, path, Some(file)))
             .unwrap();
         let object = rt.block_on(remote.get(&rel)).unwrap();
         assert_eq!(object.len() as u64, size, "{name}");

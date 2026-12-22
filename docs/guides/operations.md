@@ -3667,6 +3667,11 @@ does.
   Everything but manifests is compressed with zstd. A snapshot file
   is compressed as it is read and goes up in 8 MiB parts, so the shipper's
   memory does not grow with the size of `state.db` or an actor database.
+  As it reads each file, the shipper checks its size and BLAKE3 digest
+  against the snapshot manifest. If either differs or the manifest changes
+  during upload, the round fails without publishing that snapshot or
+  removing older backups. If retries keep failing, check the local
+  snapshot files against `manifest.json`.
   Retention removes expired segments and snapshots from the bucket too.
   The shipper publishes the snapshot that covers the expired records
   before removing the old log segments, oldest first. If the upload

@@ -6,6 +6,10 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Shipping checks snapshot files before publishing the manifest
+  (#2608).** A truncated or corrupt file now stops the upload before
+  the bucket loses the previous snapshot and the log it needs for restore.
+
 - **`kronik build` respects a Rust workspace's `Cargo.lock` (#2571).**
   Building an actor in a workspace now fails if its dependencies require
   changing the shared lockfile. Update the lockfile with Cargo before
