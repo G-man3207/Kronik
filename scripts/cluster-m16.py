@@ -67,9 +67,10 @@ fails.
   leads every shard; then its clock is set 30 s ahead, the drains end and
   it is drained in turn, so that members 30 s behind it lead. Its clock is
   then set from this machine's. Fails as `failover` does, when it does not
-  lead every shard, its clock was not off by 30 s +- 2 s while it led, an
-  actor's logical time goes back from one turn to the next, or a counter
-  received more increments up to some logical time than were sent to it.
+  lead every shard, its clock was not off by 30 s +- 2 s while it led, the
+  histories do not show one send and one receipt per forward, an actor's
+  logical time goes back from one turn to the next, or a counter received
+  more increments up to some logical time than were sent to it.
   Stop time synchronization on that machine first: the check stops the
   member's own, but not the host's of a container.
 - `disk`: forwards as in `failover`, while writes to the disk of --disk-host
@@ -80,10 +81,11 @@ fails.
   and mounted again, and the service started. Fails as `failover` does, or
   when the member has not caught up within --wait.
 
-After `failover`, `clock` and `disk`, every member's copy of every shard's
-log must hold the same entries at the LSNs that the copies share. The
-default checks are distribution, failover, epoch and rate: `clock` sets a
-machine's clock, and `disk` needs the device.
+After `failover`, `clock` and `disk`, each pair of members must share at
+least one log entry on every shard and agree at every LSN they share.
+`log_entries_compared` counts each such LSN once per shard. An unreadable
+segment fails the check. The default checks are distribution, failover,
+epoch and rate: `clock` sets a machine's clock, and `disk` needs the device.
 """
 
 import argparse
@@ -91,6 +93,7 @@ import concurrent.futures as cf
 import http.client
 import http.server
 import importlib.util
+import itertools
 import json
 import pathlib
 import re
@@ -116,25 +119,68 @@ READ_LOGS = r'''
 """Prints every shard's log on the member as {shard: {lsn: digest}}: a
 segment is a header and entries of `len, crc, lsn, kind, payload`
 (crates/kronik-log)."""
-import glob, hashlib, json, os, struct, sys
+import hashlib
+import json
+import struct
+import sys
+from pathlib import Path
+
+RECORD_KINDS = {*range(1, 18), 40, 45, 46, 50, 51, 52, 53, 54}
+CRC_TABLE = []
+for c in range(256):
+    for _ in range(8):
+        c = (c >> 1) ^ 0x82F63B78 if c & 1 else c >> 1
+    CRC_TABLE.append(c)
+
+def crc32c(data):
+    c = 0xFFFFFFFF
+    for b in data:
+        c = CRC_TABLE[(c ^ b) & 0xFF] ^ (c >> 8)
+    return c ^ 0xFFFFFFFF
 
 def entries(log):
-    for path in sorted(glob.glob(os.path.join(log, "*.seg"))):
-        image = open(path, "rb").read()
-        expected, = struct.unpack_from("<Q", image, 8)
-        branch, = struct.unpack_from("<I", image, 16)
-        off = 20 + branch + 4
-        while off + 17 <= len(image):
-            size, _crc, lsn, kind = struct.unpack_from("<IIQB", image, off)
-            if lsn != expected or off + 17 + size > len(image):
+    if not log.exists():
+        return
+    expected = None
+    for path in sorted(p for p in log.iterdir() if p.name.endswith(".seg")):
+        image = memoryview(path.read_bytes())
+        if len(image) < 28 or image[:8] != b"KRNK\x01\x00\x00\x00":
+            raise ValueError(f"{path}: not a v1 segment")
+        start, length, branch, crc = struct.unpack_from("<QI4sI", image, 8)
+        if (length != 4 or branch != b"main" or crc32c(image[:24]) != crc
+                or path.name != f"{start:020}.seg"):
+            raise ValueError(f"{path}: invalid main segment header")
+        if expected is not None and start != expected:
+            raise ValueError(f"{path}: expected segment at lsn {expected}")
+        expected, off = start, 28
+        while off < len(image):
+            if off + 17 > len(image):
+                raise ValueError(f"{path}: truncated envelope at {off}")
+            size, crc, lsn, kind = struct.unpack_from("<IIQB", image, off)
+            end = off + 17 + size
+            body = image[off + 8:end]
+            if end > len(image) or crc32c(body) != crc:
+                raise ValueError(f"{path}: truncated or corrupt entry at {off}")
+            if kind == 255:
+                if lsn or end != len(image) or body[9:17] != b"FIDX\x01\x00\x00\x00":
+                    raise ValueError(f"{path}: invalid footer at {off}")
                 break
-            yield lsn, hashlib.sha256(image[off + 8:off + 17 + size]).hexdigest()[:16]
-            expected, off = lsn + 1, off + 17 + size
+            if kind not in RECORD_KINDS:
+                raise ValueError(f"{path}: unknown record kind {kind} at {off}")
+            if lsn != expected:
+                raise ValueError(f"{path}: lsn {lsn}, expected {expected}")
+            yield lsn, hashlib.sha256(body).hexdigest()[:16]
+            expected, off = lsn + 1, end
 
-data = sys.argv[1]
-shards = [("0", data)] + [(s, os.path.join(data, "shards", s))
-                          for s in os.listdir(os.path.join(data, "shards"))]
-print(json.dumps({s: dict(entries(os.path.join(d, "branches/main/log"))) for s, d in shards}))
+data = Path(sys.argv[1])
+logs = {}
+for shard in range(int(sys.argv[2])):
+    directory = data / "shards" / str(shard) if shard else data
+    try:
+        logs[shard] = dict(entries(directory / "branches/main/log"))
+    except (OSError, ValueError) as e:
+        raise SystemExit(f"shard {shard}: {e}")
+print(json.dumps(logs))
 '''
 
 
@@ -175,20 +221,29 @@ def epoch_gap(turns, old, new):
 
 
 def log_disagreements(logs):
-    """Where members' copies of a shard's log differ at an LSN that they
-    share: ["shard 3 lsn 41: member 1 abc, member 2 def"], and how many
-    entries were compared."""
-    wrong, compared = [], 0
-    for shard in sorted({s for log in logs.values() for s in log}, key=int):
-        copies = {node: log.get(shard, {}) for node, log in logs.items()}
-        shared = set.intersection(*(set(c) for c in copies.values()))
-        compared += len(shared)
-        for lsn in sorted(shared, key=int):
-            digests = {node: c[lsn] for node, c in copies.items()}
-            if len(set(digests.values())) > 1:
-                wrong.append(f"shard {shard} lsn {lsn}: " + ", ".join(
-                    f"member {n} {d}" for n, d in sorted(digests.items())))
-    return wrong, compared
+    """Missing pairwise coverage, differing entries and the number of
+    distinct (shard, LSN) pairs compared."""
+    missing, wrong, compared = [], [], 0
+    members = sorted(logs)
+    for shard in sorted({"0"}.union(*logs.values()), key=int):
+        copies = {}
+        for node in members:
+            if entries := logs[node].get(shard):
+                copies[node] = entries
+            else:
+                missing.append(f"shard {shard}: member {node} has no log entries")
+        checked = set()
+        for (a, left), (b, right) in itertools.combinations(copies.items(), 2):
+            shared = left.keys() & right.keys()
+            if not shared:
+                missing.append(f"shard {shard}: member {a} and member {b} share no log entries")
+            checked.update(shared)
+            different = (lsn for lsn in shared if left[lsn] != right[lsn])
+            for lsn in sorted(different, key=int):
+                wrong.append(f"shard {shard} lsn {lsn}: member {a} {left[lsn]}, "
+                             f"member {b} {right[lsn]}")
+        compared += len(checked)
+    return missing + wrong, compared
 
 
 def shard_of(turn):
@@ -229,7 +284,7 @@ class Cluster:
         self.ms = {}
         for h in hosts:
             m = json.loads(ssh(h, f"cat {DATA}/cluster/member.json").stdout)
-            self.ms[m["node"]] = {"host": h, "gateway": m["gateway"]}
+            self.ms[m["node"]] = {"host": h, "gateway": m["gateway"], "shards": m["shards"]}
         self.gateways = [m["gateway"] for _, m in sorted(self.ms.items())]
 
     def status(self, node):
@@ -341,7 +396,8 @@ class Cluster:
     def logs(self):
         out = {}
         for node, m in sorted(self.ms.items()):
-            r = ssh(m["host"], f"python3 - {DATA}", stdin=READ_LOGS, check=False, timeout=600)
+            r = ssh(m["host"], f"python3 - {DATA} {m['shards']:d}", stdin=READ_LOGS,
+                    check=False, timeout=600)
             if r.returncode != 0:
                 raise SystemExit(f"member {node}: reading the logs failed: {r.stderr.strip()[-500:]}")
             out[node] = json.loads(r.stdout)
@@ -470,7 +526,7 @@ class Forwards:
         except (SystemExit, OSError, subprocess.TimeoutExpired, ValueError) as e:
             return [f"could not verify the deliveries: {e}"]
 
-    def times(self):
+    def times(self, failures):
         """Per pair, the logical times of the sender's forwards and of the
         receiver's increments from it; and every actor's turns."""
         out, turns = [], {}
@@ -481,6 +537,12 @@ class Forwards:
                     if t["input"]["summary"].endswith("/forward")]
             got = [t["logical_time_ms"] for t in turns[receiver]
                    if t["input"]["summary"] == f"increment from counter/{sender}"]
+            expected = self.sent.get(sender, 0)
+            if len(sent) != expected or len(got) != expected:
+                failures.append({"from": f"counter/{sender}", "to": f"counter/{receiver}",
+                                 "forwards": expected, "matched sends": len(sent),
+                                 "matched receipts": len(got)})
+                continue
             out.append((sender, receiver, sent, got))
         return out, turns
 
@@ -793,7 +855,7 @@ def check_clock(c, a, failures, report):
             load.stop()
     failures += load.check()
     failures += [{"cluster": w} for w in c.settle(a.wait)[:10]]
-    times, turns = load.times()
+    times, turns = load.times(failures)
     back = [b for actor in turns.values() for b in backwards(actor)]
     failures += [{"logical time went back": b} for b in back[:10]]
     for sender, receiver, sent, got in times:
