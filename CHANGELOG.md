@@ -6,6 +6,11 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Kronik rejects invalid `[gateway] idempotency_header` names (#2466).**
+  A name with a trailing space or colon could silently disable retry
+  protection. `kronik serve` now stops with `BAD_REQUEST`. Use the header
+  name alone, such as `"X-Idem"`, or omit the setting for `"Idempotency-Key"`.
+
 - **Kronik rejects a zero `[retention] snapshot_interval` (#2465).**
   A zero interval made the daemon check for changes without pausing, even
   on an idle node. Set a positive duration or omit the key for the `"60m"`

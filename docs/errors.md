@@ -212,7 +212,7 @@ The gateway also answers with this code when a request body does not arrive in t
 
 The CLI and `kronik mcp` report this code if they need the file named by `KRONIK_CONFIG` and it is missing or invalid. Check the path and the setting named in the message. An explicit socket skips the file for socket lookup, but `propose` and `replay` still read it for their replay defaults.
 
-`kronik serve` also stops at start with this code when a `kronik.toml` setting is invalid, for example an empty `[gateway] idempotency_header`, or a `[secrets]` table with a zero `refresh` or a backend it cannot use.
+`kronik serve` also stops at start with this code when a `kronik.toml` setting is invalid. For `[gateway] idempotency_header`, use an HTTP header name such as `"Idempotency-Key"` without spaces or a colon. Check `[secrets]` for a zero `refresh` or a backend Kronik cannot use.
 
 It stops with this code too when another user could have written the API tokens it would accept: the data directory, its `keys` directory or `keys/tokens.db` belongs to another user, or the file is a link, has a second hard link, or has any permission for the group or others. The message names the path, its owner and its mode. Find out who could write there before you correct it, because the file may hold a token of theirs; the section "Who owns the data directory" of `docs/guides/security.md` says how. `kronik serve --init --root` refuses the same token store and anything else in the data directory that belongs to another user, and `kronik doctor` reports the directory's owner as `data_dir`.
 

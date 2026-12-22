@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
 
+use hyper::header::HeaderName;
 use serde::Deserialize;
 use serde::de::{self, Deserializer};
 
@@ -1233,9 +1234,10 @@ impl Config {
             return Err("[ship] enabled = true needs url, such as \"s3://bucket/kronik\"".into());
         }
         self.connections.check()?;
-        if self.gateway.idempotency_header.trim().is_empty() {
+        if HeaderName::from_bytes(self.gateway.idempotency_header.as_bytes()).is_err() {
             return Err(
-                "BAD_REQUEST: [gateway] idempotency_header is empty; name the header clients send"
+                "BAD_REQUEST: [gateway] idempotency_header must be a valid HTTP header name, \
+                 such as \"Idempotency-Key\", without spaces or a colon"
                     .into(),
             );
         }
@@ -1774,12 +1776,26 @@ gc_interval = "1h"
     }
 
     #[test]
-    fn an_empty_idempotency_header_is_a_bad_request() {
-        let e = parse("[gateway]\nidempotency_header = \"\"\n").unwrap_err();
-        let shown = e.to_string();
-        assert!(shown.contains("BAD_REQUEST"), "{shown}");
-        assert!(shown.contains("idempotency_header"), "{shown}");
-        assert!(shown.contains("kronik.toml"), "{shown}");
+    fn idempotency_header_must_be_an_http_header_name() {
+        for name in [
+            "",
+            " Idempotency-Key",
+            "Idempotency-Key ",
+            "Idempotency-Key:",
+            "Idempotency Key",
+            "Idempotency-Kéy",
+        ] {
+            let text = format!("[gateway]\nidempotency_header = \"{name}\"\n");
+            let shown = parse(&text).unwrap_err().to_string();
+            assert!(shown.contains("BAD_REQUEST"), "{name:?}: {shown}");
+            assert!(
+                shown.contains("[gateway] idempotency_header"),
+                "{name:?}: {shown}"
+            );
+            assert!(shown.contains("kronik.toml"), "{name:?}: {shown}");
+        }
+        let config = parse("[gateway]\nidempotency_header = \"X-Idem\"\n").unwrap();
+        assert_eq!(config.gateway.idempotency_header, "X-Idem");
     }
 
     #[test]
