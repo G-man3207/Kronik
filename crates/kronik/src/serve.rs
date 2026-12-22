@@ -1132,7 +1132,7 @@ async fn serve(args: ServeArgs, config: Config, mut early: Early) -> anyhow::Res
             .map_err(|e| anyhow::anyhow!("loading watches: {}", e.message))?
             .start();
     let mut api = Api::new(node.clone())
-        .with_http_listen(bound.to_string())
+        .with_http_listen(bound.to_string(), config.gateway_url(bound))
         .with_preview_urls(
             config.gateway.preview_domain.clone(),
             tls.is_some(),

@@ -194,6 +194,7 @@ pub struct Api {
     inventory: Option<SecretInventory>,
     node: Arc<Node>,
     http_listen: Option<String>,
+    gateway_url: Option<String>,
     /// `[gateway] preview_domain` (M11).
     preview_domain: Option<String>,
     /// The gateway serves TLS: preview URLs are `https`.
@@ -1073,6 +1074,7 @@ impl Api {
         Api {
             node,
             http_listen: None,
+            gateway_url: None,
             preview_domain: None,
             gateway_tls: false,
             preview_host: None,
@@ -1437,9 +1439,10 @@ impl Api {
         self
     }
 
-    /// Reports the gateway's address in `/v1/health`.
-    pub fn with_http_listen(mut self, addr: String) -> Api {
+    /// Reports the gateway's bound address and known origin in `/v1/health`.
+    pub fn with_http_listen(mut self, addr: String, gateway_url: Option<String>) -> Api {
         self.http_listen = Some(addr);
+        self.gateway_url = gateway_url;
         self
     }
 
@@ -1903,6 +1906,7 @@ impl Api {
             applied_lsn: self.node.applied_lsn(),
             branch: self.node.branch().into(),
             http_listen: self.http_listen.clone(),
+            gateway_url: self.gateway_url.clone(),
             disk_free_bytes: self.node.disk_free(),
             low_disk: self.node.disk_below_reserve().is_some(),
             ship: {

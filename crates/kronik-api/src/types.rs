@@ -483,6 +483,9 @@ pub struct HealthResponse {
     /// The gateway's bound address, e.g. 127.0.0.1:8080.
     #[serde(default)]
     pub http_listen: Option<String>,
+    /// Gateway origin, possibly local. Omitted for TLS without a configured domain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_url: Option<String>,
     /// Free bytes on the log's file system, when `[log] disk_reserve` is
     /// set and read.
     #[serde(default, skip_serializing_if = "Option::is_none")]

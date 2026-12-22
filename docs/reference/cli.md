@@ -1210,11 +1210,16 @@ dist/billing.wasm  b3:7ca3c84a00b3  13119624 bytes
 Deploys a component as a new actor type. A kind that already has history
 needs `kronik propose` instead (`VERIFY_REQUIRED`). Deploying the code a kind
 already runs changes nothing. After a deploy, the `curl` line shows the first
-route on the gateway's address, which the daemon reports, else
-`$KRONIK_HTTP_LISTEN` or `127.0.0.1:8080`. For every capability that the
-manifest asks for and that has no grant yet, the daemon warns, and `Next`
-starts with the exact `kronik grant` command; asking for a capability grants
-nothing.
+route using the gateway URL reported by `GET /v1/health`. With TLS this is
+HTTPS on the first `[tls] domains` name, with the gateway port unless it is
+443. Without TLS, a local client uses HTTP and reaches a wildcard listener
+on loopback. With `--url` or `$KRONIK_URL`, the CLI omits `curl` for a
+loopback gateway. It also omits `curl` if the daemon reports no URL, for
+example when using a certificate from files without a configured domain.
+
+For every capability that the manifest asks for and that has no grant yet,
+the daemon warns, and `Next` starts with the exact `kronik grant` command;
+asking for a capability grants nothing.
 
 ```text
 $ kronik deploy counter.wasm --reason "first deploy" --dry-run

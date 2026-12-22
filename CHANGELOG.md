@@ -63,6 +63,10 @@ until the v1.0 compatibility promise takes effect.
   `[replay] default_mode` was `isolated` or `continuous` and `--mode` was
   omitted, the CLI said both modes ran. Only the report was wrong.
 
+- **`kronik deploy` suggests the gateway's URL (#2486).** The `curl`
+  command now uses HTTPS and the first configured domain for TLS. The CLI
+  omits it when the gateway URL is unknown or a remote API reports loopback.
+
 - **A cluster member that follows shard 0 now handles SIGTERM (#2447).**
   `systemctl stop` used to kill the process without a shutdown. The member
   now stops accepting gateway connections, gives requests in progress time

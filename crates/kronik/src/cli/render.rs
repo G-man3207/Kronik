@@ -39,7 +39,7 @@ pub fn error(e: &ApiError) -> String {
     out
 }
 
-pub fn deploy(r: &DeployResponse, rerun: &str, gateway: &str) -> String {
+pub fn deploy(r: &DeployResponse, rerun: &str, gateway: impl FnOnce() -> Option<String>) -> String {
     let d = &r.deployment;
     let mut out = String::new();
     let _ = match (r.dry_run, r.unchanged) {
@@ -91,7 +91,11 @@ pub fn deploy(r: &DeployResponse, rerun: &str, gateway: &str) -> String {
         (_, true) => [grants, vec!["kronik actors list".to_owned()]].concat(),
         (false, false) => {
             let mut cmds = grants;
-            cmds.extend(d.routes.first().map(|r| curl(r, gateway)));
+            if let Some(route) = d.routes.first()
+                && let Some(url) = gateway()
+            {
+                cmds.push(curl(route, &url));
+            }
             cmds.push(format!(
                 "kronik send {}/<key> <name> --reason \"...\"",
                 d.kind
@@ -106,10 +110,10 @@ pub fn deploy(r: &DeployResponse, rerun: &str, gateway: &str) -> String {
 
 /// A curl command for a route, with `{param}` shown as `<param>`.
 fn curl(route: &Route, gateway: &str) -> String {
-    let url = format!(
-        "'http://{gateway}{}'",
+    let url = shell_quote(&format!(
+        "{gateway}{}",
         route.pattern.replace('{', "<").replace('}', ">")
-    );
+    ));
     match route.method.as_str() {
         "GET" => format!("curl {url}"),
         "HEAD" => format!("curl -I {url}"),
@@ -2178,7 +2182,7 @@ mod tests {
                     .into(),
             ],
         };
-        let shown = deploy(&r, "unused", "127.0.0.1:8080");
+        let shown = deploy(&r, "unused", || panic!("no routes"));
         assert!(
             shown.contains("  Warnings      capability http:api.example.com is not granted\n"),
             "{shown}"
