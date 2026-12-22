@@ -781,6 +781,49 @@ async function main() {
     await resendNow();
     await shown('deadletter-list', (x) => x.rows?.[26]?.[4] === resent.get('dl026') && x.busy === 'false', 'retry after a refusal');
 
+    const notLeader = (message) => ({ status: 503, body: { error: { code: 'NOT_LEADER', message } } });
+    await openLetter('dl037');
+    for (const [dryRun, message] of [
+      [true, 'the leader of shard 3 did not return a result for the dry run'],
+      [false, 'the member does not lead shard 3 now. The request did not start'],
+    ]) {
+      post = hold('POST /v1/dead-letters/dl037/resend', notLeader(message));
+      await resendNow(dryRun);
+      await post.arrived;
+      await release(post, '/dl037/resend');
+      assert.deepEqual(await evaluate(REPORT), {
+        error: `NOT_LEADER\n${message}`, hidden: false, focus: 'error', status: 'Operation failed. See the error above.',
+      });
+      assert.equal((await evaluate(RESEND)).disabled, false);
+      assert.equal(await displayedResend('dl037'), '—');
+    }
+    await openLetter('dl037');
+    await resendNow();
+    await shown('deadletter-list', (x) => x.rows?.[37]?.[4] === resent.get('dl037') && x.busy === 'false', 'retry after a remote refusal');
+
+    const lostHeaders = { 'Kronik-Resend-Outcome': 'unknown' };
+    await openLetter('dl038');
+    post = hold('POST /v1/dead-letters/dl038/resend', {
+      ...notLeader('the reply from shard 3 was lost and the resend may have run. Check `kronik dead-letters list`'),
+      headers: lostHeaders,
+    });
+    await resendNow();
+    await post.arrived;
+    await release(post, '/dl038/resend');
+    assert.deepEqual(await evaluate(REPORT), {
+      ...lostReport(LOST),
+      error: `${LOST}: the reply from the remote shard was lost, so the server may have made the change. ${REFRESH}`,
+    });
+    assert.deepEqual(await evaluate(RESEND), { result: [], explanation: `${LOST}. ${REFRESH}`, disabled: true });
+    assert.equal(await displayedResend('dl038'), '—');
+    await resendNow();
+    await reopen('dl038');
+    await blocked('dl038', `${LOST}. ${REFRESH}`);
+    await refresh();
+    await shown('deadletter-list', (x) => loaded(x) && x.rows[0][0] === 'dl038', 'fresh read after a lost shard reply');
+    await resendNow();
+    await shown('deadletter-list', (x) => resent.has('dl038') && x.rows?.[38]?.[4] === resent.get('dl038') && x.busy === 'false', 'retry after a fresh read of an unrecorded remote resend');
+
     const receipt = { dry_run: false, turn_id: 'main:927', outcome: { kind: 'committed' } };
     const invalid = [
       { status: 204 },
@@ -792,6 +835,7 @@ async function main() {
       { status: 200, body: { ...receipt, outcome: null } },
       { status: 200, body: { ...receipt, outcome: { kind: 'unspecified' } } },
       { status: 500, headers: { 'Kronik-Turn-Id': 'not-a-turn' }, body: { error: { code: 'INTERNAL' } } },
+      { status: 503, headers: lostHeaders, raw: '{' },
     ];
     for (const [index, reply] of invalid.entries()) {
       const letter = `dl${pad(27 + index)}`;

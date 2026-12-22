@@ -173,12 +173,18 @@ pub trait ApiShards: Send + Sync + 'static {
 pub type SecretInventory = Vec<(String, Arc<zeroize::Zeroizing<Vec<u8>>>)>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResendStatus {
+    Recorded(String),
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiResponse {
     pub status: u16,
     /// `application/json`, or `text/markdown` for Markdown diffs.
     pub content_type: &'static str,
-    /// The recorded turn of a resend whose reply could not be returned.
-    pub turn_id: Option<String>,
+    /// What is known about a real resend when its reply is unavailable.
+    pub resend: Option<ResendStatus>,
     pub body: Vec<u8>,
 }
 
@@ -239,7 +245,7 @@ fn ok<T: Serialize>(v: &T) -> Result<ApiResponse> {
     Ok(ApiResponse {
         status: 200,
         content_type: "application/json",
-        turn_id: None,
+        resend: None,
         body: output_scrub::bounded_json(v)?,
     })
 }
@@ -1651,7 +1657,7 @@ impl Api {
             Err(error) => ApiResponse {
                 status: error.code.http_status(),
                 content_type: "application/json",
-                turn_id: None,
+                resend: None,
                 body: error.to_json().to_string().into_bytes(),
             },
         }
@@ -1814,7 +1820,7 @@ impl Api {
         Ok(ApiResponse {
             status: 200,
             content_type: "application/json",
-            turn_id: None,
+            resend: None,
             body: DOCUMENT.clone(),
         })
     }
@@ -3050,7 +3056,7 @@ impl Api {
 
     fn reply_error(error: ApiError, turn_id: Option<String>) -> ApiResponse {
         let mut answer = Self::answer(Err(error));
-        answer.turn_id = turn_id;
+        answer.resend = turn_id.map(ResendStatus::Recorded);
         answer
     }
 

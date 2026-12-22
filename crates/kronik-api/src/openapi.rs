@@ -1496,6 +1496,10 @@ fn operation(op: &Operation, g: &mut SchemaGenerator, error: &Schema) -> Value {
     let mut operation = Value::Object(out);
     if op.path == "/v1/dead-letters/{id}/resend" {
         operation["responses"]["default"]["headers"] = json!({
+            "Kronik-Resend-Outcome": {
+                "description": "The shard's reply was lost. Check the dead letter's resent_as before retrying.",
+                "schema": {"type": "string", "const": "unknown"}
+            },
             "Kronik-Turn-Id": {
                 "description": "The resend ran but its reply is unavailable. Do not resend.",
                 "schema": {"type": "string"}

@@ -123,6 +123,10 @@ until the v1.0 compatibility promise takes effect.
   you start typing while the admin UI opens a bookmark, the status line
   reports the missing letter and you can keep typing in the same field.
 
+- **The admin UI keeps Resend disabled after a lost shard reply (#2615).**
+  Refresh Dead letters and check **Resent as** before trying again. A
+  refusal before the resend started or a failed dry run still allows a retry.
+
 - **The admin UI remembers pending dead-letter resends (#2547).** Opening
   the letter again no longer offers a second resend. After a lost answer,
   refresh the view to check whether the resend was recorded. Background

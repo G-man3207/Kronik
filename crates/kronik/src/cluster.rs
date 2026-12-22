@@ -21,6 +21,7 @@ use http_body_util::{BodyExt as _, Full};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
+use kronik_api::ResendStatus;
 use kronik_api::tokens::TokenCopy;
 use kronik_cluster::group::{BeforeWrite, GroupStatus};
 use kronik_cluster::member::{AddError, Member, MemberConfig, Network, Placement};
@@ -2874,7 +2875,7 @@ fn api_error(e: &ApiError) -> kronik_api::ApiResponse {
     kronik_api::ApiResponse {
         status: e.code.http_status(),
         content_type: "application/json",
-        turn_id: None,
+        resend: None,
         body: e.to_json().to_string().into_bytes(),
     }
 }
@@ -2940,7 +2941,7 @@ fn resend_answer(
                 "the leader of shard {shard} did not return a result for the dry run"
             ));
         }
-        api_error(
+        let mut response = api_error(
             &ApiError::new(
                 ErrorCode::NotLeader,
                 format!(
@@ -2949,7 +2950,9 @@ fn resend_answer(
                 ),
             )
             .with_hint("Check the dead letter's RESENT AS column before trying again."),
-        )
+        );
+        response.resend = Some(ResendStatus::Unknown);
+        response
     };
     match answer {
         Ok((200, reply)) => api_answer(reply, lost),
@@ -2979,11 +2982,11 @@ fn api_answer(
             } else {
                 "application/json"
             },
-            turn_id: r
+            resend: r
                 .headers
                 .into_iter()
                 .find(|h| h.name == kronik_gateway::TURN_ID_HEADER)
-                .map(|h| h.value),
+                .map(|h| ResendStatus::Recorded(h.value)),
             body: r.body,
         },
         _ => invalid(),
@@ -4277,7 +4280,7 @@ fn wire_response(res: kronik_api::ApiResponse) -> WireResponse {
         name: "content-type".into(),
         value: res.content_type.into(),
     }];
-    if let Some(turn) = res.turn_id {
+    if let Some(ResendStatus::Recorded(turn)) = res.resend {
         headers.push(WireHeader {
             name: kronik_gateway::TURN_ID_HEADER.into(),
             value: turn,
@@ -8623,20 +8626,28 @@ mod tests {
     #[test]
     fn a_resend_distinguishes_a_refusal_from_a_lost_answer() {
         for dry_run in [false, true] {
-            let error = |answer| {
+            let error = |answer, outcome: Option<&str>| {
                 let res = resend_answer(3, dry_run, answer);
-                assert_eq!(res.status, 503);
                 let e: ApiError = serde_json::from_slice(&res.body).unwrap();
+                let http = kronik_api::server::api_response(res);
+                assert_eq!(http.status(), 503);
+                assert!(!http.headers().contains_key("kronik-turn-id"));
+                assert_eq!(
+                    http.headers()
+                        .get("kronik-resend-outcome")
+                        .map(|value| value.to_str().unwrap()),
+                    outcome
+                );
                 assert_eq!(e.code, ErrorCode::NotLeader, "{e:?}");
                 e
             };
-            let connect = error(Err(Unanswered::NotSent("connection refused".into())));
+            let connect = error(Err(Unanswered::NotSent("connection refused".into())), None);
             assert_eq!(connect.message, "connection refused");
             for refusal in [
                 (503, Bytes::from_static(b"not the shard's leader")),
                 (500, Bytes::from_static(b"a resend without its audit")),
             ] {
-                let refused = error(Ok(refusal));
+                let refused = error(Ok(refusal), None);
                 assert!(!refused.message.contains("may have run"), "{refused:?}");
                 assert!(refused.message.contains("shard 3"), "{refused:?}");
             }
@@ -8645,7 +8656,7 @@ mod tests {
                 Ok((200, Bytes::from_static(b"bad reply"))),
                 Ok((200, Bytes::new())),
             ] {
-                let lost = error(answer);
+                let lost = error(answer, (!dry_run).then_some("unknown"));
                 if dry_run {
                     assert!(lost.message.contains("dry run"), "{lost:?}");
                     assert!(!lost.message.contains("may have run"), "{lost:?}");
@@ -8675,12 +8686,13 @@ mod tests {
         assert_eq!(e.message, "node stopped");
 
         let mut response = api_error(&ApiError::new(ErrorCode::Internal, "reply too large"));
-        response.turn_id = Some("main:3:7".into());
+        response.resend = Some(ResendStatus::Recorded("main:3:7".into()));
         let wire = Bytes::from(wire_response(response).encode_to_vec());
         let res = resend_answer(3, false, Ok((200, wire)));
         let http = kronik_api::server::api_response(res);
         assert_eq!(http.status(), 500);
         assert_eq!(http.headers()["kronik-turn-id"], "main:3:7");
+        assert!(!http.headers().contains_key("kronik-resend-outcome"));
 
         let res = resend_answer(3, false, Err(Unanswered::TooLarge("oversized".into())));
         assert_eq!(res.status, 413);

@@ -387,7 +387,7 @@ impl Api {
         };
         Ok(ApiResponse {
             status: 200,
-            turn_id: None,
+            resend: None,
             content_type: if md {
                 "text/markdown; charset=utf-8"
             } else {

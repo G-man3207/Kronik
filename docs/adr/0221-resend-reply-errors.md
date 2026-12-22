@@ -29,3 +29,12 @@ sufficient: the same unavailable secret inventory can prevent that read.
 The header needs neither the reply nor a new error format. A lost answer
 still leaves the outcome unknown. API and browser tests distinguish a
 recorded resend from a refusal and exercise a turn on another shard.
+
+## Amendment (2026-12-22): a lost reply from another shard
+
+When shard 0 loses or cannot decode another shard's reply to a real
+resend, it knows no turn ID. It sets `Kronik-Resend-Outcome: unknown`
+on the `NOT_LEADER` response (#2615). A refusal before dispatch and a
+dry run keep the same error code without the header. The UI can thus
+require a fresh read of the letter without parsing error text, even if
+the HTTP error body is unreadable.

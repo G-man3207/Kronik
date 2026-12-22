@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use kronik_api::auth::{Authenticator, Caller, Scope};
-use kronik_api::{Api, ApiRequest};
+use kronik_api::{Api, ApiRequest, ResendStatus};
 use kronik_core::env::Env;
 use kronik_core::error::ApiError;
 use kronik_sched::{Node, NodeConfig, start_local};
@@ -55,10 +55,10 @@ async fn response(api: &Api, method: &str, path: &str, body: Value) -> kronik_ap
 pub async fn resend_over_output_limit(api: &Api, path: &str) -> String {
     let refused = response(api, "POST", path, serde_json::json!({"reason": ""})).await;
     assert_eq!(refused.status, 400);
-    assert_eq!(refused.turn_id, None);
+    assert_eq!(refused.resend, None);
     let r = response(api, "POST", path, serde_json::json!({"reason": "retry"})).await;
     let turn = ran_over_output_limit((r.status, serde_json::from_slice(&r.body).unwrap()));
-    assert_eq!(r.turn_id.as_deref(), Some(turn.as_str()));
+    assert!(matches!(r.resend, Some(ResendStatus::Recorded(id)) if id == turn));
     turn
 }
 

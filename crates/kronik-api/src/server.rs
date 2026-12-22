@@ -26,7 +26,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, UnixListener};
 use tokio_rustls::rustls::ServerConfig;
 
-use crate::{Api, ApiRequest};
+use crate::{Api, ApiRequest, ResendStatus};
 
 /// Largest API request body (a deploy carries the component as base64).
 pub const MAX_REQUEST: usize = 64 << 20;
@@ -108,10 +108,19 @@ pub fn response(
 /// Translate a service answer for the API and admin listeners.
 pub fn api_response(answer: crate::ApiResponse) -> hyper::Response<Body> {
     let mut resp = response(answer.status, answer.content_type, answer.body);
-    if let Some(turn) = answer.turn_id
-        && let Ok(value) = hyper::header::HeaderValue::try_from(turn)
-    {
-        resp.headers_mut().insert("kronik-turn-id", value);
+    match answer.resend {
+        Some(ResendStatus::Recorded(turn)) => {
+            if let Ok(value) = hyper::header::HeaderValue::try_from(turn) {
+                resp.headers_mut().insert("kronik-turn-id", value);
+            }
+        }
+        Some(ResendStatus::Unknown) => {
+            resp.headers_mut().insert(
+                "kronik-resend-outcome",
+                hyper::header::HeaderValue::from_static("unknown"),
+            );
+        }
+        None => {}
     }
     resp
 }
