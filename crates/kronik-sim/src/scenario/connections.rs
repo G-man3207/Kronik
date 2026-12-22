@@ -35,7 +35,7 @@
 //! - C6: a client gets frames only from its connection's owner.
 //! - C7: the recovered `connections` and `connection_history` tables equal a
 //!   rebuild from the log (every start's recovery check).
-//! - C8: identity replay of the run's log is empty in both modes.
+//! - C8: each replay mode verifies the whole log without changes.
 //! - C9: the run is a deterministic function of the seed (`--twice`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -49,6 +49,7 @@ use base64::engine::general_purpose::STANDARD;
 use kronik_core::env::Env;
 use kronik_core::ids::Lsn;
 use kronik_core::sync::lock;
+use kronik_fork::diff::{DiffOptions, Frames, Mode, Summary};
 use kronik_gateway::{Gateway, HttpRequest, HttpResponse};
 use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
@@ -1342,10 +1343,11 @@ impl World {
                 "C1: connections still open in state.db at the end: {open:?}"
             ));
         }
+        let to = node.applied_lsn();
         let mut records = Vec::new();
         if let Err(e) = node
             .reader()
-            .read(1, node.applied_lsn(), |c| {
+            .read(1, to, |c| {
                 records.push((c.lsn, c.record));
                 Ok(())
             })
@@ -1364,7 +1366,7 @@ impl World {
         self.check_written(&facts, &sockets);
         self.check_send_now(&records, &facts);
         if w.identity_replay {
-            self.check_identity_replay("C8", node, &records).await;
+            self.check_identity_replay("C8", node, &records, to).await;
         }
         let mut causes: BTreeMap<&str, usize> = BTreeMap::new();
         for (_, close) in facts.closes.values().flatten() {
@@ -1720,24 +1722,18 @@ impl World {
         }
     }
 
-    /// Identity replay of the log, from before the first turn, is empty in
-    /// both modes; `what` names the check (C8 here).
+    /// Each mode must verify every recorded root through the end of the run.
     pub(super) async fn check_identity_replay(
         &self,
         what: &str,
         node: &Arc<Node>,
         records: &[(Lsn, Record)],
+        to: Lsn,
     ) {
-        use kronik_fork::diff::{DiffOptions, Mode};
-        let Some(first) = records
-            .iter()
-            .find(|(_, r)| matches!(r, Record::TurnBegin(_) | Record::TurnRecord(_)))
-            .map(|(lsn, _)| *lsn)
-        else {
-            return;
+        let Some(window) = IdentityWindow::read(records, to) else {
+            return self.violation(format!("{what}: no recorded root inputs through lsn {to}"));
         };
-        let fork_lsn = first.saturating_sub(1);
-        let to = node.applied_lsn();
+        let fork_lsn = window.fork_lsn;
         let original = match node.local_operator_authority() {
             Ok(a) => a,
             Err(e) => return self.violation(format!("{what}: operator authority: {}", e.code)),
@@ -1768,43 +1764,219 @@ impl World {
             original,
         );
         setup.record_limit = node.turn_record_limit();
-        let options = DiffOptions {
-            mode: Mode::Both,
-            ..DiffOptions::default()
+        let setup = Arc::new(setup);
+        for (mode, before, after) in [
+            (Mode::Isolated, fc.before.clone(), fc.after.clone()),
+            (Mode::Continuous, fc.before, fc.after),
+        ] {
+            let options = DiffOptions {
+                mode,
+                ..DiffOptions::default()
+            };
+            let out = match kronik_fork::run(
+                node.env(),
+                setup.clone(),
+                &options,
+                2,
+                None,
+                before,
+                after,
+                &[],
+            )
+            .await
+            {
+                Ok(out) => out,
+                Err(e) => {
+                    self.violation(format!("{what}: {mode:?} identity replay failed: {e}"));
+                    continue;
+                }
+            };
+            let s = &out.diff.summary;
+            if window.verified_by(s, out.diff.frames.as_ref()) {
+                self.event(format!(
+                    "{what}: {mode:?} identity replay verified {} roots through lsn {to}",
+                    window.roots
+                ));
+            } else {
+                let path = std::env::temp_dir().join(format!(
+                    "kronik-dst-identity-seed{}-{mode:?}.json",
+                    self.seed
+                ));
+                let kept = match std::fs::write(&path, &out.bytes) {
+                    Ok(()) => path.display().to_string(),
+                    Err(e) => format!("(not kept: {e})"),
+                };
+                self.violation(format!(
+                    "{what}: expected exact {mode:?} identity replay of {window:?}, got {s:?}; the diff: {kept}"
+                ));
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct IdentityWindow {
+    fork_lsn: Lsn,
+    to: Lsn,
+    roots: u64,
+    turns: u64,
+    fetches: u64,
+    send_now: u64,
+}
+
+impl IdentityWindow {
+    fn read(records: &[(Lsn, Record)], to: Lsn) -> Option<Self> {
+        let (first, _) = records
+            .iter()
+            .find(|(_, r)| matches!(r, Record::TurnBegin(_) | Record::TurnRecord(_)))?;
+        let mut window = Self {
+            fork_lsn: first - 1,
+            to,
+            ..Self::default()
         };
-        match kronik_fork::run(
-            node.env(),
-            Arc::new(setup),
-            &options,
-            2,
-            None,
-            fc.before,
-            fc.after,
-            &[],
-        )
-        .await
-        {
-            Ok(out) => {
-                let s = &out.diff.summary;
-                if s.changed || s.divergent_turns > 0 {
-                    let path = std::env::temp_dir()
-                        .join(format!("kronik-dst-identity-seed{}.json", self.seed));
-                    let kept = match std::fs::write(&path, &out.bytes) {
-                        Ok(()) => path.display().to_string(),
-                        Err(e) => format!("(not kept: {e})"),
-                    };
-                    self.violation(format!(
-                        "{what}: identity replay from lsn {fork_lsn} to {to} is not empty: {} of {} turns diverge; the diff: {kept}",
-                        s.divergent_turns, s.turns_prod
-                    ));
-                } else {
-                    self.event(format!(
-                        "{what}: identity replay of {} root inputs is empty",
-                        s.root_inputs
-                    ));
+        for (_, record) in records {
+            let Record::TurnRecord(turn) = record else {
+                continue;
+            };
+            window.turns += 1;
+            if kronik_core::causal::is_root_input(turn) {
+                window.roots += 1;
+            }
+            for effect in &turn.effects {
+                match effect.kind.as_str() {
+                    "http.fetch" => window.fetches += 1,
+                    kronik_proto::connection::SEND_NOW_KIND => window.send_now += 1,
+                    _ => {}
                 }
             }
-            Err(e) => self.violation(format!("{what}: identity replay failed: {e}")),
         }
+        (window.roots > 0).then_some(window)
+    }
+
+    fn verified_by(&self, s: &Summary, frames: Option<&Frames>) -> bool {
+        !s.changed
+            && s.divergent_turns == 0
+            && s.root_inputs == self.roots
+            && s.replayed == self.roots
+            && s.sample == 1.0
+            && s.verified_through_lsn == self.to
+            && s.turns_prod == self.turns
+            && s.turns_fork == self.turns
+            && s.unverifiable == 0
+            && s.pii_masked == 0
+            && s.pii_unverified == 0
+            && s.exact == self.fetches
+            && s.approximate == 0
+            && s.synthetic == 0
+            && s.live == 0
+            && s.forked == 0
+            && frames.is_none_or(|f| f.skipped == 0 && f.send_now.modeled == 0)
+            && frames.map_or(0, |f| f.send_now.recorded) == self.send_now
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kronik_core::{causal, ids::ActorRef};
+
+    #[test]
+    fn identity_needs_recorded_roots_not_begins_or_child_turns() {
+        let actor = ActorRef::new("counter", "a").unwrap();
+        let root = causal::root("request".into());
+        let turn = |key| {
+            Record::TurnRecord(pb::TurnRecord {
+                actor: Some(actor.to_pb()),
+                causal_key: Some(key),
+                input: Some(pb::Input {
+                    kind: Some(pb::input::Kind::Message(Default::default())),
+                }),
+                ..Default::default()
+            })
+        };
+        let records = [
+            (2, Record::TurnBegin(Default::default())),
+            (3, turn(causal::child(&root, &actor, 0))),
+            (4, turn(root)),
+        ];
+        assert!(IdentityWindow::read(&[], 0).is_none());
+        assert!(IdentityWindow::read(&records[..2], 3).is_none());
+        let window = IdentityWindow::read(&records, 4).unwrap();
+        assert_eq!((window.fork_lsn, window.roots, window.turns), (1, 1, 2));
+    }
+
+    #[test]
+    fn an_unchanged_summary_is_not_proof_of_complete_exact_replay() {
+        let window = IdentityWindow {
+            fork_lsn: 1,
+            to: 12,
+            roots: 3,
+            turns: 4,
+            fetches: 2,
+            send_now: 0,
+        };
+        let complete = Summary {
+            root_inputs: 3,
+            replayed: 3,
+            sample: 1.0,
+            verified_through_lsn: 12,
+            turns_prod: 4,
+            turns_fork: 4,
+            exact: 2,
+            ..Summary::default()
+        };
+        assert!(window.verified_by(&complete, None));
+        let reject = |change: fn(&mut Summary)| {
+            let mut s = complete.clone();
+            change(&mut s);
+            assert!(!window.verified_by(&s, None), "{s:?}");
+        };
+        reject(|s| (s.root_inputs, s.replayed) = (0, 0));
+        reject(|s| (s.root_inputs, s.replayed) = (2, 2));
+        reject(|s| s.root_inputs = 4);
+        reject(|s| s.replayed = 2);
+        reject(|s| s.sample = 0.5);
+        reject(|s| s.verified_through_lsn = 11);
+        reject(|s| s.turns_prod = 3);
+        reject(|s| s.turns_fork = 3);
+        reject(|s| s.unverifiable = 1);
+        reject(|s| s.pii_masked = 1);
+        reject(|s| s.pii_unverified = 1);
+        reject(|s| s.exact = 1);
+        reject(|s| s.approximate = 1);
+        reject(|s| s.synthetic = 1);
+        reject(|s| s.live = 1);
+        reject(|s| s.forked = 1);
+        reject(|s| s.divergent_turns = 1);
+        reject(|s| s.changed = true);
+    }
+
+    #[test]
+    fn connection_identity_needs_every_input_and_recorded_send_now_answer() {
+        let window = IdentityWindow {
+            roots: 1,
+            turns: 1,
+            to: 3,
+            send_now: 1,
+            ..IdentityWindow::default()
+        };
+        let s = Summary {
+            root_inputs: 1,
+            replayed: 1,
+            sample: 1.0,
+            verified_through_lsn: 3,
+            turns_prod: 1,
+            turns_fork: 1,
+            ..Summary::default()
+        };
+        let mut frames = Frames::default();
+        assert!(!window.verified_by(&s, None));
+        frames.send_now.recorded = 1;
+        assert!(window.verified_by(&s, Some(&frames)));
+        frames.send_now.modeled = 1;
+        assert!(!window.verified_by(&s, Some(&frames)));
+        frames.send_now.modeled = 0;
+        frames.skipped = 1;
+        assert!(!window.verified_by(&s, Some(&frames)));
     }
 }

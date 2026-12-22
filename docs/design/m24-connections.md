@@ -1674,7 +1674,7 @@ part of `--scenario all`:
 | C5 | `send-now`: none before its `TurnBegin` is durable (I14); none performed twice for one execution id and ordinal; none performed by a re-run without a recorded result (`OUTCOME_UNKNOWN` recorded instead) (I17). |
 | C6 | A client receives frames only from its connection's owner. |
 | C7 | The `connections` table after recovery equals a rebuild from the log (in the `rebuild` scenario's recovery check). |
-| C8 | Identity replay of the run's log is empty in both modes (every 10th seed in CI, every seed nightly). |
+| C8 | Isolated and continuous replay each verify a nonempty log through its end, with every recorded root and turn, no changes, no masked or unverifiable turns and no modeled `send-now` answers (every 10th seed in CI, every seed nightly). |
 | C9 | The run is a deterministic function of the seed (trace hash). |
 
 **CI.** `scripts/ci.sh dst` runs 200 seeds per scenario as today, now with
