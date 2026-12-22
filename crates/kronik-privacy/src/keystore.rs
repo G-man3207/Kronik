@@ -61,6 +61,10 @@ const BACKUP_MAGIC: &[u8; 8] = b"KRKSTOR1";
 /// The subject rule the keystore shares with the log format.
 pub use kronik_proto::blobs::{MAX_SUBJECT_BYTES, valid_subject};
 
+pub(crate) fn valid_key_owner(subject: &str) -> bool {
+    subject == kronik_proto::http::CREDENTIAL_OWNER || valid_subject(subject)
+}
+
 /// One version of a subject's key.
 #[derive(Clone)]
 pub struct SubjectKey {
@@ -601,7 +605,7 @@ impl Keystore {
         expected_erasure_floor: Option<Option<u32>>,
         pick: Pick,
     ) -> Result<(KeyRevision, SubjectKey), PrivacyError> {
-        if !valid_subject(subject) {
+        if !valid_key_owner(subject) {
             return Err(PrivacyError::InvalidSubject(subject.to_owned()));
         }
         let mut conn = self.checked_conn()?;
@@ -903,8 +907,8 @@ impl Keystore {
     pub fn stats(&self) -> Result<KeystoreStats, PrivacyError> {
         let conn = self.checked_conn()?;
         let (subjects, keys): (i64, i64) = conn.query_row(
-            "SELECT count(DISTINCT subject), count(*) FROM subject_keys",
-            [],
+            "SELECT count(DISTINCT NULLIF(subject, ?1)), count(*) FROM subject_keys",
+            [kronik_proto::http::CREDENTIAL_OWNER],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let erased: i64 = conn.query_row("SELECT count(*) FROM erasures", [], |r| r.get(0))?;

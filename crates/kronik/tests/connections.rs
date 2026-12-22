@@ -94,6 +94,110 @@ fn text(ws: &mut WebSocket<TcpStream>) -> String {
 }
 
 #[test]
+fn a_browser_token_without_a_subject_is_sealed_through_snapshot_and_replay() {
+    use kronik_proto::connection;
+    use kronik_proto::log::v1 as pb;
+
+    const TOKEN: &str = "bearer.browser-test-2544";
+    let dir = tempfile::tempdir().unwrap();
+    let d = Daemon::start(dir.path());
+    d.api(
+        "POST",
+        "/v1/privacy/mode",
+        json!({"mode": "on", "reason": "test"}),
+    );
+    let wasm = base64::engine::general_purpose::STANDARD.encode(std::fs::read(ROOM).unwrap());
+    d.api(
+        "POST",
+        "/v1/deployments",
+        json!({"wasm_base64": wasm, "reason": "deploy the room"}),
+    );
+    let reader = d.api(
+        "POST",
+        "/v1/tokens",
+        json!({"name":"reader", "scopes":["read"], "reason":"test"}),
+    );
+    let at = d.api("GET", "/v1/health", Value::Null)["applied_lsn"]
+        .as_u64()
+        .unwrap();
+    let (mut ws, selected) = d
+        .connect(
+            "/room/lobby/ws?pick=last",
+            &[
+                ("origin", &format!("http://{}", d.http)),
+                ("sec-websocket-protocol", &format!("room.v1, {TOKEN}")),
+            ],
+        )
+        .unwrap();
+    assert_eq!(selected.as_deref(), Some(TOKEN));
+    assert!(text(&mut ws).contains("\"welcome\""));
+
+    let records = common::log_records(dir.path());
+    let open = records
+        .iter()
+        .find_map(|r| connection::input(r.turn()?.input.as_ref()))
+        .unwrap();
+    assert_eq!(connection::input_subject(open), None);
+    let Some(pb::connection_input::Event::Open(o)) = &open.event else {
+        panic!()
+    };
+    let h = o
+        .request
+        .as_ref()
+        .unwrap()
+        .headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case("sec-websocket-protocol"))
+        .unwrap();
+    assert!(
+        matches!(&h.value.as_ref().unwrap().value, Some(pb::sealable::Value::Sealed(s)) if !s.ciphertext.is_empty())
+    );
+    let history = d.api("GET", "/v1/actors/room/lobby/history", Value::Null);
+    let id = history["turns"][0]["turn_id"].as_str().unwrap();
+    for token in [None, Some(reader["secret"].as_str().unwrap())] {
+        let view = d.api_as("GET", &format!("/v1/turns/{id}"), Value::Null, token);
+        assert_eq!(view["input"]["request"]["path"], "/room/lobby/ws");
+        assert_eq!(view["input"]["request"]["query"], "pick=last");
+        assert_eq!(view["output"]["accept"]["subprotocol_index"], 1);
+        let json = view.to_string();
+        assert!(
+            json.contains("[redacted]") && !json.contains(TOKEN),
+            "{view}"
+        );
+        assert!(!json.contains(kronik_proto::http::CREDENTIAL_OWNER));
+    }
+
+    let snapshot = d.api("POST", "/v1/snapshots", json!({"reason":"test"}));
+    assert!(snapshot["lsn"].as_u64().unwrap() > at);
+    for no_pii in [false, true] {
+        let created = d.api(
+            "POST",
+            "/v1/forks",
+            json!({"at": at, "no_pii": no_pii, "reason":"test"}),
+        );
+        let fork = created["fork"]["name"].as_str().unwrap();
+        let replay = d.api(
+            "POST",
+            &format!("/v1/forks/{fork}/replay"),
+            json!({"mode":"both", "reason":"test"}),
+        );
+        let summary = &replay["summary"];
+        assert_eq!(summary["root_inputs"], 1, "{replay}");
+        assert_eq!(summary["pii_masked"], u64::from(no_pii), "{replay}");
+        assert_eq!(summary["changed"], false, "{replay}");
+        assert!(
+            dir.path()
+                .join("data/branches")
+                .join(fork)
+                .join("log")
+                .is_dir()
+        );
+    }
+    let leaks = common::files_containing(&dir.path().join("data"), TOKEN.as_bytes());
+    assert!(leaks.is_empty(), "{leaks:?}");
+}
+
+#[test]
 fn a_cookie_authenticated_websocket_needs_a_trusted_page_origin() {
     let dir = tempfile::tempdir().unwrap();
     let command = Daemon::command(

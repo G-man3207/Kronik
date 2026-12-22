@@ -114,11 +114,16 @@ fn message_sealed(m: Option<&pb::Message>) -> bool {
     is_sealed(m.and_then(|m| m.body.as_ref()))
 }
 
-fn http_sealed(h: &pb::HttpInput) -> bool {
+fn http_sealed(h: &pb::HttpInput, include_credentials: bool) -> bool {
     is_sealed(h.sealed_path.as_ref())
         || is_sealed(h.sealed_query.as_ref())
         || h.params.iter().any(|p| is_sealed(p.sealed_value.as_ref()))
-        || h.headers.iter().any(|h| is_sealed(h.value.as_ref()))
+        || h.headers.iter().any(|h| {
+            h.value.as_ref().is_some_and(|s| {
+                (include_credentials || s.subject.as_deref() != Some(crate::http::CREDENTIAL_OWNER))
+                    && is_sealed(Some(s))
+            })
+        })
         || matches!(
             h.body.as_ref().and_then(|b| b.value.as_ref()),
             Some(pb::body::Value::Inline(s)) if is_sealed(Some(s))
@@ -128,14 +133,26 @@ fn http_sealed(h: &pb::HttpInput) -> bool {
 /// Whether a value [`input_mut`] visits is sealed, read in place: no copy
 /// and no allocation.
 pub fn input_sealed(input: &pb::Input) -> bool {
+    sealed(input, true)
+}
+
+/// An installation-owned credential alone does not make the request line private.
+pub fn input_has_sealed_subject(input: &pb::Input) -> bool {
+    sealed(input, false)
+}
+
+fn sealed(input: &pb::Input, include_credentials: bool) -> bool {
     use pb::connection_input::Event;
     use pb::input::Kind;
     match &input.kind {
-        Some(Kind::Http(h)) => http_sealed(h),
+        Some(Kind::Http(h)) => http_sealed(h, include_credentials),
         Some(Kind::Message(m)) => message_sealed(m.msg.as_ref()),
         Some(Kind::Timer(t)) => message_sealed(t.msg.as_ref()),
         Some(Kind::Connection(c)) => match &c.event {
-            Some(Event::Open(o)) => o.request.as_ref().is_some_and(http_sealed),
+            Some(Event::Open(o)) => o
+                .request
+                .as_ref()
+                .is_some_and(|h| http_sealed(h, include_credentials)),
             Some(Event::Frame(f)) => is_sealed(f.frame.as_ref().and_then(|f| f.data.as_ref())),
             Some(Event::Close(close)) => is_sealed(close.reason.as_ref()),
             None => false,

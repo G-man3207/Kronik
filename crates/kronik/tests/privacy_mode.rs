@@ -624,6 +624,49 @@ fn drop_derived_state(dir: &Path) {
     let _ = std::fs::remove_dir_all(dir.join("data/snapshots"));
 }
 
+#[test]
+fn a_credential_used_for_retries_stays_sealed_across_a_rebuild() {
+    const KEY: &str = "credential-ingress-2544";
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let start = || {
+        Daemon::spawn(
+            dir,
+            Daemon::command(
+                env!("CARGO_BIN_EXE_kronik"),
+                dir,
+                Some("[gateway]\nidempotency_header = 'X-Api-Key'\n"),
+            ),
+        )
+    };
+    let mut d = start();
+    deploy(&d, "counter.wasm");
+    d.api(
+        "POST",
+        "/v1/privacy/mode",
+        json!({"mode":"on","reason":"test"}),
+    );
+    let (status, _) = d.call("POST", "/v1/actors/counter/a/messages",
+        json!({"name":"increment", "subject":kronik_proto::http::CREDENTIAL_OWNER, "text":"", "reason":"test"}));
+    assert_eq!(status, 400);
+    let headers = [("X-Api-Key", KEY)];
+    let first = post_with_key(&d, &headers);
+    assert_eq!(post_with_key(&d, &headers), first);
+    assert_eq!(
+        d.turn(&first, None)["input"]["idempotency_key"],
+        "[redacted]"
+    );
+    d.api("POST", "/v1/snapshots", json!({"reason":"test"}));
+    d.term();
+    let leaks = common::files_containing(&dir.join("data"), KEY.as_bytes());
+    assert!(leaks.is_empty(), "{leaks:?}");
+    drop_derived_state(dir);
+    let d = start();
+    assert_eq!(post_with_key(&d, &headers), first);
+    let (status, _, _) = gateway(&d, "POST", "/counter/a/increment", &headers, "changed");
+    assert_eq!(status, 422);
+}
+
 /// A subject's ingress key is only a tagged header, including when a
 /// restart has to rebuild the saved replies from the log (#1658).
 #[test]

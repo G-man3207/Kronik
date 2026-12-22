@@ -1893,7 +1893,11 @@ impl SqlActor {
         let decoded = ffi::changes(&cs).map_err(|e| e.to_string())?;
         let mut subjects = Vec::with_capacity(decoded.len());
         for c in &decoded {
-            subjects.push(self.subject_of(c)?);
+            let subject = self.subject_of(c)?;
+            if subject.as_deref() == Some(kronik_proto::http::CREDENTIAL_OWNER) {
+                return Err("subjects/invalid-subject: reserved credential key".into());
+            }
+            subjects.push(subject);
         }
         let mut next = subjects.into_iter();
         let split = ffi::split(&cs, |_c: &Change| {

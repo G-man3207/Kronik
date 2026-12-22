@@ -557,6 +557,10 @@ Where the code differs from the sections above:
   see come from in-memory copies or are unsealed on the way in. Fetch
   effects carry the guest's subject (`FetchRequest.subject`), call effects
   the message's.
+- **Credential headers (ADR 0231).** In `on` mode the recorder tags
+  otherwise untagged credential headers with an installation key owner.
+  It is not a request, turn or connection subject. The API still shows
+  an otherwise public request line. `off` and untagged history stay plain.
 - **The request line (v0.1).** A gateway request with a
   subject puts its path, query and route parameter values into
   `HttpInput.sealed_path`, `sealed_query` and `Param.sealed_value` (an
@@ -596,7 +600,9 @@ Where the code differs from the sections above:
   the configured name may change before replay. Admission, open turns on
   restart and the rebuild of `ingress_keys` use that value, unsealing it
   if needed. A tombstone supplies no key. Without a subject the plain
-  string still supplies the key.
+  string supplies the key unless the header is a credential in `on`
+  mode. A sealed credential uses the same header index and a keyed
+  digest in `ingress_keys`; lookup also reads old literal keys.
 
   A request that its subject's erasure finds in flight is recorded with the
   tombstone in place of its key (§6.8), whether its turn commits or is

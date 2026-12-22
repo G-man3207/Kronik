@@ -1333,6 +1333,8 @@ impl Norm {
                 .push(value.and_then(pb::Sealable::plain).unwrap_or_default());
             if let Some(subject) = value.and_then(|v| v.subject.as_deref()) {
                 entry.subject = Some(subject);
+            } else if self.sealer.is_on() && kronik_core::http::credential_header(&h.name) {
+                entry.subject = Some(kronik_proto::http::CREDENTIAL_OWNER);
             }
         }
         out

@@ -350,8 +350,11 @@ fn send_message(
     content_type: String,
     subject: Option<String>,
     body: Vec<u8>,
-) -> pb::Message {
-    pb::Message {
+) -> Result<pb::Message> {
+    if subject.as_deref() == Some(kronik_proto::http::CREDENTIAL_OWNER) {
+        return Err(bad("the credential key is not an application subject"));
+    }
+    Ok(pb::Message {
         name,
         content_type: if content_type.is_empty() {
             "application/octet-stream".into()
@@ -361,7 +364,7 @@ fn send_message(
         body: Some(pb::Sealable::new_plain(subject, body)),
         blobs: Vec::new(),
         retained_compensation_source: None,
-    }
+    })
 }
 
 fn outcome_kind(k: i32) -> &'static str {
@@ -1943,7 +1946,7 @@ impl Api {
             return Err(bad("the message needs a name"));
         }
         let body = r.body.to_bytes().map_err(bad)?;
-        let msg = send_message(r.name, r.content_type, r.subject, body);
+        let msg = send_message(r.name, r.content_type, r.subject, body)?;
         let audit = self.audit(req, r.reason).await;
         let before = self.node.secret_values().ok();
         let mut response = turn_response(
@@ -3103,9 +3106,9 @@ impl Api {
     }
 }
 
-/// Whether an input holds a sealed value (privacy mode `on` with a subject).
+/// Whether to hide the request line from a caller without `pii:read`.
 pub(crate) fn input_has_sealed(input: Option<&pb::Input>) -> bool {
-    input.is_some_and(kronik_proto::sealables::input_sealed)
+    input.is_some_and(kronik_proto::sealables::input_has_sealed_subject)
 }
 
 /// Replaces a turn's HTTP path, query and parameter values with the
