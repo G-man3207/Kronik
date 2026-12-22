@@ -337,6 +337,42 @@ async fn markers_after(node: &Node, after: Lsn) -> usize {
     markers
 }
 
+#[test]
+fn cancelling_a_snapshot_waiter_does_not_release_the_workers_lock() {
+    use crate::durable::test_ops::{Op, watch};
+    let dir = tempfile::tempdir().unwrap();
+    run(async {
+        let node = start(dir.path()).await;
+        let root = snapshots_dir(dir.path(), node.branch());
+        let (started, copying) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let started = std::cell::Cell::new(Some(started));
+        let _watch = watch(&root, move |op| {
+            if matches!(op, Op::Sync(path) if path.ends_with("state.db"))
+                && let Some(started) = started.take()
+            {
+                started.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            false
+        });
+        tokio::select! {
+            biased;
+            result = node.take_snapshot("manual") => panic!("snapshot did not pause: {result:?}"),
+            result = copying => result.unwrap(),
+        }
+        assert!(node.snapshot_lock.try_lock().is_err());
+        release.send(()).unwrap();
+        node.snapshots_idle().await;
+        let (path, published) = list(dir.path(), node.branch()).pop().unwrap();
+        for file in published.files {
+            let bytes = std::fs::read(path.join(file.path)).unwrap();
+            assert_eq!(file.size, bytes.len() as u64);
+            assert_eq!(file.blake3, blake3::hash(&bytes).to_string());
+        }
+    });
+}
+
 /// A snapshot is durable before its marker, and so before a compaction may
 /// delete what it replaces: every file and directory of the copy is fsynced
 /// before the copy is renamed into place, the snapshots directory after the

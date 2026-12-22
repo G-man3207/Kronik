@@ -177,8 +177,9 @@ fn a_follower_starts_from_its_leaders_snapshot_in_its_own_segments() {
         .iter()
         .find(|f| f.path == "state.db")
         .unwrap();
-    let now = hash_file(&dir.join("state.db")).unwrap();
-    assert_eq!((state.size, state.blake3.clone()), now);
+    let bytes = std::fs::read(dir.join("state.db")).unwrap();
+    assert_eq!(state.size, bytes.len() as u64);
+    assert_eq!(state.blake3, blake3::hash(&bytes).to_string());
     let starts = kronik_log::segment_starts(&log).unwrap();
     assert!(manifest.segments.iter().all(|s| {
         starts
