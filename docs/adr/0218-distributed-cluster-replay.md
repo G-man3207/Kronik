@@ -70,3 +70,15 @@ not a change to `propose`, promotion, or the saved window format.
 Compare both modes with one-member execution under different placements,
 delays, in-flight work, changed code and failed attempts. Exercise the
 member port on a real cluster as well as deterministic simulated links.
+
+## Amendment (2026-12-22): a member cannot confirm the leader (#2491)
+
+A worker that misses shard 0's heartbeats for an election timeout must
+refuse the assignment, even if the coordinator still leads in the same
+term. Its 409 is not proof that the coordinator stepped down. Check the
+original authority, leader and term again. If still current, `replay` and
+`propose` discard the dispatch and try it once more after one second, with
+a fresh attempt ID for every participant and the same window. A second
+refusal is `UNAVAILABLE`. Promotion uses its existing [catch-up
+retry](0220-cluster-proposals.md) instead, bounded by `catch_up_timeout`.
+Neither a change of term nor a permission failure permits a retry.

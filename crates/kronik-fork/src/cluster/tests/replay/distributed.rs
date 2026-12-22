@@ -566,6 +566,74 @@ async fn placement_and_completion_order_do_not_change_either_mode() {
 }
 
 #[tokio::test]
+async fn a_refusal_restarts_the_whole_assignment_once_in_the_same_term() {
+    let code = &code();
+    let h = &independent(code).await;
+    let fork = replay(h, code, "counter-step2", Point::Lsn(0)).await;
+    let (authority, _) = operator(Principal::Local);
+    let pool = &pool(h, &[1, 2], &authority);
+    let attempts = &Mutex::new(Vec::new());
+    let result = fork
+        .distributed(pool, code, Mode::Continuous, |member, body| {
+            let mut sent = attempts.lock().unwrap();
+            sent.push((member, blake3::hash(&body)));
+            let refuse = member == 2 && sent.len() == 2;
+            async move {
+                if refuse {
+                    return Err(ReplayError::LeaderUnconfirmed(member));
+                }
+                execute(h, code, pool, member, body).await
+            }
+        })
+        .await
+        .unwrap();
+    continuous(
+        &result.continuous.unwrap(),
+        &fork.continuous().await.unwrap(),
+    );
+    let sent = attempts.lock().unwrap();
+    assert_eq!(sent.iter().map(|s| s.0).collect::<Vec<_>>(), [1, 2, 1, 2]);
+    assert_ne!(sent[0].1, sent[2].1);
+    assert_ne!(sent[1].1, sent[3].1);
+}
+
+#[tokio::test]
+async fn a_persistent_refusal_is_unavailable_but_a_new_term_stops_replay() {
+    let code = &code();
+    let h = &independent(code).await;
+    let fork = replay(h, code, "counter-step2", Point::Lsn(0)).await;
+    let (authority, _) = operator(Principal::Local);
+    for step_down in [false, true] {
+        let current = AtomicBool::new(true);
+        let calls = AtomicU64::new(0);
+        let pool = &Pool {
+            current: &|| current.load(Ordering::Relaxed),
+            ..pool(h, &[2], &authority)
+        };
+        let result = fork
+            .distributed(pool, code, Mode::Isolated, |member, _| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                current.store(!step_down, Ordering::Relaxed);
+                std::future::ready(Err(ReplayError::LeaderUnconfirmed(member)))
+            })
+            .await;
+        if step_down {
+            assert!(matches!(
+                result,
+                Err(ReplayError::Prerequisite(ErrorCode::NotLeader))
+            ));
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+        } else {
+            assert!(matches!(
+                result,
+                Err(ReplayError::Unavailable(e)) if e.contains("member 2") && e.contains("409")
+            ));
+            assert_eq!(calls.load(Ordering::Relaxed), 2);
+        }
+    }
+}
+
+#[tokio::test]
 async fn one_good_reply_cannot_mask_a_lost_stale_or_invalid_second_reply() {
     #[derive(Debug, Clone, Copy)]
     enum Fault {

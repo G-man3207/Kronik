@@ -6,6 +6,7 @@ mod worker;
 use std::future::poll_fn;
 use std::marker::Send;
 use std::task::Poll;
+use std::time::Duration;
 
 use super::*;
 use crate::cluster::{Saved, privacy_stamp};
@@ -20,6 +21,7 @@ pub use worker::Work;
 pub const PATH: &str = "/fork/replay";
 const VERSION: u32 = 2;
 const MAX_WORKERS: usize = 8;
+pub(crate) const RETRY: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
 #[repr(i32)]
@@ -74,12 +76,37 @@ impl Pool<'_> {
     fn check(&self) -> Result<(), ReplayError> {
         check(self.authority)?;
         if !(self.current)() {
-            return Err(unavailable("cluster replay leadership changed"));
+            return Err(ReplayError::Prerequisite(ErrorCode::NotLeader));
         }
         Ok(())
     }
 
     async fn dispatch<F>(
+        &self,
+        request: &mut Request,
+        assignments: &[Vec<u32>],
+        rpc: &impl Fn(u64, Vec<u8>) -> F,
+    ) -> Result<Vec<Reply>, ReplayError>
+    where
+        F: Future<Output = Result<Vec<u8>, ReplayError>> + Send,
+    {
+        let mut retry = request.purpose() != Purpose::Promote;
+        loop {
+            match self.attempt(request, assignments, rpc).await {
+                Err(e @ ReplayError::LeaderUnconfirmed(_)) => {
+                    self.check()?;
+                    if !retry {
+                        return Err(unavailable(e));
+                    }
+                    retry = false;
+                    self.env.clock.sleep(RETRY).await;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    async fn attempt<F>(
         &self,
         request: &mut Request,
         assignments: &[Vec<u32>],

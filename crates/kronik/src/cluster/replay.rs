@@ -121,8 +121,24 @@ fn token_authority(
     }
 }
 
+fn unconfirmed(from: NodeId, term: Option<u64>, status: &GroupStatus) -> (u16, Bytes) {
+    tracing::warn!(
+        leader = from,
+        requested_term = ?term,
+        local_term = status.term,
+        role = ?status.role,
+        live_leader = ?status.live_leader,
+        "refused cluster replay: cannot confirm shard 0's leader"
+    );
+    (409, Bytes::from_static(b"NOT_LEADER"))
+}
+
 pub(super) async fn serve(ctx: &Ctx, cluster: &str, from: NodeId, body: Bytes) -> (u16, Bytes) {
-    if ctx.member.status().live_leader != Some(from) {
+    let status = ctx.member.status();
+    if status.live_leader.is_none() {
+        return unconfirmed(from, None, &status);
+    }
+    if status.live_leader != Some(from) {
         return (403, Bytes::from_static(b"not the shard 0 leader"));
     }
     let Ok(work) = Work::decode(&body) else {
@@ -132,13 +148,13 @@ pub(super) async fn serve(ctx: &Ctx, cluster: &str, from: NodeId, body: Bytes) -
     if from != work.leader() || work.member() != ctx.member.id {
         return (403, Bytes::from_static(b"wrong replay sender or receiver"));
     }
+    let term = work.term();
     let refused = |e: ApiError| {
-        let status = if e.code == ErrorCode::NotLeader {
-            409
+        if e.code == ErrorCode::NotLeader {
+            unconfirmed(from, Some(term), &ctx.member.status())
         } else {
-            403
-        };
-        (status, Bytes::from(e.code.to_string()))
+            (403, Bytes::from(e.code.to_string()))
+        }
     };
     let lease = match authority(ctx, &work) {
         Ok(lease) => lease,
@@ -146,7 +162,7 @@ pub(super) async fn serve(ctx: &Ctx, cluster: &str, from: NodeId, body: Bytes) -
     };
     let result = tokio::select! {
         biased;
-        () = lease.cancelled() => return (409, Bytes::from_static(b"replay authority expired")),
+        () = lease.cancelled() => return refused(lease.check().err().unwrap_or_else(superseded)),
         result = execute(ctx, cluster, work, &lease) => result,
     };
     if let Err(e) = lease.check() {

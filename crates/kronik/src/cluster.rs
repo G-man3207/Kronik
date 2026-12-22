@@ -3494,6 +3494,7 @@ impl Handler for MemberHandler {
         }
         if let (replay::PATH, Some(from)) = (path.as_str(), from) {
             let Some(ctx) = self.replay.get().cloned() else {
+                tracing::warn!(leader = from, "refused cluster replay: member is starting");
                 return Box::pin(async { (503, Bytes::from_static(b"starting")) });
             };
             let cluster = self.cluster_id.clone();

@@ -11,6 +11,12 @@ until the v1.0 compatibility promise takes effect.
   protection. `kronik serve` now stops with `BAD_REQUEST`. Use the header
   name alone, such as `"X-Idem"`, or omit the setting for `"Idempotency-Key"`.
 
+- **A missed heartbeat no longer ends cluster replay immediately (#2491).**
+  If a member cannot confirm shard 0's leader but the coordinator still
+  leads in the same term, `replay` and `propose` retry the refused work
+  once. `promote` retries the catch-up round within `catch_up_timeout`.
+  The refusing member logs its view of the leadership at WARN.
+
 - **`kronik keys wrap` distinguishes service and foreground starts (#2478).**
   After wrapping a key, rerun `serve --init` with the KMS configuration
   and the existing service mode. Check `keys status` on the service's

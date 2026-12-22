@@ -56,6 +56,8 @@ pub enum ReplayError {
     Host(String),
     #[error("replay prerequisite is unavailable: {0:?}")]
     Prerequisite(ErrorCode),
+    #[error("member {0} refused cluster replay (status 409): could not confirm shard 0's leader")]
+    LeaderUnconfirmed(u64),
     /// A recorded input holds a sealed value whose subject key this node's
     /// keystore lacks.
     #[error("replay failed: {0}")]

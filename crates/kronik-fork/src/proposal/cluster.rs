@@ -2,7 +2,7 @@ use super::*;
 use crate::cluster::{ClusterHistory, ClusterWindow, privacy_stamp};
 use crate::diff::ClusterDiff;
 use crate::privacy::ForkPrivacy;
-use crate::replay::cluster::distributed::{Pool, Purpose};
+use crate::replay::cluster::distributed::{Pool, Purpose, RETRY};
 
 pub(super) fn markdown(mut text: String, d: &diff::Diff, bytes: &[u8]) -> Vec<u8> {
     if d.base.cluster.is_some() {
@@ -29,15 +29,14 @@ fn stale(reason: impl std::fmt::Display) -> ApiError {
 
 fn replay_failure(error: replay::ReplayError) -> ApiError {
     match error {
+        replay::ReplayError::Prerequisite(ErrorCode::NotLeader) => {
+            ApiError::new(ErrorCode::NotLeader, "cluster replay leadership changed")
+        }
         replay::ReplayError::Unavailable(message) => ApiError::new(ErrorCode::Unavailable, message)
             .with_hint("Check the cluster members and retry on the leader of shard 0."),
         other => replay_error(other),
     }
 }
-
-/// How long catch-up waits before it runs a round again that a member or a
-/// shard's leadership could not run.
-const RETRY: Duration = Duration::from_secs(1);
 
 pub(super) struct Run<'a> {
     proposals: &'a Proposals,

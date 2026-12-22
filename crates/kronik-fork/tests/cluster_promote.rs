@@ -28,6 +28,7 @@ const STEP_DOWN: u8 = 2;
 const STALLED: u8 = 3;
 const REFUSED: u8 = 4;
 const GROWING: u8 = 5;
+const UNCONFIRMED: u8 = 6;
 
 /// A counter of shard 1.
 fn counter_on_one() -> ActorRef {
@@ -81,6 +82,13 @@ impl Coordinator for Member {
 
     fn rpc(&self, member: u64, body: Vec<u8>) -> BoxFuture<'_, Result<Vec<u8>, ReplayError>> {
         Box::pin(async move {
+            if self
+                .fault
+                .compare_exchange(UNCONFIRMED, HEALTHY, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return Err(ReplayError::LeaderUnconfirmed(member));
+            }
             let refused =
                 self.fault
                     .compare_exchange(REFUSED, HEALTHY, Ordering::SeqCst, Ordering::SeqCst);
@@ -309,6 +317,7 @@ async fn an_approval_cannot_bridge_missing_coverage_or_a_stricter_policy_after_r
     let epoch = zero.epoch();
     let props = Arc::new(open());
     let request = propose_request(vec![std::fs::read(guest("counter-step2")).unwrap()]);
+    member.fault.store(UNCONFIRMED, Ordering::SeqCst);
     let (meta, _) = props.propose(request, owner()).await.unwrap();
     let id = &meta.id;
     let hash = &meta.diff_hash;
@@ -386,6 +395,7 @@ async fn an_approval_cannot_bridge_missing_coverage_or_a_stricter_policy_after_r
         "a refused round ran again"
     );
     assert_eq!(zero.epoch(), epoch);
+    member.fault.store(UNCONFIRMED, Ordering::SeqCst);
     let promoted = props.promote(id, audit(), false, owner()).await.unwrap();
     assert_eq!(promoted.cluster, proposed.cluster);
     assert_eq!(promoted.diff_hash, proposed.diff_hash);
