@@ -351,6 +351,9 @@ codes! {
     WatchNotFound = "WATCH_NOT_FOUND", 404, "M11",
         "No such watch",
         "List the watches with `kronik watches list`.";
+    WebSocketOriginRefused = "WEBSOCKET_ORIGIN_REFUSED", 403, "M24",
+        "The gateway refused the WebSocket handshake's Origin",
+        "Preserve the client's Host at the proxy, or list the trusted page's exact origin in `[gateway] websocket_origins`.";
 }
 
 impl ErrorCode {

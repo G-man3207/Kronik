@@ -423,6 +423,7 @@ timeout = "{gateway_timeout}"
 idempotency_header = "Idempotency-Key"
 idempotency_ttl = "24h"
 trusted_proxies = []                 # these proxies are exempt from the HTTP connection cap per peer
+websocket_origins = []               # extra page origins, e.g. ["https://app.example"]; ["*"] allows any origin
 # preview_domain = "example-preview.com"   # previews only at https://<id>.<domain>/; acme needs dns01_hook
 upload_min_rate = "8KiB"              # per second, averaged over upload_rate_window, for uploads that become blobs
 upload_rate_window = "30s"

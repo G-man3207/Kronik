@@ -658,6 +658,7 @@ simulated clients.
    `Sec-WebSocket-Key` of 16 base64-encoded bytes
    (`tungstenite::handshake::server::create_response`). A bad one: 400
    `BAD_REQUEST`. Extensions (`permessage-deflate`) are never negotiated.
+   Check `Origin` (§5.13) before looking up the route or reserving a slot.
 2. **Check the caps:** reserve a slot for the owner and the client address
    (§5.11), or answer 503 `CONNECTION_LIMIT` with `retry-after: 5`. A
    refusal, a failure or a timeout gives the slot back. Check that the node
@@ -896,11 +897,13 @@ close when the preview expires.
 
 ### 5.13 Security notes
 
-- **Cross-site WebSocket hijacking.** Browsers send cookies and an `Origin`
-  header on a WebSocket handshake, and the gateway does not check `Origin`.
-  An actor that authenticates by cookie must check `Origin` in `open`. The
-  SDKs offer `request.origin()`, the chat example checks it, and the
-  security guide says so.
+- **Cross-site WebSocket hijacking.** Before the open turn, the gateway
+  accepts a missing `Origin` or a single HTTP or HTTPS origin whose host
+  and port match `Host` (default both ports from the origin's scheme).
+  `[gateway] websocket_origins` admits additional origins by exact string
+  match, or `*` for any origin. A disallowed, `null`, malformed or repeated
+  origin gets 403 with no turn. The actor can still check `request.origin()`
+  in `open` ([ADR 0229](../adr/0229-websocket-origins.md)).
 - **Admin cookies.** `__Host-kronik-session` and `__Host-kronik-login` are
   stripped from upgrade requests as from HTTP (`strip_admin_cookies`).
 - **Tokens in subprotocols.** Browsers cannot set `Authorization` on a
@@ -1624,6 +1627,7 @@ New in `kronik-core::error`, and from there in `docs/errors.md` (generated):
 | --- | --- | --- | --- |
 | `CONNECTION_NOT_FOUND` | 404 | No such connection, or it is not open | List connections with `kronik connections list`. |
 | `CONNECTION_LIMIT` | 503 | The gateway holds as many connections as it may | Try again later; operators raise `[connections] max_open`, `max_per_actor` or `max_per_client`. |
+| `WEBSOCKET_ORIGIN_REFUSED` | 403 | The gateway refused the WebSocket handshake's Origin | Preserve the client's Host at the proxy, or list the trusted page's exact origin in `[gateway] websocket_origins`. |
 
 - (A first version had `CONNECTION_NOT_HELD` for another actor's live
   connection; ADR 0114's amendment of 2026-11-14 removed it before the

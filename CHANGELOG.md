@@ -16,6 +16,14 @@ until the v1.0 compatibility promise takes effect.
   state now reports the same error code and recovery hint whether the
   failure happened in the first actor or one it called.
 
+- **Breaking: the gateway checks WebSocket origins by default (#2543).**
+  A browser page on another host or port now gets `403
+  WEBSOCKET_ORIGIN_REFUSED` before the actor runs. List trusted page
+  origins in `[gateway] websocket_origins`, for example
+  `["https://app.example"]`. If a reverse proxy rewrites `Host`, pass
+  through the client's `Host` instead or list the public origin. Clients
+  without `Origin` and SSE streams are unaffected.
+
 - **Kronik rejects invalid `[gateway] idempotency_header` names (#2466).**
   A name with a trailing space or colon could silently disable retry
   protection. `kronik serve` now stops with `BAD_REQUEST`. Use the header

@@ -58,7 +58,9 @@ test("opens are refused for a bad user or another site", async (t) => {
   }
   const hijack = await host.openConnection("/chat/lobby/ws?user=ada", { headers: { host: "chat.example", origin: "https://evil.example" } });
   assert.equal(hijack.response.status, 403);
-  assert.deepEqual(hijack.response.json(), { error: "cross-origin WebSocket refused" });
+  assert.equal(hijack.response.json<{ error: { code: string } }>().error.code, "WEBSOCKET_ORIGIN_REFUSED");
+  const stricter = await host.openConnection("/chat/lobby/ws?user=ada", { headers: { host: "chat.example:443", origin: "https://chat.example" } });
+  assert.deepEqual(stricter.response.json(), { error: "cross-origin WebSocket refused" });
   const same = await host.openConnection("/chat/lobby/ws?user=ada", { headers: { host: "chat.example", origin: "https://chat.example" } });
   assert.ok(same.accepted);
   assert.deepEqual((await host.http("GET", "/chat/lobby/members")).json(), { members: ["ada"], followers: 0 });

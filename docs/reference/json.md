@@ -5108,7 +5108,8 @@ below it was is unknown, and `frames_written` is null.
             "UNAVAILABLE",
             "UPLOAD_TOO_SLOW",
             "VERIFY_REQUIRED",
-            "WATCH_NOT_FOUND"
+            "WATCH_NOT_FOUND",
+            "WEBSOCKET_ORIGIN_REFUSED"
           ],
           "type": "string"
         },

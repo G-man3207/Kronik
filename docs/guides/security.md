@@ -608,12 +608,22 @@ Long-lived connections ([Connections](https://github.com/G-man3207/Kronik/wiki/C
   connection's id is 128 random bits, so an actor cannot find another
   actor's connections by guessing ids; a frame to an id that no live
   connection has is recorded as dropped.
-- **Check `Origin` in `open`.** Browsers send cookies and an `Origin`
-  header with a WebSocket handshake, and the gateway does not check
-  `Origin` (cross-site WebSocket hijacking). An actor that authenticates
-  by cookie must check it in its open handler, as the chat example does.
-  The gateway strips Kronik's own admin cookies from every upgrade, as it
-  does from HTTP requests.
+- **WebSocket origins.** A browser sends the page's `Origin` and may send
+  the user's cookies even when another site opens the socket. Before the
+  actor runs, the gateway compares the origin's host and port with `Host`
+  ([ADR 0229](../adr/0229-websocket-origins.md)). Missing ports default to
+  80 for an HTTP origin or 443 for HTTPS. The gateway may sit behind a TLS
+  proxy, so it does not compare the scheme with the connection's scheme.
+  Preserve the client's `Host` and `Origin` at the proxy.
+  For pages served elsewhere, set `[gateway] websocket_origins` to their
+  exact origins, for example `["https://app.example"]`. This trusts those
+  pages on **all** WebSocket routes. `["*"]` allows any origin; do not use
+  it for cookie-authenticated apps. A disallowed, `null`, malformed or
+  repeated `Origin` gets `403 WEBSOCKET_ORIGIN_REFUSED` and no turn.
+  Clients without `Origin` are admitted, so this is not authentication.
+  Authenticate in `open`; `request.origin()` still lets the actor enforce
+  a narrower policy. Kronik's admin cookies are stripped as for HTTP.
+  This check does not apply to SSE.
 - **Tokens in `Sec-WebSocket-Protocol`.** Browsers cannot set
   `Authorization` on a WebSocket, so apps pass bearer tokens in this
   header. Kronik records it like `Authorization`: as a header of the open's

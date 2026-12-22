@@ -804,6 +804,25 @@ installation rather than a deployment epoch or proposal id.
 kronik watches list
 ```
 
+## WEBSOCKET_ORIGIN_REFUSED
+
+A page at `https://app.example` opens a WebSocket on `chat.example`.
+The default gateway returns 403 before the actor runs. If that page is
+trusted on every WebSocket route, set `websocket_origins = ["https://app.example"]`
+under `[gateway]`, restart the gateway and retry the handshake:
+
+```http
+GET /chat/lobby/ws?user=ada HTTP/1.1
+Host: chat.example
+Origin: https://app.example
+Connection: Upgrade
+Upgrade: websocket
+Sec-WebSocket-Version: 13
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==
+```
+
+An actor can still refuse the request in `open`.
+
 ## M23 external-secret errors
 
 These six codes are in the error catalog since `v0.5.0` (M23 B2-B6). The

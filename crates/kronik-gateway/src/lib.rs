@@ -35,6 +35,7 @@ use kronik_core::env::{BodySource, BytesSource};
 use kronik_core::error::{ApiError, ErrorCode};
 use kronik_core::ids::{ActorRef, valid_key};
 use kronik_core::sync::lock;
+use kronik_effects::http::{Target, names_authority, parse_url};
 use kronik_privacy::sealer::{http_answer_erased, is_erased};
 use kronik_proto::log::v1 as pb;
 use kronik_sched::{BodyPolicy, Ingress, IngressExtras, Node, RouteEntry, TurnResult};
@@ -97,6 +98,8 @@ pub struct GatewayConfig {
     /// request's subject. An empty list trusts no peer. The HTTP connection
     /// cap per peer exempts them; `max_per_client` counts their clients.
     pub trusted_proxies: Vec<IpNet>,
+    /// Additional page origins allowed to open WebSockets, or `*` for any origin.
+    pub websocket_origins: Vec<String>,
     /// Requests for the host `<id>.<preview_domain>` go to preview `<id>`
     /// (`gateway.preview_domain`, M11).
     pub preview_domain: Option<String>,
@@ -122,6 +125,7 @@ impl Default for GatewayConfig {
             idempotency_header: "Idempotency-Key".into(),
             preview_domain: None,
             trusted_proxies: Vec::new(),
+            websocket_origins: Vec::new(),
             body_idle_timeout: Duration::from_secs(30),
             upload_min_rate: 8 << 10,
             upload_rate_window: Duration::from_secs(30),
@@ -510,6 +514,55 @@ pub fn is_websocket_upgrade(req: &HttpRequest) -> bool {
     req.method == "GET"
         && header_has_token(req, "upgrade", "websocket")
         && header_has_token(req, "connection", "upgrade")
+}
+
+fn websocket_origin(value: &str) -> Option<Target> {
+    let (_, authority) = value.split_once("://")?;
+    let target = parse_url(value).ok()?;
+    if !matches!(target.scheme.as_str(), "http" | "https") || !names_authority(&target, authority) {
+        return None;
+    }
+    let host = target.host.as_str();
+    if let Some(ip) = host.strip_prefix('[') {
+        ip.strip_suffix(']')?.parse::<std::net::Ipv6Addr>().ok()?;
+    } else if !host
+        .strip_suffix('.')
+        .unwrap_or(host)
+        .split('.')
+        .all(|label| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+    {
+        return None;
+    }
+    Some(target)
+}
+
+/// Whether `value` is an entry for `[gateway] websocket_origins`.
+pub fn valid_websocket_origin(value: &str) -> bool {
+    value == "*" || websocket_origin(value).is_some()
+}
+
+fn websocket_origin_allowed(req: &HttpRequest, allowed: &[String]) -> bool {
+    let mut origins = header_values(req, "origin");
+    let Some(origin) = origins.next() else {
+        return true;
+    };
+    if origins.next().is_some() {
+        return false;
+    }
+    let Some(target) = websocket_origin(origin) else {
+        return false;
+    };
+    let mut hosts = header_values(req, "host");
+    (hosts
+        .next()
+        .is_some_and(|host| names_authority(&target, host))
+        && hosts.next().is_none())
+        || allowed.iter().any(|entry| entry == "*" || entry == origin)
 }
 
 /// Whether a GET of `path` is an SSE route among `(method, pattern)` pairs.
@@ -1677,6 +1730,9 @@ impl Gateway {
         }
         let websocket = is_websocket_upgrade(&req);
         let (protocol, m, key) = if websocket {
+            if !websocket_origin_allowed(&req, &self.cfg.websocket_origins) {
+                return Err(ErrorCode::WebSocketOriginRefused.into());
+            }
             if !header_values(&req, "sec-websocket-version").any(|v| v.trim() == "13") {
                 return Err(ApiError::new(
                     ErrorCode::BadRequest,
