@@ -179,9 +179,18 @@ async fn members_are_named_by_their_certificate_and_joiners_pin_the_ca() {
         .is_err()
     );
 
+    let channel = links.forwards(1, &addr).unwrap();
+    let read = || channel.call("/api/0", Bytes::new(), REQUEST_TIMEOUT);
+    let expected = (200, Bytes::from_static(b"/api/0 from Some(2)"));
+    assert_eq!(read().await.unwrap(), expected);
+
     // The listener has closed the idle link. Its first frame after the
     // quiet period must still arrive, not wait for a Raft retransmission.
     tokio::time::sleep(CONNECT_TIMEOUT + Duration::from_millis(500)).await;
+    assert_eq!(read().await.unwrap(), expected);
+    links.set_address(1, "127.0.0.1:0".to_owned());
+    assert!(links.forwards(1, &addr).is_none());
+    links.set_address(1, addr.clone());
     links.send(1, arrived[0].1[0].clone());
     tokio::time::timeout(CONNECT_TIMEOUT, async {
         while recorder.frames.lock().unwrap().len() == 1 {
@@ -464,6 +473,32 @@ async fn slow_member() -> (String, Arc<Slow>, Identity) {
     let serving: Arc<dyn Handler> = slow.clone();
     tokio::spawn(async move { serve(listener, &one, serving, 16).await });
     (addr, slow, member(&cluster, 2))
+}
+
+#[tokio::test]
+async fn waiting_for_a_stream_expires_unsent_and_a_lost_answer_is_not_retried() {
+    let (addr, slow, two) = slow_member().await;
+    let channel = Channel::new(addr, client_config(&two).unwrap());
+    let mut held = tokio::task::JoinSet::new();
+    for _ in 0..MAX_STREAMS {
+        let channel = channel.clone();
+        held.spawn(async move { channel.call("/hang", Bytes::new(), REQUEST_TIMEOUT).await });
+    }
+    let calls = || slow.calls.load(Ordering::SeqCst);
+    tokio::time::timeout(CONNECT_TIMEOUT, async {
+        while calls() < MAX_STREAMS as usize {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let short = Duration::from_millis(100);
+    let waiting = channel.call("/hang", Bytes::new(), short).await;
+    assert!(matches!(waiting, Err(TransportError::Connect(_))));
+    held.shutdown().await;
+    let sent = channel.call("/hang", Bytes::new(), short).await;
+    assert!(matches!(sent, Err(TransportError::Io(_))));
+    assert_eq!(calls(), MAX_STREAMS as usize + 1);
 }
 
 // #1081: a request whose answer takes longer than the transport's answer
