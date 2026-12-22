@@ -1,8 +1,6 @@
 //! The published JSON Schema of every command's `--json` output (M5):
-//! `docs/reference/json.md`. A client command prints the API's response
-//! body unchanged, so its schema is the response schema of the operation it
-//! calls (`kronik_api::openapi`); `explain`, `doctor`, `init` and `build`
-//! answer locally. Errors are always the stable error JSON.
+//! `docs/reference/json.md`. The table maps commands to API responses,
+//! local results (per line for `events tail`) or no JSON output.
 //!
 //! The tests check that every command is listed here and that the page is
 //! current. To write it again:
@@ -559,19 +557,30 @@ pub(crate) fn page() -> String {
          <!-- Generated from crates/kronik/src/cli/schemas.rs and the API's types by\n\
          `KRONIK_UPDATE_DOCS=1 cargo test -p kronik --bin kronik json_output`.\n\
          Edit those, not this file; the test fails when it is out of date. -->\n\n\
-         With `--json`, every command prints one JSON object on stdout, so a script\n\
-         never parses the human output. A client command prints the JSON API's\n\
-         response body unchanged, so its schema is that of the operation it calls,\n\
-         as in [openapi.json](openapi.json), the OpenAPI 3.1 description that\n\
-         `GET /v1/openapi.json` serves. `explain`, `doctor`, `init`, `build`,\n\
-         `restore`, `upgrade check`, `upgrade roll`, `node drain` and `audit verify`\n\
-         answer themselves. A command that fails prints the [`Error`](#error) object\n\
-         instead and exits 1. These commands also exit 1 for an outcome that is\n\
-         not an error, and then print their own object, not `Error`:\n\n\
+         Most commands with `--json` print one object on stdout: the API response\n\
+         unchanged or a result from the CLI itself. The table below lists the\n\
+         schemas and commands without JSON output. API responses use the schemas\n\
+         in [openapi.json](openapi.json), served at `GET /v1/openapi.json`.\n\n\
+         **`events tail` is a stream.** Read newline-delimited JSON (NDJSON),\n\
+         one object per line. Expect zero or more [`Event`](#event) lines\n\
+         (`schema: kronik.event/v1`), then a [`ResumeCursor`](#resumecursor)\n\
+         checkpoint (`schema: kronik.events-cursor/v1`) if available. The\n\
+         [line schema](#events-tail-output) covers both, but only events count\n\
+         toward `--limit`. On failure a final [`Error`](#error) can follow the\n\
+         checkpoint or appear alone. Save the cursor by `schema`, not by line\n\
+         number, and check the exit code. See the [partial event stream](cli.md#partial-event-stream).\n\n\
+         **Exit 1 does not identify the schema.** A standalone [`Error`](#error)\n\
+         has `error.code` and `error.message`. Do not test just for `error`:\n\
+         some results contain an `Error` themselves. Check the command's result\n\
+         fields. These commands can exit 1 with their own results:\n\n\
          - `upgrade check`: its report, when a verified difference remains (`code`\n  \
          is `ENGINE_UPGRADE_DIVERGED`);\n\
-         - `upgrade roll`: its result, when a step failed (`outcome` is\n  \
-         `rolled_back` or `stopped`, and `error` says why);\n\
+         - `upgrade roll`: [`RollOutput`](#rolloutput) when a step failed. Keep\n  \
+         `members` and `steps`. With `outcome: rolled_back`, rollback succeeded;\n  \
+         with `outcome: stopped`, rollback also failed. Read `error.error.code`\n  \
+         for the original failure and `rollback_error.error.code` for a failed\n  \
+         rollback. A refusal before the roll starts is a standalone `Error`.\n  \
+         See the [failed rollout](cli.md#failed-rollout);\n\
          - `audit verify`: its report, when it is not `complete`;\n\
          - `doctor`: its report, when a check failed;\n\
          - `proposal status` and `proposals show`: the proposal, when its `status`\n  \
@@ -579,16 +588,18 @@ pub(crate) fn page() -> String {
          - `watch` (when it ends) and `watches show`: the watch, when it is\n  \
          `rolled_back` or `failed`, or a guard's rollback was refused or failed;\n\
          - `integrity`: its answer, when `keys_missing_count` is above 0;\n\
+         - `blobs inspect --verify`: its report, when `verified` is false;\n\
+         - `blobs gc --dry-run --verify` without `--reason`: its plan, when\n  \
+         `drift` is not empty;\n\
          - `foreign cleanup`: its counts, when `failed` is above 0;\n\
          - `send` (also with `--fork`) and `dead-letters resend`: the turn, when it\n  \
          ran and did not commit.\n\n\
          If a client command cannot write or flush stdout, it exits 1 and reports\n\
          the failure on stderr. Discard any partial JSON and check whether the\n\
          daemon applied the change before repeating a mutation.\n\n\
-         With a complete response on exit 1, look for the `error` member before\n\
-         reading the command's own schema. A usage error, such as an unknown flag,\n\
-         exits 2 with a message on standard error and prints no JSON. The schemas\n\
-         are JSON Schema 2020-12; `$ref`s name the definitions below.\n\n\
+         A usage error, such as an unknown flag, exits 2 with a message on\n\
+         standard error and prints no JSON. The schemas are JSON Schema 2020-12;\n\
+         `$ref`s name the definitions below.\n\n\
          Two bodies are not generated from types but written by hand, and also\n\
          stand alone for validators: the behavior diff,\n\
          [diff-v1.schema.json](diff-v1.schema.json) (`kronik diff show --json`,\n\

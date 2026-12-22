@@ -1618,6 +1618,29 @@ mod tests {
             "stopped",
             roll(&[(3, &failed_check), (2, &failed_switch)]).0,
         );
+
+        let example = include_str!("../../../../docs/reference/cli.md")
+            .split_once("### Failed rollout\n")
+            .unwrap()
+            .1
+            .split_once("```json\n")
+            .unwrap()
+            .1
+            .split_once("\n```")
+            .unwrap()
+            .0;
+        let result: Value = serde_json::from_str(example).unwrap();
+        schemas.validate(&result, index).unwrap();
+        let stopped = json!(roll(&[(2, &failed_check), (2, "undrain")]).0);
+        assert_eq!(result["outcome"], stopped["outcome"]);
+        for field in ["error", "rollback_error"] {
+            assert_eq!(
+                result[field]["error"]["code"],
+                stopped[field]["error"]["code"]
+            );
+        }
+        assert_eq!(result["members"][0]["drained"], true);
+        assert_eq!(result["steps"][2]["rollback"], true);
     }
 
     fn forward(m: NodeId) -> Vec<String> {
