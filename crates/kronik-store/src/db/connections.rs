@@ -85,6 +85,26 @@ pub enum ConnectionState {
     All,
 }
 
+impl ConnectionState {
+    fn list_sql(self, kind: &str, key: Option<&str>) -> String {
+        let source = match self {
+            Self::Open => "connections",
+            Self::Closed => "connection_history",
+            Self::All => "(SELECT * FROM connections UNION ALL SELECT * FROM connection_history)",
+        };
+        let kind = if kind.is_empty() {
+            ""
+        } else {
+            " AND kind = ?2"
+        };
+        let key = if key.is_some() { " AND key = ?3" } else { "" };
+        format!(
+            "SELECT {CONNECTION_COLUMNS} FROM {source} \
+             WHERE id > ?1{kind}{key} ORDER BY id LIMIT ?4"
+        )
+    }
+}
+
 /// A turn record's effect on the `connections` table (M24 §6.5), in this
 /// order: an accepted open inserts the row; every OK or OUTCOME_UNKNOWN
 /// `connection.send-now`
@@ -323,23 +343,8 @@ impl StateDb {
         after: &str,
         limit: usize,
     ) -> Result<Vec<ConnectionRow>, StoreError> {
-        let filter = "WHERE id > ?1 AND (?2 = '' OR kind = ?2) AND (?3 IS NULL OR key = ?3)";
-        let from = match state {
-            ConnectionState::Open => {
-                format!("SELECT {CONNECTION_COLUMNS} FROM connections {filter}")
-            }
-            ConnectionState::Closed => {
-                format!("SELECT {CONNECTION_COLUMNS} FROM connection_history {filter}")
-            }
-            ConnectionState::All => format!(
-                "SELECT {CONNECTION_COLUMNS} FROM connections {filter} UNION ALL \
-                 SELECT {CONNECTION_COLUMNS} FROM connection_history {filter}"
-            ),
-        };
-        let (kind, key) = owner.unwrap_or(("", None));
-        let mut st = self
-            .conn
-            .prepare_cached(&format!("{from} ORDER BY id LIMIT ?4"))?;
+        let (kind, key) = owner.unwrap_or_default();
+        let mut st = self.conn.prepare_cached(&state.list_sql(kind, key))?;
         let rows = st.query_map(
             params![after, kind, key, i64::try_from(limit).unwrap_or(i64::MAX)],
             connection_row,
@@ -362,5 +367,29 @@ impl StateDb {
             .prepare_cached("SELECT count(*) FROM connections WHERE kind = ?1")?
             .query_row([kind], |r| r.get(0))?;
         Ok(n as u64)
+    }
+}
+
+#[test]
+fn filtered_connection_pages_seek_by_kind_or_owner_and_id() {
+    let db = StateDb::open(Connection::open_in_memory().unwrap()).unwrap();
+    for (state, searches) in [
+        (ConnectionState::Open, 1),
+        (ConnectionState::Closed, 1),
+        (ConnectionState::All, 2),
+    ] {
+        for (key, range) in [
+            (None, "kind=? AND id>?"),
+            (Some("lobby"), "kind=? AND key=? AND id>?"),
+        ] {
+            let sql = state.list_sql("room", key);
+            let plan = crate::search_plan(&db.conn, &sql, params!["c-1", "room", key, 10]);
+            assert_eq!(
+                plan.iter().filter(|s| s.contains(range)).count(),
+                searches,
+                "{plan:?}"
+            );
+            assert!(!plan.iter().any(|s| s.contains("TEMP B-TREE")), "{plan:?}");
+        }
     }
 }

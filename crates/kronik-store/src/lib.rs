@@ -49,9 +49,15 @@ pub(crate) fn apply_lock_held() -> bool {
 #[cfg(test)]
 #[track_caller]
 pub(crate) fn assert_search(conn: &rusqlite::Connection, sql: &str, arg: impl rusqlite::ToSql) {
+    search_plan(conn, sql, [arg]);
+}
+
+#[cfg(test)]
+#[track_caller]
+fn search_plan(conn: &rusqlite::Connection, sql: &str, args: impl rusqlite::Params) -> Vec<String> {
     let mut st = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
     let plan: Vec<String> = st
-        .query_map([arg], |r| r.get(3))
+        .query_map(args, |r| r.get(3))
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
@@ -63,6 +69,7 @@ pub(crate) fn assert_search(conn: &rusqlite::Connection, sql: &str, arg: impl ru
         plan.iter().all(|d| !d.starts_with("SCAN ")),
         "{sql} scans: {plan:?}"
     );
+    plan
 }
 
 /// How many times this thread has taken the apply lock. A state-hash test

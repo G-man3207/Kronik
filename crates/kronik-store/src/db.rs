@@ -139,7 +139,9 @@ CREATE TABLE IF NOT EXISTS connections (
   next_seq INTEGER NOT NULL DEFAULT 0,
   frames_written INTEGER,
   restart_after_lsn INTEGER);
-CREATE INDEX IF NOT EXISTS connections_owner ON connections (kind, key);
+DROP INDEX IF EXISTS connections_owner;
+CREATE INDEX IF NOT EXISTS connections_kind_id ON connections (kind, id);
+CREATE INDEX IF NOT EXISTS connections_owner_id ON connections (kind, key, id);
 CREATE TABLE IF NOT EXISTS connection_history (
   id TEXT PRIMARY KEY,
   kind TEXT NOT NULL, key TEXT NOT NULL,
@@ -154,7 +156,9 @@ CREATE TABLE IF NOT EXISTS connection_history (
   next_seq INTEGER NOT NULL DEFAULT 0,
   frames_written INTEGER,
   restart_after_lsn INTEGER);
-CREATE INDEX IF NOT EXISTS connection_history_owner ON connection_history (kind, key, closed_lsn);
+DROP INDEX IF EXISTS connection_history_owner;
+CREATE INDEX IF NOT EXISTS connection_history_kind_id ON connection_history (kind, id);
+CREATE INDEX IF NOT EXISTS connection_history_owner_id ON connection_history (kind, key, id);
 CREATE INDEX IF NOT EXISTS connection_history_closed ON connection_history (closed_lsn);
 CREATE TABLE IF NOT EXISTS connection_dead_letters (lsn INTEGER PRIMARY KEY);
 ";
@@ -372,6 +376,13 @@ fn i(v: u64) -> i64 {
 fn rerun_unavailable_key(branch: &str, execution_id: &str) -> String {
     format!("rerun-unavailable:{branch}:{execution_id}")
 }
+
+const ACTORS_AFTER: &str = "SELECT kind, key, schema_version, first_lsn, last_lsn, turns, sql \
+    FROM actors WHERE (kind, key) > (?1, ?2) ORDER BY kind, key LIMIT ?3";
+const ACTORS_OF_KIND: &str = "SELECT kind, key, schema_version, first_lsn, last_lsn, turns, sql \
+    FROM actors WHERE kind = ?1 AND key > ?2 ORDER BY key LIMIT ?3";
+const ACTOR_TIMERS: &str = "SELECT msg, causal, lsn, kind, key, timer_id, due_ms FROM timers \
+    WHERE kind = ?1 AND key = ?2 ORDER BY due_ms, timer_id";
 
 /// Deletes [`StateDb::compact`] runs under the store lock, and the probes
 /// that decide whether the hourly pass must run them. Tests explain these,
@@ -1437,13 +1448,15 @@ impl StateDb {
         after: Option<(&str, &str)>,
         limit: usize,
     ) -> Result<Vec<ActorRow>, StoreError> {
-        let (ak, ay) = after.unwrap_or(("", ""));
-        let mut st = self.conn.prepare_cached(
-            "SELECT kind, key, schema_version, first_lsn, last_lsn, turns, sql FROM actors \
-             WHERE (?1 IS NULL OR kind = ?1) AND (kind > ?2 OR (kind = ?2 AND key > ?3)) \
-             ORDER BY kind, key LIMIT ?4",
-        )?;
-        let rows = st.query_map(params![kind, ak, ay, limit as i64], actor_row)?;
+        let (after_kind, after_key) = after.unwrap_or_default();
+        let (sql, kind, key) = match kind {
+            None => (ACTORS_AFTER, after_kind, after_key),
+            Some(k) if k < after_kind => return Ok(Vec::new()),
+            Some(k) if k == after_kind => (ACTORS_OF_KIND, k, after_key),
+            Some(k) => (ACTORS_OF_KIND, k, ""),
+        };
+        let mut st = self.conn.prepare_cached(sql)?;
+        let rows = st.query_map(params![kind, key, limit as i64], actor_row)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
@@ -2539,12 +2552,20 @@ impl StateDb {
 
     /// Pending timers, earliest first; of one actor when given.
     pub fn timers(&self, actor: Option<(&str, &str)>) -> Result<Vec<TimerRow>, StoreError> {
-        let (k, y) = actor.unwrap_or(("", ""));
-        let mut st = self.conn.prepare_cached(
-            "SELECT msg, causal, lsn, kind, key, timer_id, due_ms FROM timers \
-             WHERE (?1 = '' OR (kind = ?1 AND key = ?2)) ORDER BY due_ms, kind, key, timer_id",
-        )?;
-        let mut rows = st.query(params![k, y])?;
+        let mut st;
+        let mut rows = match actor {
+            None | Some(("", _)) => {
+                st = self.conn.prepare_cached(
+                    "SELECT msg, causal, lsn, kind, key, timer_id, due_ms FROM timers \
+                     ORDER BY due_ms, kind, key, timer_id",
+                )?;
+                st.query([])?
+            }
+            Some((kind, key)) => {
+                st = self.conn.prepare_cached(ACTOR_TIMERS)?;
+                st.query([kind, key])?
+            }
+        };
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
             let (msg, causal_key, lsn) = timer_payload(row)?;
@@ -4447,6 +4468,67 @@ mod tests {
             assert_eq!(sender.orphans(false).unwrap().len(), expected);
             assert_eq!(sender.mailbox().unwrap().len(), expected);
         }
+    }
+
+    #[test]
+    fn actor_pages_seek_past_the_cursor_even_late_in_one_kind() {
+        let mut db = StateDb::open(Connection::open_in_memory().unwrap()).unwrap();
+        db.conn
+            .execute_batch(
+                "WITH RECURSIVE keys(n) AS (VALUES(0) UNION ALL \
+                 SELECT n + 1 FROM keys WHERE n < 4095) \
+                 INSERT INTO actors SELECT 'counter', printf('%04d', n), 1, 1, 1, 1, 0 FROM keys; \
+                 INSERT INTO actors VALUES ('room', 'a', 1, 1, 1, 1, 0);",
+            )
+            .unwrap();
+        for sql in [ACTORS_AFTER, ACTORS_OF_KIND] {
+            crate::search_plan(&db.conn, sql, params!["counter", "4000", 8]);
+        }
+        db.conn.progress_handler(1_000, Some(|| true)).unwrap();
+        for kind in [None, Some("counter")] {
+            for (after, first) in [("0000", "0001"), ("4000", "4001")] {
+                let page = db.actors(kind, Some(("counter", after)), 8).unwrap();
+                assert_eq!(page.len(), 8);
+                assert_eq!(page[0].key, first);
+            }
+        }
+        let after = Some(("counter", "4094"));
+        let page = db.actors(None, after, 2).unwrap();
+        assert_eq!(page[0].key, "4095");
+        assert_eq!(page[1].kind, "room");
+        assert_eq!(db.actors(Some("counter"), after, 2).unwrap(), page[..1]);
+        assert_eq!(db.actors(Some("room"), after, 2).unwrap(), page[1..]);
+        assert!(
+            db.actors(Some("counter"), Some(("room", "a")), 2)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn actor_timers_seek_by_owner_and_break_deadline_ties_by_id() {
+        let db = StateDb::open(Connection::open_in_memory().unwrap()).unwrap();
+        let plan = crate::search_plan(&db.conn, ACTOR_TIMERS, ["counter", "a"]);
+        assert!(
+            plan.iter().any(|s| s.contains("kind=? AND key=?")),
+            "{plan:?}"
+        );
+        db.conn
+            .execute_batch(
+                "INSERT INTO timers (kind, key, timer_id, due_ms, msg, causal, lsn) VALUES \
+                 ('counter', 'a', 1, 30, x'', x'', 1), ('counter', 'a', 3, 10, x'', x'', 2), \
+                 ('counter', 'b', 4, 10, x'', x'', 3), ('counter', 'a', 2, 10, x'', x'', 4);",
+            )
+            .unwrap();
+        let ids = |actor| {
+            db.timers(actor)
+                .unwrap()
+                .into_iter()
+                .map(|t| t.timer_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(Some(("counter", "a"))), [2, 3, 1]);
+        assert_eq!(ids(None), [2, 3, 4, 1]);
     }
 
     /// One page does not sort the sending turn's entire fanout or
