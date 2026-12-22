@@ -885,8 +885,8 @@ and [0104](../adr/0104-admin-ui-as-a-public-api-client.md).
 | Key | Default | Meaning | Flag |
 |---|---|---|---|
 | `timeout` | `"30s"` | After this, the client gets `504 GATEWAY_TIMEOUT` while the turn still completes | `--gateway-timeout-ms` |
-| `idempotency_header` | `"Idempotency-Key"` | The header the gateway reads as the idempotency key, compared without regard to case. An empty name is `BAD_REQUEST` at start | |
-| `idempotency_ttl` | `"24h"` | How long the gateway keeps a response for retries with the same `Idempotency-Key` | |
+| `idempotency_header` | `"Idempotency-Key"` | The HTTP header the gateway reads for the key, ignoring case. Use just the name, such as `"X-Idem"`. An invalid name (empty, or containing spaces, a colon or non-ASCII characters) stops startup with `BAD_REQUEST` | |
+| `idempotency_ttl` | `"24h"` | How long the gateway keeps a response for retries with the same key in the configured header | |
 | `trusted_proxies` | `[]` | Reverse proxies, as addresses or CIDR blocks (`["127.0.0.1", "10.0.0.0/8"]`). One client address may hold a quarter of the gateway's connections; a trusted proxy, which carries many users' traffic, may hold all of them. A connection over its client's share gets `503 UNAVAILABLE` with `connection: close`. Only these peers may set the request's subject (`privacy.subject_from`). An empty list trusts nobody, and `kronik serve` refuses to start when `subject_from` is set and the list is empty: otherwise any client could choose the subject and replay that subject's saved response. A subject header or `jwt:` claim from a peer that is not listed gets `400 BAD_REQUEST`. IPv4-mapped entries (`::ffff:10.0.0.0/104`) mean their IPv4 block. Cluster members are not listed here: a follower's forward is a hop of its own (see [A cluster](#a-cluster)) | |
 | `preview_domain` | none | The domain whose subdomains serve preview forks (`<id>.<domain>`), best a separate registrable domain; see [previews](#previews). With it, previews answer only there, not under `/__preview/`. With `[tls] mode = "acme"` it needs `dns01_hook` (the `*.<domain>` certificate); with `mode = "files"` the certificate must cover `*.<domain>`. It must not be, or be a parent of, a `[tls] domains` name. Lowercase, without scheme or port | |
 | `upload_min_rate` | `"8KiB"` | Bytes per second a request body read as it arrives (one a kind whose code reads blobs may turn into a blob) must average over the last `upload_rate_window`, once `upload_rate_grace` has passed; slower is `408 UPLOAD_TOO_SLOW`. Such a body has no whole-body timeout, only the idle timeout between chunks, so without this a client sending a byte now and then holds its connection and its upload indefinitely. `"0B"` turns the check off | |
@@ -902,8 +902,8 @@ wait, not the turn or its share of these limits.
 
 A new request over either limit, or for an actor parked until restart,
 gets `503 UNAVAILABLE` with `Retry-After: 1`. No turn was queued. Retry
-with the same `Idempotency-Key`. A retry that joins a pending turn or
-reads a saved response needs no free slot.
+with the same key in the configured header (`Idempotency-Key` by default).
+A retry that joins a pending turn or reads a saved response needs no free slot.
 
 ### [connections]
 
