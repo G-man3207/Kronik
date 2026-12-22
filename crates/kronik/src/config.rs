@@ -1289,6 +1289,11 @@ impl Config {
                     .into(),
             );
         }
+        if self.retention.snapshot_interval.0.is_zero() {
+            return Err(
+                "[retention] snapshot_interval must be more than zero, such as \"60m\"".into(),
+            );
+        }
         if self.blobs.lease_ttl.0.is_zero() {
             return Err("[blobs] lease_ttl must be more than zero, such as \"5m\"".into());
         }
@@ -1711,6 +1716,24 @@ gc_interval = "1h"
         );
         assert!(parse("[blobs]\nunknown = 1\n").is_err());
         assert!(parse("[blobs]\nenabled = true\n").is_err());
+    }
+
+    #[test]
+    fn snapshot_interval_must_be_positive() {
+        for interval in ["0s", "0ms"] {
+            let message = refusal(&format!(
+                "[retention]\nsnapshot_interval = \"{interval}\"\n"
+            ));
+            assert!(
+                message.contains("[retention] snapshot_interval"),
+                "{message}"
+            );
+        }
+        let config = parse("[retention]\nsnapshot_interval = \"1ms\"\n").unwrap();
+        assert_eq!(
+            config.retention.snapshot_interval.0,
+            Duration::from_millis(1)
+        );
     }
 
     #[test]

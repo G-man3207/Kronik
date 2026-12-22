@@ -945,7 +945,7 @@ new traffic, and clients reconnect: reconnect with jittered backoff.
 | Key | Default | Meaning |
 |---|---|---|
 | `history` | `"7d"` | How far back forks, replays and proposals can go: the log keeps every segment that holds a record inside this window, and a snapshot from which any point in it can start. See [snapshots and retention](#snapshots-and-retention) |
-| `snapshot_interval` | `"60m"` | How often a snapshot is taken, when something changed since the last one |
+| `snapshot_interval` | `"60m"` | How often the daemon takes a snapshot if anything has changed since the last one. Must be greater than zero; `"0s"` prevents startup rather than disabling snapshots |
 | `snapshots_kept` | `48` | How many of the newest snapshots are kept; older ones are thinned to about one per seventh of `history` |
 
 ### [sql]
