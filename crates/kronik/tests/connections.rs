@@ -50,14 +50,13 @@ impl Daemon {
     fn connect(
         &self,
         path: &str,
-        protocols: Option<&str>,
+        headers: &[(&'static str, &str)],
     ) -> Result<(WebSocket<TcpStream>, Option<String>), WsError> {
         let mut req = format!("ws://{}{path}", self.http)
             .into_client_request()
             .unwrap();
-        if let Some(p) = protocols {
-            req.headers_mut()
-                .insert("sec-websocket-protocol", p.parse().unwrap());
+        for &(name, value) in headers {
+            req.headers_mut().append(name, value.parse().unwrap());
         }
         let stream = TcpStream::connect(&self.http).unwrap();
         stream
@@ -95,6 +94,55 @@ fn text(ws: &mut WebSocket<TcpStream>) -> String {
 }
 
 #[test]
+fn a_cookie_authenticated_websocket_needs_a_trusted_page_origin() {
+    let dir = tempfile::tempdir().unwrap();
+    let command = Daemon::command(
+        env!("CARGO_BIN_EXE_kronik"),
+        dir.path(),
+        Some("[gateway]\nwebsocket_origins = [\"https://app.example\"]\n"),
+    );
+    let d = Daemon::spawn(dir.path(), command);
+    let wasm = base64::engine::general_purpose::STANDARD.encode(std::fs::read(ROOM).unwrap());
+    d.api(
+        "POST",
+        "/v1/deployments",
+        json!({"wasm_base64": wasm, "reason": "deploy the room"}),
+    );
+    let path = "/room/lobby/ws?auth=cookie";
+    let cookie = ("cookie", "session=room-test");
+    let page = ("origin", "https://app.example");
+    for headers in [
+        vec![cookie, ("origin", "https://other.example")],
+        vec![cookie, ("origin", "http://app.example")],
+        vec![cookie, ("origin", "https://app.example:443")],
+        vec![cookie, ("origin", "https://app.example.test")],
+        vec![cookie, page, page],
+    ] {
+        let Err(WsError::Http(r)) = d.connect(path, &headers) else {
+            panic!("expected a refused origin: {headers:?}");
+        };
+        assert_eq!(r.status(), 403);
+        assert!(!r.headers().contains_key("kronik-turn-id"));
+        let body: Value = serde_json::from_slice(r.body().as_deref().unwrap()).unwrap();
+        assert_eq!(body["error"]["code"], "WEBSOCKET_ORIGIN_REFUSED");
+        assert!(
+            body["error"]["hint"]
+                .as_str()
+                .unwrap()
+                .contains("websocket_origins")
+        );
+    }
+    let Err(WsError::Http(r)) = d.connect(path, &[page]) else {
+        panic!("the room must refuse a missing session");
+    };
+    assert_eq!(r.status(), 403);
+    assert_eq!(r.body().as_deref().unwrap(), b"denied");
+    assert!(r.headers().contains_key("kronik-turn-id"));
+    let (mut ws, _) = d.connect(path, &[cookie, page]).unwrap();
+    assert!(text(&mut ws).contains("\"welcome\""));
+}
+
+#[test]
 fn websocket_connections_with_a_real_daemon() {
     let dir = tempfile::tempdir().unwrap();
     let mut d = Daemon::start(dir.path());
@@ -108,17 +156,20 @@ fn websocket_connections_with_a_real_daemon() {
     // Accepted after the open turn: 101 with the selected subprotocol, then
     // the welcome.
     let (mut ada, selected) = d
-        .connect("/room/lobby/ws?user=ada", Some("x.v0, room.v1"))
+        .connect(
+            "/room/lobby/ws?user=ada",
+            &[("sec-websocket-protocol", "x.v0, room.v1")],
+        )
         .unwrap();
     assert_eq!(selected.as_deref(), Some("room.v1"));
     assert!(text(&mut ada).contains("\"welcome\""));
-    let (mut bob, _) = d.connect("/room/lobby/ws?user=bob", None).unwrap();
+    let (mut bob, _) = d.connect("/room/lobby/ws?user=bob", &[]).unwrap();
     assert!(text(&mut bob).contains("\"welcome\""));
     assert!(text(&mut ada).contains("\"joined\""));
 
     // [connections] max_per_client = 2: the third from this address is
     // refused before any turn.
-    match d.connect("/room/lobby/ws?user=cid", None) {
+    match d.connect("/room/lobby/ws?user=cid", &[]) {
         Err(WsError::Http(response)) => {
             assert_eq!(response.status(), 503);
             assert_eq!(response.headers().get("retry-after").unwrap(), "5");
@@ -151,7 +202,7 @@ fn websocket_connections_with_a_real_daemon() {
         d.ask("closes").contains("actor 1000 bye")
     });
 
-    let (mut cid, _) = d.connect("/room/lobby/ws?user=cid", None).unwrap();
+    let (mut cid, _) = d.connect("/room/lobby/ws?user=cid", &[]).unwrap();
     assert!(text(&mut cid).contains("\"welcome\""));
     assert!(text(&mut ada).contains("\"joined\""));
     cid.close(Some(CloseFrame {
@@ -183,7 +234,7 @@ fn websocket_connections_with_a_real_daemon() {
     });
     assert_eq!(d.ask("members"), "");
     assert_eq!(d.ask("seq"), "1");
-    let (mut again, _) = d.connect("/room/lobby/ws?user=ada", None).unwrap();
+    let (mut again, _) = d.connect("/room/lobby/ws?user=ada", &[]).unwrap();
     let welcome = text(&mut again);
     assert!(welcome.contains("\"last\":1"), "{welcome}");
     let health = d.api("GET", "/v1/health", Value::Null);
@@ -223,7 +274,7 @@ fn the_cli_lists_inspects_and_closes_connections() {
         serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"))
     };
 
-    let (mut ada, _) = d.connect("/room/lobby/ws?user=ada", None).unwrap();
+    let (mut ada, _) = d.connect("/room/lobby/ws?user=ada", &[]).unwrap();
     assert!(text(&mut ada).contains("\"welcome\""));
     ada.send(Message::text("echo hi")).unwrap();
     assert_eq!(text(&mut ada), "hi");

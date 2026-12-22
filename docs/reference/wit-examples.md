@@ -204,8 +204,9 @@ connections::close(&conn, 1000, "bye");
 
 The generated exported `Guest` trait of `connection-handler` supplies these
 three methods; each call is one turn. Accept or refuse in `open`; the client
-gets its `101` or event stream after the open turn commits. Check `Origin`
-in `open` when the app authenticates by cookie.
+gets its `101` or event stream after the open turn commits. The gateway
+checks WebSocket origins first. Authenticate the client in `open` and
+check `Origin` there too if this route needs a stricter policy.
 
 ```rust
 fn open(request: OpenRequest) -> Result<OpenReply, HandlerError> {

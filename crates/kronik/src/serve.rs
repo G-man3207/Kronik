@@ -800,6 +800,7 @@ fn gateway_config(config: &Config) -> GatewayConfig {
         subject_from: config.subject_from(),
         idempotency_header: config.gateway.idempotency_header.clone(),
         preview_domain: config.gateway.preview_domain.clone(),
+        websocket_origins: config.gateway.websocket_origins.clone(),
         upload_min_rate: config.gateway.upload_min_rate.0,
         upload_rate_window: config.gateway.upload_rate_window.0,
         upload_rate_grace: config.gateway.upload_rate_grace.0,

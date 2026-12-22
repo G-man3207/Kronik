@@ -368,6 +368,7 @@ pub struct Gateway {
     /// Reverse proxies, as addresses or CIDR blocks. The HTTP connection
     /// cap per peer exempts them; `max_per_client` counts their clients.
     pub trusted_proxies: Vec<String>,
+    pub websocket_origins: Vec<String>,
     /// The domain whose subdomains serve preview forks (`<id>.<domain>`);
     /// see M11.
     pub preview_domain: Option<String>,
@@ -387,6 +388,7 @@ impl Default for Gateway {
             idempotency_header: "Idempotency-Key".into(),
             idempotency_ttl: Dur::secs(24 * 3600),
             trusted_proxies: Vec::new(),
+            websocket_origins: Vec::new(),
             preview_domain: None,
             upload_min_rate: Size(8 << 10),
             upload_rate_window: Dur::secs(30),
@@ -1249,6 +1251,18 @@ impl Config {
         {
             return Err(format!("[gateway] trusted_proxies: {e}"));
         }
+        if self
+            .gateway
+            .websocket_origins
+            .iter()
+            .any(|value| !kronik_gateway::valid_websocket_origin(value))
+        {
+            return Err(
+                "[gateway] websocket_origins: use full HTTP or HTTPS origins without a path, \
+                 such as \"https://app.example\", or \"*\" for any origin"
+                    .into(),
+            );
+        }
         if let Some(from) = &self.privacy.subject_from {
             if SubjectFrom::parse(from).is_none() {
                 return Err(format!(
@@ -1825,6 +1839,29 @@ gc_interval = "1h"
         assert_eq!(c.gateway.trusted_proxies.len(), 3);
         let e = parse("[gateway]\ntrusted_proxies = [\"10.0.0.0/33\"]\n").unwrap_err();
         assert!(e.to_string().contains("trusted_proxies"), "{e}");
+    }
+
+    #[test]
+    fn websocket_origins_are_full_origins_or_a_wildcard() {
+        for value in ["https://app.example", "http://[::1]:8080", "*"] {
+            let config = parse(&format!("[gateway]\nwebsocket_origins = [{value:?}]")).unwrap();
+            assert_eq!(config.gateway.websocket_origins, [value]);
+        }
+        for value in [
+            "null",
+            "app.example",
+            "https://*.example",
+            "https://app.example/",
+            "https://user@app.example",
+            "https://app.example:65536",
+            "https://app.example?query",
+            "https://app.example#fragment",
+        ] {
+            let text =
+                format!("[gateway]\nwebsocket_origins = [\"https://ok.example\", {value:?}]");
+            let e = parse(&text).unwrap_err();
+            assert!(e.message.contains("[gateway] websocket_origins"), "{e}");
+        }
     }
 
     #[test]

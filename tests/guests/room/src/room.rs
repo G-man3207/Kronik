@@ -252,7 +252,11 @@ impl ConnectionGuest for Room {
         if query_value(&q, "fail") == Some("1") {
             return Err(HandlerError::Failed("the open failed on request".to_string()));
         }
-        if query_value(&q, "deny") == Some("1") {
+        let missing_session = query_value(&q, "auth") == Some("cookie")
+            && !req.request.headers.iter().any(|h| {
+                h.name.eq_ignore_ascii_case("cookie") && h.value == "session=room-test"
+            });
+        if missing_session || query_value(&q, "deny") == Some("1") {
             return Ok(OpenReply::Refuse(HttpResponse {
                 status: 403,
                 headers: Vec::new(),

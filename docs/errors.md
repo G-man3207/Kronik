@@ -117,6 +117,7 @@ entries are defined in [Concepts](concepts/glossary.md).
 | [`UPLOAD_TOO_SLOW`](#upload_too_slow) | 408 | M25 | The request body arrived too slowly |
 | [`VERIFY_REQUIRED`](#verify_required) | 409 | M1 | The actor type has history; verify the change first |
 | [`WATCH_NOT_FOUND`](#watch_not_found) | 404 | M11 | No such watch |
+| [`WEBSOCKET_ORIGIN_REFUSED`](#websocket_origin_refused) | 403 | M24 | The gateway refused the WebSocket handshake's Origin |
 
 ## ACTOR_NOT_FOUND
 
@@ -1688,3 +1689,24 @@ Typical causes: a typo in the id, or an id from another data directory.
     kronik watches list
 
 See also: [`deployment`](concepts/glossary.md#deployment), [`DEPLOYMENT_NOT_FOUND`](#deployment_not_found).
+
+## WEBSOCKET_ORIGIN_REFUSED
+
+HTTP status 403, milestone M24. The gateway refused the WebSocket handshake's Origin.
+
+Default hint: Preserve the client's Host at the proxy, or list the trusted page's exact origin in `[gateway] websocket_origins`.
+
+The gateway rejected the WebSocket handshake before running the actor. No open turn was recorded. A browser sends the origin of the page opening the socket, not the WebSocket URL.
+
+Check that the proxy preserves the client's `Host` and `Origin`. The host and port must match, using 80 for HTTP or 443 for HTTPS when a port is omitted. A missing `Origin` is allowed; a repeated, malformed or `null` value is not.
+
+For a trusted page on another origin, list its exact HTTP or HTTPS origin without a trailing slash in `kronik.toml` and restart the gateway:
+
+```toml
+[gateway]
+websocket_origins = ["https://app.example"]
+```
+
+This applies to every WebSocket route. Do not allow `"*"` on a gateway serving cookie-authenticated apps.
+
+See also: [`connections`](concepts/glossary.md#connections).

@@ -9,6 +9,7 @@
 //! Opening (`WEBSOCKET /room/{key}/ws`, `SSE /room/{key}/events`), with the
 //! query `user=<id>` (the accept sets the subject `user:<id>`; default
 //! `anon`, no subject):
+//! - `auth=cookie` requires `Cookie: session=room-test` or refuses with 403;
 //! - `deny=1` refuses with 403, `fail=1` fails the open turn, `call=1` first
 //!   calls `room/callee` (`ping`), so the open turn has a `TurnBegin`;
 //!   `now=1` calls `send-now` on the connection being opened, which traps;

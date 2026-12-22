@@ -103,6 +103,77 @@ async fn an_accepted_websocket_answers_101() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn websocket_origins_are_checked_before_the_open_turn() {
+    let (_dir, node) = room_node(ConnectionsConfig::default()).await;
+    let gw = Gateway::new(node.clone(), GatewayConfig::default());
+    let path = "/room/lobby/ws";
+    let before = node.applied_lsn();
+    for (host, origin) in [
+        ("example.test", "https://other.test"),
+        ("example.test", "https://example.test:8443"),
+        ("example.test:80", "https://example.test"),
+        ("example.test:443", "http://example.test"),
+        ("example.test:8443", "https://example.test"),
+        ("example.test", "null"),
+        ("example.test", "example.test"),
+        ("example.test", "foreign://example.test"),
+        ("example.test", "https://example.test/"),
+        ("example.test", "https://user@example.test"),
+        ("example.test", "https://example.test:"),
+        ("example.test", "https://example.test:bad"),
+        ("example.test", "https://example.test:65536"),
+        ("example.test", "https://example.test, https://other.test"),
+        ("", "https://example.test"),
+    ] {
+        let req = upgrade(path, &[("Host", host), ("Origin", origin)]);
+        let r = gw.open_connection(req).await.response;
+        assert_eq!(r.status, 403, "{host}, {origin}");
+        assert_eq!(code(&r), "WEBSOCKET_ORIGIN_REFUSED");
+        assert_eq!(header(&r, TURN_ID_HEADER), None);
+    }
+    for (name, value) in [
+        ("Origin", ""),
+        ("oRiGiN", "https://example.test"),
+        ("Host", "other.test"),
+    ] {
+        let mut req = upgrade(path, &[]);
+        if !value.is_empty() {
+            req.headers
+                .push(("origin".into(), "https://example.test".into()));
+        }
+        req.headers.push((name.into(), value.into()));
+        assert_eq!(gw.open_connection(req).await.response.status, 403);
+    }
+    assert_eq!(node.applied_lsn(), before);
+    assert_eq!(node.hub().live(), 0);
+
+    for (host, origin) in [
+        ("EXAMPLE.test", "https://example.test"),
+        ("example.test:443", "https://example.test"),
+        ("example.test", "https://example.test:443"),
+        ("example.test:80", "http://example.test"),
+        ("example.test", "http://example.test:80"),
+        ("[::1]:8080", "http://[::1]:8080"),
+    ] {
+        let req = upgrade(path, &[("Host", host), ("Origin", origin)]);
+        let answer = gw.open_connection(req).await;
+        assert_eq!(answer.response.status, 101, "{host}, {origin}");
+        node.hub().abandon(&answer.connection.unwrap());
+    }
+    let public = Gateway::new(
+        node.clone(),
+        GatewayConfig {
+            websocket_origins: vec!["*".into()],
+            ..GatewayConfig::default()
+        },
+    );
+    let req = upgrade(path, &[("origin", "https://other.test")]);
+    let answer = public.open_connection(req).await;
+    assert_eq!(answer.response.status, 101);
+    node.hub().abandon(&answer.connection.unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refused_opens_return_the_held_blob_without_a_connection() {
     let dir = tempfile::tempdir().unwrap();
     let node = common::deployed(
@@ -213,7 +284,10 @@ async fn classification_and_the_service_function() {
     let r = gw.handle(get("/room/lobby/seq")).await;
     assert_eq!((r.status, r.body.as_slice()), (200, b"0".as_slice()));
 
-    let answer = gw.open_connection(get("/room/lobby/events?user=ada")).await;
+    let mut sse = get("/room/lobby/events?user=ada");
+    sse.headers
+        .push(("origin".into(), "https://other.test".into()));
+    let answer = gw.open_connection(sse).await;
     let r = &answer.response;
     assert_eq!(r.status, 200, "{r:?}");
     assert_eq!(header(r, "content-type"), Some("text/event-stream"));
