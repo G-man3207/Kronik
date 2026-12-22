@@ -837,7 +837,7 @@ Where it shows:
 - `kronik restore` checks every sealed value in the restored state and log against the keystore it would install (the bucket's newest keystore backup, with the log's later erasures applied again). If one has no key, the restore fails before it writes, and names the subjects.
 - `kronik integrity` lists such subjects on a running node, for example one restored with `--allow-missing-keys` or `--without-keystore`, and exits 1. A token without `pii:read` gets only how many (`keys_missing_count`).
 - `kronik blobs get` of a sealed blob whose key the keystore lacks fails with this code, and `kronik blobs inspect --verify` reports it in `verify_error`. Neither message names the subject; `inspect` shows it in `subject` to a token with `pii:read`.
-- Replay (a proposal, a fork) that meets such a value fails with this code instead of running the turn without it.
+- A proposal, fork or `kronik upgrade check` stops with this code if a root turn or any actor it calls needs the missing key.
 
 Typical causes:
 
@@ -1449,6 +1449,8 @@ Default hint: Stop the daemon and keep the data directory; do not delete log seg
 Kronik found data on disk that it cannot trust, such as a log record whose checksum fails, a record with the enum value 0 or an unknown enum value, or a cluster member's `members-lsn` that fails its check. Kronik never applies such a record or reads it as a default value. Open checks the active segment only. An entry there that is incomplete, fails its checksum, or breaks LSN order, at or below the applied LSN, stops the start with this code and truncates nothing: that record was written and acknowledged before it was applied. The same kind of entry above that LSN is truncated from the first bad byte, including one in the middle of the segment with bytes after it; it is not only a torn last record. A bad closed segment is reported with this code when that segment is read, not at open. An entry that passes its checksum but does not decode is this code wherever it sits, and the file is left as it is. A segment file longer than its header whose header does not check is the same, even when that segment's start LSN is past the applied LSN: the file can hold records that were fsynced and not yet applied, so the start stops and changes nothing. A file that is not longer than a header cannot hold a record: it is a torn create, or a header-sized file whose check failed, and it is rewritten. When its start LSN is at or below the applied LSN, it is this code instead, and the file is left as it is.
 
 An error naming `Deployment.epoch` means the deployment has a missing or zero configuration epoch. Epochs start at 1, including for the deployment inside a rollback via replay (`RebaseSwitch`).
+
+A proposal, fork or `kronik upgrade check` reports this code if replay finds corrupt state, even in a nested actor call. For example, references to the same blob must agree on its size, subject and key version.
 
 `kronik upgrade check` reports "corrupt recorded turn code hash" if a turn that ran code lacks a 32-byte code hash. A delivery that failed with `ACTOR_NOT_FOUND` because the kind was not deployed ran no code. Its empty hash is valid.
 

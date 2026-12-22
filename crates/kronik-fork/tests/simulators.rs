@@ -478,17 +478,38 @@ fn a_dry_run_proposal_calls_no_model_and_writes_nothing() {
     );
     let branches = |p: &std::path::Path| branch_names(p).len();
     let before = branches(dir.path());
-    let err =
+    let dry_run = |at| {
         p.rt.block_on(props.propose(
             ProposeRequest {
-                at: Some(fork_lsn),
+                at: Some(at),
                 dry_run: true,
                 ..propose_request(vec![std::fs::read(guest("counter-fetch-extra")).unwrap()])
             },
             p.owner(),
         ))
-        .unwrap_err();
+        .unwrap_err()
+    };
+    let err = dry_run(fork_lsn);
     assert_eq!(err.code, ErrorCode::Unavailable, "{err}");
+    assert!(err.hint.as_deref().unwrap().contains("certified source"));
+
+    set(&p, target(vec![], b"", false, false));
+    p.grant("http:invalid");
+    set(
+        &p,
+        pb::SimulatorConfig {
+            target: "http:invalid".into(),
+            model: true,
+            ..Default::default()
+        },
+    );
+    let before_call = p.settle();
+    p.http(
+        "pay",
+        "fetch-ok",
+        &format!("GET http://{addr}/charge\nT call counter/b fetch-ok"),
+    );
+    assert_eq!(dry_run(before_call), err);
     assert_eq!(seen.lock().unwrap().len(), 0, "no model call");
     assert_eq!(branches(dir.path()), before, "nothing under branches/");
 }

@@ -2,6 +2,8 @@ Kronik found data on disk that it cannot trust, such as a log record whose check
 
 An error naming `Deployment.epoch` means the deployment has a missing or zero configuration epoch. Epochs start at 1, including for the deployment inside a rollback via replay (`RebaseSwitch`).
 
+A proposal, fork or `kronik upgrade check` reports this code if replay finds corrupt state, even in a nested actor call. For example, references to the same blob must agree on its size, subject and key version.
+
 `kronik upgrade check` reports "corrupt recorded turn code hash" if a turn that ran code lacks a 32-byte code hash. A delivery that failed with `ACTOR_NOT_FOUND` because the kind was not deployed ran no code. Its empty hash is valid.
 
 An error naming `sqlite3changeset_next` during SQL apply means SQLite could not finish reading a turn's changeset. The actor database rolls back the turn and keeps its previous applied LSN. SQLite result code 11 means the changeset is malformed. Code 7 means SQLite ran out of memory.
