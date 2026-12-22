@@ -8684,17 +8684,20 @@
         "type": "object"
       },
       "SessionInfo": {
+        "description": "An explicit bearer takes precedence over the session cookie. Both an\nordinary bearer and a browser session supply a principal and live scopes.\nWithout credentials, `authenticated` is false, `principal` is null and\n`scopes` is empty.",
         "properties": {
           "authenticated": {
             "type": "boolean"
           },
           "csrf_token": {
+            "description": "Send as `X-Kronik-CSRF` on cookie-authenticated writes. Null without a browser session.",
             "type": [
               "string",
               "null"
             ]
           },
           "expires_at_ms": {
+            "description": "Browser session expiry in Unix milliseconds. Null for anonymous and ordinary bearer requests.",
             "format": "uint64",
             "minimum": 0,
             "type": [
@@ -8710,9 +8713,11 @@
               {
                 "type": "null"
               }
-            ]
+            ],
+            "description": "Verified OIDC issuer and subject. Null without a browser session or after erasure."
           },
           "oidc_enabled": {
+            "description": "Whether OIDC sign-in is available, independent of `authenticated`.",
             "type": "boolean"
           },
           "oidc_reason": {
@@ -8723,7 +8728,8 @@
               {
                 "type": "null"
               }
-            ]
+            ],
+            "description": "Why OIDC sign-in is unavailable, or null when available."
           },
           "principal": {
             "type": [
@@ -12493,9 +12499,15 @@
           }
         },
         "security": [
-          {}
+          {},
+          {
+            "bearer": []
+          },
+          {
+            "browserSession": []
+          }
         ],
-        "summary": "Current browser session or bearer identity and live scopes (admin listener)",
+        "summary": "OIDC availability and, if authenticated, the caller's principal and live scopes (admin listener)",
         "x-kronik-listener": "admin",
         "x-kronik-scope": "public"
       }

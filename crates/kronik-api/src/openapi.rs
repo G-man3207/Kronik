@@ -343,7 +343,7 @@ pub const OPERATIONS: &[Operation] = &[
     Operation {
         method: "GET",
         path: "/v1/auth/session",
-        summary: "Current browser session or bearer identity and live scopes (admin listener)",
+        summary: "OIDC availability and, if authenticated, the caller's principal and live scopes (admin listener)",
         query: &[],
         request: None,
         answer: Answer::Json(schema::<crate::oidc::SessionInfo>),
@@ -1462,10 +1462,8 @@ fn operation(op: &Operation, g: &mut SchemaGenerator, error: &Schema) -> Value {
     if op.path.starts_with("/v1/auth/") || matches!(op.answer, Answer::Asset(_)) {
         out.insert("x-kronik-listener".into(), json!("admin"));
     }
-    if matches!(
-        op.path,
-        "/v1/auth/session" | "/v1/auth/login" | "/v1/auth/callback"
-    ) || matches!(op.answer, Answer::Asset(_))
+    if matches!(op.path, "/v1/auth/login" | "/v1/auth/callback")
+        || matches!(op.answer, Answer::Asset(_))
     {
         out.insert("security".into(), json!([{}]));
     } else if op.path == "/v1/auth/logout" {
@@ -1606,6 +1604,12 @@ mod tests {
             assert!(paths[path]["get"]["responses"].get("303").is_some());
             assert_eq!(paths[path]["get"]["security"], json!([{}]));
         }
+        let session = &paths["/v1/auth/session"]["get"];
+        assert_eq!(session["x-kronik-scope"], "public");
+        assert_eq!(
+            session["security"],
+            json!([{}, {"bearer": []}, {"browserSession": []}])
+        );
         assert_eq!(
             paths["/v1/auth/logout"]["post"]["security"],
             json!([{"browserSession": []}])
