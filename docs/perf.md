@@ -2104,6 +2104,14 @@ kronik-effects' `test-util` counter: a page of 100 records and ten webhook
 deliveries each build one, fifty responses under one inventory build one,
 and a kept matcher is rebuilt only for another coverage fingerprint.
 
+Event pages and export batches now reuse the node's matcher too (#2620).
+Each page or batch still uses the certified inventory captured for that
+read. If the matcher cannot be built, the scrubber withholds text rather
+than using the previous inventory. `crates/kronik-api/tests/audit.rs`
+checks that ten event pages and the audit reads share one build.
+`crates/kronik-otel/src/sink.rs` checks that the trace and audit exporters
+share one build across batches and scrub with the new value after rotation.
+
 ## A keystore check per sealed value (issue #1915)
 
 A sealer keeps unwrapped subject keys in a cache bound to the keystore's

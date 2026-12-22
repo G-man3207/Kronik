@@ -210,8 +210,7 @@ impl Sink for TraceSink {
         let mut staged = has_resends.then(|| self.open.clone());
         let open = staged.as_mut().unwrap_or(&mut self.open);
         let mut hit_cap = false;
-        let secrets = kronik_sched::effects::secret_patterns(&snapshot.values);
-        let scrubber = kronik_sched::scrub::LogScrubber::new(&secrets);
+        let scrubber = self.node.log_scrubber(snapshot);
         let mut out = Vec::new();
         for (source, c) in records {
             tokio::task::consume_budget().await;

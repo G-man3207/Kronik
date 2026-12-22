@@ -21,6 +21,7 @@ use kronik_privacy::sealer::Sealer;
 use kronik_proto::{Record, log::v1 as pb};
 use kronik_sched::{
     Node, NodeConfig, ShardReadPoint, ShardReader, ShardRecordPage,
+    scrub::LogScrubber,
     secrets::{CertifiedSecretSnapshot, SecretSnapshotPublication},
     start_local,
 };
@@ -771,11 +772,7 @@ async fn committed_pages_restart_rewind_and_prepared_webhook_survive_durable_rel
     });
     let stream = configured_stream("events-test:actor-native", &cursors, &settings);
     let (reader, snapshot, _authorization) = native_disclosure(&node, &execution).await;
-    let patterns: Vec<_> = snapshot
-        .values
-        .iter()
-        .map(|(name, value)| (name.as_str(), value.as_slice()))
-        .collect();
+    let scrubber = node.log_scrubber(&snapshot);
     // Consume the real startup ledger records before taking this feed's resume
     // boundary. Startup SecretVersion fences remain public operational events.
     let startup = events::page(
@@ -783,7 +780,7 @@ async fn committed_pages_restart_rewind_and_prepared_webhook_survive_durable_rel
         &mapper,
         &identity(),
         &ResumeCursor::new(identity()),
-        &patterns,
+        &scrubber,
         events::MAX_EVENTS,
     )
     .await
@@ -817,12 +814,8 @@ async fn committed_pages_restart_rewind_and_prepared_webhook_survive_durable_rel
     .await
     .unwrap();
     let (reader, snapshot, _authorization) = native_disclosure(&node, &execution).await;
-    let patterns: Vec<_> = snapshot
-        .values
-        .iter()
-        .map(|(name, value)| (name.as_str(), value.as_slice()))
-        .collect();
-    let first = events::page(&reader, &mapper, &identity(), &start, &patterns, 1)
+    let scrubber = node.log_scrubber(&snapshot);
+    let first = events::page(&reader, &mapper, &identity(), &start, &scrubber, 1)
         .await
         .unwrap();
     assert_eq!(first.events[0].data.action, "proposal.create");
@@ -830,7 +823,7 @@ async fn committed_pages_restart_rewind_and_prepared_webhook_survive_durable_rel
     assert_eq!(first.events[0].data.at_wall_ms, 123);
     let restored: ResumeCursor =
         serde_json::from_slice(&serde_json::to_vec(&first.cursor).unwrap()).unwrap();
-    let second = events::page(&reader, &mapper, &identity(), &restored, &patterns, 1)
+    let second = events::page(&reader, &mapper, &identity(), &restored, &scrubber, 1)
         .await
         .unwrap();
     assert_eq!(second.events[0].data.action, "proposal.cancel");
@@ -841,7 +834,7 @@ async fn committed_pages_restart_rewind_and_prepared_webhook_survive_durable_rel
             subindex: 0,
         })
         .unwrap();
-    let replay = events::page(&reader, &mapper, &identity(), &rewound, &patterns, 1)
+    let replay = events::page(&reader, &mapper, &identity(), &rewound, &scrubber, 1)
         .await
         .unwrap();
     assert_eq!(replay.events[0].id, first.events[0].id);
@@ -853,7 +846,7 @@ async fn committed_pages_restart_rewind_and_prepared_webhook_survive_durable_rel
         })
         .unwrap();
     assert!(
-        events::page(&reader, &mapper, &identity(), &ahead, &patterns, 1)
+        events::page(&reader, &mapper, &identity(), &ahead, &scrubber, 1)
             .await
             .is_err()
     );
@@ -2086,15 +2079,11 @@ async fn compaction_returns_an_explicit_repeatable_shard_gap_before_later_events
         .unwrap();
     let reader = node.capture_system_export_reader().await.unwrap();
     let (catalogue, publication) = certified_catalogue(&node).await;
-    let patterns: Vec<_> = catalogue
-        .values
-        .iter()
-        .map(|(name, value)| (name.as_str(), value.as_slice()))
-        .collect();
-    let page = events::page(&reader, &mapper, &identity(), &cursor, &patterns, 2)
+    let scrubber = node.log_scrubber(&catalogue);
+    let page = events::page(&reader, &mapper, &identity(), &cursor, &scrubber, 2)
         .await
         .unwrap();
-    let repeated = events::page(&reader, &mapper, &identity(), &cursor, &patterns, 2)
+    let repeated = events::page(&reader, &mapper, &identity(), &cursor, &scrubber, 2)
         .await
         .unwrap();
     assert_eq!(page, repeated);
@@ -2114,7 +2103,7 @@ async fn compaction_returns_an_explicit_repeatable_shard_gap_before_later_events
         }
     );
     assert_eq!(page.cursor.streams["actor-1"], cursor.streams["actor-1"]);
-    let retained = events::page(&reader, &mapper, &identity(), &page.cursor, &patterns, 2)
+    let retained = events::page(&reader, &mapper, &identity(), &page.cursor, &scrubber, 2)
         .await
         .unwrap();
     assert!(retained.gap.is_none());
@@ -4204,10 +4193,11 @@ async fn catch_up_projects_only_a_page_of_a_large_record_and_resumes_inside_it()
         .collect();
     assert_eq!(expected.len(), 6002);
     let mut cursor = ResumeCursor::new(identity.clone());
+    let scrubber = LogScrubber::new(&[]);
     let mut offset = 0;
     while offset < expected.len() {
         let before = projected_lines_on_thread();
-        let page = events::page(&log, &mapper, &identity, &cursor, &[], LIMIT)
+        let page = events::page(&log, &mapper, &identity, &cursor, &scrubber, LIMIT)
             .await
             .unwrap();
         let projected = projected_lines_on_thread() - before;
@@ -4285,6 +4275,7 @@ async fn turn_pages_count_only_events_and_validate_reveals_outside_the_page() {
     let mapper = mapper();
     let identity = identity();
     let mut cursor = ResumeCursor::new(identity.clone());
+    let scrubber = LogScrubber::new(&[]);
     for (index, (action, effect)) in [
         ("resend", None),
         ("secret.reveal", Some(1)),
@@ -4294,7 +4285,7 @@ async fn turn_pages_count_only_events_and_validate_reveals_outside_the_page() {
     .into_iter()
     .enumerate()
     {
-        let page = events::page(&log, &mapper, &identity, &cursor, &[], 1)
+        let page = events::page(&log, &mapper, &identity, &cursor, &scrubber, 1)
             .await
             .unwrap();
         let event = &page.events[0];
@@ -4303,14 +4294,14 @@ async fn turn_pages_count_only_events_and_validate_reveals_outside_the_page() {
         assert_eq!(event.data.effect, effect);
         cursor = events::resume_after(event, &cursor).unwrap();
     }
-    let done = events::page(&log, &mapper, &identity, &cursor, &[], 1)
+    let done = events::page(&log, &mapper, &identity, &cursor, &scrubber, 1)
         .await
         .unwrap();
     assert!(done.events.is_empty() && !done.more);
     let mut position = cursor.streams["actor-1"];
     position.subindex += 1;
     cursor.rewind(position).unwrap();
-    let error = events::page(&log, &mapper, &identity, &cursor, &[], 1)
+    let error = events::page(&log, &mapper, &identity, &cursor, &scrubber, 1)
         .await
         .unwrap_err();
     assert_eq!(error.code, kronik_core::error::ErrorCode::BadRequest);
@@ -4326,7 +4317,7 @@ async fn turn_pages_count_only_events_and_validate_reveals_outside_the_page() {
                 ..position
             })
             .unwrap();
-        let error = events::page(&log, &mapper, &identity, &cursor, &[], 1)
+        let error = events::page(&log, &mapper, &identity, &cursor, &scrubber, 1)
             .await
             .unwrap_err();
         assert_eq!(error.code, kronik_core::error::ErrorCode::StorageCorrupt);
@@ -4361,7 +4352,7 @@ async fn a_page_compiles_one_matcher_however_many_records_it_holds() {
         &mapper(),
         &identity(),
         &ResumeCursor::new(identity()),
-        &secrets,
+        &LogScrubber::new(&secrets),
         events::MAX_EVENTS,
     )
     .await

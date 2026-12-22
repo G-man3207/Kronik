@@ -410,7 +410,7 @@ pub async fn page(
     mapper: &Mapper,
     identity: &Identity,
     cursor: &ResumeCursor,
-    secrets: &[(&str, &[u8])],
+    scrubber: &LogScrubber<'_>,
     limit: usize,
 ) -> Result<Page, ApiError> {
     cursor.validate(identity).map_err(bad_cursor)?;
@@ -467,8 +467,6 @@ pub async fn page(
         return Ok(result);
     }
     let scan = reader.scan(next_lsn - 1).await?;
-    // One matcher per page, however many records it holds (#1914).
-    let scrubber = LogScrubber::new(secrets);
     let mut bytes = 0;
     let mut complete = true;
     'records: for (source, committed) in scan.records {
@@ -497,7 +495,7 @@ pub async fn page(
             identity,
             &source,
             &committed.record,
-            &scrubber,
+            scrubber,
             start..end,
         )?;
         if start > total {

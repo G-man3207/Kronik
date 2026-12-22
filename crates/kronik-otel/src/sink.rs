@@ -704,8 +704,7 @@ impl follow::Sink for AuditExport {
         original.check().map_err(|e| e.code.as_str().to_owned())?;
         let first = records.first().map_or(0, |(_, record)| record.lsn);
         let last = records.last().map_or(0, |(_, record)| record.lsn);
-        let secrets = kronik_sched::effects::secret_patterns(&snapshot.values);
-        let scrubber = kronik_sched::scrub::LogScrubber::new(&secrets);
+        let scrubber = self.node.log_scrubber(snapshot);
         let mut body = Vec::new();
         let mut restored = false;
         for (source, c) in records {
@@ -960,7 +959,7 @@ mod tests {
     use super::*;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn both_exporters_compile_once_per_batch_of_turns() {
+    async fn both_exporters_share_one_matcher_across_batches_until_the_secret_changes() {
         use crate::follow::Sink as _;
         use crate::keys::KeyHasher;
         use crate::otlp::collector::trace::v1::ExportTraceServiceRequest;
@@ -1061,23 +1060,17 @@ mod tests {
             .unwrap();
             let (snapshot, _) = node.native_secret_snapshot_with_publication().unwrap();
             let name = format!("counter message {message}");
-            for batch in [&turns[..1], turns.as_slice()] {
-                let before = output_compiles_on_thread();
+            let before = output_compiles_on_thread();
+            for batch in turns.chunks(1).chain([turns.as_slice()]) {
                 let spans = trace_sink
                     .prepare(batch, [0; 16], &reader, &snapshot, original.clone())
                     .await
                     .unwrap()
                     .unwrap();
-                let trace_compiles = output_compiles_on_thread() - before;
-                let before = output_compiles_on_thread();
                 let lines = audit_sink
                     .prepare(batch, [0; 16], &reader, &snapshot, original.clone())
                     .await
                     .unwrap();
-                assert_eq!(
-                    (trace_compiles, output_compiles_on_thread() - before),
-                    (1, 1)
-                );
                 let request = ExportTraceServiceRequest::decode(spans).unwrap();
                 let spans = &request.resource_spans[0].scope_spans[0].spans;
                 assert_eq!(spans.len(), batch.len());
@@ -1094,6 +1087,7 @@ mod tests {
                         .all(|l| l.reason == reason && l.details["message"] == message)
                 );
             }
+            assert_eq!(output_compiles_on_thread() - before, 1, "{value}");
         }
     }
 
