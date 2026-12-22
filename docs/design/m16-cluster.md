@@ -395,6 +395,14 @@ next frame. Each connection allows 16 concurrent requests (#1417). A
 join handler runs. A client without a certificate gets only the default
 HTTP/2 receive windows, not the larger windows for log records.
 
+Forwards to `/gateway/<s>`, `/api/<s>` and `/records/<s>` share one
+connection per destination member. Waiting for one of its 16 streams
+counts against the request deadline. Losing leadership cancels that
+stream, not other shards' requests. A closed connection is replaced
+before dispatch; a lost answer never triggers a transport retry.
+Each snapshot or blob transfer uses a separate connection for its
+successive 4 MiB chunks ([ADR 0230](../adr/0230-cluster-request-connections.md)).
+
 Raft messages travel in batches (`POST /raft`), one connection per pair
 of members. The receiver accepts only version 1 of the Raft frame. A
 frame is cut by bytes under the `/raft` body limit (the log's 128 MiB

@@ -363,10 +363,34 @@ impl Ctx {
         }
     }
 
+    async fn fetch_part(
+        channel: &transport::Channel,
+        shard: u32,
+        lsn: Lsn,
+        path: String,
+        offset: u64,
+    ) -> Result<(u16, Bytes), String> {
+        let request = FileRequest {
+            shard,
+            lsn,
+            path,
+            offset,
+        };
+        channel
+            .call(
+                "/snapshot",
+                Bytes::from(request.encode_to_vec()),
+                transport::REQUEST_TIMEOUT,
+            )
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     async fn copy_snapshots(&self, s: u32, leader: &pb::ClusterMember) -> Result<(), String> {
-        let tls = || self.links.client_config();
+        let channel = transport::Channel::new(leader.address.clone(), self.links.client_config());
         let path = format!("/snapshots/{s}");
-        let (status, body) = transport::call(&leader.address, tls(), &path, Bytes::new())
+        let (status, body) = channel
+            .call(&path, Bytes::new(), transport::REQUEST_TIMEOUT)
             .await
             .map_err(|e| e.to_string())?;
         match status {
@@ -410,20 +434,7 @@ impl Ctx {
             replace_coverage(&data, &listing.coverage).map_err(|e| format!("{e:#}"))?;
         }
         let fetch = async |lsn: Lsn| {
-            let reader = Reader(|path: String, offset| {
-                let request = FileRequest {
-                    shard: s,
-                    lsn,
-                    path,
-                    offset,
-                };
-                let body = Bytes::from(request.encode_to_vec());
-                async move {
-                    transport::call(&leader.address, tls(), "/snapshot", body)
-                        .await
-                        .map_err(|e| e.to_string())
-                }
-            });
+            let reader = Reader(|path, offset| Self::fetch_part(&channel, s, lsn, path, offset));
             let beside = async |dir: PathBuf| {
                 let needs = snapshots::needs(&dir).map_err(|e| e.to_string())?;
                 p.followers[s as usize].snapshot(needs.erasures)?;
@@ -536,6 +547,78 @@ mod tests {
         let mode = std::fs::metadata(&known).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         assert_eq!(std::fs::read_dir(data.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_and_a_blob_each_use_one_private_connection_for_all_chunks() {
+        use super::super::{Handler, WireMessage, blob_from, tests};
+        use kronik_blob::{BlobStore, Space};
+        use kronik_core::env::{BoxFuture, Env};
+
+        struct Source(Arc<Member>, PathBuf);
+        impl Handler for Source {
+            fn raft(&self, _: u64, _: Vec<WireMessage>) {}
+            fn call(
+                &self,
+                from: Option<u64>,
+                path: String,
+                body: Bytes,
+            ) -> BoxFuture<'static, (u16, Bytes)> {
+                assert_eq!(from, Some(2));
+                let part = match path.strip_prefix("/blob/") {
+                    Some(name) => blobs::serve(&self.1, name, &body),
+                    None => {
+                        assert_eq!(path, "/snapshot");
+                        serve_file(&self.0, &self.1, &Running::default(), body)
+                    }
+                };
+                Box::pin(std::future::ready(part.unwrap()))
+            }
+        }
+
+        let src = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let data = src.path();
+        let (member, _) = tests::first_member(data).await;
+        let bytes = vec![7; 2 * blobs::CHUNK as usize + 1];
+        snapshot(
+            &snapshots::snapshots_dir(data, BRANCH),
+            8,
+            "state.db",
+            &bytes,
+        );
+        let env = Env::real(tokio::runtime::Handle::current());
+        let store = BlobStore::open(env, data, Default::default())
+            .await
+            .unwrap();
+        let mut writer = store
+            .writer(Space::Main, None, u64::MAX, store.leases().take("test"))
+            .await
+            .unwrap();
+        writer.write(&bytes).await.unwrap();
+        let meta = writer.finish().await.unwrap();
+        store
+            .ensure_durable(&Space::Main, &[meta.id])
+            .await
+            .unwrap();
+
+        let source = Arc::new(Source(member, data.to_owned()));
+        let (leader, links, accepted) = tests::counted_peer(source).await;
+        let channel = transport::Channel::new(leader.address.clone(), links.client_config());
+        let reader = Reader(|path, offset| Ctx::fetch_part(&channel, 0, 8, path, offset));
+        reader
+            .snapshot(dest.path(), 8, bytes.len() as u64, async |_| Ok(()))
+            .await
+            .unwrap();
+        assert_eq!(accepted.len(), 1);
+        let get = blob_from(leader.address, links.client_config());
+        let part = dest.path().join("blob.part");
+        assert!(
+            blobs::download(|at| get(&meta, at), &meta, &part)
+                .await
+                .unwrap()
+        );
+        assert_eq!(accepted.len(), 2);
     }
 
     /// #2048: the answer of `/snapshots/<shard>` and the body of `/snapshot`

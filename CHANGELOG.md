@@ -51,6 +51,11 @@ until the v1.0 compatibility promise takes effect.
   network frame alive, well beyond the shard's cache budget. Entries
   evicted from the cache are still available from the log.
 
+- **Cluster requests reuse connections (#2560).** Gateway forwards and
+  API reads to the same member share an authenticated HTTP/2 connection.
+  Snapshot and blob transfers no longer repeat the handshake for every
+  4 MiB chunk. Raft still uses a separate connection.
+
 - **A log backlog no longer becomes one large write (#2562).** On slow
   storage or during fork catch-up, the writer limits each group commit
   to 64 requests or 8 MiB. Larger records still fit up to the existing

@@ -2248,7 +2248,7 @@ fn too_large_to_cross(shard: u32, why: &str) -> ApiError {
 /// Why a request to a shard's leader got no answer ([`call_leader`]).
 #[derive(Debug)]
 enum Unanswered {
-    /// No connection: the request was not sent
+    /// No stream opened: the request was not sent
     /// ([`transport::TransportError::Connect`]).
     NotSent(String),
     /// The leader may have had it: its answer was lost, or this member
@@ -2285,6 +2285,30 @@ async fn call_leader(
     wait: Option<Duration>,
 ) -> Result<(u16, Bytes), Unanswered> {
     let call = transport::call_within(&leader.address, tls, path, body, wait);
+    leader_answer(member, shard, leader, call).await
+}
+
+async fn forward_to_leader(
+    member: &Member,
+    links: &Links,
+    shard: u32,
+    leader: &pb::ClusterMember,
+    path: &str,
+    body: Bytes,
+    wait: Duration,
+) -> Result<(u16, Bytes), Unanswered> {
+    let channel = links
+        .forwards(leader.node, &leader.address)
+        .ok_or_else(|| Unanswered::NotSent("the leader's address changed".into()))?;
+    leader_answer(member, shard, leader, channel.call(path, body, wait)).await
+}
+
+async fn leader_answer(
+    member: &Member,
+    shard: u32,
+    leader: &pb::ClusterMember,
+    call: impl Future<Output = Result<(u16, Bytes), transport::TransportError>>,
+) -> Result<(u16, Bytes), Unanswered> {
     match member.while_leads(shard, leader.node, call).await {
         Some(Err(transport::TransportError::Connect(why))) => Err(Unanswered::NotSent(why)),
         Some(Err(e @ transport::TransportError::TooLarge(_))) => {
@@ -3102,7 +3126,7 @@ impl kronik_api::ApiShards for Router {
             .member
             .leader_of(shard)
             .filter(|m| m.node != self.member.id);
-        let (member, tls) = (self.member.clone(), self.links.client_config());
+        let (member, links) = (self.member.clone(), self.links.clone());
         Box::pin(async move {
             let not_leader = |msg: String| ApiError::new(ErrorCode::NotLeader, msg);
             let leader = leader.ok_or_else(|| {
@@ -3110,14 +3134,14 @@ impl kronik_api::ApiShards for Router {
             })?;
             let body = Bytes::from(RecordsRequest { next }.encode_to_vec());
             let path = format!("/records/{shard}");
-            let answer = call_leader(
+            let answer = forward_to_leader(
                 &member,
-                tls,
+                &links,
                 shard,
                 &leader,
                 &path,
                 body,
-                Some(REQUEST_TIMEOUT),
+                REQUEST_TIMEOUT,
             )
             .await;
             records_answer(shard, answer)
@@ -3141,7 +3165,7 @@ impl kronik_api::ApiShards for Router {
             .member
             .leader_of(shard)
             .filter(|m| m.node != self.member.id);
-        let (member, tls) = (self.member.clone(), self.links.client_config());
+        let (member, links) = (self.member.clone(), self.links.clone());
         Box::pin(async move {
             let Some(leader) = leader else {
                 return api_not_leader(format!("shard {shard} has no leader now; retry shortly"));
@@ -3159,9 +3183,17 @@ impl kronik_api::ApiShards for Router {
                     .collect(),
             };
             let path = format!("/api/{shard}");
-            let wait = Some(REQUEST_TIMEOUT);
             forward_read(shard, read, async |body| {
-                call_leader(&member, tls, shard, &leader, &path, body, wait).await
+                forward_to_leader(
+                    &member,
+                    &links,
+                    shard,
+                    &leader,
+                    &path,
+                    body,
+                    REQUEST_TIMEOUT,
+                )
+                .await
             })
             .await
         })
@@ -3224,7 +3256,7 @@ impl kronik_gateway::ShardRouter for Router {
             .member
             .leader_of(shard)
             .filter(|m| m.node != self.member.id);
-        let (member, tls, wait) = (self.member.clone(), self.links.client_config(), self.wait);
+        let (member, links, wait) = (self.member.clone(), self.links.clone(), self.wait);
         Box::pin(async move {
             let Some(leader) = leader else {
                 return not_leader_response(&format!(
@@ -3243,7 +3275,8 @@ impl kronik_gateway::ShardRouter for Router {
                 .encode_to_vec(),
             );
             let path = format!("/gateway/{shard}");
-            let answer = call_leader(&member, tls, shard, &leader, &path, body, Some(wait)).await;
+            let answer =
+                forward_to_leader(&member, &links, shard, &leader, &path, body, wait).await;
             forward_answer(shard, &leader.address, answer)
         })
     }
@@ -3737,18 +3770,19 @@ type BlobFrom = Arc<
 
 /// [`BlobFrom`] for the member at `addr`.
 fn blob_from(addr: String, tls: Arc<rustls::ClientConfig>) -> BlobFrom {
+    let channel = transport::Channel::new(addr, tls);
     Arc::new(move |meta, offset| {
-        let (addr, tls) = (addr.clone(), tls.clone());
+        let channel = channel.clone();
         let path = format!("/blob/{}", meta.id.file_name());
         Box::pin(async move {
-            transport::call(
-                &addr,
-                tls,
-                &path,
-                Bytes::copy_from_slice(&offset.to_le_bytes()),
-            )
-            .await
-            .map_err(|e| e.to_string())
+            channel
+                .call(
+                    &path,
+                    Bytes::copy_from_slice(&offset.to_le_bytes()),
+                    REQUEST_TIMEOUT,
+                )
+                .await
+                .map_err(|e| e.to_string())
         })
     })
 }
@@ -8417,6 +8451,139 @@ mod tests {
         assert!(!data.exists() && !master.exists(), "a dry run wrote");
     }
 
+    pub(super) async fn counted_peer(
+        handler: Arc<dyn Handler>,
+    ) -> (
+        pb::ClusterMember,
+        Arc<Links>,
+        tokio::sync::mpsc::UnboundedReceiver<tokio::task::JoinHandle<()>>,
+    ) {
+        use tokio::net::{TcpListener, TcpStream};
+
+        let cluster = "c1a57e25";
+        let (ca, ca_key) = new_ca(cluster).unwrap();
+        let identity = |node| {
+            let (cert, key) = issue(cluster, &ca_key, node).unwrap();
+            Identity {
+                ca: ca.clone(),
+                cert,
+                key,
+            }
+        };
+        let server = identity(1);
+        let links = Links::new(transport::client_config(&identity(2)).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap();
+        tokio::spawn(async move { transport::serve(listener, &server, handler, 16).await });
+        let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = relay.local_addr().unwrap().to_string();
+        links.set_address(1, address.clone());
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = relay.accept().await {
+                let mut server = TcpStream::connect(target).await.unwrap();
+                let task = tokio::spawn(async move {
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                });
+                if tx.send(task).is_err() {
+                    break;
+                }
+            }
+        });
+        (
+            pb::ClusterMember {
+                node: 1,
+                address,
+                ..Default::default()
+            },
+            links,
+            rx,
+        )
+    }
+
+    #[tokio::test]
+    async fn forwards_share_a_connection_not_raft_and_never_repeat_a_lost_request() {
+        #[derive(Default)]
+        struct Peer {
+            raft: tokio::sync::Notify,
+            held: tokio::sync::Notify,
+        }
+        impl Handler for Peer {
+            fn raft(&self, from: NodeId, _: Vec<WireMessage>) {
+                assert_eq!(from, 2);
+                self.raft.notify_one();
+            }
+
+            fn call(
+                &self,
+                from: Option<NodeId>,
+                path: String,
+                body: Bytes,
+            ) -> BoxFuture<'static, (u16, Bytes)> {
+                assert_eq!(from, Some(2));
+                if body == "hold" {
+                    self.held.notify_one();
+                    return Box::pin(std::future::pending());
+                }
+                Box::pin(async move { (200, Bytes::from(path)) })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (member, _) = first_member(dir.path()).await;
+        let peer = Arc::new(Peer::default());
+        let (leader, links, mut accepted) = counted_peer(peer.clone()).await;
+        let call = |path, body| {
+            forward_to_leader(&member, &links, 0, &leader, path, body, REQUEST_TIMEOUT)
+        };
+        let hold = || call("/gateway/0", Bytes::from_static(b"hold"));
+        let held = hold();
+        tokio::pin!(held);
+        tokio::select! {
+            biased;
+            _ = peer.held.notified() => {}
+            answer = &mut held => panic!("not held: {answer:?}"),
+        }
+        let wire = accepted.try_recv().unwrap();
+        for path in ["/api/0", "/gateway/0", "/records/0"]
+            .into_iter()
+            .cycle()
+            .take(24)
+        {
+            let answer = call(path, Bytes::new()).await.unwrap();
+            assert_eq!(answer, (200, Bytes::from_static(path.as_bytes())));
+        }
+        assert!(accepted.is_empty());
+        links.send(
+            1,
+            WireMessage {
+                to: 1,
+                kind: 8,
+                ..Default::default()
+            },
+        );
+        tokio::time::timeout(REQUEST_TIMEOUT, peer.raft.notified())
+            .await
+            .unwrap();
+        assert_eq!(accepted.len(), 1);
+        wire.abort();
+        assert!(matches!(held.await, Err(Unanswered::Lost(_))));
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(call("/api/0", Bytes::new()).await.unwrap().0, 200);
+        assert_eq!(accepted.len(), 2);
+        let held = hold();
+        tokio::pin!(held);
+        tokio::select! {
+            biased;
+            _ = peer.held.notified() => member.meta().stop(),
+            answer = &mut held => panic!("not held: {answer:?}"),
+        }
+        let answer = tokio::time::timeout(Duration::from_secs(2), held)
+            .await
+            .unwrap();
+        assert!(matches!(answer, Err(Unanswered::Lost(_))));
+        assert_eq!(accepted.len(), 2);
+    }
+
     /// #1170: a request to a shard's leader that could not connect was not
     /// sent, and `/run` answers it as the link's own `NOT_LEADER`, which
     /// says no job was dispatched and lets the scheduler send it again, as
@@ -8714,8 +8881,18 @@ mod tests {
         };
         let serving = identity.clone();
         tokio::spawn(async move { transport::serve(listener, &serving, Arc::new(Blob), 16).await });
-        let tls = transport::client_config(&identity).unwrap();
-        let call = call_leader(&member, tls, 0, &leader, "/gateway/1", Bytes::new(), None).await;
+        let links = Links::new(transport::client_config(&identity).unwrap());
+        links.set_address(leader.node, leader.address.clone());
+        let call = forward_to_leader(
+            &member,
+            &links,
+            0,
+            &leader,
+            "/gateway/1",
+            Bytes::new(),
+            REQUEST_TIMEOUT,
+        )
+        .await;
         let Err(Unanswered::TooLarge(why)) = call else {
             panic!("an answer over the limit was read: {call:?}");
         };

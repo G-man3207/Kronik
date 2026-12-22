@@ -10,6 +10,7 @@
 #![allow(clippy::disallowed_methods)] // the real network, outside DST (ADR 0004 §3)
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -37,11 +38,9 @@ const REPLAY: &str = "/fork/replay";
 const JOIN_MAX_BODY: usize = 32 << 10;
 /// The port's 400 response when the request exceeds its body limit.
 pub const BODY_TOO_LARGE: &[u8] = b"body too large";
-/// Requests one connection may have open at once, in either direction. A
-/// member's link posts one frame at a time and every call has a connection
-/// of its own, so a peer uses one. Without a bound, one connection without a
-/// certificate could hold a `/join` body on each of as many streams as it
-/// opens (#1417).
+/// Requests one connection may have open at once, in either direction.
+/// Bound both the forwarder's in-flight requests and the bodies a peer
+/// can hold open, even without a certificate (#1417).
 const MAX_STREAMS: u32 = 16;
 /// Messages in one frame, beside the byte cap.
 const MAX_FRAME_MESSAGES: usize = 4096;
@@ -64,7 +63,7 @@ pub enum TransportError {
     Tls(String),
     #[error("cluster transport: {0}")]
     Io(String),
-    /// No connection: the request was not sent.
+    /// No stream opened: the request was not sent.
     #[error("{0}")]
     Connect(String),
     /// The member answered with more than its path's limit
@@ -591,23 +590,8 @@ async fn post(
     body: Bytes,
     wait: Option<Duration>,
 ) -> Result<(u16, Bytes), TransportError> {
-    if path == REPLAY && body.len() > MAX_BODY {
-        return Err(TransportError::TooLarge(MAX_BODY));
-    }
     let mut ready = send.clone().ready().await.map_err(io_err)?;
-    let req = Request::builder()
-        .method(Method::POST)
-        .uri(format!("https://{SERVER_NAME}{path}"))
-        .body(())
-        .map_err(io_err)?;
-    let (res, mut stream) = ready.send_request(req, false).map_err(io_err)?;
-    stream.send_data(body, true).map_err(io_err)?;
-    let answer = async {
-        let res = res.await.map_err(io_err)?;
-        let status = res.status().as_u16();
-        let body = read_body(res.into_body(), answer_limit(path)).await?;
-        Ok::<_, TransportError>((status, body))
-    };
+    let answer = exchange(&mut ready, path, body);
     let res = match wait {
         Some(wait) => tokio::time::timeout(wait, answer)
             .await
@@ -616,6 +600,41 @@ async fn post(
     };
     *send = ready;
     Ok(res)
+}
+
+struct CancelOnDrop(Option<h2::SendStream<Bytes>>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if let Some(stream) = &mut self.0 {
+            stream.send_reset(h2::Reason::CANCEL);
+        }
+    }
+}
+
+async fn exchange(
+    ready: &mut Sender,
+    path: &str,
+    body: Bytes,
+) -> Result<(u16, Bytes), TransportError> {
+    if path == REPLAY && body.len() > MAX_BODY {
+        return Err(TransportError::TooLarge(MAX_BODY));
+    }
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("https://{SERVER_NAME}{path}"))
+        .body(())
+        .map_err(io_err)?;
+    let (res, mut stream) = ready
+        .send_request(req, false)
+        .map_err(|e| TransportError::Connect(e.to_string()))?;
+    stream.send_data(body, true).map_err(io_err)?;
+    let mut pending = CancelOnDrop(Some(stream));
+    let res = res.await.map_err(io_err)?;
+    let status = res.status().as_u16();
+    let body = read_body(res.into_body(), answer_limit(path)).await?;
+    pending.0 = None;
+    Ok((status, body))
 }
 
 /// A connection to the member at `addr`, and no request: its TLS and HTTP/2
@@ -673,6 +692,85 @@ pub async fn call_within(
     }
 }
 
+/// One authenticated connection for concurrent forwards to a member, or
+/// a private one for all chunks of a transfer. Connects on first use.
+pub struct Channel {
+    addr: String,
+    cfg: Arc<rustls::ClientConfig>,
+    slots: Semaphore,
+    current: tokio::sync::Mutex<Option<Arc<Session>>>,
+}
+
+struct Session {
+    send: Sender,
+    failed: AtomicBool,
+}
+
+impl Channel {
+    pub fn new(addr: String, cfg: Arc<rustls::ClientConfig>) -> Arc<Self> {
+        Arc::new(Self {
+            addr,
+            cfg,
+            slots: Semaphore::new(MAX_STREAMS as usize),
+            current: tokio::sync::Mutex::default(),
+        })
+    }
+
+    async fn ready(&self) -> Result<(Arc<Session>, Sender), TransportError> {
+        let mut current = self.current.lock().await;
+        if let Some(session) = current.as_ref()
+            && !session.failed.load(Ordering::Relaxed)
+            && let Ok(ready) = session.send.clone().ready().await
+        {
+            return Ok((session.clone(), ready));
+        }
+        *current = None;
+        let (send, _) = connect(&self.addr, self.cfg.clone()).await?;
+        let ready = send.clone().ready().await.map_err(io_err)?;
+        let session = Arc::new(Session {
+            send,
+            failed: AtomicBool::new(false),
+        });
+        *current = Some(session.clone());
+        Ok((session, ready))
+    }
+
+    /// The deadline covers admission, connection setup and the answer.
+    /// Only a closed connection detected before dispatch is replaced.
+    pub async fn call(
+        &self,
+        path: &str,
+        body: Bytes,
+        wait: Duration,
+    ) -> Result<(u16, Bytes), TransportError> {
+        let deadline = tokio::time::Instant::now() + wait;
+        let admit = async {
+            let slot = self.slots.acquire().await.map_err(io_err)?;
+            let (session, ready) = self.ready().await?;
+            Ok::<_, TransportError>((slot, session, ready))
+        };
+        let (_slot, session, mut ready) = match tokio::time::timeout_at(deadline, admit).await {
+            Ok(Ok(stream)) if tokio::time::Instant::now() < deadline => stream,
+            Ok(Err(e)) => return Err(TransportError::Connect(e.to_string())),
+            _ => {
+                return Err(TransportError::Connect(
+                    "request timed out before dispatch".into(),
+                ));
+            }
+        };
+        let answer = tokio::time::timeout_at(deadline, exchange(&mut ready, path, body))
+            .await
+            .unwrap_or_else(|_| Err(io_err("request timed out")));
+        if matches!(
+            answer,
+            Err(TransportError::Io(_) | TransportError::Connect(_))
+        ) {
+            session.failed.store(true, Ordering::Relaxed);
+        }
+        answer
+    }
+}
+
 /// Raft messages to other members: a queue and a connection per member.
 pub struct Links {
     cfg: Arc<rustls::ClientConfig>,
@@ -680,7 +778,7 @@ pub struct Links {
 }
 
 struct Link {
-    addr: Arc<Mutex<String>>,
+    peer: Arc<Mutex<Arc<Channel>>>,
     queue: Arc<Queue>,
     /// Wakes the link's task for a queued message; the task ends when this
     /// goes.
@@ -741,29 +839,31 @@ impl Links {
     /// Where member `id` listens; a new address applies to its next
     /// connection.
     pub fn set_address(&self, id: NodeId, addr: String) {
-        let mut links = self.links.lock().unwrap_or_else(|e| e.into_inner());
+        let mut links = lock(&self.links);
         if let Some(l) = links.get(&id) {
-            *l.addr.lock().unwrap_or_else(|e| e.into_inner()) = addr;
+            let mut peer = lock(&l.peer);
+            if peer.addr != addr {
+                *peer = Channel::new(addr, self.cfg.clone());
+            }
             return;
         }
         let (bell, rung) = mpsc::channel(1);
-        let addr = Arc::new(Mutex::new(addr));
+        let peer = Arc::new(Mutex::new(Channel::new(addr, self.cfg.clone())));
         let queue = Arc::new(Queue::default());
-        tokio::spawn(run_link(
-            id,
-            addr.clone(),
-            self.cfg.clone(),
-            queue.clone(),
-            rung,
-        ));
-        links.insert(id, Link { addr, queue, bell });
+        tokio::spawn(run_link(id, peer.clone(), queue.clone(), rung));
+        links.insert(id, Link { peer, queue, bell });
     }
 
     pub fn address(&self, id: NodeId) -> Option<String> {
-        let links = self.links.lock().unwrap_or_else(|e| e.into_inner());
-        links
-            .get(&id)
-            .map(|l| l.addr.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        let links = lock(&self.links);
+        links.get(&id).map(|l| lock(&l.peer).addr.clone())
+    }
+
+    /// The forwarding channel for this exact member and advertised address.
+    pub fn forwards(&self, id: NodeId, addr: &str) -> Option<Arc<Channel>> {
+        let links = lock(&self.links);
+        let peer = lock(&links.get(&id)?.peer);
+        (peer.addr == addr).then(|| peer.clone())
     }
 
     /// Queues `msg` for member `to`; dropped if its address is unknown or
@@ -886,8 +986,7 @@ impl Drop for Taken<'_> {
 
 async fn run_link(
     id: NodeId,
-    addr: Arc<Mutex<String>>,
-    cfg: Arc<rustls::ClientConfig>,
+    peer: Arc<Mutex<Arc<Channel>>>,
     queue: Arc<Queue>,
     mut rung: mpsc::Receiver<()>,
 ) {
@@ -928,8 +1027,8 @@ async fn run_link(
             conn = send.ready().await.ok();
         }
         if conn.is_none() {
-            let to = addr.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            match connect(&to, cfg.clone()).await {
+            let target = lock(&peer).clone();
+            match connect(&target.addr, target.cfg.clone()).await {
                 Ok((c, _)) => {
                     conn = Some(c);
                     backoff = Duration::from_millis(50);
