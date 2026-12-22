@@ -922,9 +922,18 @@ The input includes the headers and inline body; for a spooled upload only
 the blob reference counts toward the body size. A `504` ends the client
 wait, not the turn or its share of these limits.
 
+After `GATEWAY_TIMEOUT`, repeat an ordinary HTTP request to main only if
+the original carried a nonempty key in `idempotency_header` and the key
+is still valid. Keep the input and key identical. The hint names the
+header, for example `X-Idem`. A repeat waits for the running turn or gets
+its saved response. Without that protection, check `kronik history <actor>`
+first: even adding a key now can run the operation twice. WebSocket and
+SSE opens and preview requests are never deduplicated. For a preview,
+check its request count and samples with `kronik diff show <preview> --json`.
+
 A new request over either limit, or for an actor parked until restart,
 gets `503 UNAVAILABLE` with `Retry-After: 1`. No turn was queued. Retry
-with the same key in the configured header (`Idempotency-Key` by default).
+after the indicated delay, keeping the input and any key in the configured header.
 A retry that joins a pending turn or reads a saved response needs no free slot.
 
 ### [connections]
@@ -1955,8 +1964,10 @@ Add a third voter to tolerate the loss of one.
 Send gateway traffic to any member: a follower of shard 0 forwards it to
 that shard's leader, which hands each request to the member that leads its
 actor's shard. The API socket and `admin_listen` answer only on the leader
-of shard 0. A request that fails with `NOT_LEADER` during an election is
-safe to retry with the same `Idempotency-Key`.
+of shard 0. A request that fails with `NOT_LEADER` during an election
+may have run. Follow the [gateway retry guidance](#gateway): repeat the
+same input and key in the configured header if protected, otherwise check
+history first.
 
 A request's body gets its actor type's limits on every shard: 1 MiB, a
 fixed limit of the gateway, or for a type whose code imports
@@ -1969,8 +1980,8 @@ which carries at most 63 MiB: a larger body is `PAYLOAD_TOO_LARGE`, even
 below the type's upload size. The response comes back the same way, under
 64 MiB with its headers: a larger one, such as a blob that the actor answers
 with, is `PAYLOAD_TOO_LARGE` with the turn's id in `kronik-turn-id`. The
-request ran there, and sending it again with the same `Idempotency-Key` gets
-the same answer.
+request ran there. Repeating the same input with the same unexpired key in
+the configured header gets the same error. An unkeyed retry can run it again.
 
 A follower forwards plain HTTP only. A WebSocket upgrade, or a GET of an SSE
 route, is `NOT_LEADER`: connect those clients to the member that leads shard
@@ -2452,7 +2463,7 @@ and keep a majority available so the snapshots can commit.
 
    The command succeeds once member 2 leads no shard. Its daemon restarts
    when it hands over shard 0. A request in progress on a shard that moves
-   can fail or get no answer: send it again with the same `Idempotency-Key`,
+   can fail or get no answer. Follow the [gateway retry guidance](#gateway)
    as after a failover.
 3. Stop the daemon, do the work and start the daemon again, as often as it
    takes. The drain outlives restarts, and the member gets no shard back.
@@ -4036,8 +4047,8 @@ An upload streams into the store as it arrives. It may pause at most 30
 seconds between bytes, and once `[gateway] upload_rate_grace` (30 s) has
 passed it must average `upload_min_rate` (8 KiB/s) over `upload_rate_window`
 (30 s), else it ends with `408 UPLOAD_TOO_SLOW`; there is no limit on the
-whole body's time. A retry with the same `Idempotency-Key` of a request that
-is running or answered is only hashed: its bytes are not stored again. A
+whole body's time. A repeat with the same key in the configured header while
+the request runs or its answer is saved is only hashed, not stored again. A
 preview's uploads, and the blobs its turns write, go to the preview fork's
 space, `<data_dir>/branches/<fork>/blobs`, up to `[fork] preview_blob_bytes`
 (256 MiB; past it `409 PREVIEW_FULL`), and are deleted with it.
@@ -5101,8 +5112,8 @@ no live effects but one: a fetch without a stub is denied, except a `GET`
 without secret headers to a `[fork] live_allowlist` host whose grant's
 effective delivery class is `replay-safe`, which goes out live. Its
 `crypto.*` calls answer `no recording` (it gets no production
-key), and `secrets.reveal` the placeholder. Its requests are not
-deduplicated by `Idempotency-Key`. Timers its requests set never fire, and
+key), and `secrets.reveal` the placeholder. Its requests are never
+deduplicated, even with a key. Timers its requests set never fire, and
 neither do the timers pending at its fork point. The URL is reachable by
 whoever reaches the gateway, so a preview that may read personal data (the
 proposal's fork reads it, and the creator holds `pii:read`) shows the new
@@ -5143,8 +5154,8 @@ operator meets:
 | `BAD_REQUEST` at start | `kronik.toml` has an unknown key or a bad value | Fix the line the message names (`kronik doctor` checks the file too) |
 | `CERTIFICATE_INVALID` | The TLS certificate has expired, cannot be parsed, its private key is not the one it was issued for, or its files cannot be read (`kronik doctor`'s `tls` or `dns01_hook` check) | Renew it, replace the certificate and its key together, or fix the path and permissions of the PEM files; see [TLS](#tls) |
 | `STORAGE_CORRUPT` | The data directory is inconsistent: `state.db` is ahead of the log or its applied LSN can't be read, a log record can't be read, an applied record in the active segment is damaged (nothing is truncated), or an open turn's begin is in a deleted segment. "state is at lsn N, but the log starts at M (compacted)": see [A start that stops at the log's start](#a-start-that-stops-at-the-logs-start). "state.db has applied lsn N, but the log ends at M": see [record size](#record-size) | Keep the data directory and look at the message; do not edit the log and do not delete segments. For "state.db has applied lsn N, but the log ends at M", the log lost records that were acknowledged: `kronik restore --from <url>` into a new data directory. Moving `state.db` aside and starting again rebuilds it only when the log still holds every acknowledged record |
-| `UNAVAILABLE` | The node stopped after a storage failure (also `/healthz` 503), or an open turn's re-run could not get its recorded prerequisite on three starts | For a storage failure, the daemon exits and systemd restarts it; check the disk (`kronik doctor`'s `disk` check) and the journal. If `SQL apply of <kind/key> at lsn N` reports a full database or an I/O error, free space or fix the I/O problem and restart. The turn is already in the log; do not resend it. For the third start, `history` names the turn and a message or timer input is a dead letter: fix what the turn needs, then resend it (an HTTP request needs a new `Idempotency-Key`) |
-| `GATEWAY_TIMEOUT` | A turn took longer than `[gateway] timeout` | The turn still completes; clients that retry with the same `Idempotency-Key` get its response |
+| `UNAVAILABLE` | The node stopped after a storage failure (also `/healthz` 503), or an open turn's re-run could not get its recorded prerequisite on three starts | For a storage failure, the daemon exits and systemd restarts it; check the disk (`kronik doctor`'s `disk` check) and the journal. If `SQL apply of <kind/key> at lsn N` reports a full database or an I/O error, free space or fix the I/O problem and restart. The turn is already in the log; do not resend it. For the third start, `history` names the turn and a message or timer input is a dead letter: fix what the turn needs, then resend it (a keyed HTTP request needs a new key in the configured header) |
+| `GATEWAY_TIMEOUT` | A turn took longer than `[gateway] timeout` | The turn still completes. For [keyed HTTP on main](#gateway), repeat the original input and key in the configured header before expiry. Otherwise, including previews and connection opens, check history first |
 | `PAYLOAD_TOO_LARGE` | A message over the kind's message size (1 MiB by default), or a request body over the limit. A kind whose code imports `kronik:actor/blobs` may accept a body up to its upload size (64 MiB by default); a larger body is this code, at once when `Content-Length` says so | Send less data, or raise the limit with `kronik limits set <kind> --upload-size` or `--message-size` |
 | `TURN_TOO_LARGE` | In `history` or a dead letter: a turn needed more than one log record (128 MiB) for its effects, writes, messages, SQL changes and output, or buffered more host data (guest logs, stdout/stderr, state writes, messages, timers) than the kind's memory limit allows, so it failed instead of committing; an HTTP client got `TURN_FAILED` | Split the work over several turns; see [record size](#record-size). The record limit is fixed, but `kronik limits set <kind> --memory <size>` raises the host-buffer budget (ADR 0149) |
 | `ERASURE_BLOCKED` | `kronik privacy erase` would delete a row that another subject's row references, or a turn that runs changes such rows | Nothing was erased. Remove the reference, or let the turn end, and erase again: see [An erasure that a row blocks](#an-erasure-that-a-row-blocks) |
@@ -5379,9 +5390,10 @@ which.
   a failed message or timer is a dead letter. A handler that handles the error
   commits and answers as it chooses. The request is not answered 503, and the
   secret no longer leaves a turn open to run again at the next start.
-- A client that repeats the request with the same `Idempotency-Key` gets the
-  recorded answer until `[gateway] idempotency_ttl` has passed, and nothing is
-  sent. To try again, use a new key. For a dead letter, wait until the backend
+- Repeating the same HTTP request to main with the same key in the configured
+  header gets the recorded answer until `[gateway] idempotency_ttl` has
+  passed, and nothing is sent. To try again, use a new key. For a dead
+  letter, wait until the backend
   answers, then `kronik dead-letters resend ID --reason "..."`.
 - The log has one warning, `secret fetch failed`, with the name of the secret,
   the id of the backend, the version asked for (`current`, or the provider's

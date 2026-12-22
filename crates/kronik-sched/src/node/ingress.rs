@@ -167,9 +167,10 @@ impl Node {
         let withheld = || {
             ApiError::new(
                 ErrorCode::Unavailable,
-                "the request with this Idempotency-Key finished while its body was read, and its \
-                 saved response expired; send the request again",
+                "the request with this key finished while its body was read, and its \
+                 saved response expired",
             )
+            .with_hint("Check the actor's history before retrying. The expired key no longer prevents a second turn.")
         };
         // The log requires a body (an empty one for bodiless requests); a
         // record without one could be written but not read back.
@@ -222,7 +223,7 @@ impl Node {
         if let Some(e) = inflight.get(&entry) {
             // A turn re-run after an upgrade carries its version-3 hash.
             if !same_request(&e.request_hash) {
-                return Err(reused(&entry.1));
+                return Err(ErrorCode::IdempotencyKeyReused.into());
             }
             return Ok(Ingress::Joined(e.waiter.clone()));
         }
@@ -249,7 +250,7 @@ impl Node {
             let now = self.env.clock.wall_ms().max(self.clock.high_water());
             if row.logical_time_ms.saturating_add(ttl) > now {
                 if !same_request(&row.request_hash) {
-                    return Err(reused(&entry.1));
+                    return Err(ErrorCode::IdempotencyKeyReused.into());
                 }
                 let mut outcome = row.outcome;
                 self.unseal_response(&mut outcome);
@@ -310,13 +311,6 @@ impl Node {
             waiter.complete(r);
         });
     }
-}
-
-fn reused(key: &str) -> ApiError {
-    ApiError::new(
-        ErrorCode::IdempotencyKeyReused,
-        format!("Idempotency-Key {key:?} was used for a different request"),
-    )
 }
 
 #[cfg(test)]

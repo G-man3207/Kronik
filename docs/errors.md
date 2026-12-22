@@ -694,13 +694,17 @@ See also: [`turn`](concepts/glossary.md#turn), [`dead-letters`](concepts/glossar
 
 HTTP status 504, milestone M1. The turn outlived the gateway timeout.
 
-Default hint: The turn still completes; repeat the request with the same Idempotency-Key to get its response.
+Default hint: Check the actor's history before retrying. The turn can still commit, and a retry may run the operation twice.
 
-The gateway answers only after the turn commits. This turn took longer than the gateway timeout (30 seconds by default, `timeout` under `[gateway]`), so the client got 504, but the turn still completes. This code exists because a slow turn has neither failed nor been lost: the client must know that the request may still take effect.
+The gateway stopped waiting after `[gateway] timeout` (30 seconds by default). The 504 does not cancel the turn. It can still commit.
 
-To fix it, repeat the request with the same `Idempotency-Key`, if the original carried one: after commit the repeat gets the stored response, and while the original still runs the repeat waits for it. Without a key, check the actor's history before sending again, or the request may run twice:
+For an ordinary HTTP request to main, the retry hint names the header if the gateway accepted a key. Repeat the original request with the same input and the same nonempty key in that header (`[gateway] idempotency_header`, default `Idempotency-Key`). The repeat waits for the running turn or returns its saved response. After `idempotency_ttl` (24 hours by default), the same key can start another turn.
+
+Without an accepted key, or if it may have expired, check the actor's history before retrying. Adding a key now cannot prevent a second turn. A missing result does not mean the turn stopped:
 
     kronik history billing/acme
+
+Previews and WebSocket or SSE opens are never deduplicated, even with a key. Check the actor's history for an open. For a preview, inspect its own request count and samples with `kronik diff show <preview> --json`, not main's history.
 
 See also: [`IDEMPOTENCY_IN_FLIGHT`](#idempotency_in_flight), [`turn`](concepts/glossary.md#turn).
 
@@ -750,11 +754,11 @@ See also: [`CAPABILITY_NOT_GRANTED`](#capability_not_granted), [`capability`](co
 
 HTTP status 409, milestone M1. The original request with this key is still running.
 
-Default hint: Retry later with the same Idempotency-Key and the same request.
+Default hint: Repeat the original request with the same input and the same key in the configured idempotency header before the key expires.
 
-A request repeated an `Idempotency-Key` while the original request with that key was still running. The repeat waited for the original until the gateway timeout and then got this code. The original still completes.
+A repeat with the same key in `[gateway] idempotency_header` (`Idempotency-Key` by default) waited for the original request until the gateway timeout. The original still completes.
 
-To fix it, retry later with the same key and the same request. Once the original has committed, the repeat gets the stored response and creates no new turn. Keys are stored per actor, for 24 hours by default.
+Repeat the original request with the same input and key in that header. Once the original commits, the repeat gets the stored response without a new turn until `idempotency_ttl` expires (24 hours by default). After that, check history before retrying.
 
 See also: [`GATEWAY_TIMEOUT`](#gateway_timeout), [`IDEMPOTENCY_KEY_REUSED`](#idempotency_key_reused).
 
@@ -762,9 +766,9 @@ See also: [`GATEWAY_TIMEOUT`](#gateway_timeout), [`IDEMPOTENCY_KEY_REUSED`](#ide
 
 HTTP status 422, milestone M1. The key was already used for a different request.
 
-Default hint: Use a new Idempotency-Key for a different request.
+Default hint: For a new operation, use a new key in the configured idempotency header. For a retry, keep the original key and input.
 
-The `Idempotency-Key` was already used for this actor with a different request. Keys apply per actor and are stored with the response for 24 hours by default, so one key stands for exactly one request.
+The key in `[gateway] idempotency_header` (`Idempotency-Key` by default) was already used for this actor with a different request. Keys apply per actor and are stored with the response for 24 hours by default.
 
 Typical causes: a client that reuses keys, or a retry that differs from the original, for example a new timestamp in the body.
 
@@ -1013,9 +1017,11 @@ See also: [`isolation-level`](concepts/glossary.md#isolation-level).
 
 HTTP status 503, milestone M16. This cluster member does not lead the log the request needs.
 
-Default hint: Retry shortly, or send the request to the leader that the message names.
+Default hint: If the request may have run, check history before retrying. Otherwise retry shortly or use the leader named in the message.
 
-A cluster member (M16) that follows forwards gateway requests to the member that leads shard 0 and runs the node, and that member sends a request for another shard's actor to that shard's leader. A member answers with this code when it cannot: no leader is known, or the leader has not been heard from within an election timeout (an election is under way, or this member cannot reach a majority); the leader's gateway cannot be reached; or the leader stopped leading, or stopped answering, while it held the request. A member that loses its leadership while it holds a request answers it with this code as it steps down. A forward never waits longer than an election timeout (one second) for a leader it no longer hears from. A TLS handshake failure on the hop to the leader's gateway is `UNAVAILABLE`, not this code: the leader is still leading (ADR 0182). A request that was forwarded and then failed may still have been carried out; send it again with the same `Idempotency-Key` to get its result instead of running it twice.
+A cluster member (M16) that follows forwards gateway requests to the member that leads shard 0 and runs the node, and that member sends a request for another shard's actor to that shard's leader. A member answers with this code when it cannot: no leader is known, or the leader has not been heard from within an election timeout (an election is under way, or this member cannot reach a majority); the leader's gateway cannot be reached; or the leader stopped leading, or stopped answering, while it held the request. A member that loses its leadership while it holds a request answers it with this code as it steps down. A forward never waits longer than an election timeout (one second) for a leader it no longer hears from. A TLS handshake failure on the hop to the leader's gateway is `UNAVAILABLE`, not this code: the leader is still leading (ADR 0182).
+
+A forwarded request may have run. For ordinary HTTP to main with a still-valid key, repeat the same input with the same key in `[gateway] idempotency_header` (`Idempotency-Key` by default). Otherwise check history first: a retry can run it twice.
 
 A follower forwards plain HTTP only. A WebSocket upgrade, or a GET that an SSE route answers, is this code: connect those clients to the member that leads shard 0. A hop that sends no response headers within the gateway timeout plus 5 s, or whose response body sends nothing for 10 s, is also this code. The leader may still be leading.
 
@@ -1043,7 +1049,7 @@ To fix it, send less data, or raise the actor type's limits with `kronik limits 
 
 On a cluster of more than one shard, a request for an actor whose shard another member leads crosses the cluster port with its body read whole, and that port carries at most 63 MiB of body. A larger body gets this code even below the type's upload size, and the message says the request was for another member's shard. Send less data in one request.
 
-The response to such a request comes back over that port too, which carries less than 64 MiB of it. A larger response, such as a blob of the type's upload size that the actor answers with, gets this code from the member that leads the actor's shard, with the turn's id in the `kronik-turn-id` header; that member does not read the blob for it. The request ran: sending it again with the same `Idempotency-Key` gets the same answer, and without one runs it again. A read of an actor or a turn on that shard, a resend of one of its dead letters, and a call or `kronik send` to one of its actors get this code too when their answer does not fit, rather than `NOT_LEADER` or `UNAVAILABLE`, and the call or message is not sent again. Have the actor answer with less at once. For a shard that the leader of shard 0 also leads, the response streams as on one node.
+The response to such a request comes back over that port too, which carries less than 64 MiB of it. A larger response, such as a blob of the type's upload size that the actor answers with, gets this code from the member that leads the actor's shard, with the turn's id in the `kronik-turn-id` header; that member does not read the blob for it. The request ran: repeating the same input with the same unexpired key in the configured idempotency header gets the same error. Without that protection a retry can run it again. A read of an actor or a turn on that shard, a resend of one of its dead letters, and a call or `kronik send` to one of its actors get this code too when their answer does not fit, rather than `NOT_LEADER` or `UNAVAILABLE`, and the call or message is not sent again. Have the actor answer with less at once. For a shard that the leader of shard 0 also leads, the response streams as on one node.
 
 A message, a call or `kronik send` for an actor on a shard that another member leads crosses that port too, which takes at most 64 MiB of them at once. Messages go in batches under that. One that alone is larger, which only a `message_bytes` limit raised to about 64 MiB or more allows, gets this code and is not sent: a call or `kronik send` returns it, and a message that an actor sent is logged as refused by the sending member, keeps its mailbox row, and does not hold back the messages after it. Send less data in one message, or pass a blob (M25), which crosses the port in chunks of its own.
 
@@ -1051,7 +1057,7 @@ When another member leads the shard, a read of an actor, a turn or a page of dea
 
 For a `foreign://` call to another member, the encoded request and response must each fit in 64 MiB, including headers and framing. A size refusal reaches the actor as `too-large` and appears in history as `too_large`. The sandbox has already run if its response was too large. Retrying can repeat its work. Return less data per call. The same port limit applies to requests and answers between members for connections and privacy operations.
 
-A follower forwarding a request to the leader's gateway refuses a response larger than 64 MiB with this code and does not keep reading it. The leader may already have answered. Send that request to the member that leads shard 0 to receive it.
+A follower forwarding a request to the leader's gateway refuses a response larger than 64 MiB with this code and does not keep reading it. The leader may already have answered. For a keyed HTTP request to main, repeat the same input and key in the configured header on shard 0's leader before the key expires. Otherwise check history before retrying.
 
 Shard 0's leader reads the records of a shard that another member leads for a page of `GET /v1/events` and for a webhook of that shard's source. That answer may hold one record of the log's 128 MiB record limit. A larger answer gets this code rather than `NOT_LEADER`, and the webhook's stream waits at that record, with this code as its last error in `kronik events webhooks status`, until a replay or a restart instead of asking for it again.
 
@@ -1414,7 +1420,7 @@ On a node restored from a bucket, a built-in secret version that was set after t
 
 Data written by v0.3.0 or older certifies after an upgrade, its old snapshots included (ADR 0164). If a `secret-reveal` grant or a foreign actor's secret was ever configured and its log no longer starts at LSN 1, it certifies only if a finished certification read the records that retention removed (`secret-coverage.json` notes how far): otherwise the records that showed which versions reached an actor are gone, and the reads that scrub answer this code for good. "Upgrading from v0.3.0 or older" in the operations guide describes it.
 
-An effect of a turn that needs a secret that is not cached and cannot be had gets this code as its error: the backend did not answer within `[secrets] fetch_timeout`, or it refused (bad credentials, an answer Kronik cannot use), or the configuration no longer has the backend the link names. The guest is told the same in each case; the log line `secret fetch failed` names the secret, the backend and the reason (`unavailable`, `denied`, `invalid` or `binding`). The request is not answered with a 503 and the turn is not left open: the error is recorded in the turn before the guest sees it, as for a network error (`http.fetch` fails with `network`, `crypto.*` and `secrets.reveal` with a denial), and nothing is sent. The guest decides: a handler that fails ends the turn as failed (`TURN_FAILED`; a failed message or timer is a dead letter), one that handles the error commits. A request repeated with the same `Idempotency-Key` gets the recorded answer, so use a new key to try again, or resend the dead letter with `kronik dead-letters resend` once the cause is fixed. A failure is remembered for 5 s, so right after the backend is back an effect can still fail for up to 5 s. In a cluster of several shards (M16), an effect on a shard above 0 gets this code too when the leader of shard 0 does not answer within `[secrets] fetch_timeout` for a value that only it has, such as an external secret's (ADR 0178).
+An effect of a turn that needs a secret that is not cached and cannot be had gets this code as its error: the backend did not answer within `[secrets] fetch_timeout`, or it refused (bad credentials, an answer Kronik cannot use), or the configuration no longer has the backend the link names. The guest is told the same in each case; the log line `secret fetch failed` names the secret, the backend and the reason (`unavailable`, `denied`, `invalid` or `binding`). The request is not answered with a 503 and the turn is not left open: the error is recorded in the turn before the guest sees it, as for a network error (`http.fetch` fails with `network`, `crypto.*` and `secrets.reveal` with a denial), and nothing is sent. The guest decides: a handler that fails ends the turn as failed (`TURN_FAILED`; a failed message or timer is a dead letter), one that handles the error commits. Repeating the same HTTP input on main with the same unexpired key in the configured idempotency header gets the recorded answer, so use a new key to try again, or resend the dead letter with `kronik dead-letters resend` once the cause is fixed. A failure is remembered for 5 s, so right after the backend is back an effect can still fail for up to 5 s. In a cluster of several shards (M16), an effect on a shard above 0 gets this code too when the leader of shard 0 does not answer within `[secrets] fetch_timeout` for a value that only it has, such as an external secret's (ADR 0178).
 
 A foreign actor's start gets its secrets the same way: a linked name with no usable cached value whose backend does not answer fails the start with this code, and the supervisor retries with its backoff. The daemon's log says `foreign actor failed to start`, and a call to the actor gets `FOREIGN_UNAVAILABLE` with this code in its message. `kronik foreign list` shows it too, but it is a read that scrubs: in an outage it answers this code itself once the inventory is older than `[secrets] refresh`. `kronik foreign add --secret` answers this code as well. In a fork, an unmatched `crypto.*` under a `compute` grant of a name linked at the fork point is denied with this code when the node holds no value of it for that link, because a fork never fetches; the diff marks it unverifiable. `kronik doctor` (check `secrets`) and `kronik secret backends` show which backend failed and which linked names have no cached value.
 
@@ -1617,7 +1623,7 @@ From `kronik cluster join`, with a message that shard 0 has no leader ready to a
 
 From `kronik node drain`, with a message that no other member can take over a shard, the drain would leave that shard with the member (M17). The message names the shards and what is wrong with each other member: it does not answer, has not caught up, or is drained itself. Nothing was written. Start or repair the member it names, or end its drain, and run the command again. A member that runs a version without drains has to be updated first. With a message that shard 0 has no leader, neither a drain nor its end could be recorded, and nothing was written: a leader needs a majority of shard 0's voters, so start the members that the message names. With a message that the member is drained but not every shard has moved, the drain is recorded and the members go on with it: run the same command again to wait for it, or end the drain with `--end`. With a message that the drain could not be confirmed, shard 0 had no leader that answered. The drain may be recorded all the same, and running the same command again is safe.
 
-From the gateway, when the message says no turn was queued, the actor or node has too many unfinished HTTP turns or too many bytes of input, or the actor is waiting for recovery at the next start. Retry after `Retry-After` with the same `Idempotency-Key`. A timeout does not free capacity: the original turn still runs. Joining it or reading its saved answer needs no extra capacity. If the actor needs recovery, check the daemon log and fix the cause before restarting.
+From the gateway, when the message says no turn was queued, the actor or node has too many unfinished HTTP turns or too many bytes of input, or the actor is waiting for recovery at the next start. Retry after `Retry-After`, keeping the same input and any key in the configured idempotency header. A timeout does not free capacity: the original turn still runs. Joining it or reading its saved answer needs no extra capacity. If the actor needs recovery, check the daemon log and fix the cause before restarting.
 
 From the API, on the Unix socket, the TCP API or the TLS admin listener, with a message that request bodies on this listener are limited to 256 MiB at once, the listener's other requests already hold that much: the bodies it is reading or handling (ADR 0199). A body's declared `Content-Length` counts before any of it is read, and a chunked body's chunks as they arrive. The request was refused before its body was buffered, and nothing ran. Retry shortly, once the other large requests, such as deployments, have finished. A request without a body, such as a GET, is not refused this way.
 
@@ -1631,7 +1637,7 @@ From a replay (a proposal, `kronik replay`, a preview, a message into a fork) or
 
 As the outcome of an actor's call turn (input source `CALL`) that a start wrote, it means the daemon stopped while the call waited for its callee, after its caller had timed out: the call never ran. Its caller had already failed or gone on without the answer. A compensation the call carried is not sent, and nothing is orphaned. If the change still matters, send it again.
 
-As the outcome of an open turn's re-run, on three starts, it means the prerequisite the turn recorded did not become available during any start's retries. The host closed the turn as failed under its own execution id, with the effects it had recorded, instead of running it ahead of that actor's inputs at every start and keeping its begin's log segment from retention. The failed turn's message counts the starts. A message or timer input other than a call's is in dead letters; an HTTP input is recorded under its `Idempotency-Key`. Fix what the turn needs, then resend the dead letter (a new root input) or make the HTTP request with a new key. A recorded secret value that is still unavailable (`SECRET_UNAVAILABLE`) is not closed this way: the turn waits for it without bound, because the value is part of its record.
+As the outcome of an open turn's re-run, on three starts, it means the prerequisite the turn recorded did not become available during any start's retries. The host closed the turn as failed under its own execution id, with the effects it had recorded, instead of running it ahead of that actor's inputs at every start and keeping its begin's log segment from retention. The failed turn's message counts the starts. A message or timer input other than a call's is in dead letters; a keyed HTTP input is recorded under its key from the configured idempotency header. Fix what the turn needs, then resend the dead letter (a new root input) or make the HTTP request with a new key. A recorded secret value that is still unavailable (`SECRET_UNAVAILABLE`) is not closed this way: the turn waits for it without bound, because the value is part of its record.
 
 ## UPLOAD_TOO_SLOW
 

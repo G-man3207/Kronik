@@ -146,10 +146,11 @@ Secrets arrive with M2.
   in the turn before the guest sees it, and the guest decides: a handler
   that fails ends the turn as failed (a message or timer becomes a dead
   letter), one that handles the error commits. The caller is not answered
-  with a 503, and no turn is left open to run at the next start. A client
-  that repeats the request with the same `Idempotency-Key` gets the recorded
-  answer back until `[gateway] idempotency_ttl` has passed; use a new key to
-  try again. A fork replays the recorded error and never asks the backend. See
+  with a 503, and no turn is left open to run at the next start. Repeating
+  the same HTTP request to main with the same key in the configured header
+  gets the recorded answer until `[gateway] idempotency_ttl` has passed;
+  use a new key to try again. A fork replays the recorded error and never
+  asks the backend. See
   [A turn whose effect cannot get its secret](operations.md#a-turn-whose-effect-cannot-get-its-secret).
 - **Reveal.** `secrets.reveal` returns a raw value only with the capability
   `secret-reveal:<name>`. In a fork it returns the placeholder

@@ -291,15 +291,21 @@ kronik limits show --kind counter
 
 ## GATEWAY_TIMEOUT
 
-An admitted fixture turn outlives the gateway's wait. The turn can still
-commit; retry with the same ingress idempotency key and identical input.
+An admitted turn outlives the gateway's wait. It can still commit. With
+`[gateway] idempotency_header = "X-Idem"`, repeat this request to main
+unchanged before the key expires, **only if the original used this key**:
 
 ```http
 POST /counter/a/increment HTTP/1.1
 Host: fixture
-Idempotency-Key: fixture-retry-1
+X-Idem: fixture-retry-1
 Content-Length: 0
 ```
+
+If the original lacked `X-Idem` or sent only the default `Idempotency-Key`,
+check `kronik history counter/a` first. A retry can increment twice.
+WebSocket and SSE opens and previews are never deduplicated. Check the
+preview's own history with `kronik diff show <preview> --json`.
 
 ## HTTP_HOST_REFUSED
 
@@ -329,8 +335,9 @@ kronik grant fetcher http:rates.example.com --reason "allow the fixture rates se
 
 ## IDEMPOTENCY_IN_FLIGHT
 
-Repeat a fixture idempotency key while its original turn remains in flight.
-Wait for that actual outcome and retry the same input, not a fresh key.
+With the default header, repeat a key while the original turn is running.
+If the wait times out, retry the same input and key in the configured
+header before the key expires.
 
 ```http
 POST /counter/a/increment HTTP/1.1
@@ -341,8 +348,9 @@ Content-Length: 0
 
 ## IDEMPOTENCY_KEY_REUSED
 
-Reuse an accepted key for different input bytes. A distinct operation needs
-its own key; changing the key is not permission to duplicate an uncertain one.
+With the default header, reuse an accepted key for different input bytes.
+A distinct operation needs its own key in the configured header; changing
+the key is not permission to duplicate an uncertain operation.
 
 ```http
 POST /counter/a/increment HTTP/1.1
@@ -473,8 +481,9 @@ Host: kronik
 ## NOT_LEADER
 
 A cluster member that follows cannot forward a gateway request: an election is
-under way, or the leader cannot be reached. Retry with the same
-`Idempotency-Key`, and check that a majority of the members reach each other.
+under way, or the leader cannot be reached. Check that a majority of the
+members reach each other. For keyed HTTP to main, repeat the same input
+and key in the configured header before expiry. Otherwise check history first.
 
 ```sh
 kronik cluster status --config /etc/kronik/kronik.toml
