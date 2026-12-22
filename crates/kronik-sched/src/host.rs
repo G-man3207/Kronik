@@ -108,7 +108,7 @@ pub struct SqlTurn {
     store: Arc<Store>,
     name: String,
     opts: TurnOpts,
-    db: Option<Arc<Mutex<SqlActor>>>,
+    db: Option<sql::SqlLease>,
 }
 
 impl SqlTurn {
@@ -121,10 +121,11 @@ impl SqlTurn {
         }
     }
 
-    fn begin(&mut self) -> Result<Arc<Mutex<SqlActor>>, SqlHostError> {
-        if let Some(db) = &self.db {
-            return Ok(db.clone());
-        }
+    fn begin(&mut self) -> Result<&sql::SqlLease, SqlHostError> {
+        let slot = match &mut self.db {
+            Some(db) => return Ok(db),
+            slot @ None => slot,
+        };
         let db = self
             .store
             .sql
@@ -133,8 +134,7 @@ impl SqlTurn {
         lock(&db)
             .begin_turn(&self.opts)
             .map_err(|e| SqlHostError::Host(format!("begin SQL turn of {}: {e}", self.name)))?;
-        self.db = Some(db.clone());
-        Ok(db)
+        Ok(slot.insert(db))
     }
 
     /// Whether the turn has used its SQL database.
@@ -207,8 +207,8 @@ impl SqlHandle {
         subject: Option<&str>,
         f: impl FnOnce(&mut SqlActor) -> sql::SqlResult<T>,
     ) -> Result<Result<T, SqlError>, SqlHostError> {
-        let db = lock(&self.0).begin()?;
-        let mut g = lock(&db);
+        let mut turn = lock(&self.0);
+        let mut g = lock(turn.begin()?);
         g.set_subject(subject);
         match f(&mut g) {
             Ok(v) => Ok(Ok(v)),
@@ -264,7 +264,7 @@ mod tests {
         };
         let actor = ActorRef::parse("notes/n").unwrap();
         let mut turn = SqlTurn::new(Store::memory().unwrap(), &actor, opts);
-        let db = turn.begin().unwrap();
+        let db = turn.begin().unwrap().clone();
         let before = lock(&db).canonical_hash().unwrap();
         // Make scrub fail deterministically: the replacement breaks CHECK.
         lock(&db)

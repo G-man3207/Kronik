@@ -3470,6 +3470,54 @@ fn a_small_pool_still_evicts_when_nothing_asks_it_to_grow() {
 }
 
 #[test]
+fn eviction_visits_only_the_oldest_unpinned_actor() {
+    for capacity in [8, 512] {
+        let pool = SqlPool::new(Arc::new(MemOpener), capacity);
+        let pinned: Vec<_> = (0..capacity - 2)
+            .map(|i| pool.get(&format!("notes/{i}")).unwrap())
+            .collect();
+        drop(pool.get("notes/hot").unwrap());
+        drop(pool.get("notes/old").unwrap());
+        drop(pool.get("notes/hot").unwrap());
+        drop(pool.get("notes/new").unwrap());
+
+        assert_eq!(lock(&pool.inner).eviction_visits, 1, "capacity {capacity}");
+        assert!(!pool.exists("notes/old"));
+        assert!(pool.exists("notes/hot"));
+        assert!(pool.exists("notes/new"));
+        let first = pinned[0].clone();
+        drop(pinned);
+        drop(pool.get("notes/next").unwrap());
+        assert!(pool.exists("notes/0"));
+        assert!(!pool.exists("notes/1"));
+        drop(first);
+        drop(pool.get("notes/last").unwrap());
+        assert!(!pool.exists("notes/0"));
+        assert_eq!(lock(&pool.inner).eviction_visits, 3, "capacity {capacity}");
+    }
+}
+
+#[test]
+fn eviction_waits_for_an_overlay_to_roll_back() {
+    let pool = SqlPool::new(Arc::new(MemOpener), 1);
+    pool.overlay_begin();
+    lock(&pool.get("notes/a").unwrap())
+        .stamp_applied(7)
+        .unwrap();
+    drop(pool.get("notes/b").unwrap());
+    assert_eq!(
+        lock(&pool.get("notes/a").unwrap()).applied_lsn().unwrap(),
+        7
+    );
+    pool.overlay_rollback().unwrap();
+    assert_eq!(
+        lock(&pool.get("notes/a").unwrap()).applied_lsn().unwrap(),
+        0
+    );
+    assert!(!pool.exists("notes/b"));
+}
+
+#[test]
 fn the_live_pool_can_grow_past_256() {
     let pool = SqlPool::for_node(Arc::new(MemOpener));
     let g = pool.inner.lock().unwrap();

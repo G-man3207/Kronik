@@ -369,15 +369,6 @@ impl SqlActor {
             .map_err(sqlite)?;
         Ok(busy == 0)
     }
-
-    /// The size of the database's WAL file; 0 without one (in memory).
-    pub(crate) fn wal_bytes(&self) -> u64 {
-        self.conn
-            .path()
-            .filter(|p| !p.is_empty())
-            .and_then(|p| std::fs::metadata(with_suffix(Path::new(p), "-wal")).ok())
-            .map_or(0, |m| m.len())
-    }
 }
 
 /// Retries when the applied LSN moves between per-database copies.
@@ -2895,7 +2886,7 @@ mod tests {
     }
 
     std::thread_local! {
-        static END_DURING_HASH: std::cell::Cell<Option<Arc<std::sync::Mutex<crate::sql::SqlActor>>>> =
+        static END_DURING_HASH: std::cell::Cell<Option<crate::sql::SqlLease>> =
             const { std::cell::Cell::new(None) };
     }
 

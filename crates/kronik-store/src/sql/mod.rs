@@ -7,8 +7,8 @@ mod ffi;
 mod rewrite;
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Condvar, Mutex};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 
 #[cfg(test)]
 pub(crate) use actor::FailTurnRelease;
@@ -148,7 +148,7 @@ pub fn changeset_rows(cs: &[u8]) -> Result<Vec<RowChange>, String> {
 /// mutex: one actor's `open` does not stall another's `get`.
 pub struct SqlPool {
     opener: Arc<dyn SqliteOpener>,
-    inner: Mutex<PoolInner>,
+    inner: Arc<Mutex<PoolInner>>,
     /// Wakes a `get` waiting on another thread's open of the same actor.
     cv: Condvar,
     /// Set by [`crate::Store::open`] before any actor is opened.
@@ -162,11 +162,71 @@ struct PoolInner {
     /// Grow `capacity` with the actors opened, up to this. `None` keeps the
     /// constructed capacity and evicts past it.
     retain_max: Option<usize>,
-    open: HashMap<String, (u64, Arc<Mutex<SqlActor>>)>,
+    open: HashMap<Arc<str>, u64>,
+    idle: BTreeMap<u64, (Arc<str>, SharedActor)>,
+    busy: HashMap<Arc<str>, SharedActor>,
+    #[cfg(test)]
+    eviction_visits: usize,
     /// Actors with an overlay savepoint, while an overlay is active.
     overlay: Option<std::collections::BTreeSet<String>>,
     /// Actors whose database is being opened outside this mutex.
-    opening: HashSet<String>,
+    opening: HashSet<Arc<str>>,
+}
+
+type SharedActor = Arc<Mutex<SqlActor>>;
+
+/// A pin on an actor database. The database reference drops before the
+/// return to the pool, so the last pin can make it eligible for eviction.
+#[derive(Clone)]
+pub struct SqlLease {
+    db: SharedActor,
+    release: Release,
+}
+
+impl std::ops::Deref for SqlLease {
+    type Target = Mutex<SqlActor>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.db
+    }
+}
+
+impl AsRef<Mutex<SqlActor>> for SqlLease {
+    fn as_ref(&self) -> &Mutex<SqlActor> {
+        &self.db
+    }
+}
+
+#[derive(Clone)]
+struct Release {
+    pool: Weak<Mutex<PoolInner>>,
+    name: Arc<str>,
+}
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        let Some(pool) = self.pool.upgrade() else {
+            return;
+        };
+        let mut g = lock(&pool);
+        let Some(db) = g.busy.get(&self.name) else {
+            return;
+        };
+        if Arc::strong_count(db) != 1 {
+            return;
+        }
+        // A queued erasure lives only on the connection: closing it would drop the delete (#1452).
+        {
+            let actor = lock(db);
+            if actor.has_session() || !actor.conn.is_autocommit() || actor.erasure_deferred() {
+                return;
+            }
+        }
+        if let Some(entry) = g.busy.remove_entry(&self.name) {
+            let tick = g.open[&self.name];
+            g.idle.insert(tick, entry);
+        }
+    }
 }
 
 fn overlay_err(e: String) -> rusqlite::Error {
@@ -196,10 +256,10 @@ impl SqlPool {
     pub fn new(opener: Arc<dyn SqliteOpener>, capacity: usize) -> SqlPool {
         SqlPool {
             opener,
-            inner: Mutex::new(PoolInner {
+            inner: Arc::new(Mutex::new(PoolInner {
                 capacity: capacity.max(1),
                 ..PoolInner::default()
-            }),
+            })),
             cv: Condvar::new(),
             sql_cut: Mutex::new(None),
         }
@@ -232,23 +292,33 @@ impl SqlPool {
         lock(actor).bind_sql_cut(cut);
     }
 
+    fn lease(&self, name: &Arc<str>, db: &SharedActor) -> SqlLease {
+        SqlLease {
+            db: db.clone(),
+            release: Release {
+                pool: Arc::downgrade(&self.inner),
+                name: name.clone(),
+            },
+        }
+    }
+
+    fn busy(&self) -> Vec<SqlLease> {
+        lock(&self.inner)
+            .busy
+            .iter()
+            .map(|(name, db)| self.lease(name, db))
+            .collect()
+    }
+
     /// An erasure is waiting for an open turn on some actor in this pool.
     pub(crate) fn erasure_deferred(&self) -> bool {
-        let open: Vec<Arc<Mutex<SqlActor>>> = {
-            let g = lock(&self.inner);
-            g.open.values().map(|(_, a)| Arc::clone(a)).collect()
-        };
-        open.iter().any(|a| lock(a).erasure_deferred())
+        self.busy().iter().any(|a| lock(a).erasure_deferred())
     }
 
     /// An erasure whose delete failed is queued on some actor in this pool,
     /// and no turn holds it: it waits for a retry, not for a turn (#1662).
     pub(crate) fn erasure_failed(&self) -> bool {
-        let open: Vec<Arc<Mutex<SqlActor>>> = {
-            let g = lock(&self.inner);
-            g.open.values().map(|(_, a)| Arc::clone(a)).collect()
-        };
-        open.iter().any(|a| lock(a).erasure_failed())
+        self.busy().iter().any(|a| lock(a).erasure_failed())
     }
 
     /// Runs again the deletes that failed deferred erasures left queued on
@@ -258,18 +328,11 @@ impl SqlPool {
     /// while they are queued, so the snapshot interval calls this (#1662).
     /// Returns how many actors' deletes failed again.
     pub fn retry_deferred_erasures(&self) -> usize {
-        let open: Vec<(String, Arc<Mutex<SqlActor>>)> = {
-            let g = lock(&self.inner);
-            g.open
-                .iter()
-                .map(|(name, (_, a))| (name.clone(), Arc::clone(a)))
-                .collect()
-        };
         let mut failed = 0;
-        for (name, actor) in open {
+        for actor in self.busy() {
             if let Err(e) = lock(&actor).retry_deferred_erasures() {
                 tracing::warn!(
-                    actor = name,
+                    actor = %actor.release.name,
                     error = %e,
                     "a deferred erasure failed again; no snapshot is taken until it commits"
                 );
@@ -279,63 +342,88 @@ impl SqlPool {
         failed
     }
 
-    /// The database of `actor` ("kind/key"), opened (and created) on demand.
-    pub fn get(&self, actor: &str) -> rusqlite::Result<Arc<Mutex<SqlActor>>> {
+    fn available(&self, actor: &str) -> MutexGuard<'_, PoolInner> {
         let mut g = lock(&self.inner);
-        loop {
-            g.tick += 1;
-            let tick = g.tick;
-            if let Some((t, a)) = g.open.get_mut(actor) {
-                *t = tick;
-                let a = a.clone();
-                self.finish(&mut g, actor, &a)?;
-                drop(g);
-                self.bind_cut(&a);
-                return Ok(a);
-            }
-            if g.opening.contains(actor) {
-                g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
-                continue;
-            }
-            g.opening.insert(actor.to_owned());
-            break;
+        while g.opening.contains(actor) {
+            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
         }
-        drop(g);
+        g
+    }
 
-        // Exclusive locking: a second open of the same file blocks until the
-        // first connection closes. `opening` lets only one thread reach here.
-        #[cfg(test)]
-        assert!(
-            !crate::apply_lock_held(),
-            "SQL open of {actor} ran under the apply lock"
-        );
-        let opened = SqlActor::open(self.opener.as_ref(), actor);
+    fn checkout(&self, g: &mut PoolInner, actor: &str) -> Option<SqlLease> {
+        let tick = g.open.get(actor)?;
+        if let Some((name, db)) = g.idle.remove(tick) {
+            g.busy.insert(name, db);
+        }
+        let (name, db) = g.busy.get_key_value(actor)?;
+        Some(self.lease(name, db))
+    }
 
-        let mut g = lock(&self.inner);
-        g.opening.remove(actor);
-        let a = match opened {
-            Ok(db) => {
-                g.tick += 1;
-                let tick = g.tick;
-                if let Some((t, existing)) = g.open.get_mut(actor) {
-                    *t = tick;
-                    existing.clone()
-                } else {
-                    let a = Arc::new(Mutex::new(db));
-                    g.open.insert(actor.to_owned(), (tick, a.clone()));
-                    a
-                }
-            }
-            Err(e) => {
-                self.cv.notify_all();
-                return Err(e);
-            }
+    /// The database of `actor` ("kind/key"), opened (and created) on demand.
+    pub fn get(&self, actor: &str) -> rusqlite::Result<SqlLease> {
+        let mut g = self.available(actor);
+        let lease = if let Some(lease) = self.checkout(&mut g, actor) {
+            lease
+        } else {
+            let name: Arc<str> = actor.into();
+            g.opening.insert(name.clone());
+            drop(g);
+            // Exclusive locking: a second open of the same file blocks until the
+            // first connection closes. `opening` lets only one thread reach here.
+            #[cfg(test)]
+            assert!(
+                !crate::apply_lock_held(),
+                "SQL open of {actor} ran under the apply lock"
+            );
+            let opened = SqlActor::open(self.opener.as_ref(), actor);
+            g = lock(&self.inner);
+            g.opening.remove(actor);
+            self.cv.notify_all();
+            let db = Arc::new(Mutex::new(opened?));
+            let lease = self.lease(&name, &db);
+            g.busy.insert(name, db);
+            lease
         };
-        self.cv.notify_all();
-        self.finish(&mut g, actor, &a)?;
+        g.tick += 1;
+        let tick = g.tick;
+        g.open.insert(lease.release.name.clone(), tick);
+        let result = self.finish(&mut g, actor, &lease.db);
         drop(g);
-        self.bind_cut(&a);
-        Ok(a)
+        result?;
+        self.bind_cut(&lease.db);
+        Ok(lease)
+    }
+
+    pub(crate) fn checkpoint_idle(
+        &self,
+        actor: &str,
+        floor: u64,
+    ) -> Result<u64, crate::StoreError> {
+        let checkpoint = |db: &SqlActor, bytes| {
+            if bytes == 0 || db.applied_lsn()? > floor || !db.checkpoint_durable()? {
+                return Ok(0);
+            }
+            Ok(bytes)
+        };
+        let mut g = self.available(actor);
+        if let Some(lease) = self.checkout(&mut g, actor) {
+            drop(g);
+            let db = lock(&lease);
+            return checkpoint(&db, self.opener.wal_bytes(actor)?);
+        }
+        g.opening.insert(actor.into());
+        drop(g);
+        let result = (|| {
+            let bytes = self.opener.wal_bytes(actor)?;
+            if bytes == 0 {
+                return Ok(0);
+            }
+            let db = SqlActor::open(self.opener.as_ref(), actor)?;
+            checkpoint(&db, bytes)
+        })();
+        lock(&self.inner).opening.remove(actor);
+        self.cv.notify_all();
+        result
     }
 
     fn finish(
@@ -360,12 +448,12 @@ impl SqlPool {
     }
 
     pub fn overlay_rollback(&self) -> Result<(), String> {
-        let open: Vec<Arc<Mutex<SqlActor>>> = {
+        let open: Vec<_> = {
             let mut g = lock(&self.inner);
             let touched = g.overlay.take().unwrap_or_default();
             touched
                 .iter()
-                .filter_map(|k| g.open.get(k).map(|(_, a)| a.clone()))
+                .filter_map(|k| self.checkout(&mut g, k))
                 .collect()
         };
         for a in open {
@@ -383,9 +471,8 @@ impl SqlPool {
     /// A crash of the process that keeps the databases: every turn in
     /// progress is rolled back, as SQLite does when a connection dies.
     pub fn abort_turns(&self) {
-        let g = lock(&self.inner);
-        for (_, db) in g.open.values() {
-            lock(db).abort_turn();
+        for db in self.busy() {
+            lock(&db).abort_turn();
         }
     }
 
@@ -393,16 +480,10 @@ impl SqlPool {
     /// these so the delete is deferred until the turn ends (#196). Names
     /// only: this does not create a database.
     pub(crate) fn open_sessions(&self) -> Vec<String> {
-        let open: Vec<_> = {
-            let g = lock(&self.inner);
-            g.open
-                .iter()
-                .map(|(name, (_, db))| (name.clone(), db.clone()))
-                .collect()
-        };
-        open.into_iter()
-            .filter(|(_, db)| lock(db).has_session())
-            .map(|(name, _)| name)
+        self.busy()
+            .into_iter()
+            .filter(|db| lock(db).has_session())
+            .map(|db| db.release.name.to_string())
             .collect()
     }
 }
@@ -413,20 +494,18 @@ fn evict(g: &mut PoolInner) {
     {
         g.capacity = g.open.len().min(max).max(g.capacity);
     }
-    if g.open.len() <= g.capacity || g.overlay.is_some() {
+    if g.overlay.is_some() {
         return;
     }
-    // A queued erasure lives only on the connection: closing it would drop the delete (#1452).
-    let mut idle: Vec<(u64, String)> = g
-        .open
-        .iter()
-        .filter(|(_, (_, a))| Arc::strong_count(a) == 1 && !lock(a).erasure_deferred())
-        .map(|(k, (t, _))| (*t, k.clone()))
-        .collect();
-    idle.sort_unstable();
-    let excess = g.open.len() - g.capacity;
-    for (_, k) in idle.into_iter().take(excess) {
-        g.open.remove(&k);
+    while g.open.len() > g.capacity {
+        #[cfg(test)]
+        {
+            g.eviction_visits += 1;
+        }
+        let Some((_, (name, _db))) = g.idle.pop_first() else {
+            break;
+        };
+        g.open.remove(&name);
     }
 }
 

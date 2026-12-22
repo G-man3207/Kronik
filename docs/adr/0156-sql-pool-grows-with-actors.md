@@ -55,3 +55,19 @@ used, plus two descriptors each. Raising `LimitNOFILE` raises the cap.
 Revisit if actor counts reach the 100k the page-store VFS in ADR 0005 was
 deferred for, or if the 1024 left for the rest of the process is no longer
 enough for the log.
+
+## Amendment (2026-12-22): evict from the idle connections only
+
+At the shipped limit the pool holds 32,256 actors. Sorting their names by
+last use to close one connection stalled all SQL turns on the pool mutex
+(#2472). Instead the pool keeps idle connections ordered by the last request
+for each one. The last pin to drop returns a connection to that order unless
+it still has a session, a transaction or a queued erasure. This costs a tree
+update on checkout and return, but even a long run of pinned actors costs
+nothing to skip on eviction. An overlay still suspends eviction.
+
+The idle WAL pass (ADR 0005) does not count as a request. It checks the WAL
+size before opening a cold database, skips a missing or empty WAL and
+closes a cold connection before releasing the same per-actor reservation
+that a normal open takes. This costs at most one temporary connection at a
+time and keeps a scan larger than the pool from replacing the working set.

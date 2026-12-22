@@ -39,6 +39,11 @@ until the v1.0 compatibility promise takes effect.
   and `outcome=error`. The pull request gets a failing `Kronik proposal`
   check on its head commit and an updated comment unless comments are off.
 
+- **A full SQL pool no longer sorts every connection on a miss (#2472).**
+  Opening a cold actor closes the least recently used eligible connection.
+  The idle checkpoint pass skips empty or missing WALs and leaves recently
+  used connections in the pool.
+
 - **The CLI and `kronik mcp` use the socket in `KRONIK_CONFIG` (#2453).**
   Without an endpoint override, `propose` could read replay defaults from
   one installation and submit the proposal to another. The client now
