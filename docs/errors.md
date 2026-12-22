@@ -1034,6 +1034,8 @@ If a shard above 0 has no leader despite a reachable majority, check the members
 
 If `kronik dead-letters resend` could not connect to the shard's leader or the member refused the request before it started, retry once the leader is reachable. If the message says the resend may have run, check the `RESENT AS` column in `kronik dead-letters list` before trying again. A dry run never sends the letter and is safe to repeat.
 
+When a real resend's reply from another shard is lost, the API sets `Kronik-Resend-Outcome: unknown`. In the admin UI, refresh Dead letters and check **Resent as** before trying again.
+
 ## PAYLOAD_TOO_LARGE
 
 HTTP status 413, milestone M1. The body or message is over the limit.

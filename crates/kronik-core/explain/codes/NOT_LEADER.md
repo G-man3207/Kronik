@@ -9,3 +9,5 @@ An election takes one to two seconds. If the error persists, run `kronik cluster
 If a shard above 0 has no leader despite a reachable majority, check the members' logs for `starting a shard's node failed; refusing leadership`. A member that logged it still votes but will not lead the shard until it restarts. Fix the reported problem before restarting the member.
 
 If `kronik dead-letters resend` could not connect to the shard's leader or the member refused the request before it started, retry once the leader is reachable. If the message says the resend may have run, check the `RESENT AS` column in `kronik dead-letters list` before trying again. A dry run never sends the letter and is safe to repeat.
+
+When a real resend's reply from another shard is lost, the API sets `Kronik-Resend-Outcome: unknown`. In the admin UI, refresh Dead letters and check **Resent as** before trying again.

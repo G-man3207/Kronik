@@ -752,6 +752,12 @@ status: this proposal for an approval or a promotion, the Dead letters view
 for a resend, where a resent letter is marked and shows its new turn.
 A dry run changes nothing and keeps its retry.
 
+If another shard's reply to a real resend is lost, the API returns
+`NOT_LEADER` with `Kronik-Resend-Outcome: unknown`. The UI warns that
+the resend may have been sent and keeps the button disabled. A refusal
+before the resend started also returns `NOT_LEADER`, but without that
+header, and you can retry once the leader is reachable.
+
 Selecting the same dead letter again does not let you resend it while the
 first request is pending or its answer is missing. If the answer was lost,
 choose **Refresh view** after the warning appears. A list loaded while you

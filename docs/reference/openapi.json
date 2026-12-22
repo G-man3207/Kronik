@@ -13173,6 +13173,13 @@
             },
             "description": "An error: the stable error JSON.",
             "headers": {
+              "Kronik-Resend-Outcome": {
+                "description": "The shard's reply was lost. Check the dead letter's resent_as before retrying.",
+                "schema": {
+                  "const": "unknown",
+                  "type": "string"
+                }
+              },
               "Kronik-Turn-Id": {
                 "description": "The resend ran but its reply is unavailable. Do not resend.",
                 "schema": {

@@ -138,7 +138,7 @@ impl ApiShards for Leaderless {
             ApiResponse {
                 status: e.code.http_status(),
                 content_type: "application/json",
-                turn_id: None,
+                resend: None,
                 body: e.to_json().to_string().into_bytes(),
             }
         })

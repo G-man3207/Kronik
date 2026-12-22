@@ -273,7 +273,7 @@
         if ((response.status === 401 || response.status === 403) && version === authVersion) clearAuth();
         const error = new Error(`The API returned an invalid JSON response (HTTP ${response.status}).`);
         if (response.ok) error.unanswered = `its answer (HTTP ${response.status}) could not be read`;
-        else error.turnId = response.headers.get("Kronik-Turn-Id");
+        else error.headers = response.headers;
         throw error;
       }
     }
@@ -286,7 +286,7 @@
       // The stable code too, for a view that acts on one answer (#1187).
       const error = new Error(lines.filter(Boolean).join("\n"));
       error.code = failure?.code;
-      error.turnId = response.headers.get("Kronik-Turn-Id");
+      error.headers = response.headers;
       throw error;
     }
     return data;
@@ -530,16 +530,18 @@
         } catch (error) {
           if (body.dry_run && retired) return;
           const action = form.isConnected ? label : detachedLabel;
-          if (!body.dry_run && error.turnId != null && options.onReplyError) {
-            if (validResendTurn(error.turnId)) {
+          if (!body.dry_run && options.onReplyError && error.headers) {
+            const turnId = error.headers.get("Kronik-Turn-Id");
+            if (validResendTurn(turnId)) {
               completed = true;
-              const status = `${action} completed as ${error.turnId}. Reply unavailable.`;
+              const status = `${action} completed as ${turnId}. Reply unavailable.`;
               if (form.isConnected) report(error, status);
               else keepMutation({ status, error });
-              options.onReplyError(error.turnId);
+              options.onReplyError(turnId);
               return;
             }
-            error.unanswered = "the API returned an invalid resend turn ID";
+            if (turnId !== null) error.unanswered = "the API returned an invalid resend turn ID";
+            else if (error.headers.get("Kronik-Resend-Outcome") === "unknown") error.unanswered = "the reply from the remote shard was lost";
           }
           // A real request without an answer may have changed production, so
           // its form is not offered again until the view is refreshed: a
