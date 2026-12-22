@@ -309,16 +309,21 @@ impl Cluster {
     }
 
     /// Proposes policies on `leader` until its first segment has closed.
+    /// Time stands still meanwhile: with replicas cut off or held, a slow
+    /// follower's fsync would outlast the election timeout and check-quorum
+    /// would depose the leader.
     async fn close_first_segment(&self, leader: NodeId) -> Closed {
         let g = self.group(leader);
         let log = self.dirs[(leader - 1) as usize].path().join("log");
         let mut last = 0;
         let mut n = 0u32;
+        let still = self.net.still.swap(true, Ordering::Relaxed);
         while kronik_log::segment_starts(&log).unwrap().len() < 2 {
             n += 1;
             last = g.propose(policy(n)).await.unwrap();
             assert!(n < 80, "the segment never closed");
         }
+        self.net.still.store(still, Ordering::Relaxed);
         let starts = kronik_log::segment_starts(&log).unwrap();
         Closed {
             start: starts[0],
@@ -421,6 +426,9 @@ async fn elect_commit_deliver() {
     assert!(c.group(follower).propose(policy(2)).await.is_err());
 }
 
+/// Once two replicas are left, time stands still until the new leader's
+/// proposal commits: a slow fsync of its follower would outlast the
+/// election timeout, and check-quorum would depose it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_nodes_writer_commits_at_a_majority_and_stops_with_its_leadership() {
     within(writer_commits_and_stops()).await.expect("in time");
@@ -484,6 +492,7 @@ async fn writer_commits_and_stops() {
     assert!(held.stop().is_lost_leadership(), "{held}");
     let new = c.leader().await;
     assert_ne!(new, leader);
+    c.net.still.store(true, Ordering::Relaxed);
     let lsn = c.group(new).propose(policy(2000)).await.unwrap();
     assert!(lsn >= 25);
     let after = c.records(new).await;
