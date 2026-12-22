@@ -155,6 +155,13 @@ hint:  Start the daemon with `kronik serve --api-socket /run/kronik/api.sock`, o
 docs:  kronik explain UNAVAILABLE
 ```
 
+If the connection breaks or the daemon times out after the CLI starts
+sending a mutation (`POST`, `PUT` or `DELETE`), the CLI reports
+`UNAVAILABLE` and says the request outcome is unknown. Do not retry
+automatically. Check the state or history on the same daemon first.
+For example, after `secret set` or `secret delete`, check `kronik secret
+history <NAME>`: repeating `secret set` can create another version.
+
 The CLI validates ordinary JSON responses before printing the API's
 original object unchanged with `--json`. If a proxy sends HTML with status
 200, the JSON is incomplete, or a required receipt is missing, the CLI

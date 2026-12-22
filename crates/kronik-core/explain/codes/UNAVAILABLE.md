@@ -1,3 +1,5 @@
+If the CLI says the request outcome is unknown, the daemon may have committed the change even though the CLI got no usable reply. Do not retry automatically. Check the state or history on the same daemon first. For `secret set` or `secret delete`, check `kronik secret history <NAME>`; repeating `secret set` can create another version.
+
 If the CLI reports that writing to stdout failed, fix the output destination. A change may already have succeeded. Check the state or history on the same daemon rather than retrying automatically. For `token create`, check `kronik token list`; if the new token is live, revoke it and use a new name. The secret cannot be retrieved.
 
 The daemon cannot serve the request right now: it is starting or shutting down, it stopped accepting turns after a fatal error such as a failed log write, or the data directory's file system is below `[log] disk_reserve`, where new inputs and changes are refused until there is room. This code exists so that clients can tell a temporary state of the daemon from an error in their request.

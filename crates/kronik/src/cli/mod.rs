@@ -962,8 +962,8 @@ impl Ctx {
             timeout,
         )
         .map_err(|f| {
-            let uncertain =
-                method == "POST" && matches!(f, http::Failure::Io(_) | http::Failure::Timeout);
+            let uncertain = !matches!(method, "GET" | "HEAD" | "OPTIONS" | "TRACE")
+                && matches!(f, http::Failure::Io(_) | http::Failure::Timeout);
             let mut error = failure_error(
                 endpoint,
                 f,
@@ -2449,6 +2449,42 @@ mod tests {
             .map(|value| value.get_name().to_owned())
             .collect();
         assert_eq!(accepted, ["openbao", "aws", "gcp", "azure", "pkcs11"]);
+    }
+
+    #[test]
+    fn only_a_mutation_that_could_have_reached_the_daemon_has_an_unknown_outcome() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = silent.local_addr().unwrap();
+        let timeout = std::time::Duration::from_millis(50);
+        for (scheme, method, uncertain) in [
+            ("http", "GET", false),
+            ("https", "PUT", false),
+            ("http", "POST", true),
+            ("http", "PUT", true),
+            ("http", "DELETE", true),
+        ] {
+            let ctx = Ctx {
+                endpoint: Ok(http::Endpoint::parse_url(&format!("{scheme}://{addr}")).unwrap()),
+                token: Ok(None),
+                json: false,
+                explicit_endpoint: true,
+            };
+            let error = ctx
+                .request_within(method, "/", None, None, timeout)
+                .unwrap_err()
+                .api_error();
+            assert_eq!(error.code, ErrorCode::Unavailable, "{error:?}");
+            assert_eq!(
+                error.message.contains("outcome is unknown"),
+                uncertain,
+                "{error:?}"
+            );
+            assert_eq!(
+                error.hint.as_deref() == Some(UNKNOWN_OUTCOME_HINT),
+                uncertain,
+                "{error:?}"
+            );
+        }
     }
 
     /// A request that times out says within how long the daemon had to

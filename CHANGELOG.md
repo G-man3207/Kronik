@@ -218,6 +218,10 @@ until the v1.0 compatibility promise takes effect.
   requesting a dry run or a replay. Both now return `BAD_REQUEST` naming
   the argument. Use `dry_run` and `by_replay`.
 
+- **The CLI warns when a PUT or DELETE reply is lost (#2617).** As for
+  POST, check the result before retrying. Repeating `secret set`, for
+  example, can create a second version.
+
 - **The CLI and `kronik mcp` use the socket in `KRONIK_CONFIG` (#2453).**
   Without an endpoint override, `propose` could read replay defaults from
   one installation and submit the proposal to another. The client now
