@@ -488,20 +488,16 @@ impl Contract {
                 out.insert(name.clone(), self.generate(sub, draw, depth + 1));
             }
         }
-        let merged = schema.get("allOf").is_some_and(Value::is_array);
         for name in required {
+            if out.contains_key(name) {
+                continue;
+            }
+            draw.charge(name.len() + 4);
+            let value = self.generate(&Value::Bool(true), draw, depth + 1);
             if draw.over {
                 return Value::Null;
             }
-            if !out.contains_key(name) {
-                let value = if merged {
-                    draw.charge(name.len() + 4);
-                    self.generate(&Value::Bool(true), draw, depth + 1)
-                } else {
-                    Value::Object(Map::new())
-                };
-                out.insert(name.to_owned(), value);
-            }
+            out.insert(name.to_owned(), value);
         }
         Value::Object(out)
     }
@@ -1239,6 +1235,18 @@ mod tests {
         assert!(v.is_i64(), "{v}");
     }
 
+    #[test]
+    fn required_only_properties_spend_both_generation_budgets() {
+        use serde_json::json;
+
+        let array = |count: usize, name: &str| {
+            fake(json!({"type": "array", "minItems": count, "items": {"required": [name]}}))
+        };
+        assert_eq!(array(1, "id"), Some(json!([{"id": {}}])));
+        assert!(array(MAX_NODES / 2, "id").is_none());
+        assert!(array(1025, &"x".repeat(1024)).is_none());
+    }
+
     /// L2: keywords the first generator got wrong.
     #[test]
     fn keyword_edges() {
@@ -1338,11 +1346,12 @@ mod tests {
     fn only_new_siblings_spend_more_of_the_generation_budget() {
         use serde_json::json;
 
-        let count = MAX_NODES / 3 + 1;
+        let count = (MAX_NODES - 1) / 3;
         let array =
             |items: Value| fake(json!({"type": "array", "minItems": count, "items": items}));
-        let branch = json!({"required": ["id"]});
-        let answer = array(json!({"allOf": [branch]})).unwrap();
+        let name = "x".repeat(256);
+        let branch = json!({"required": [name]});
+        let answer = array(json!({"allOf": [branch], "required": [name]})).unwrap();
         assert_eq!(answer.as_array().unwrap().len(), count);
         assert_eq!(
             array(json!({"allOf": [branch], "required": ["extra"]})),
