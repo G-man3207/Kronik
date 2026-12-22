@@ -225,7 +225,7 @@
     token = "";
     session = null;
     $("bearer-token").value = "";
-    $("logout-reason").value = "";
+    clearLogoutReason();
     $("error").textContent = "";
     $("error").hidden = true;
     if (!keepStatus) $("status").textContent = "";
@@ -351,7 +351,7 @@
       authVersion += 1;
       token = bearer;
       $("bearer-token").value = "";
-      $("logout-reason").value = "";
+      clearLogoutReason();
     }
     session = data;
     sessionCheckFailed = false;
@@ -360,19 +360,49 @@
     return true;
   }
 
-  function focusSubmitOnEnter(reason, submit) {
-    reason.addEventListener("keydown", (event) => {
+  function bindReason(input, submit) {
+    const error = element("span", null, { id: `${input.id}-error`, class: "reason-error", "aria-live": "polite" });
+    input.after(error);
+    input.addEventListener("invalid", (event) => {
+      event.preventDefault();
+      validateReason(input);
+    });
+    input.addEventListener("input", () => {
+      if (error.textContent) validateReason(input, false);
+    });
+    input.addEventListener("keydown", (event) => {
       if (event.key !== "Enter" || event.isComposing) return;
       event.preventDefault();
       submit.focus();
     });
   }
 
-  function reasonValue(input) {
-    const reason = input.value;
-    if (!reason.trim()) throw new Error("A non-blank reason is required.");
-    if (new TextEncoder().encode(reason).length > 4096) throw new Error("The reason must be at most 4096 UTF-8 bytes.");
-    return reason;
+  function clearReasonError(input) {
+    input.removeAttribute("aria-invalid");
+    input.removeAttribute("aria-describedby");
+    $(`${input.id}-error`).textContent = "";
+  }
+
+  function clearLogoutReason() {
+    logoutReason.value = "";
+    clearReasonError(logoutReason);
+  }
+
+  function validateReason(input, focus = true) {
+    let problem;
+    if (!input.value.trim()) problem = "cannot be blank.";
+    else if (new TextEncoder().encode(input.value).length > 4096) problem = "must be at most 4096 UTF-8 bytes.";
+    else {
+      if (input.hasAttribute("aria-invalid")) clearReasonError(input);
+      return true;
+    }
+    const error = $(`${input.id}-error`);
+    const message = `${input.labels[0].textContent} ${problem}`;
+    if (error.textContent !== message) error.textContent = message;
+    input.setAttribute("aria-invalid", "true");
+    input.setAttribute("aria-describedby", error.id);
+    if (focus) input.focus();
+    return false;
   }
 
   function revealMutations() {
@@ -452,17 +482,19 @@
     }
     nameButton();
     dry.addEventListener("change", nameButton);
-    focusSubmitOnEnter(reason, submit);
-    form.append(element("label", "Reason", { for: reason.id }), reason, check, submit);
+    const kind = { approve: "approval", promote: "promotion", resend: "resend" }[name];
+    form.append(element("label", `Reason for ${kind}`, { for: reason.id }), reason, check, submit);
+    bindReason(reason, submit);
     area.append(explanation, form);
     const result = element("div", null, { id: `${name}-result` });
     area.append(result);
     form.addEventListener("submit", (event) => {
       event.preventDefault();
       if (submit.disabled || !form.isConnected) return;
+      if (!validateReason(reason)) return;
       perform(async () => {
         if (!has(scope)) throw new Error(`Missing ${scope} scope.`);
-        const body = { reason: reasonValue(reason), dry_run: dry.checked, ...options.fields };
+        const body = { reason: reason.value, dry_run: dry.checked, ...options.fields };
         if (document.activeElement === submit) title.focus();
         submit.disabled = true;
         $("error").hidden = true;
@@ -477,7 +509,6 @@
           const data = await request(path, { method: "POST", body, signal: body.dry_run ? controller?.signal : null, reviver: options.reviver });
           if (body.dry_run && retired) return;
           if (data?.dry_run !== body.dry_run || !options.validReceipt(data)) {
-            const kind = { approve: "approval", promote: "promotion", resend: "resend" }[name];
             throw Object.assign(new Error(`The API returned an invalid ${kind} receipt.`), { unanswered: `the API did not return a valid ${kind} receipt` });
           }
           if (!body.dry_run && !form.isConnected) {
@@ -1311,11 +1342,13 @@
     }
   });
 
-  focusSubmitOnEnter($("logout-reason"), $("logout-button"));
+  const logoutReason = $("logout-reason");
+  bindReason(logoutReason, $("logout-button"));
   $("logout-form").addEventListener("submit", (event) => {
     event.preventDefault();
+    if (!validateReason(logoutReason)) return;
     perform(async () => {
-      const body = { reason: reasonValue($("logout-reason")), dry_run: $("logout-dry-run").checked };
+      const body = { reason: logoutReason.value, dry_run: $("logout-dry-run").checked };
       const finish = beginAuth($("logout-button"), "Signing out…");
       let target;
       try {

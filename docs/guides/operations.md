@@ -644,6 +644,11 @@ Enter in **Logout reason** moves focus to **Sign out** without ending the
 session or discarding a bearer token. Press Enter or Space on **Sign out**
 to submit. **Dry run** starts unchecked for logout; check it to stay signed in.
 
+For approval, promotion, resend and logout, enter a non-blank reason of
+at most 4096 UTF-8 bytes. If the reason is invalid, the UI sends no request
+and returns focus to that field. The message beside it clears when you
+correct the reason.
+
 **Use token** and **Sign out** announce their progress on the status line.
 If you submit from the button, focus moves to **Authentication** while you
 wait, then to the error on failure or the view heading when a session loads.
