@@ -16,7 +16,7 @@ use kronik_core::env::{BoxFuture, HttpRequest, HttpResponse, NetError};
 use kronik_core::error::ErrorCode;
 use kronik_effects::foreign::{Checkpoint, CopySpec, ForeignCopy, ForeignHost, ForeignSlot};
 use kronik_fork::diff::{DiffOptions, ForeignFork};
-use kronik_fork::proposal::{Proposals, ProposeRequest};
+use kronik_fork::proposal::{CACHED_REPLAYS, Proposals, ProposeRequest};
 use kronik_proto::log::v1 as pb;
 use kronik_sched::NodeConfig;
 
@@ -838,6 +838,31 @@ fn dry_runs_rebases_and_rejected_proposals_keep_no_copies() {
     assert_eq!(prop.status, "rejected");
     let last = host.copies.lock().unwrap().last().unwrap().clone();
     assert!(*last.stopped.lock().unwrap());
+}
+
+#[test]
+fn evicting_a_proposal_stops_its_copy_before_promotion_rebuilds_it() {
+    let dir = tempdir();
+    let host = Arc::new(Host::default());
+    let (p, props, at) = pg_node(dir.path(), &host);
+    let quiet = "[[rule]]\nname = \"quiet\"\nwhen = \"false\"\naction = \"allow\"\n";
+    p.rt.block_on(p.node.set_policy(quiet, audit(), false, p.owner()))
+        .unwrap();
+    let propose = || propose_at(&p, &props, at, "counter-body-v2", false);
+    let first = propose();
+    let original = host.copies.lock().unwrap()[0].clone();
+    assert!(!*original.stopped.lock().unwrap());
+    for _ in 0..CACHED_REPLAYS {
+        propose();
+    }
+    assert!(*original.stopped.lock().unwrap());
+    p.rt.block_on(props.promote(&first.id, audit(), false, p.owner()))
+        .unwrap();
+    let rebuilt = host.copies.lock().unwrap().last().unwrap().clone();
+    assert_eq!(rebuilt.fork, first.id);
+    assert!(!Arc::ptr_eq(&original, &rebuilt));
+    assert!(*rebuilt.stopped.lock().unwrap());
+    assert!(host.clean_starts.lock().unwrap().iter().all(|&ok| ok));
 }
 
 /// Issue #1510: a promote that marks the proposal stale stops the copies

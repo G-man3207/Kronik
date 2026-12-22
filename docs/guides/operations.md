@@ -1053,6 +1053,19 @@ the script for the real clouds, are described in the design's §9.
 | `default_mode` | `"both"` | Replay mode when `kronik propose` or `kronik replay` omits `--mode`: `isolated`, `continuous` or `both`. An explicit `--mode` wins |
 | `sample` | `"100%"` | Isolated-replay sample when those commands omit `--sample`. An explicit `--sample` wins |
 
+On a single node, Kronik keeps up to **four** completed proposal replays
+ready for catch-up, including rollbacks by replay. A rejected proposal
+keeps none. Making room discards the oldest cached replay and stops its
+foreign actor copies, not the proposal, diff, trace samples or approvals.
+The next `kronik promote` for it replays the verified window once before
+catch-up, as after a restart. Allow time for that extra replay. The usual
+retention, policy and approval checks still apply.
+
+This bounds the number of cached windows, not their size or the number
+of running jobs. Plain forks and previews have their own state. Sending
+a message into a proposal's fork makes it interactive: its state stays
+outside the cache because replaying production would lose the message.
+
 ### [fork]
 
 | Key | Default | Meaning |

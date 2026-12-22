@@ -209,9 +209,10 @@ reached only through the bridge, from the fork's replay.
 and its directory deleted when that state is replaced (a new replay of the
 fork or a deployment into it; the old copy is stopped before a new one
 starts), when the fork is deleted (`kronik fork delete`), when a proposal
-is promoted, rejected by the policy or goes stale, or when the daemon stops
-(`Foreign::shutdown` stops every copy). An evaluated proposal keeps its
-copies until one of these, for its catch-up at promote.
+is promoted, rejected by the policy, goes stale or loses its cached replay
+([ADR 0228](../adr/0228-bounded-proposal-replays.md)), or when the daemon
+stops (`Foreign::shutdown` stops every copy). A replay rebuilt at promote
+selects checkpoints again, as after a restart.
 Copies never survive the daemon: at start, leftover copy containers are
 killed with the production leftovers (id prefix `kronik-copy-`) and
 `branches/*/foreign/` is removed.

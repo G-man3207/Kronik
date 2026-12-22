@@ -17,7 +17,7 @@ use kronik_core::error::ErrorCode;
 use kronik_core::ids::ActorRef;
 use kronik_fork::diff::{DiffOptions, MAX_SAMPLES};
 use kronik_fork::proposal::preview::MAX_PREVIEWS;
-use kronik_fork::proposal::{Proposal, Proposals};
+use kronik_fork::proposal::{CACHED_REPLAYS, Proposal, Proposals};
 use kronik_gateway::PreviewRouter;
 use kronik_proto::log::v1 as pb;
 use kronik_sched::{NodeConfig, TurnResult};
@@ -53,6 +53,38 @@ fn send(p: &Proc, props: &Arc<Proposals>, id: &str, op: &str, body: &str) -> Tur
         original,
     ))
     .unwrap()
+}
+
+#[test]
+fn cache_pressure_preserves_interactive_forks_and_previews() {
+    let dir = tempdir();
+    let p = Proc::start(dir.path());
+    let props = Arc::new(Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap());
+    let proposal = propose_step2(&p, &props);
+    let preview = create(&p, &props, &proposal);
+    let actor = ActorRef::parse("counter/x").unwrap();
+    let increment = |id| {
+        let t =
+            p.rt.block_on(props.fork_send(id, actor.clone(), msg("increment", ""), p.owner()))
+                .unwrap();
+        fork_reply(&t)
+    };
+    let fill = || {
+        for _ in 0..CACHED_REPLAYS {
+            let bytes = std::fs::read(guest("counter-step2")).unwrap();
+            p.rt.block_on(props.propose(propose_request(vec![bytes]), p.owner()))
+                .unwrap();
+        }
+    };
+    new_fork(&p, &props, "try", p.node.applied_lsn(), false, None);
+    assert_eq!(increment("try"), "2");
+    assert_eq!(http_body(&send(&p, &props, &preview, "increment", "")), "3");
+    fill();
+    assert_eq!(increment(&proposal), "4");
+    fill();
+    assert_eq!(increment(&proposal), "6");
+    assert_eq!(increment("try"), "3");
+    assert_eq!(http_body(&send(&p, &props, &preview, "increment", "")), "5");
 }
 
 /// P-F3: a preview keeps at most MAX_SAMPLES slimmed turns in memory, the

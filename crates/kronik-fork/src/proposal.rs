@@ -4,14 +4,14 @@
 //!
 //! A proposal is a fork named `p-<12 hex>`. Its record and diff live in
 //! `branches/<id>/` (`proposal.json`, `diff.json`) and are read back at
-//! startup; the replay state needed for catch-up is kept in memory and
-//! rebuilt by replaying again after a restart.
+//! startup. A bounded cache keeps replay state for catch-up; a miss costs
+//! one replay of the verified window, as after a restart.
 //!
 //! User lifecycle intents use the request's original revocable authority,
 //! retained by detached jobs; revocation prevents later failure audit records,
 //! but never undoes an already-admitted durable intent.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -36,6 +36,8 @@ use crate::index::ProductionIndex;
 use crate::replay::{self, Continuous, ForkKind, ReplaySetup, TreeResult};
 use crate::{CodeEntry, fork_kinds, markdown, sample};
 
+#[cfg(test)]
+mod cache_tests;
 mod cluster;
 mod copies;
 #[cfg(test)]
@@ -370,6 +372,28 @@ struct Entry {
     live: Option<Live>,
 }
 
+/// Completed local proposals whose replay is kept for catch-up (ADR 0228).
+pub const CACHED_REPLAYS: usize = 4;
+
+struct Entries {
+    by_id: BTreeMap<String, Entry>,
+    cached: VecDeque<String>,
+}
+
+impl Entries {
+    async fn reserve_replay(&mut self, id: &str) {
+        self.cached
+            .retain(|key| self.by_id.get(key).is_some_and(|e| e.live.is_some()));
+        if self.cached.len() == CACHED_REPLAYS
+            && let Some(oldest) = self.cached.pop_front()
+            && let Some(entry) = self.by_id.get_mut(&oldest)
+        {
+            copies::retire(entry.live.take()).await;
+        }
+        self.cached.push_back(id.to_owned());
+    }
+}
+
 impl Live {
     /// The isolated roots the current diff replayed (§6), sorted.
     fn sampled(&self) -> BTreeSet<Lsn> {
@@ -396,7 +420,7 @@ pub struct Proposals {
     preview_ttl: Duration,
     /// `[rebase] max_pause` (M13).
     rebase_max_pause: Duration,
-    entries: tokio::sync::Mutex<BTreeMap<String, Entry>>,
+    entries: tokio::sync::Mutex<Entries>,
     /// Erasures so far (N4): previews compare it with their state's.
     erasures: std::sync::atomic::AtomicU64,
     /// Requests a preview's state takes ([`preview::MAX_PREVIEW_REQUESTS`]).
@@ -648,7 +672,10 @@ impl Proposals {
             catch_up_timeout: CATCH_UP_TIMEOUT,
             preview_ttl: preview::PREVIEW_TTL,
             rebase_max_pause: Duration::from_secs(2),
-            entries: tokio::sync::Mutex::new(entries),
+            entries: tokio::sync::Mutex::new(Entries {
+                by_id: entries,
+                cached: VecDeque::new(),
+            }),
             previews: std::sync::Mutex::new(previews),
             jobs: std::sync::Mutex::new(BTreeMap::new()),
             erasures: std::sync::atomic::AtomicU64::new(0),
@@ -1460,7 +1487,7 @@ impl Proposals {
             }
             return Err(e);
         }
-        entries.insert(
+        entries.by_id.insert(
             p.id.clone(),
             Entry {
                 meta: running.clone(),
@@ -1509,7 +1536,7 @@ impl Proposals {
                     tracing::warn!(proposal = %id, code = %audit_error.code.as_str(), "proposal failure audit denied or unavailable");
                 }
                 let mut entries = this.entries.lock().await;
-                if let Some(entry) = entries.get_mut(&id) {
+                if let Some(entry) = entries.by_id.get_mut(&id) {
                     entry.meta.status = "failed".into();
                     entry.meta.error = Some(e);
                     if let Err(e) = this.save(&entry.meta, None) {
@@ -1716,12 +1743,6 @@ impl Proposals {
         let (mut d, bytes, hash) = self.build(id, &live, &p.options)?;
         let policy = evaluate(&self.node, &bytes)?;
         let denied = policy["outcome"] == "deny";
-        if denied {
-            // A rejected proposal keeps no copies (review M13).
-            if let Some(c) = live.copies.take() {
-                c.stop().await;
-            }
-        }
         let meta = Proposal {
             status: if denied { "rejected" } else { "evaluated" }.into(),
             verified_through_lsn: d.summary.verified_through_lsn,
@@ -1735,17 +1756,38 @@ impl Proposals {
         if dry_run {
             return Ok(meta);
         }
+        self.save_evaluation(&meta, live, &bytes, &d).await?;
+        Ok(meta)
+    }
+
+    async fn save_evaluation(
+        &self,
+        meta: &Proposal,
+        mut live: Live,
+        bytes: &[u8],
+        diff: &diff::Diff,
+    ) -> Result<(), ApiError> {
+        let id = &meta.id;
+        let rejected = meta.status == "rejected";
+        if rejected && let Some(copies) = live.copies.take() {
+            copies.stop().await;
+        }
         self.write_log(id, &mut live).await?;
-        self.save(&meta, Some(&bytes))?;
-        self.save_samples(id, &live, &d).await?;
-        self.entries.lock().await.insert(
+        self.save(meta, Some(bytes))?;
+        self.save_samples(id, &live, diff).await?;
+        let live = (!rejected).then_some(live);
+        let mut entries = self.entries.lock().await;
+        if live.is_some() {
+            entries.reserve_replay(id).await;
+        }
+        entries.by_id.insert(
             id.clone(),
             Entry {
                 meta: meta.clone(),
-                live: Some(live),
+                live,
             },
         );
-        Ok(meta)
+        Ok(())
     }
 
     /// What the reader of `p` must know about how it was verified: what its
@@ -1762,6 +1804,7 @@ impl Proposals {
         self.entries
             .lock()
             .await
+            .by_id
             .values()
             .map(|e| e.meta.clone())
             .collect()
@@ -1769,7 +1812,7 @@ impl Proposals {
 
     pub async fn get(&self, id: &str) -> Result<Proposal, ApiError> {
         let mut entries = self.entries.lock().await;
-        match entries.get_mut(id) {
+        match entries.by_id.get_mut(id) {
             Some(e) if !e.meta.plain_fork => {
                 self.reconcile(&mut e.meta)?;
                 Ok(e.meta.clone())
@@ -1880,6 +1923,7 @@ impl Proposals {
         self.entries
             .lock()
             .await
+            .by_id
             .get(name)
             .map(|e| e.meta.clone())
             .ok_or_else(|| {
@@ -1981,6 +2025,7 @@ impl Proposals {
         }
         let mut entries = self.entries.lock().await;
         let entry = entries
+            .by_id
             .get_mut(id)
             .filter(|e| !e.meta.plain_fork)
             .ok_or_else(|| not_found(id))?;
@@ -2145,6 +2190,7 @@ impl Proposals {
     ) -> Result<PromoteResult, ApiError> {
         let mut entries = self.entries.lock().await;
         let entry = entries
+            .by_id
             .get_mut(id)
             .filter(|e| !e.meta.plain_fork)
             .ok_or_else(|| not_found(id))?;
@@ -2213,6 +2259,12 @@ impl Proposals {
             }
             return Err(e);
         }
+        let entry = if !dry_run && entry.live.is_none() {
+            entries.reserve_replay(id).await;
+            entries.by_id.get_mut(id).ok_or_else(|| not_found(id))?
+        } else {
+            entry
+        };
         if entry.meta.rebase.is_some() {
             return self
                 .promote_rebase(entry, id, audit, dry_run, authority)
@@ -2585,7 +2637,7 @@ impl Proposals {
                 None => format!("f-{}", &random_id(this.node.env())[..12]),
             };
             let mut entries = this.entries.lock().await;
-            if entries.contains_key(&name) {
+            if entries.by_id.contains_key(&name) {
                 return Err(ApiError::new(
                     ErrorCode::BadRequest,
                     format!("fork {name} exists"),
@@ -2614,7 +2666,7 @@ impl Proposals {
             }
             // `save` writes its blobs.roots (ADR 0120 §4) with its first record.
             this.save(&meta, None)?;
-            entries.insert(
+            entries.by_id.insert(
                 name,
                 Entry {
                     meta: meta.clone(),
@@ -2671,7 +2723,7 @@ impl Proposals {
         self.node
             .authorized_effect(authority, move || async move {
                 let mut entries = this.entries.lock().await;
-                let entry = Self::fork_entry(&mut entries, &name)?;
+                let entry = Self::fork_entry(&mut entries.by_id, &name)?;
                 if dry_run {
                     return Ok(version);
                 }
@@ -2706,7 +2758,7 @@ impl Proposals {
                     .map_err(|m| ApiError::new(ErrorCode::BadRequest, m))?;
                 let head = this.node.applied_lsn();
                 let mut entries = this.entries.lock().await;
-                let entry = Self::fork_entry(&mut entries, &name)?;
+                let entry = Self::fork_entry(&mut entries.by_id, &name)?;
                 let mut options = options;
                 options.no_pii = entry.meta.options.no_pii;
                 if entry.meta.manifest.is_some() {
@@ -2758,7 +2810,7 @@ impl Proposals {
 
     /// A message into an actor of a fork (MCP `send_to_fork`): run under
     /// the fork's code on its continuous store, with no live effects (I7).
-    /// Starts the fork's continuous state at the fork point when it has none.
+    /// A proposal with continuous replay resumes at its verified position.
     pub async fn fork_send(
         self: &Arc<Self>,
         name: &str,
@@ -2771,7 +2823,8 @@ impl Proposals {
         self.node
             .authorized_effect(authority.clone(), move || async move {
                 let mut entries = this.entries.lock().await;
-                let entry = entries.get_mut(&name).ok_or_else(|| {
+                let Entries { by_id, cached } = &mut *entries;
+                let entry = by_id.get_mut(&name).ok_or_else(|| {
                     ApiError::new(
                         ErrorCode::ForkNotFound,
                         format!("no fork {name:?}; run: kronik fork list"),
@@ -2808,6 +2861,7 @@ impl Proposals {
                 let Some(c) = live.continuous.as_mut() else {
                     return Err(internal("fork state missing"));
                 };
+                cached.retain(|id| id != &name);
                 let mut turn = c
                     .send(actor, msg, root, time, authority)
                     .await
@@ -2821,9 +2875,8 @@ impl Proposals {
             .await
     }
 
-    /// The fork's live state with its continuous store, started at the fork
-    /// point when it has none; `ACTOR_NOT_FOUND` when the fork has no code
-    /// for `kind`.
+    /// An interactive send continues a proposal's verified replay, even
+    /// after eviction. A plain fork with no live state starts at its fork point.
     async fn continuous_for<'e>(
         &self,
         name: &str,
@@ -2831,40 +2884,48 @@ impl Proposals {
         kind: &str,
         authority: AuthLease,
     ) -> Result<&'e mut Live, ApiError> {
-        if entry.live.as_ref().is_none_or(|l| l.continuous.is_none()) {
+        let start = entry.live.as_ref().is_none_or(|l| l.continuous.is_none());
+        if start {
             let kinds = entry.meta.kind_versions()?;
-            let options = DiffOptions {
-                mode: diff::Mode::Continuous,
-                stubs: entry.meta.options.stubs.clone(),
-                simulator_overrides: entry.meta.options.simulator_overrides.clone(),
-                live_allowlist: self.live_allowlist.clone(),
-                no_pii: entry.meta.options.no_pii,
-                ..DiffOptions::default()
-            };
+            let mut options = self.with_allowlist(&entry.meta.options);
             let fork_lsn = entry.meta.fork_lsn;
+            let to = if !entry.meta.plain_fork && options.mode.continuous() {
+                entry.meta.verified_through_lsn
+            } else {
+                options.mode = diff::Mode::Continuous;
+                fork_lsn
+            };
             // A preview's state built again (after a restart or an erasure)
             // starts no copies either, as at create (ADR 0025, #1349).
             let no_copies = entry.meta.preview.is_some().then_some(copies::PREVIEW);
             copies::retire(entry.live.take()).await;
-            let live = self
+            let mut live = self
                 .replay(
-                    name, fork_lsn, fork_lsn, &kinds, &options, 1, None, false, false, no_copies,
+                    name, fork_lsn, to, &kinds, &options, 1, None, false, false, no_copies,
                     authority,
                 )
                 .await?;
+            live.window_cut = entry.meta.window_cut.clone();
             entry.live = Some(live);
         }
-        let live = entry
+        if !entry
             .live
-            .as_mut()
-            .ok_or_else(|| internal("fork state missing"))?;
-        if !live.continuous.as_ref().is_some_and(|c| c.has_kind(kind)) {
+            .as_ref()
+            .and_then(|l| l.continuous.as_ref())
+            .is_some_and(|c| c.has_kind(kind))
+        {
+            if start {
+                copies::retire(entry.live.take()).await;
+            }
             return Err(ApiError::new(
                 ErrorCode::ActorNotFound,
                 format!("kind {kind:?} is not deployed in fork {name}"),
             ));
         }
-        Ok(live)
+        entry
+            .live
+            .as_mut()
+            .ok_or_else(|| internal("fork state missing"))
     }
 
     /// MCP `request_approval`: an `Approval` record with `request` set and
@@ -2980,11 +3041,11 @@ impl Proposals {
         self.node
             .authorized_effect(authority, move || async move {
                 let mut entries = this.entries.lock().await;
-                Self::fork_entry(&mut entries, &name)?;
+                Self::fork_entry(&mut entries.by_id, &name)?;
                 if dry_run {
                     return Ok(());
                 }
-                copies::retire(entries.remove(&name).and_then(|e| e.live)).await;
+                copies::retire(entries.by_id.remove(&name).and_then(|e| e.live)).await;
                 std::fs::remove_dir_all(this.dir(&name)).map_err(internal)
             })
             .await

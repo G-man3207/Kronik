@@ -418,7 +418,7 @@ impl Proposals {
         evidence.update(&mut meta)?;
         if !dry_run {
             self.save_cluster(&meta, &evidence).await?;
-            self.entries.lock().await.insert(
+            self.entries.lock().await.by_id.insert(
                 meta.id.clone(),
                 Entry {
                     meta: meta.clone(),
