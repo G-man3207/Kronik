@@ -653,12 +653,13 @@ while waiting, the result does not move it back.
 
 Mutations retain reason/dry-run, proposal hashes, catch-up and required approvals.
 Approve, promote and resend start as dry runs. Enter in the reason field does not
-submit it; it moves focus to the button, and the button submits. When a dry
-run's result is shown, focus is back on the button, so the next Enter acts
-on the form. A real approve, promote or resend that succeeds leaves its
-form done: the button stays disabled, the note under it says what was done,
-and focus moves to the result's heading, so the next Enter does not send it
-again. After a refusal, you can retry if the action is still available.
+submit it; it moves focus to the button. Press Enter on the button to
+submit. Focus moves to the form heading while you wait, then back to the
+button after a dry run or to the result heading after a successful change.
+If you move focus elsewhere while waiting, success leaves it there.
+After a real change, the button stays disabled so Enter cannot send it
+again, and the note under it says what was done. After a refusal, you
+can retry if the action is still available.
 
 If a resend ran but its reply could not be returned, the API includes
 `Kronik-Turn-Id` on the error response. The UI announces the new turn and
