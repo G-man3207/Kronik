@@ -39,6 +39,9 @@ form { display: flex; flex-wrap: wrap; gap: .6rem; align-items: center; margin-b
 label { font-weight: 600; }
 input, button { font: inherit; min-height: 2.75rem; border: 1px solid #596779; border-radius: .2rem; }
 input { padding: .5rem; color: #17212f; background: white; max-width: 100%; }
+input[aria-invalid="true"] { border-color: #a22222; }
+.reason-error { color: #631717; font-weight: 600; }
+.reason-error:empty { display: none; }
 input[type="password"] { width: 24rem; }
 input[type="checkbox"] { min-height: 1.3rem; width: 1.3rem; height: 1.3rem; accent-color: #173e75; }
 button { padding: .5rem 1rem; color: #fff; background: #173e75; cursor: pointer; }

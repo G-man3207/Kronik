@@ -23,7 +23,7 @@ const path = require('node:path');
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
 
-const { chromeBin, sleep, connect, chromeArgs, serveUi } = require('./test-ui-common.cjs');
+const { chromeBin, sleep, connect, chromeArgs, serveUi, accessible } = require('./test-ui-common.cjs');
 
 const ID = 'p-012345abcdef';
 const READ = `b3:${'1'.repeat(64)}`;
@@ -181,6 +181,43 @@ async function main() {
   try {
     await waitFor(LOADED, 'the proposal page');
     assert.equal(await evaluate(SHOWN_HASH), READ);
+
+    async function enter() {
+      const key = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 };
+      await page.send('Input.dispatchKeyEvent', { type: 'keyDown', ...key, text: '\r' });
+      await page.send('Input.dispatchKeyEvent', { type: 'keyUp', ...key });
+    }
+    const limit = 'é'.repeat(2048);
+    for (const [name, label, value, problem] of [
+      ['approve', 'Reason for approval', '   ', /blank/],
+      ['promote', 'Reason for promotion', limit + 'a', /4096 UTF-8 bytes/],
+      ['logout', 'Logout reason', '', /blank/],
+    ]) {
+      const field = `document.getElementById('${name}-reason')`;
+      await evaluate(`${field}.focus()`);
+      if (value) await page.send('Input.insertText', { text: value });
+      await enter();
+      assert.equal(await evaluate('document.activeElement.id'), `${name}-button`);
+      await enter();
+      assert.equal(await evaluate('document.activeElement.id'), `${name}-reason`);
+      assert.deepEqual(await accessible(page.send, field), { role: 'textbox', name: label });
+      assert.equal(await evaluate(`${field}.getAttribute('aria-invalid')`), 'true');
+      const errorId = await evaluate(`${field}.getAttribute('aria-describedby')`);
+      const message = `document.getElementById(${JSON.stringify(errorId)})`;
+      assert.ok(await evaluate(`${message}.checkVisibility()`));
+      const text = await evaluate(`${message}.innerText`);
+      assert.ok(text.includes(label), text);
+      assert.match(text, problem);
+      assert.equal(await errorText(), '');
+      await evaluate(`${field}.select()`);
+      await page.send('Input.insertText', { text: limit });
+      assert.notEqual(await evaluate(`${field}.getAttribute('aria-invalid')`), 'true');
+      assert.equal(await evaluate(`${field}.hasAttribute('aria-describedby') || ${message}.checkVisibility()`), false);
+    }
+    assert.deepEqual(posts, [], 'invalid reasons must not send a request');
+    await evaluate(`document.getElementById('approve-button').click()`);
+    await waitFor(settled('approve'), 'approval at the UTF-8 byte limit');
+    assert.deepEqual(posts, [{ route: 'approve', body: { reason: limit, dry_run: true, diff_hash: READ } }]);
 
     // The reviewer's own real promote. Catch-up replaces the diff before the
     // refusal, so the page reloads: it shows the diff the daemon holds now,

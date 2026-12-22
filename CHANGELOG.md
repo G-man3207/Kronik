@@ -77,6 +77,10 @@ until the v1.0 compatibility promise takes effect.
   refresh the view to check whether the resend was recorded. Background
   results name the original letter.
 
+- **The admin UI focuses the invalid reason field (#2552).** Approval,
+  promotion, resend and logout show the problem beside the field instead
+  of moving you to the top of the page. Correcting the reason clears it.
+
 - **Keyboard focus follows the result in the admin UI (#2490).** After
   you approve, promote or resend, focus moves to the result heading
   instead of getting lost on the disabled button. A dry run returns
