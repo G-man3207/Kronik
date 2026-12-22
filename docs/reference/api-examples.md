@@ -10,7 +10,8 @@ that a documentation inventory exercises every endpoint's runtime behavior.
 The request examples below are HTTP/1.1 request heads/bodies, not a shell
 command to send a token to the public actor gateway. Send them to the actual
 management API socket or its configured TLS port. Unix-socket access without
-a bearer is full local authority; TCP requires a scoped bearer. For example:
+a bearer is full local authority; `--api-listen` requires a scoped bearer.
+The browser authentication examples use the separate admin listener.
 
 ```sh
 curl --unix-socket /owned/fixture/api.sock http://kronik/v1/health
@@ -552,15 +553,84 @@ Host: kronik
 
 ## GET /v1/auth/session
 
-The caller's current identity and live scopes. Without a credential it reports
-whether browser authentication is available and why not. With a valid session
-cookie or scoped bearer it reports the principal, the verified identity, the
-live scopes, the CSRF token and the expiry. An explicitly supplied bearer
-wins over cookies.
+On the admin listener, `authenticated` describes the caller. `oidc_enabled`
+reports whether browser sign-in is available, even for an anonymous caller.
+`oidc_reason` is `null` when sign-in is available and otherwise explains why
+it is not (for example, `not_configured`).
+
+### Anonymous
+
+Without a credential the caller has no principal or scopes.
 
 ```http
 GET /v1/auth/session HTTP/1.1
-Host: kronik
+Host: admin.example.test
+```
+
+```json
+{
+  "authenticated": false,
+  "oidc_enabled": true,
+  "oidc_reason": null,
+  "principal": null,
+  "identity": null,
+  "scopes": [],
+  "csrf_token": null,
+  "expires_at_ms": null
+}
+```
+
+### Ordinary scoped bearer
+
+An explicit bearer takes precedence over a session cookie. An invalid bearer
+does not fall back to the cookie. A valid ordinary token supplies its principal
+and live scopes, but `identity`, `csrf_token` and `expires_at_ms` are `null`.
+Bearer-authenticated writes do not need a CSRF token.
+
+```http
+GET /v1/auth/session HTTP/1.1
+Host: admin.example.test
+Authorization: Bearer <scoped token>
+```
+
+```json
+{
+  "authenticated": true,
+  "oidc_enabled": true,
+  "oidc_reason": null,
+  "principal": "token:reader",
+  "identity": null,
+  "scopes": ["read"],
+  "csrf_token": null,
+  "expires_at_ms": null
+}
+```
+
+### Browser session
+
+The session cookie supplies an opaque principal and the mapped token's live
+scopes. `identity` holds the verified OIDC issuer and subject, or `null` if
+erased. Only a browser session supplies `expires_at_ms` (Unix milliseconds)
+and `csrf_token`. For cookie-authenticated writes, send that token as
+`X-Kronik-CSRF` along with the exact configured `Origin`.
+
+```http
+GET /v1/auth/session HTTP/1.1
+Host: admin.example.test
+Cookie: __Host-kronik-session=<session cookie value>
+```
+
+```json
+{
+  "authenticated": true,
+  "oidc_enabled": true,
+  "oidc_reason": null,
+  "principal": "oidc:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "identity": {"issuer": "https://idp.example.test", "subject": "reviewer"},
+  "scopes": ["read", "approve"],
+  "csrf_token": "<session CSRF token>",
+  "expires_at_ms": 1800000000000
+}
 ```
 
 ## POST /v1/auth/logout

@@ -542,15 +542,24 @@ pub struct Identity {
     pub subject: String,
 }
 
+/// An explicit bearer takes precedence over the session cookie. Both an
+/// ordinary bearer and a browser session supply a principal and live scopes.
+/// Without credentials, `authenticated` is false, `principal` is null and
+/// `scopes` is empty.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SessionInfo {
     pub authenticated: bool,
+    /// Whether OIDC sign-in is available, independent of `authenticated`.
     pub oidc_enabled: bool,
+    /// Why OIDC sign-in is unavailable, or null when available.
     pub oidc_reason: Option<OidcReason>,
     pub principal: Option<String>,
+    /// Verified OIDC issuer and subject. Null without a browser session or after erasure.
     pub identity: Option<Identity>,
     pub scopes: Vec<String>,
+    /// Send as `X-Kronik-CSRF` on cookie-authenticated writes. Null without a browser session.
     pub csrf_token: Option<String>,
+    /// Browser session expiry in Unix milliseconds. Null for anonymous and ordinary bearer requests.
     pub expires_at_ms: Option<u64>,
 }
 
@@ -3008,7 +3017,9 @@ mod tests {
             let info: serde_json::Value = serde_json::from_slice(&info.body).unwrap();
             assert_eq!(info["principal"], "token:prefix-collision");
             assert_eq!(info["authenticated"], true);
-            assert!(info.get("identity").is_none_or(serde_json::Value::is_null));
+            for field in ["identity", "csrf_token", "expires_at_ms"] {
+                assert_eq!(info.get(field), Some(&serde_json::Value::Null), "{field}");
+            }
             assert!(
                 auth.credential(
                     None,

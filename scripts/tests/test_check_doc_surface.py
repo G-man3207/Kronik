@@ -598,6 +598,33 @@ The `kronik fork create` command starts a fork:
                 self.assertFalse(SURFACE["api_example"](body, "POST", "/v1/fleet/enroll"))
         self.assertFalse(SURFACE["api_example"]("`POST /v1/fleet/enroll`", "POST", "/v1/fleet/enroll"))
 
+    def test_session_examples_distinguish_bearers_from_browser_sessions(self):
+        reference = Path(__file__).resolve().parents[2] / "docs/reference/api-examples.md"
+        body = SURFACE["sections"](reference.read_text())["GET /v1/auth/session"]
+        cases = {}
+        for section in SURFACE["sections"](body, level=3).values():
+            example = dict(SURFACE["fences"](section))
+            request = example["http"]
+            mode = ("bearer" if "Authorization: Bearer " in request else
+                    "browser" if "Cookie: __Host-kronik-session=" in request else "anonymous")
+            cases[mode] = json.loads(example["json"])
+
+        anonymous, bearer, browser = (cases[mode] for mode in ("anonymous", "bearer", "browser"))
+        self.assertIs(anonymous["authenticated"], False)
+        self.assertIsNone(anonymous["principal"])
+        self.assertEqual(anonymous["scopes"], [])
+        for response in (bearer, browser):
+            self.assertIs(response["authenticated"], True)
+            self.assertTrue(response["principal"])
+            self.assertTrue(response["scopes"])
+        for field in ("identity", "csrf_token", "expires_at_ms"):
+            self.assertIsNone(anonymous[field])
+            self.assertIsNone(bearer[field])
+        self.assertTrue(browser["identity"]["issuer"])
+        self.assertTrue(browser["identity"]["subject"])
+        self.assertTrue(browser["csrf_token"])
+        self.assertGreater(browser["expires_at_ms"], 0)
+
     def test_real_public_dispatch_and_schema_have_the_same_method_path_shapes(self):
         root = Path(__file__).resolve().parents[2]
         actual = SURFACE["actual_api"](root)
