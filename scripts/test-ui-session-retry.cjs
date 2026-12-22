@@ -19,7 +19,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 
-const { chromeBin, sleep, connect, chromeArgs, serveUi, axeViolations } = require('./test-ui-common.cjs');
+const { chromeBin, connect, chromeArgs, serveUi, axeViolations } = require('./test-ui-common.cjs');
 const TOKEN = 'fixture-bearer';
 const KEPT = 'kept-secret';
 const PRINCIPAL = 'fixture-operator';
@@ -271,6 +271,19 @@ async function accessible() {
 }
 async function run() {
   if (!recipe) throw new Error('unknown case');
+  const checkMutation = recipe === 'lost-answer' || recipe === 'refresh-mutation';
+  const posts = [];
+  if (checkMutation || recipe === 'enter-promote') {
+    const send = window.fetch;
+    window.fetch = (input, init) => {
+      const method = init?.method ?? (input instanceof Request ? input.method : 'GET');
+      if (method.toUpperCase() === 'POST') {
+        const url = new URL(input instanceof Request ? input.url : input, location.href);
+        if (url.pathname.startsWith('/v1/')) posts.push(url.href);
+      }
+      return send(input, init);
+    };
+  }
   if (CASE.startsWith('startup') || recipe === 'keep-policy' || recipe === 'clear-policy') field().value = KEPT;
   if (recipe === 'keep-load') {
     await waitFor(() => status().includes('OIDC: ' + PRINCIPAL), 'session');
@@ -515,8 +528,8 @@ async function run() {
       assert(pressed.ok, 'press-enter failed');
       const ax = await pressed.json();
       assert(ax.name && ax.name.includes('production will change') && ax.name.includes('p-1'), 'accessible name');
-      await sleep(400);
-      assert(document.activeElement === button, 'enter did not move focus to the promote button');
+      await waitFor(() => document.activeElement === button, 'enter did not move focus to the promote button');
+      assert(posts.length === 0, 'Enter sent a POST: ' + JSON.stringify(posts));
       assert(document.getElementById('error').hidden, 'enter showed an error');
       assert(!document.getElementById('promote-result').textContent, 'enter wrote a result');
     } else {
@@ -548,28 +561,18 @@ async function run() {
     if (detail.leave === 'hash') location.hash = '#history';
     else document.getElementById('refresh-button').click();
     const loadedText = detail.leave === 'hash' ? 'History loaded.' : 'Proposals loaded.';
+    if (detail.settle === 'during') await held('proposal');
+    else await waitFor(() => document.getElementById('status').textContent.includes(loadedText), 'loaded before release');
+    await release();
+    await waitFor(() => result.getAttribute('aria-busy') === 'false', 'replaced result still busy');
     if (detail.settle === 'during') {
-      await held('proposal');
-      await release();
-      if (detail.outcome === 'lost') {
-        // The destroyed socket leaves no responseEnd to observe, and the
-        // silent retry (killed in the fixture) needs a moment to die.
-        await sleep(500);
-      } else {
-        await waitFor(() => performance.getEntriesByType('resource').some((entry) => entry.name.includes('/promote') && entry.responseEnd > 0), 'promote settled');
-      }
-      await sleep(50);
       const page = document.getElementById('status').textContent;
       assert(page === 'Loading…', 'outcome replaced loading: ' + page);
       assert(errorBox().hidden, 'error before the view finished');
       const view = await fetch('/release-view', { method: 'POST' });
       assert(view.ok, 'release-view failed');
-    } else {
-      await waitFor(() => document.getElementById('status').textContent.includes(loadedText), 'loaded before release');
-      await release();
     }
     if (detail.outcome === 'dry') {
-      await sleep(400);
       assert(document.getElementById('status').textContent === 'Proposals loaded.', 'dry run status ' + document.getElementById('status').textContent);
       assert(errorBox().hidden, 'dry run error');
     } else {
@@ -585,8 +588,6 @@ async function run() {
         if (detail.outcome !== 'failed') assertLost('Promote proposal', 'this proposal');
       }
     }
-    // The replaced form's result is no longer busy, also after a dry run that Refresh cancelled.
-    await waitFor(() => result.getAttribute('aria-busy') === 'false', 'replaced result still busy');
   } else if (recipe === 'lost-answer') {
     // The connection closes while the request is pending, or its 200 answer
     // cannot be read, and the form stays on the page (issues 1909, 1939).
@@ -598,7 +599,8 @@ async function run() {
       id('dry-run').dispatchEvent(new Event('change'));
     }
     id('reason').value = 'Synthetic lost answer';
-    id('form').requestSubmit();
+    const form = document.forms.namedItem(detail.form + '-form');
+    form.requestSubmit();
     await held('promote');
     assertPending(id('result'));
     await release();
@@ -621,14 +623,14 @@ async function run() {
       // A second request could repeat the change: the form waits for a refresh, and its disabled button says why.
       assert(id('button').disabled, 'the form offers the change again');
       assert(id('scope').textContent.includes('may have been sent'), 'the disabled button does not say why: ' + id('scope').textContent);
-      assert(id('form'), 'form gone');
-      await accessible();
-      // Neither Enter in the reason field nor a click sends it again: the
-      // fixture counts the requests (issue 1939).
+      assert(form.isConnected, 'form gone');
+      let entered = false;
+      id('reason').addEventListener('keydown', (event) => { entered = event.key === 'Enter'; }, { once: true });
       const pressed = await fetch('/press-enter?form=' + detail.form, { method: 'POST' });
-      assert(pressed.ok, 'press-enter failed');
+      assert(pressed.ok && entered, 'Enter did not reach the reason field');
       id('button').click();
-      await sleep(400);
+      form.requestSubmit();
+      await accessible();
       assert(id('button').disabled && errorBox().textContent.includes('may have been sent'), 'a second submit changed the page: ' + errorBox().textContent);
     }
   } else if (recipe === 'held-mutation') {
@@ -685,6 +687,10 @@ async function run() {
       assert(!document.getElementById('promote-button').disabled, 'button stayed disabled');
     }
   } else throw new Error('unknown recipe');
+  if (checkMutation) {
+    const endpoint = location.origin + '/v1/proposals/p-1/' + (detail.form || 'promote');
+    assert(posts.length === 1 && posts[0] === endpoint, 'expected one POST to ' + endpoint + ', got ' + JSON.stringify(posts));
+  }
   assert(performance.getEntriesByType('navigation').length === 1, 'page reloaded');
 }
 run().then(() => finish(true, 'ok')).catch((error) => finish(false, String(error && error.message || error)));
@@ -884,7 +890,6 @@ async function main() {
             await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
             return button ? button.name.value : '';
           });
-          if (!url.searchParams.has('submit')) await sleep(350);
           res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
           res.end(JSON.stringify({ name }));
         } catch (error) {
