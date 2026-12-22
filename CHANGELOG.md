@@ -11,6 +11,11 @@ until the v1.0 compatibility promise takes effect.
   protection. `kronik serve` now stops with `BAD_REQUEST`. Use the header
   name alone, such as `"X-Idem"`, or omit the setting for `"Idempotency-Key"`.
 
+- **`kronik keys wrap` distinguishes service and foreground starts (#2478).**
+  After wrapping a key, rerun `serve --init` with the KMS configuration
+  and the existing service mode. Check `keys status` on the service's
+  socket before removing the old key file.
+
 - **Gateway errors give the correct settings (#2482).** `UPLOAD_TOO_SLOW`
   now shows `upload_min_rate = "0B"` to disable the check. `kronik explain
   CONNECTION_LIMIT` explains how `max_per_client` counts clients behind

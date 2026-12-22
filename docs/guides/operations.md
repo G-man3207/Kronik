@@ -3143,12 +3143,38 @@ has been tried.
 `kronik keys status` (scope `read`) shows the source, key reference,
 provider version and store-check result; never seed bytes.
 
-To move an existing file/env seed into a KMS:
+To move an existing file/env seed into a KMS, **keep the old key until
+the running daemon confirms the new source**. `keys wrap` writes the
+envelope, not the configuration or `kronik.service`. The examples use
+OpenBao, the default paths and a root shell for an installed service.
 
-1. Stop the daemon on this data directory.
-2. Write the target configuration with the chosen KMS `source` and its
-   provider table, without `master_key_file`.
-3. Run a dry run with the old file explicitly named:
+1. Copy the service's current configuration (see `ExecStart` in
+   `systemctl cat kronik.service`) to `/etc/kronik/kronik-kms.toml`. Keep
+   the same `server.data_dir` and `server.api_socket`. Replace `[keys]`
+   with the [KMS settings](#kms-sources), **without** `master_key_file`.
+   Keep the original configuration for recovery.
+
+   Both the offline commands and the service need the provider credentials.
+   The nonroot service must also be able to read the new configuration.
+   For example, to keep `/etc/kronik/bao-token` root-only, use
+   `token_file = "bao-token"` and add this drop-in with `systemctl edit
+   kronik.service` (add `--force` if the unit is not installed yet):
+
+   ```ini
+   [Service]
+   LoadCredential=bao-token:/etc/kronik/bao-token
+   ```
+
+   For that example, `export CREDENTIALS_DIRECTORY=/etc/kronik` in the
+   root shell for `keys wrap`, `serve --init` and `restore`. Use an
+   absolute path for the CA file readable by the service.
+
+2. Stop the daemon. For an installed service, run `systemctl disable --now
+   kronik.service` so it cannot start on the old configuration at boot.
+   Run the following first with `--dry-run`, then without it. **Do not use
+   `--remove-file`**: it deletes the file before the service has switched.
+   For an environment seed, supply `KRONIK_MASTER_KEY` to these two
+   commands instead of `--master-key-file`.
 
    ```sh
    kronik keys wrap --source openbao --config /etc/kronik/kronik-kms.toml \
@@ -3156,14 +3182,43 @@ To move an existing file/env seed into a KMS:
      --reason "move the existing seed into OpenBao" --dry-run
    ```
 
-4. Repeat without `--dry-run`, then start using the target configuration.
-   Keep any old `KRONIK_MASTER_KEY` or `KRONIK_MASTER_KEY_FILE` only for the
-   migration command and unset both before KMS start. The printed start
-   command does this explicitly.
+3. `unset KRONIK_MASTER_KEY KRONIK_MASTER_KEY_FILE` and remove any old
+   key overrides from service drop-ins and environment files. Choose
+   **one** way to start:
 
-The old file is preserved unless `--remove-file` is explicit; it is not
-securely erased from disk snapshots or backups. A migrated seed therefore
-*was* on disk once. A seed that has never been persisted requires a new
+   - **Installed service:** rerun the installed binary as root, keeping
+     the existing service mode. For the default nonroot service:
+
+     ```sh
+     kronik serve --init --rootless --config /etc/kronik/kronik-kms.toml
+     ```
+
+     For an existing root service, use `--root` **instead of** `--rootless`.
+     `--init` renders the unit again with the new `--config` path, reloads
+     systemd and enables and starts the service. Check `systemctl cat
+     kronik.service`: `ExecStart` and `ExecStopPost` must name the KMS
+     file. The nonroot unit must no longer have `LoadCredential=master-key:…`
+     or `--master-key-file %d/master-key`. A restart alone would keep
+     the old unit. Use the new path for future `--init` runs too.
+   - **Foreground only:** as the data directory owner, run
+     `kronik serve --config /etc/kronik/kronik-kms.toml`. Do not run
+     this as root on the nonroot service's directory.
+
+4. Ask the running daemon on the target configuration's socket (in
+   another shell for a foreground daemon):
+
+   ```sh
+   kronik --socket /run/kronik/api.sock keys status
+   ```
+
+   Require `openbao`, `transit/keys/kronik`, the expected version and
+   `key check ok`. The offline wrap's check alone is not enough. If the
+   start or check fails, keep the old key, stop the service and correct
+   the configuration or credentials before rerunning `--init`, not
+   `keys wrap`. Retire the old key file only after the check passes.
+
+Removing a file does not erase it from snapshots or backups. A migrated
+file seed *was* on disk once. A seed that has never been persisted requires a new
 KMS-backed node. `keys wrap` does not rotate the seed or re-encrypt stores.
 New daemons and `keys wrap` use a cooperative lock on the directory itself;
 no writable sibling or parent lock file is needed. Released v0.3 daemons
@@ -3194,12 +3249,48 @@ unavailability is `KEY_SOURCE_UNAVAILABLE` after retries within
 For KMS sources, shipping publishes the ciphertext with the keystore
 backup, before marking the pair complete, and publishes a changed
 envelope after rewrap even when the keystore has not changed. On a fresh
-machine, restore with the same KMS configuration:
+machine use the same KMS configuration and provider credentials as above.
+Keep traffic off and set `[ship] enabled = false` until you have checked
+the restore; do not let a fresh node write to the source bucket.
+
+**Installed service.** As root, install with the KMS file first, so that
+the unit names it and the data directory has the right owner. The first
+start creates an unrelated seed and empty state. Stop the service and
+set that entire directory aside before restoring. This example assumes
+the default paths, an ordinary directory and the nonroot service. For a
+root service set `mode=--root` and `owner=root` instead. Prepare the
+empty `keys` directory too: root checks for a destination envelope
+before giving up root. If you changed `wrapped_file`, prepare its parent
+directory instead, with the same owner and permissions.
+
+```sh
+set -eu
+mode=--rootless
+owner=kronik
+conf=/etc/kronik/kronik-kms.toml
+data=/var/lib/kronik
+test ! -e "$data"
+kronik serve --init "$mode" --config "$conf"
+systemctl disable --now kronik.service
+save=$(mktemp -d /var/lib/kronik-restore.XXXXXXXX)
+mv "$data" "$save/bootstrap"
+install -d -o "$owner" -g kronik -m 0700 "$save/empty" "$save/empty/keys"
+mv "$save/empty" "$data"
+kronik restore --from s3://my-bucket/kronik/prod --config "$conf" --data-dir "$data"
+systemctl start kronik.service
+```
+
+Wait for the socket and check `kronik --socket /run/kronik/api.sock keys
+status` as above. Verify the [restored state](#moving-between-the-two-installations)
+before `systemctl enable kronik.service`. Resume shipping to an empty target.
+
+**Foreground instead.** As the intended data directory owner, restore
+into an empty directory and start with the same configuration:
 
 ```sh
 kronik restore --from s3://my-bucket/kronik/prod \
   --config /etc/kronik/kronik-kms.toml --data-dir /var/lib/kronik
-kronik serve --config /etc/kronik/kronik-kms.toml
+kronik serve --config /etc/kronik/kronik-kms.toml --data-dir /var/lib/kronik
 ```
 
 Restore stages the shipped envelope and encrypted stores, unwraps and

@@ -25,6 +25,7 @@ import os
 from pathlib import Path
 import re
 import resource
+import shlex
 import signal
 import socket
 import ssl
@@ -743,14 +744,28 @@ def product(runtime, counter):
         if human:
             p.evidence["human_wrap_dry_run"] = runtime.cli(*args, "--dry-run", env=env, json_output=False)
             assert SECRET not in p.evidence["human_wrap_dry_run"] and env["KRONIK_MASTER_KEY"] not in p.evidence["human_wrap_dry_run"]
+            dry_hint = shlex.split(p.evidence["human_wrap_dry_run"].split("\nNext", 1)[1])
+            assert dry_hint[:3] == ["kronik", "keys", "wrap"] and "--dry-run" not in dry_hint
+            assert dry_hint[dry_hint.index("--config") + 1] == target_config
+            assert dry_hint[dry_hint.index("--data-dir") + 1] == f"/work/{migration}/data"
+            dry_hint[dry_hint.index("--reason") + 1] = REASON + " " + SECRET
         else:
             dry = runtime.cli(*args, "--dry-run", env=env)
             assert dry["dry_run"]
         assert not (root / migration / "data/keys/master.wrapped").exists()
         assert (master.read_bytes() if master.exists() else None) == old_bytes
         if human:
-            p.evidence["human_wrap"] = runtime.cli(*args, env=env, json_output=False)
+            env["KRONIK_API_SOCKET"] = "/work/other.sock"
+            p.evidence["human_wrap"] = runtime.cli(*dry_hint[1:], env=env, json_output=False)
             assert SECRET not in p.evidence["human_wrap"] and env["KRONIK_MASTER_KEY"] not in p.evidence["human_wrap"]
+            guidance, check = p.evidence["human_wrap"].split("\nNext", 1)
+            assert "kronik.service" in guidance and "serve --init" in guidance
+            assert "--rootless" in guidance and re.search(r"--root\b", guidance)
+            assert "KRONIK_MASTER_KEY_FILE" in guidance and "KRONIK_MASTER_KEY " in guidance
+            assert f"--config {shlex.quote(target_config)}" in guidance
+            assert "kronik serve --data-dir" not in guidance
+            status_command = shlex.split(check)
+            assert status_command == ["kronik", "--socket", f"/work/{migration}.sock", "keys", "status"]
         else:
             wrapped = runtime.cli(*args, env=env)
             assert not wrapped["dry_run"] and wrapped["keys"]["check_ok"]
@@ -762,6 +777,8 @@ def product(runtime, counter):
                 assert SECRET.encode() not in path.read_bytes(), "wrap marker persisted an existing secret in its reason"
         node = runtime.start(target_config).ready()  # Old seed environment is deliberately absent.
         assert node.api("GET", "/v1/keys")["check_ok"]
+        if human:
+            assert runtime.cli(*status_command[1:]) == node.api("GET", "/v1/keys")
         node.stop()
         for path in (root / migration).rglob("*"):
             if path.is_file():

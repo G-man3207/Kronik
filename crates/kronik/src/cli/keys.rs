@@ -133,19 +133,16 @@ pub(super) fn keys(ctx: &Ctx, command: KeysCommand) -> Result<ExitCode, Error> {
                         .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?,
                 );
             } else {
-                let mut commands = Vec::new();
-                if response.dry_run {
-                    let mut command = format!(
-                        "kronik keys wrap --source {} --data-dir {}",
-                        args.source,
-                        shell_quote(&data.display().to_string())
-                    );
-                    if let Some(path) = &selected_config {
-                        command.push_str(&format!(
-                            " --config {}",
-                            shell_quote(&path.display().to_string())
-                        ));
-                    }
+                ctx.print(&render(&response.keys, response.dry_run, &[]));
+                let mut target = format!("--data-dir {}", shell_quote(&data.display().to_string()));
+                if let Some(path) = &selected_config {
+                    target.push_str(&format!(
+                        " --config {}",
+                        shell_quote(&path.display().to_string())
+                    ));
+                }
+                let command = if response.dry_run {
+                    let mut command = format!("kronik keys wrap --source {} {target}", args.source);
                     if explicit_file {
                         command.push_str(&format!(
                             " --master-key-file {}",
@@ -156,30 +153,21 @@ pub(super) fn keys(ctx: &Ctx, command: KeysCommand) -> Result<ExitCode, Error> {
                         command.push_str(" --remove-file");
                     }
                     command.push_str(" --reason \"...\"");
-                    commands.push(command);
-                }
-                let mut start = format!(
-                    "kronik serve --data-dir {}",
-                    shell_quote(&data.display().to_string())
-                );
-                if let Some(path) = &selected_config {
-                    start.push_str(&format!(
-                        " --config {}",
-                        shell_quote(&path.display().to_string())
+                    command
+                } else {
+                    ctx.print(&format!(
+                        "Unset KRONIK_MASTER_KEY and KRONIK_MASTER_KEY_FILE in the shell and service.\n\
+                         Start with {target}:\n  \
+                         For kronik.service, rerun `kronik serve --init` as root with the existing mode (--rootless or --root).\n  \
+                         For a foreground daemon, run `kronik serve` as the data directory owner instead.\n\
+                         Verify the running daemon's source and key before retiring the old key:\n"
                     ));
-                }
-                if env_material || explicit_file {
-                    start.insert_str(0, "env -u KRONIK_MASTER_KEY -u KRONIK_MASTER_KEY_FILE ");
-                }
-                commands.push(start);
-                let socket = std::env::var_os("KRONIK_API_SOCKET")
-                    .map(PathBuf::from)
-                    .unwrap_or(config.server.api_socket);
-                commands.push(format!(
-                    "kronik --socket {} keys status",
-                    shell_quote(&socket.display().to_string())
-                ));
-                ctx.print(&render(&response.keys, response.dry_run, &commands));
+                    format!(
+                        "kronik --socket {} keys status",
+                        shell_quote(&config.server.api_socket.display().to_string())
+                    )
+                };
+                ctx.print(&next(&[command]));
             }
         }
         KeysCommand::Enroll { config: path } => {
