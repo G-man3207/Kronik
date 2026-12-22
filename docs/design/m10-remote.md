@@ -52,6 +52,12 @@ posted as code and hint with the daemon's address redacted. Every `kronik`
 call is bounded by `timeout` (default 45m, longer than a 30-minute replay)
 plus a margin.
 
+After the event and fork checks, a `propose` failure sets `status=failed`
+and `outcome=error` and names the reason in the job summary. Even if setup
+fails before a proposal exists, the Action posts a failing check on the
+head commit and updates the pull request comment when enabled. If GitHub
+refuses the check or comment, the step still reports the failure locally.
+
 `Kronik proposal` and the comment report the evaluation, not later
 approvals. Requiring a Kronik approval before merge takes a separate
 GitHub App check ([ADR 0227](../adr/0227-pre-merge-approval.md)).

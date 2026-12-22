@@ -22,6 +22,7 @@ KRONIK_TOKEN reach kronik through its environment, never its command line.
 
 import glob
 import hashlib
+import http.client
 import ipaddress
 import io
 import json
@@ -120,8 +121,10 @@ def download(url):
     try:
         with urllib.request.urlopen(url, timeout=120) as response:
             return response.read()
-    except (urllib.error.URLError, OSError) as e:
-        raise Failure(f"could not download {url}: {e}") from e
+    except (OSError, http.client.HTTPException) as e:
+        reason = getattr(e, "reason", None)
+        detail = reason.strerror if isinstance(reason, OSError) and reason.filename else str(e)
+        raise Failure(f"could not download {url}: {detail}") from e
 
 
 def verify_release(archive, bundle, version, arch, work):
@@ -371,17 +374,18 @@ def fetch(r, expected_hash=None):
 def evaluate(reason):
     """Proposes the components and waits: the proposal's result."""
     r = blank()
-    args = ["propose", *components(), "--async", "--reason", reason]
-    if inp("window"):
-        args += ["--window", inp("window")]
     try:
+        prepare("propose")
+        args = ["propose", *components(), "--async", "--reason", reason]
+        if inp("window"):
+            args += ["--window", inp("window")]
         started = kronik(*args)
         r["id"] = (started.get("proposal") or {}).get("id") or ""
         if not r["id"]:
             raise KronikError("EXIT", f"kronik propose printed no proposal id: {json.dumps(started)[:500]}")
         fetch(r)
-    except KronikError as e:
-        if e.code == "NOTHING_TO_PROPOSE":
+    except (Failure, OSError, ValueError, OverflowError) as e:
+        if isinstance(e, KronikError) and e.code == "NOTHING_TO_PROPOSE":
             annotate("notice", f"Kronik: nothing to propose: {redact(e.message)}")
             r.update(status="unchanged", outcome="none", summary="Nothing changed: main already runs every component.")
         else:
@@ -400,10 +404,18 @@ def redact(text):
     too (rustls: "certificate is only valid for a or b")."""
     url = env("KRONIK_URL")
     if url:
-        parts = urllib.parse.urlsplit(url)
-        for s in (url, url.rstrip("/"), parts.netloc, parts.hostname):
+        names = [url, url.rstrip("/")]
+        try:
+            parts = urllib.parse.urlsplit(url)
+            names.extend((parts.netloc, parts.hostname))
+        except ValueError:
+            pass
+        for s in names:
             if s:
                 text = re.sub(re.escape(s), "<KRONIK_URL>", text, flags=re.I)
+    for secret in (env("KRONIK_TOKEN"), inp("github-token"), inp("base-url").rstrip("/")):
+        if secret:
+            text = text.replace(secret, "***")
     text = re.sub(r"(only valid for ).*", r"\1<names>", text)
     return re.sub(r"(\[[0-9A-Fa-f:.]+\]|localhost|[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+):\d{1,5}\b", "<host:port>", text)
 
@@ -475,7 +487,7 @@ def github(method, path, body=None):
             f"GitHub API {method} {path}: HTTP {e.code} {detail} (check the job's permissions: propose needs "
             "pull-requests: write and checks: write, promote actions: read and contents: read)"
         ) from e
-    except (urllib.error.URLError, OSError) as e:
+    except (OSError, http.client.HTTPException) as e:
         raise Failure(f"GitHub API {method} {path}: {e}") from e
     try:
         return json.loads(data) if data else None
@@ -509,27 +521,37 @@ def propose(event):
     r = evaluate(inp("reason", default))
     r["sha"] = sha
     title, body = render(r)
-    report(r, body)
     repo = env("GITHUB_REPOSITORY")
-    github(
-        "POST",
-        f"/repos/{repo}/check-runs",
-        {
+    checks = f"/repos/{repo}/check-runs"
+    check = None
+    try:
+        check = github("POST", checks, {
             "name": "Kronik proposal",
             "head_sha": sha,
             "status": "completed",
-            "conclusion": CONCLUSIONS.get(r["outcome"], "failure") if r["error"] is None else "failure",
+            "conclusion": CONCLUSIONS.get(r["outcome"], "failure"),
             "details_url": run_url(),
             "output": {"title": f"Kronik proposal: {title}", "summary": body[:SUMMARY_LIMIT]},
-        },
-    )
-    if pr and flag("comment", "true"):
-        # A run that finishes after a newer push's run must not overwrite it.
-        head = ((github("GET", f"/repos/{repo}/pulls/{pr['number']}") or {}).get("head") or {}).get("sha")
-        if head != sha:
-            annotate("notice", f"Kronik: did not update the comment: the pull request's head moved from {sha[:12]} to {str(head)[:12]}")
-        else:
-            upsert_comment(repo, pr["number"], f"{MARKER}\n{body}")
+        })
+        if pr and inp("comment", "true") == "true":
+            # A run that finishes after a newer push's run must not overwrite it.
+            head = ((github("GET", f"/repos/{repo}/pulls/{pr['number']}") or {}).get("head") or {}).get("sha")
+            if head != sha:
+                annotate("notice", f"Kronik: did not update the comment: the pull request's head moved from {sha[:12]} to {str(head)[:12]}")
+            else:
+                upsert_comment(repo, pr["number"], f"{MARKER}\n{body}")
+    except Failure as e:
+        if r["error"] is not None:
+            raise
+        r.update(status="failed", outcome="error", error=e)
+        title, body = render(r)
+        if check:
+            github("PATCH", f"{checks}/{check['id']}", {
+                "conclusion": "failure",
+                "output": {"title": f"Kronik proposal: {title}", "summary": body[:SUMMARY_LIMIT]},
+            })
+    finally:
+        report(r, body)
     return r
 
 
@@ -713,13 +735,13 @@ def main():
             "and forks do not get the Kronik token (set allow-forks: true to change that)",
         )
         return 0
+    if command == "install":
+        prepare(command)
+        return 0
     if command == "promote":
         r = promote(event)
         report(r, render(r)[1])
     else:
-        prepare(command)
-        if command == "install":
-            return 0
         r = propose(event)
     if r["error"] is not None:
         raise Failure(f"Kronik proposal {r['id'] or '(none)'} failed: {r['error']}")

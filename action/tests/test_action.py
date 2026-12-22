@@ -53,6 +53,7 @@ class GitHubServer(ThreadingHTTPServer):
     head: str
     main_head: str
     deny: bool
+    deny_comments: bool = False
 
 
 class FakeGitHub(BaseHTTPRequestHandler):
@@ -73,7 +74,7 @@ class FakeGitHub(BaseHTTPRequestHandler):
         s.requests.append({"method": self.command, "path": url.path, "auth": self.headers.get("Authorization"), "body": body})
         out: dict | list | bytes
         status, out = 404, {"message": "Not Found"}
-        if s.deny:
+        if s.deny or (s.deny_comments and "/comments" in url.path):
             status, out = 403, {"message": "Resource not accessible by integration"}
         elif self.command == "GET" and url.path == f"/repos/{REPO}/issues/7/comments":
             per_page, page = int(query["per_page"][0]), int(query["page"][0])
@@ -100,6 +101,11 @@ class FakeGitHub(BaseHTTPRequestHandler):
             assert isinstance(body, dict)
             s.check_runs.append(body)
             status, out = 201, {"id": len(s.check_runs)}
+        elif self.command == "PATCH" and url.path.startswith(f"/repos/{REPO}/check-runs/"):
+            assert isinstance(body, dict)
+            check_id = int(url.path.rsplit("/", 1)[1])
+            s.check_runs[check_id - 1].update(body)
+            status, out = 200, {"id": check_id}
         data = out if isinstance(out, bytes) else json.dumps(out).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -366,6 +372,37 @@ class InstallTest(ActionTest):
 
 
 class ProposeTest(ActionTest):
+    def assert_setup_failed(self, p, reason):
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("::error::", p.stdout)
+        self.assertEqual(self.outputs(), {"proposal-id": "", "diff-hash": "", "outcome": "error", "status": "failed"})
+        summary = (self.tmp / "summary.md").read_text()
+        self.assertEqual(summary.count("### Kronik proposal"), 1)
+        self.assertIn(reason, summary)
+        check, = self.gh.check_runs
+        self.assertEqual(check["name"], "Kronik proposal")
+        self.assertEqual(check["head_sha"], HEAD_SHA)
+        self.assertEqual(check["status"], "completed")
+        self.assertEqual(check["conclusion"], "failure")
+        self.assertEqual(check["output"]["summary"], summary)
+
+    def test_missing_components_replace_the_previous_result(self):
+        self.gh.comments = [{"id": 1000, "body": "<!-- kronik-proposal -->\nALLOW", "user": {"login": BOT}}]
+        p, calls = self.run_action("propose", components="dist missing/*.wasm")
+        self.assert_setup_failed(p, "components: missing/*.wasm matches no file")
+        self.assertEqual(self.subcommands(calls), ["--version"])
+        comment, = self.gh.comments
+        self.assertIn("FAILED", comment["body"])
+        self.assertIn(HEAD_SHA, comment["body"])
+        self.assertNotIn("ALLOW", comment["body"])
+
+    def test_release_download_failure_does_not_publish_the_mirror(self):
+        p, calls = self.run_action("propose", base_url=self.tmp.as_uri() + "/", version="0.7.0", comment="false")
+        self.assert_setup_failed(p, "could not download")
+        self.assertNotIn(str(self.tmp), self.gh.check_runs[0]["output"]["summary"])
+        self.assertEqual(calls, [])
+        self.assertEqual(self.gh.comments, [])
+
     def test_argv(self):
         p, calls = self.run_action("propose", window="2h", timeout="45m")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
@@ -587,7 +624,7 @@ class ProposeTest(ActionTest):
 
     def test_bad_timeout_fails(self):
         p, calls = self.run_action("propose", timeout="45")
-        self.assertEqual(p.returncode, 1)
+        self.assert_setup_failed(p, "input timeout must be a number")
         self.assertIn("input timeout must be a number with ms, s, m, h or d", p.stdout)
         self.assertEqual(calls, [])
 
@@ -605,6 +642,9 @@ class ProposeTest(ActionTest):
                 self.assertEqual(p.returncode, 1)
                 self.assertIn(f"propose does not run on {name} events", p.stdout)
                 self.assertEqual(calls, [])
+                self.assertEqual(self.gh.requests, [])
+                self.assertFalse((self.tmp / "output").exists())
+                self.assertFalse((self.tmp / "summary.md").exists())
         p, calls = self.run_action("propose", event_name="workflow_run", allow_forks="true")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
 
@@ -621,6 +661,8 @@ class ProposeTest(ActionTest):
                 self.assertIn("::notice::Kronik: skipped pull request #7: it comes from a fork", p.stdout)
                 self.assertEqual(calls, [])
                 self.assertEqual(self.gh.requests, [])
+                self.assertFalse((self.tmp / "output").exists())
+                self.assertFalse((self.tmp / "summary.md").exists())
 
     def test_fork_runs_with_allow_forks(self):
         p, calls = self.run_action("propose", event=pr_event("someone/actors"), allow_forks="true")
@@ -658,15 +700,29 @@ class ProposeTest(ActionTest):
         self.assertEqual(self.gh.check_runs[0]["head_sha"], MERGE_SHA)
         self.assertFalse(any("comments" in r["path"] for r in self.gh.requests))
 
-    def test_github_api_error_fails(self):
-        self.gh.deny = True
+    def assert_publication_failed(self):
         p, _ = self.run_action("propose")
         self.assertEqual(p.returncode, 1)
         self.assertIn("HTTP 403", p.stdout)
+        self.assertEqual(self.outputs(), {"proposal-id": "p-1", "diff-hash": DIFF_HASH, "outcome": "error", "status": "failed"})
+        summary = (self.tmp / "summary.md").read_text()
+        self.assertEqual(summary.count("### Kronik proposal"), 1)
+        self.assertIn("HTTP 403", summary)
+
+    def test_github_api_error_fails(self):
+        self.gh.deny = True
+        self.assert_publication_failed()
+
+    def test_comment_failure_fails_the_same_check(self):
+        self.gh.deny_comments = True
+        self.assert_publication_failed()
+        check, = self.gh.check_runs
+        self.assertEqual(check["conclusion"], "failure")
+        self.assertIn("HTTP 403", check["output"]["summary"])
 
     def test_missing_kronik_url_fails(self):
         p, calls = self.run_action("propose", extra_env={"KRONIK_URL": ""})
-        self.assertEqual(p.returncode, 1)
+        self.assert_setup_failed(p, "KRONIK_URL is not set")
         self.assertIn("KRONIK_URL is not set", p.stdout)
         self.assertEqual(self.subcommands(calls), ["--version"])
 
