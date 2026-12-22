@@ -1170,15 +1170,20 @@ CREATE TABLE IF NOT EXISTS connections (
   frames_written INTEGER,          -- from the close input, when known
   restart_after_lsn INTEGER
 );
-CREATE INDEX IF NOT EXISTS connections_owner ON connections(kind, key);
+CREATE INDEX IF NOT EXISTS connections_kind_id ON connections(kind, id);
+CREATE INDEX IF NOT EXISTS connections_owner_id ON connections(kind, key, id);
 -- The same columns; rows move here when their close input is applied.
 CREATE TABLE IF NOT EXISTS connection_history ( ... );
-CREATE INDEX IF NOT EXISTS connection_history_owner ON connection_history(kind, key, closed_lsn);
+CREATE INDEX IF NOT EXISTS connection_history_kind_id ON connection_history(kind, id);
+CREATE INDEX IF NOT EXISTS connection_history_owner_id ON connection_history(kind, key, id);
 CREATE INDEX IF NOT EXISTS connection_history_closed ON connection_history(closed_lsn);
 ```
 
 In `connections`, `closed_lsn`, `cause`, `code`, `frames_written` and
 `restart_after_lsn` are always null.
+The list indexes put `id` immediately after the filter columns so a page
+can start after its cursor without sorting all connections of the kind
+or owner. Opening an older `state.db` replaces its owner indexes.
 
 The applier applies, per turn record, in this order:
 

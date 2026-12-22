@@ -1074,6 +1074,10 @@ async fn lists_and_resends_reach_every_shard() {
     assert_eq!(v["next"], Value::Null, "{v}");
     let (_, v) = call(&api, "GET", "/v1/actors?limit=1", Value::Null).await;
     assert_eq!(v["next"], "counter/a", "{v}");
+    let path = "/v1/actors?kind=counter&after=counter/a&limit=2";
+    let (_, v) = call(&api, "GET", path, Value::Null).await;
+    assert_eq!(ids(&v["actors"], "actor"), ["counter/b", "counter/c"]);
+    assert_eq!(v["next"], "counter/c");
 
     // Dead letters: shard 0's, then shard 1's; a page goes on after the
     // last id it showed, on whichever shard that is.
@@ -2022,6 +2026,10 @@ async fn connections_of_every_shard_are_listed_and_closed() {
     let all = "/v1/connections?state=all";
     let (_, v) = call(&api, "GET", all, Value::Null).await;
     assert_eq!(ids(&v["connections"], "id"), want, "{v}");
+    let path = format!("{all}&kind=room&limit=1&after={}", want[0]);
+    let (_, v) = call(&api, "GET", &path, Value::Null).await;
+    assert_eq!(ids(&v["connections"], "id"), [want[1].as_str()]);
+    assert_eq!(v["next"], Value::Null);
 }
 
 fn text(s: &str) -> pb::Frame {
