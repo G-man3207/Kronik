@@ -499,7 +499,7 @@
 18 929db0989260786b5361 scripts/build-test-guests.sh
 2 217824760db4835606cf scripts/chaos-retention.py
 45 72eb071f8761e9468cf7 scripts/chaos.py
-180 8e5cc66066eb8101b66c scripts/ci.sh
+168 4b244314ffa45ad154af scripts/ci.sh
 2 a2c33768e5436d61cbd8 scripts/cluster-connections.py
 5 7c1162004650f999b5d4 scripts/cluster-docker.py
 6 649ee1e46251427fa2e4 scripts/cluster-leave.py

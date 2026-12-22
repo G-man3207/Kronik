@@ -39,7 +39,8 @@ class ExamplesStep(unittest.TestCase):
         repo = Path(temporary.name)
         scripts = repo / "scripts"
         scripts.mkdir()
-        for name in ("ci.sh", "cargo-test-ran.sh"):
+        shutil.copy(ROOT / "deny.toml", repo)
+        for name in ("ci.sh", "cargo-test-ran.sh", "check-deny.py"):
             shutil.copy(ROOT / "scripts" / name, scripts)
         for name, body in (("cargo", CARGO), ("build-examples.sh", "#!/bin/sh\nexit 0\n"),
                            ("kronik", "#!/bin/sh\nmkdir -p counter/vendor/kronik-sdk\n")):
@@ -59,7 +60,7 @@ class ExamplesStep(unittest.TestCase):
         for empty in ("", *EXAMPLES):
             with self.subTest(empty=empty):
                 run = subprocess.run([scripts / "ci.sh", "examples"], env=dict(env, EMPTY=empty),
-                                     capture_output=True, text=True, timeout=30)
+                                     capture_output=True, text=True, timeout=30, check=False)
                 if empty:
                     self.assertNotEqual(run.returncode, 0, run.stdout)
                     self.assertIn("no test", run.stderr)

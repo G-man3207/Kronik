@@ -177,7 +177,8 @@ The `examples` step tests `tools/loadgen` and runs the locked tests of
 `fake-payments`, `foreign-echo` and `foreign-probe` separately. The probe
 needs Linux with `/proc`, not root or gVisor. The step also builds `kronik`
 and runs the `github-flow` actor test in a temporary copy with the SDK
-from `kronik init`. Each of the four example crates must pass a test.
+from `kronik init`. It runs `cargo deny` on that copy's freshly generated
+lockfile before testing it. Each of the four example crates must pass a test.
 The `ts` step reuses its already-built binary for the CLI/API/WIT/error
 documentation-surface gate, the frozen published log and genuine tagged
 component consumers, and the published v0.1.0 node that becomes a cluster's
@@ -378,10 +379,13 @@ inline comment on a `mixed` line does not save a line when removed.
 - **Logging.** Use `tracing` in the daemon, never `println!`.
 - **Dependencies.** Justify every new dependency in the commit message. Avoid C
   dependencies beyond SQLite, which is bundled through `rusqlite`. Every
-  dependency must pass `cargo deny --all-features check`; extend the license
-  allowlist in `deny.toml` only when a new dependency needs it. A second
-  version of a crate fails that check. An older version that is already
-  duplicated is an exact `skip` with a reason
+  dependency must pass `scripts/ci.sh deny`. It checks every committed
+  `Cargo.lock` with all features, including the Wasm actors on
+  `wasm32-wasip2` and the foreign examples on `x86_64-unknown-linux-musl`.
+  Add new lockfiles and their targets to `scripts/check-deny.py`. Extend
+  the license allowlist in `deny.toml` only when a new dependency needs it.
+  Exceptions are local to one graph. A second version of a crate fails
+  unless the older version has an exact `skip` with a reason
   ([ADR 0163](docs/adr/0163-commit-hook-and-duplicate-crates.md)); remove the
   skip in the change that drops the version.
 - **Formats are versioned.** A change to a format (the Protobuf log schema, the

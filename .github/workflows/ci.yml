@@ -278,6 +278,11 @@ jobs:
             . -> target
             examples -> target
 
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
+        with:
+          tool: cargo-deny@0.20.2
+
       # Node.js for the TypeScript SDK and examples (the ts step); the pinned
       # toolchain's packages need Node.js 22.20 or later, as kronik build checks.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
