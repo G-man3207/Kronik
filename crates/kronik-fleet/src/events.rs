@@ -289,6 +289,19 @@ pub fn project_with_scrubber(
     record: &Record,
     scrubber: &LogScrubber<'_>,
 ) -> Result<Vec<Event>, ApiError> {
+    project_range(mapper, identity, source, record, scrubber, 0..usize::MAX)?
+        .0
+        .collect()
+}
+
+fn project_range(
+    mapper: &Mapper,
+    identity: &Identity,
+    source: &pb::ActorSource,
+    record: &Record,
+    scrubber: &LogScrubber<'_>,
+    range: std::ops::Range<usize>,
+) -> Result<(impl Iterator<Item = Result<Event, ApiError>>, usize), ApiError> {
     identity.validate().map_err(bad_cursor)?;
     source.validate().map_err(|_| {
         ApiError::new(
@@ -300,42 +313,37 @@ pub fn project_with_scrubber(
         shard: source.shard,
         lsn: source.lsn,
     };
-    let lines = mapper.operational_lines_actor_with_scrubber(source, record, scrubber)?;
-    project_lines(identity, position, Some(&source.branch), record, lines)
-}
-
-fn project_lines(
-    identity: &Identity,
-    source: SourcePos,
-    actor_branch: Option<&str>,
-    record: &Record,
-    lines: Vec<Line>,
-) -> Result<Vec<Event>, ApiError> {
-    lines
-        .into_iter()
-        .enumerate()
-        .map(|(index, data)| {
-            let subindex = u32::try_from(index)
-                .map_err(|_| ApiError::new(ErrorCode::Internal, "events_limit"))?;
-            let id = event_id(identity, source, actor_branch, subindex, &data.record_hash)
-                .map_err(|_| {
-                    ApiError::new(
-                        ErrorCode::Unavailable,
-                        "keyed operational identity is unavailable",
-                    )
-                })?;
-            Ok(Event {
-                schema: SCHEMA.into(),
-                id,
-                installation: identity.installation.clone(),
-                branch: actor_branch.map(str::to_owned),
-                source,
-                subindex,
-                record_kind: record.kind(),
-                data: EventData::from_line(data, record)?,
-            })
+    let (lines, total) =
+        mapper.operational_lines_actor_with_scrubber(source, record, scrubber, range.clone())?;
+    let actor_branch = Some(source.branch.as_str());
+    let events = range.zip(lines).map(move |(index, data)| {
+        let subindex =
+            u32::try_from(index).map_err(|_| ApiError::new(ErrorCode::Internal, "events_limit"))?;
+        let id = event_id(
+            identity,
+            position,
+            actor_branch,
+            subindex,
+            &data.record_hash,
+        )
+        .map_err(|_| {
+            ApiError::new(
+                ErrorCode::Unavailable,
+                "keyed operational identity is unavailable",
+            )
+        })?;
+        Ok(Event {
+            schema: SCHEMA.into(),
+            id,
+            installation: identity.installation.clone(),
+            branch: Some(source.branch.clone()),
+            source: position,
+            subindex,
+            record_kind: record.kind(),
+            data: EventData::from_line(data, record)?,
         })
-        .collect()
+    });
+    Ok((events, total))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -482,12 +490,21 @@ pub async fn page(
             complete = false;
             break;
         }
-        let events =
-            project_with_scrubber(mapper, identity, &source, &committed.record, &scrubber)?;
-        if subindex as usize > events.len() {
+        let start = subindex as usize;
+        let end = start.saturating_add(limit - result.events.len() + 1);
+        let (events, total) = project_range(
+            mapper,
+            identity,
+            &source,
+            &committed.record,
+            &scrubber,
+            start..end,
+        )?;
+        if start > total {
             return Err(bad_cursor("events_cursor_subindex"));
         }
-        for event in events.into_iter().skip(subindex as usize) {
+        for event in events {
+            let event = event?;
             let size = event
                 .body()
                 .map_err(|error| ApiError::new(ErrorCode::Internal, error))?

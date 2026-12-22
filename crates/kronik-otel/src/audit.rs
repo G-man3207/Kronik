@@ -3,6 +3,8 @@
 //! as pure functions of the record. The exporter, `kronik audit show` and
 //! `kronik audit verify` all build lines here.
 
+use std::ops::Range;
+
 use kronik_core::error::{ApiError, ErrorCode};
 use kronik_core::ids::{SourcePos, hex};
 use kronik_log::LogError;
@@ -67,6 +69,37 @@ impl Line {
     }
 }
 
+#[cfg(feature = "test-util")]
+thread_local! {
+    static PROJECTED_LINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(feature = "test-util")]
+pub fn projected_lines_on_thread() -> usize {
+    PROJECTED_LINES.get()
+}
+
+struct Projection {
+    range: Range<usize>,
+    total: usize,
+    lines: Vec<Line>,
+    hash: Option<String>,
+}
+
+impl Projection {
+    fn select_next(&mut self) -> bool {
+        let selected = self.range.contains(&self.total);
+        self.total += 1;
+        selected
+    }
+
+    fn push(&mut self, line: Line) {
+        if self.select_next() {
+            self.lines.push(line);
+        }
+    }
+}
+
 /// What a line needs from outside the record.
 pub struct Ctx<'a, 'inventory> {
     pub branch: &'a str,
@@ -110,7 +143,9 @@ impl Mapper {
             &self.branch,
             record,
             scrubber,
+            0..usize::MAX,
         )
+        .map(|out| out.lines)
     }
 
     pub fn lines_at(
@@ -119,7 +154,14 @@ impl Mapper {
         record: &Record,
         secrets: &[(&str, &[u8])],
     ) -> Result<Vec<Line>, ApiError> {
-        self.lines_in(source, &self.branch, record, &LogScrubber::new(secrets))
+        self.lines_in(
+            source,
+            &self.branch,
+            record,
+            &LogScrubber::new(secrets),
+            0..usize::MAX,
+        )
+        .map(|out| out.lines)
     }
 
     pub fn lines_actor_at(
@@ -138,7 +180,8 @@ impl Mapper {
         scrubber: &LogScrubber<'_>,
     ) -> Result<Vec<Line>, ApiError> {
         let (source, branch) = actor_source(source)?;
-        self.lines_in(source, branch, record, scrubber)
+        self.lines_in(source, branch, record, scrubber, 0..usize::MAX)
+            .map(|out| out.lines)
     }
 
     fn lines_in(
@@ -147,7 +190,8 @@ impl Mapper {
         branch: &str,
         record: &Record,
         scrubber: &LogScrubber<'_>,
-    ) -> Result<Vec<Line>, ApiError> {
+        range: Range<usize>,
+    ) -> Result<Projection, ApiError> {
         let hashed = |kind: &str, key: &str| match &self.keys {
             Keys::Hashed(h) => h.label(kind, key),
             _ => String::new(),
@@ -158,7 +202,7 @@ impl Mapper {
             Keys::Omit => ActorKeys::Omit,
         };
         let subject = |s: &str| subject_label(&self.sealer, s);
-        lines_at(
+        lines_in_range(
             source,
             record,
             &Ctx {
@@ -168,6 +212,7 @@ impl Mapper {
                 sealer: &self.sealer,
                 scrubber,
             },
+            range,
         )
     }
 
@@ -177,31 +222,38 @@ impl Mapper {
         record: &Record,
         secrets: &[(&str, &[u8])],
     ) -> Result<Vec<Line>, ApiError> {
-        self.operational_lines_actor_with_scrubber(source, record, &LogScrubber::new(secrets))
+        self.operational_lines_actor_with_scrubber(
+            source,
+            record,
+            &LogScrubber::new(secrets),
+            0..usize::MAX,
+        )
+        .map(|(lines, _)| lines)
     }
 
-    /// [`Self::operational_lines_actor_at`] under a scrubber the caller
-    /// keeps across records (#1914).
+    /// The selected subindices and the full line count, under one page's
+    /// scrubber. Validation and the keyed identity cover the entire record.
     pub fn operational_lines_actor_with_scrubber(
         &self,
         source: &pb::ActorSource,
         record: &Record,
         scrubber: &LogScrubber<'_>,
-    ) -> Result<Vec<Line>, ApiError> {
+        range: Range<usize>,
+    ) -> Result<(Vec<Line>, usize), ApiError> {
         let (source, branch) = actor_source(source)?;
-        let mut out = self.lines_in(source, branch, record, scrubber)?;
+        let mut out = self.lines_in(source, branch, record, scrubber, range)?;
         let Record::TurnRecord(turn) = record else {
-            return Ok(out);
+            return Ok((out.lines, out.total));
         };
         let Some((outcome_kind, outcome, input_class)) = dead_letter(turn) else {
-            return Ok(out);
+            return Ok((out.lines, out.total));
         };
         // Runtime producers use CoreErrorCode; guest rejection text is never projected.
         let error_code = ErrorCode::parse(&outcome.error_code).ok_or_else(|| {
             corruption(LogError::Corrupt("invalid dead-letter error code".into()))
         })?;
-        let hash = match out.first() {
-            Some(line) => line.record_hash.clone(),
+        let hash = match out.hash.take() {
+            Some(hash) => hash,
             None => record_hash(record, &self.sealer).ok_or_else(identity_unavailable)?,
         };
         let mut details = obj(json!({
@@ -256,7 +308,7 @@ impl Mapper {
             details,
             record_hash: hash,
         });
-        Ok(out)
+        Ok((out.lines, out.total))
     }
 
     /// Record-derived verification identities; legacy hashes never leave this type.
@@ -471,12 +523,22 @@ pub fn lines(lsn: u64, record: &Record, ctx: &Ctx) -> Result<Vec<Line>, ApiError
 }
 
 pub fn lines_at(source: SourcePos, record: &Record, ctx: &Ctx) -> Result<Vec<Line>, ApiError> {
+    lines_in_range(source, record, ctx, 0..usize::MAX).map(|out| out.lines)
+}
+
+fn lines_in_range(
+    source: SourcePos,
+    record: &Record,
+    ctx: &Ctx,
+    range: Range<usize>,
+) -> Result<Projection, ApiError> {
     validate_source(source, record)?;
     projected_lines(
         source,
         record,
         ctx,
         audit_positions(record).map_err(corruption)?,
+        range,
         || record_hash(record, ctx.sealer).ok_or_else(identity_unavailable),
     )
 }
@@ -580,9 +642,15 @@ fn projected_lines(
     record: &Record,
     ctx: &Ctx,
     positions: Option<AuditPositions>,
+    range: Range<usize>,
     hash: impl FnOnce() -> Result<String, ApiError>,
-) -> Result<Vec<Line>, ApiError> {
-    let mut out = Vec::new();
+) -> Result<Projection, ApiError> {
+    let mut out = Projection {
+        range,
+        total: 0,
+        lines: Vec::new(),
+        hash: None,
+    };
     // The same subject label serves the typed identity and reason projection.
     let erasure_subject = match record {
         Record::Erasure(erasure) => {
@@ -890,11 +958,12 @@ fn projected_lines(
         | Record::OutboxDelivered(_)
         | Record::CallReceipt(_) => {}
     }
-    if out.is_empty() {
+    if out.total == 0 {
         return Ok(out);
     }
     let hash = hash()?;
-    finish_lines(&mut out, &hash, ctx.scrubber, positions);
+    finish_lines(&mut out.lines, &hash, ctx.scrubber, positions);
+    out.hash = Some(hash);
 
     Ok(out)
 }
@@ -906,7 +975,7 @@ fn audit_event_lines(
     positions: Option<AuditPositions>,
     ctx: &Ctx,
     line: &LineFn,
-    out: &mut Vec<Line>,
+    out: &mut Projection,
 ) -> Result<(), ApiError> {
     if let Some(operation) = &a.operation {
         let details = operation_details(operation)?;
@@ -1040,6 +1109,8 @@ fn finish_lines(
     scrubber: &LogScrubber<'_>,
     positions: Option<AuditPositions>,
 ) {
+    #[cfg(feature = "test-util")]
+    PROJECTED_LINES.set(PROJECTED_LINES.get() + out.len());
     for l in out {
         // ADR 0082/0083: every string detail is scrubbed, including secret
         // versions, secret links, typed operations, and metadata signing-key,
@@ -1155,7 +1226,7 @@ fn turn_lines(
     t: &pb::TurnRecord,
     ctx: &Ctx,
     line: &LineFn,
-    out: &mut Vec<Line>,
+    out: &mut Projection,
 ) -> Result<(), ApiError> {
     let actor = t.actor.clone().unwrap_or_default();
     let actor_label = |details: &mut Map<String, Value>| {
@@ -1178,7 +1249,9 @@ fn turn_lines(
         }
         _ => None,
     };
-    if let Some((action, audit, resend_of, message)) = operator {
+    if let Some((action, audit, resend_of, message)) = operator
+        && out.select_next()
+    {
         let mut details = Map::new();
         actor_label(&mut details);
         if let Some(m) = message {
@@ -1194,19 +1267,15 @@ fn turn_lines(
         if !resend_of.is_empty() {
             details.insert("resend_of".into(), resend_of.clone().into());
         }
-        out.push(line("turn", action, audit.as_ref(), None, details));
+        out.lines
+            .push(line("turn", action, audit.as_ref(), None, details));
     }
     // A reveal inside an operator send or resend carries its audit; one by
     // guest code in any other turn is the actor's, at the turn's logical time.
     let audit = operator.and_then(|(_, audit, _, _)| audit.as_ref());
     for e in t.effects.iter().filter(|e| e.kind == "secret.reveal") {
-        let mut details = Map::new();
-        details.insert("effect".into(), e.ordinal.into());
-        actor_label(&mut details);
-        let secret = e.target.strip_prefix("secret-reveal:").unwrap_or(&e.target);
-        details.insert("secret".into(), secret.into());
         // The version is in the request, unless it is sealed.
-        if let Some(pb::Sealable {
+        let version = if let Some(pb::Sealable {
             value: Some(pb::sealable::Value::Plain(b)),
             ..
         }) = &e.request
@@ -1226,6 +1295,19 @@ fn turn_lines(
                     "invalid resolved secret reveal identity",
                 )
             })?;
+            Some(version)
+        } else {
+            None
+        };
+        if !out.select_next() {
+            continue;
+        }
+        let mut details = Map::new();
+        details.insert("effect".into(), e.ordinal.into());
+        actor_label(&mut details);
+        let secret = e.target.strip_prefix("secret-reveal:").unwrap_or(&e.target);
+        details.insert("secret".into(), secret.into());
+        if let Some(version) = version {
             details.insert("version".into(), version.into());
         }
         let status = pb::EffectStatus::try_from(e.status).unwrap_or(pb::EffectStatus::Unspecified);
@@ -1239,7 +1321,7 @@ fn turn_lines(
             l.token_id = "guest".into();
             l.at_wall_ms = t.logical_time_ms;
         }
-        out.push(l);
+        out.lines.push(l);
     }
     Ok(())
 }
@@ -1456,7 +1538,7 @@ pub fn expected_at(
     validate_source(source, record)?;
     let positions = audit_positions(record).map_err(corruption)?;
     let (mut legacy_v2_hash, mut legacy_hash) = (String::new(), String::new());
-    let projected = projected_lines(source, record, ctx, positions, || {
+    let projected = projected_lines(source, record, ctx, positions, 0..usize::MAX, || {
         let mut canon = canonical_record(record, &|subject| subject_label(ctx.sealer, subject));
         let mut encoded = canon.encode();
         let current = private_identity(canon.kind(), &encoded, ctx.sealer)
@@ -1464,7 +1546,8 @@ pub fn expected_at(
         (legacy_v2_hash, legacy_hash) =
             legacy_hashes(record, &mut canon, &mut encoded, ctx.subject);
         Ok(current)
-    })?;
+    })?
+    .lines;
     if projected.is_empty() {
         return Ok(Vec::new());
     }

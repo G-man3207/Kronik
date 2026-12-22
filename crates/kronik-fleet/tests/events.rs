@@ -4167,6 +4167,172 @@ impl events::Records for ServedLog {
     }
 }
 
+#[tokio::test]
+async fn catch_up_projects_only_a_page_of_a_large_record_and_resumes_inside_it() {
+    use kronik_otel::audit::projected_lines_on_thread;
+
+    const LIMIT: usize = 64;
+    let mapper = mapper();
+    let identity = identity();
+    let source = |lsn| SourcePos::Actor {
+        shard: Some(1),
+        lsn,
+    };
+    let prefix = Record::AuditEvent(pb::AuditEvent {
+        action: "\n".repeat((events::MAX_PAGE_BYTES - 4096) / 2),
+        audit: audit(),
+        ..Default::default()
+    });
+    let log = ServedLog {
+        point: ShardReadPoint {
+            branch: "main".into(),
+            source: source(3),
+            retained_from: 1,
+        },
+        records: vec![
+            shard_frame(1, prefix),
+            shard_frame(2, denied_reveals(6000)),
+            shard_frame(3, denied_reveals(1)),
+        ],
+    };
+    let expected: Vec<_> = log
+        .records
+        .iter()
+        .flat_map(|(source, committed)| {
+            events::project(&mapper, &identity, source, &committed.record, &[]).unwrap()
+        })
+        .collect();
+    assert_eq!(expected.len(), 6002);
+    let mut cursor = ResumeCursor::new(identity.clone());
+    let mut offset = 0;
+    while offset < expected.len() {
+        let before = projected_lines_on_thread();
+        let page = events::page(&log, &mapper, &identity, &cursor, &[], LIMIT)
+            .await
+            .unwrap();
+        let projected = projected_lines_on_thread() - before;
+        assert!(
+            (page.events.len()..=LIMIT + 1).contains(&projected),
+            "projected {projected} at {offset}"
+        );
+        let end = offset + page.events.len();
+        assert_eq!(page.events, expected[offset..end]);
+        assert_eq!(page.gap, None);
+        assert_eq!(page.more, end < expected.len());
+        let next = expected.get(end).map_or(
+            Position {
+                source: source(4),
+                subindex: 0,
+            },
+            |event| Position {
+                source: event.source,
+                subindex: event.subindex,
+            },
+        );
+        assert_eq!(page.cursor.streams["actor-1"], next);
+        if offset == 0 {
+            let bytes: usize = page.events.iter().map(|e| e.body().unwrap().len()).sum();
+            assert!(end > 1 && end < LIMIT);
+            assert!(bytes <= events::MAX_PAGE_BYTES);
+            assert!(bytes + expected[end].body().unwrap().len() > events::MAX_PAGE_BYTES);
+        } else {
+            assert_eq!(page.events.len(), LIMIT.min(expected.len() - offset));
+        }
+        if offset < 3000 && end >= 3000 {
+            let frame = events::sse_event(&expected[2999], &cursor).unwrap();
+            let id = frame.lines().next().unwrap().strip_prefix("id: ").unwrap();
+            cursor = serde_json::from_str(id).unwrap();
+            offset = 3000;
+        } else {
+            cursor = page.cursor;
+            offset = end;
+        }
+    }
+    assert_eq!(expected.last().unwrap().source, source(3));
+}
+
+#[tokio::test]
+async fn turn_pages_count_only_events_and_validate_reveals_outside_the_page() {
+    let mut turn = operator_turn();
+    turn.outcome = Some(pb::Outcome {
+        kind: pb::OutcomeKind::Failed as i32,
+        error_code: "TURN_FAILED".into(),
+        ..Default::default()
+    });
+    turn.effects = (0..4)
+        .map(|ordinal| pb::EffectRecord {
+            ordinal,
+            kind: if ordinal % 2 == 0 {
+                "http.fetch"
+            } else {
+                "secret.reveal"
+            }
+            .into(),
+            ..Default::default()
+        })
+        .collect();
+    let mut log = ServedLog {
+        point: ShardReadPoint {
+            branch: "main".into(),
+            source: SourcePos::Actor {
+                shard: Some(1),
+                lsn: 1,
+            },
+            retained_from: 1,
+        },
+        records: vec![shard_frame(1, Record::TurnRecord(turn))],
+    };
+    let mapper = mapper();
+    let identity = identity();
+    let mut cursor = ResumeCursor::new(identity.clone());
+    for (index, (action, effect)) in [
+        ("resend", None),
+        ("secret.reveal", Some(1)),
+        ("secret.reveal", Some(3)),
+        ("created", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let page = events::page(&log, &mapper, &identity, &cursor, &[], 1)
+            .await
+            .unwrap();
+        let event = &page.events[0];
+        assert_eq!(event.subindex as usize, index);
+        assert_eq!(event.data.action, action);
+        assert_eq!(event.data.effect, effect);
+        cursor = events::resume_after(event, &cursor).unwrap();
+    }
+    let done = events::page(&log, &mapper, &identity, &cursor, &[], 1)
+        .await
+        .unwrap();
+    assert!(done.events.is_empty() && !done.more);
+    let mut position = cursor.streams["actor-1"];
+    position.subindex += 1;
+    cursor.rewind(position).unwrap();
+    let error = events::page(&log, &mapper, &identity, &cursor, &[], 1)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, kronik_core::error::ErrorCode::BadRequest);
+
+    let Record::TurnRecord(turn) = &mut log.records[0].1.record else {
+        unreachable!()
+    };
+    turn.effects[3].request = Some(pb::Sealable::new_plain(None, [0xff]));
+    for subindex in [0, 3] {
+        cursor
+            .rewind(Position {
+                subindex,
+                ..position
+            })
+            .unwrap();
+        let error = events::page(&log, &mapper, &identity, &cursor, &[], 1)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, kronik_core::error::ErrorCode::StorageCorrupt);
+    }
+}
+
 // #1914: a page compiled a secret-scrub matcher for every record it held.
 #[tokio::test]
 async fn a_page_compiles_one_matcher_however_many_records_it_holds() {
