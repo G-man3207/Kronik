@@ -32,6 +32,10 @@ until the v1.0 compatibility promise takes effect.
   History, enter `cart/u-4821` and press Enter to read that actor's turns
   without paging through the list. Enter just `cart` to filter as before.
 
+- **The admin UI shows approval requests on the proposal (#2484).**
+  Reviewers can see who requested approval, the full reason and whether
+  each request is pending or answered without opening the JSON.
+
 - **Deployment watches distinguish missing history from idle traffic
   (#2449).** If retention prevents a complete comparison, `kronik watch`
   and its dry run refuse it. A watch that loses unread history or cannot
