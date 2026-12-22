@@ -368,6 +368,12 @@ pub struct SnapshotFile {
     pub blake3: String,
 }
 
+impl SnapshotFile {
+    pub fn matches(&self, hash: &blake3::Hasher) -> bool {
+        hash.count() == self.size && hash.finalize().to_hex().as_str() == self.blake3
+    }
+}
+
 /// `manifest.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {

@@ -363,6 +363,18 @@ fn a_fork_keeps_its_base_and_the_records_after_its_point() {
     stopped("proposal.json");
     std::fs::remove_dir(&proposal).unwrap();
     std::fs::rename(&saved, &file).unwrap();
+    for damaged in [
+        format!("fork_lsn {fork_lsn}\n{}", &base.hash[..base.hash.len() - 1]),
+        format!("fork_lsn {fork_lsn}\nfork_lsn 1\n"),
+        format!("fork_lsn invalid\n{}\n", base.hash),
+        format!("fork_lsn {fork_lsn}\n{0}\n{0}\n", base.hash),
+        format!("fork_lsn {fork_lsn}"),
+        String::new(),
+    ] {
+        std::fs::write(&file, damaged).unwrap();
+        stopped("blobs.roots");
+    }
+    std::fs::write(&file, roots).unwrap();
 
     assert_eq!(p.gc(immediate).report.deleted, 1);
     assert!(!p.exists(&loose));

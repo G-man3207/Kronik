@@ -901,6 +901,53 @@ fn the_dry_run_lists_exactly_the_blobs_without_roots_and_why() {
     assert!(p.plan().is_empty(), "{:?}", p.plan());
 }
 
+#[test]
+fn a_missing_or_damaged_snapshot_index_stops_gc_before_any_deletion() {
+    use kronik_core::error::ErrorCode;
+    use kronik_sched::blob_gc::BlobRoot;
+
+    let dir = tempfile::tempdir().unwrap();
+    let p = start(dir.path(), true);
+    let blob = blob_of(&p.ok("s", "put", "size=7000"));
+    let owner = p.node.local_operator_authority().unwrap();
+    let snapshot =
+        p.rt.block_on(p.node.snapshot("while s holds it", owner))
+            .unwrap();
+    assert_eq!(p.ok("s", "release", ""), "released");
+    p.compact();
+    let lsn = snapshot.lsn;
+    assert_eq!(p.roots(&blob), [BlobRoot::Snapshot { lsn }]);
+    let loose = p.write_upload(b"unreferenced");
+    let index = dir
+        .path()
+        .join(format!("snapshots/main/{lsn:020}/blobs.idx"));
+    let original = std::fs::read(&index).unwrap();
+    let stopped = || {
+        for options in [
+            SweepOptions {
+                immediate: true,
+                ..Default::default()
+            },
+            SweepOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        ] {
+            let err = p.rt.block_on(p.node.blob_gc(options)).unwrap_err();
+            assert_eq!(err.code, ErrorCode::StorageCorrupt);
+            assert!(err.message.contains("blobs.idx"), "{err:?}");
+            assert!(p.exists(&blob) && p.exists(&loose));
+        }
+    };
+    std::fs::remove_file(&index).unwrap();
+    stopped();
+    std::fs::write(&index, format!("{}\n", loose.hash)).unwrap();
+    stopped();
+    std::fs::write(&index, original).unwrap();
+    p.collect();
+    assert!(p.exists(&blob) && !p.exists(&loose));
+}
+
 /// `--verify`: the pins match the rows they mirror. A pin the index lost
 /// is drift (`missing`: the collector could delete the blob under its
 /// row), and so is an open turn's pin without its turn (`extra`: nothing
