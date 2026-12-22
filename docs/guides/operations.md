@@ -712,7 +712,8 @@ answer is shown, when the request fails, or when Refresh or a view change
 cancels a dry run. A real approve, promote, or resend is not cancelled by
 Refresh or a view change. If the form is gone when it settles, the loaded
 page says the action completed, failed, or may have been sent, and a
-failure moves focus to the error.
+failure moves focus to the error. A background resend announcement names
+the original dead letter, even if you have since selected another one.
 
 For a real promotion, the UI reports success only if the receipt says
 `dry_run: false` and gives a positive deployment epoch and LSN. An empty
@@ -730,13 +731,18 @@ and says no more. A real mutation with either answer is reported
 as one that **may have been sent**, never as not sent and never with "try
 again". The status line and the error name the view to refresh for its
 status: this proposal for an approval or a promotion, the Dead letters view
-for a resend, where a resent letter is marked and shows its new turn. On the
-page, the form is not offered again until the view is refreshed, because a
-second resend would repeat the letter's effects; the note under its button
-says so. A dry run changes nothing and keeps its retry. A resend
-whose form was replaced while it was in flight, because a dead letter was
-opened, the view was refreshed, or the operator left Dead letters and came
-back, still marks its letter resent when it completes: the Dead letters list
+for a resend, where a resent letter is marked and shows its new turn.
+A dry run changes nothing and keeps its retry.
+
+Selecting the same dead letter again does not let you resend it while the
+first request is pending or its answer is missing. If the answer was lost,
+choose **Refresh view** after the warning appears. A list loaded while you
+were waiting cannot confirm the outcome. If the new list shows a turn in
+**Resent as**, inspect that turn. Only a fresh read of the letter with no
+recorded resend makes the form available again.
+
+If you open another letter, refresh the view or leave Dead letters and
+come back, a successful resend still updates the view. The Dead letters list
 on screen is reloaded and shows the new turn, and the letter, if it is the
 one open, shows that turn instead of Resend; when focus was inside it, focus
 moves to its section. A reload that fails then is shown as its own failure,
