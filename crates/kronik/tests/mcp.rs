@@ -817,6 +817,19 @@ fn the_stdio_bridge_forwards_to_the_daemon() {
     );
     assert!(unknown["error"]["code"].is_i64(), "{unknown}");
 
+    let extra = bridge.request(
+        8,
+        "tools/call",
+        json!({"name": "explain", "arguments": {"topic": "fork", "reason": null}}),
+    );
+    assert_eq!(extra["result"]["isError"], true, "{extra}");
+    let error = &extra["result"]["structuredContent"]["error"];
+    assert_eq!(error["code"], "BAD_REQUEST", "{extra}");
+    assert!(
+        error["message"].as_str().unwrap().contains("reason"),
+        "{extra}"
+    );
+
     drop(bridge.stdin.take());
     let status = bridge.child.wait().unwrap();
     assert!(status.success(), "{status:?}");
@@ -1022,20 +1035,42 @@ fn tools_and_resources_take_the_tokens_scopes() {
         assert!(proposed.status.success(), "{proposed:?}");
         let proposed: Value = serde_json::from_slice(&proposed.stdout).unwrap();
         let id = proposed["proposal"]["id"].as_str().unwrap();
-        for step in ["approve", "promote"] {
-            let done = daemon.cli(&[step, id, "--reason", "mcp test"]);
-            assert!(done.status.success(), "{step}: {done:?}");
-        }
-        let deployed = api_get(&daemon.socket(), "/v1/deployments");
-        let step2 = deployed["deployments"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|d| d["epoch"].as_u64())
-            .max()
-            .unwrap();
+        let approved = daemon.cli(&["approve", id, "--reason", "mcp test"]);
+        assert!(approved.status.success(), "{approved:?}");
         let client = connect_as(&daemon.socket(), Some(&operator)).await.unwrap();
+        let refused = call(
+            &client,
+            "promote",
+            json!({"proposal": id, "dryRun": true, "reason": "mcp test"}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refused["error"]["code"], "BAD_REQUEST", "{refused}");
+        let message = refused["error"]["message"].as_str().unwrap();
+        assert!(message.contains("`dryRun`"), "{refused}");
+        let plan = call(
+            &client,
+            "promote",
+            json!({"proposal": id, "dry_run": true, "reason": "mcp test"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(plan["dry_run"], true, "{plan}");
+        assert_eq!(api_get(&daemon.socket(), "/v1/deployments"), deployments);
+        let promoted = call(
+            &client,
+            "promote",
+            json!({"proposal": id, "reason": "mcp test"}),
+        )
+        .await
+        .unwrap();
+        let step2 = promoted["deployment"]["epoch"].as_u64().unwrap();
+        let deployed = api_get(&daemon.socket(), "/v1/deployments");
         for (key, arguments) in [
+            (
+                "byReplay",
+                json!({"deployment": step2, "byReplay": true, "reason": "mcp test"}),
+            ),
             (
                 "mode",
                 json!({"deployment": step2, "mode": "both", "reason": "mcp test"}),

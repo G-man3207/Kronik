@@ -3,7 +3,7 @@
 //! and the API checks the caller's scope. `explain` is answered here, after
 //! the same check.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use rmcp::ErrorData;
 use rmcp::RoleServer;
@@ -30,7 +30,7 @@ struct Spec {
     output: fn() -> Value,
 }
 
-const TOOLS: &[Spec] = &[
+const SPECS: &[Spec] = &[
     Spec {
         name: "list_actors",
         title: "List actors",
@@ -623,9 +623,8 @@ fn json_object(value: Value) -> Arc<JsonObject> {
     }
 }
 
-/// Every tool, with its schemas and its scope in `_meta`.
-pub(crate) fn list() -> Vec<Tool> {
-    TOOLS
+static TOOLS: LazyLock<Vec<(&Spec, Tool)>> = LazyLock::new(|| {
+    SPECS
         .iter()
         .map(|spec| {
             let mut input = (spec.input)();
@@ -656,13 +655,19 @@ pub(crate) fn list() -> Vec<Tool> {
                 "rollback" => spec.description.to_owned(),
                 _ => format!("{} Requires the `{}` scope.", spec.description, spec.scope),
             };
-            Tool::new(spec.name, description, json_object(input))
+            let tool = Tool::new(spec.name, description, json_object(input))
                 .with_title(spec.title)
                 .with_raw_output_schema(json_object((spec.output)()))
                 .with_annotations(annotations)
-                .with_meta(MetaObject(meta))
+                .with_meta(MetaObject(meta));
+            (spec, tool)
         })
         .collect()
+});
+
+/// Every tool, with its schemas and its scope in `_meta`.
+pub(crate) fn list() -> Vec<Tool> {
+    TOOLS.iter().map(|(_, tool)| tool.clone()).collect()
 }
 
 /// Runs a tool. An unknown tool is a protocol error; anything the call
@@ -673,9 +678,19 @@ pub(crate) async fn call(
     name: &str,
     args: Map<String, Value>,
 ) -> Result<CallToolResult, ErrorData> {
-    let Some(spec) = TOOLS.iter().find(|spec| spec.name == name) else {
+    let Some((spec, tool)) = TOOLS.iter().find(|(spec, _)| spec.name == name) else {
         return Err(ErrorData::invalid_params(format!("no tool {name:?}"), None));
     };
+    let properties = tool.input_schema.get("properties");
+    if let Some(key) = args
+        .keys()
+        .find(|key| properties.and_then(|p| p.get(*key)).is_none())
+    {
+        return Ok(CallToolResult::structured_error(bad_request(
+            format!("unknown argument `{key}` for `{name}`"),
+            "Use the argument names in the tool's input schema from tools/list.",
+        )));
+    }
     let args = Args(args);
     let request = match spec.name {
         "list_actors" => args
@@ -1076,17 +1091,16 @@ mod tests {
     }
 
     #[test]
-    fn mutation_body_sends_selected_arguments_and_an_empty_reason() {
+    fn mutation_body_omits_path_arguments() {
         let body = args(json!({
-            "name": "increment",
+            "proposal": "p-0123456789ab",
             "dry_run": true,
-            "reason": "a test",
-            "ignored": "no"
+            "reason": "a test"
         }))
-        .mutation_body(&["name"]);
+        .mutation_body(&[]);
         assert_eq!(
             Value::Object(body),
-            json!({"name": "increment", "reason": "a test", "dry_run": true})
+            json!({"reason": "a test", "dry_run": true})
         );
     }
 

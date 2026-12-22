@@ -208,6 +208,8 @@ Default hint: Fix the field or value named in the message and send the request a
 
 The request could not be understood: invalid JSON, a missing or mistyped field, an invalid actor key or path segment, or a manifest from `describe` that breaks the naming rules. Kronik uses this generic code for malformed input that no more specific code covers, so that a client can tell a request it must fix from a failure on the server.
 
+MCP rejects unknown tool arguments before running the tool. Check the names in `inputSchema` from `tools/list`: use `dry_run`, not `dryRun`, and `by_replay`, not `byReplay`.
+
 The gateway also answers with this code when a request body does not arrive in time. A body that it holds in memory must arrive within 30 s. A body that it reads as it arrives, or that a cluster follower reads to forward to the leader, may send nothing for at most 30 s.
 
 `kronik watch` needs both windows, including on a dry run. If retention left a gap, try a shorter `--for` or a newer deployment. Keep enough `[retention] history` for both windows so a restart can rebuild them.
