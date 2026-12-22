@@ -187,6 +187,11 @@ impl OwnedOidc {
     }
 
     pub fn exchange_from(&mut self, path: &str) -> Value {
+        let (callback, bound) = self.authorize(path);
+        self.request("GET", &callback, json!({"Cookie": bound}), None)
+    }
+
+    pub fn authorize(&mut self, path: &str) -> (String, String) {
         let start = self.request("GET", &format!("{}{path}", self.origin), json!({}), None);
         assert_eq!(start["status"], 303, "OIDC login did not redirect");
         let bound = cookie(&start, "__Host-kronik-login");
@@ -197,12 +202,7 @@ impl OwnedOidc {
         );
         let authorize = self.request("GET", &location, json!({}), None);
         assert_eq!(authorize["status"], 302, "OIDC authorize did not redirect");
-        self.request(
-            "GET",
-            &header(&authorize, "location"),
-            json!({"Cookie": bound}),
-            None,
-        )
+        (header(&authorize, "location"), bound)
     }
 
     pub fn login(&mut self) -> BrowserLogin {

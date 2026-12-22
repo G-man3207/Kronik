@@ -262,6 +262,23 @@ fn inactive_login_returns_the_reviewer_to_the_ui() {
 }
 
 #[test]
+fn callback_ignores_extra_parameters_but_refuses_duplicate_names() {
+    let (mut provider, _dir, _daemon) = admitted(&["read"]);
+    let (url, cookie) = provider.authorize("/v1/auth/login");
+    let issuer = kronik_core::http::percent_encode(&provider.issuer);
+    let callback = format!("{url}&client_info=client&session_state=session&iss={issuer}");
+    let mut visit = |url: &str| provider.request("GET", url, json!({"Cookie": cookie}), None);
+
+    assert_refused(&visit(&format!("{callback}&%63ode=other")));
+    assert_refused(&visit(&format!("{callback}&client_info=other")));
+
+    let response = visit(&callback);
+    assert_eq!(response["status"], 303);
+    assert_eq!(oidc_provider::header(&response, "location"), "/ui/");
+    assert!(minted_session(&response));
+}
+
+#[test]
 fn only_a_successful_sign_in_returns_to_the_requested_proposal() {
     let (mut provider, _dir, _daemon) = admitted(&["read"]);
     let review = "/v1/auth/login?view=proposals%2Fp-012345abcdef";
