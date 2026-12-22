@@ -978,6 +978,93 @@ async fn past_retention() {
 /// is older from its log's files.
 const SMALL_CACHE: usize = 64;
 
+#[tokio::test]
+async fn a_follower_caches_only_its_own_part_of_a_shared_frame() {
+    use prost::Message;
+
+    let reads = Arc::new(AtomicU64::new(0));
+    let count = reads.clone();
+    let mut env = Env::real(tokio::runtime::Handle::current());
+    env.fs = hooked(env.fs.clone(), move |call| {
+        if matches!(call, FsCall::ReadAt { .. }) {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+        Then::Forward
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let net = Arc::new(Net::default());
+    let g = open_cached(&env, &net, dir.path(), 2, 0, None, SMALL_CACHE).await;
+    let append = |terms: Vec<u64>, rules: &[u32], commit| {
+        let mut entries = Vec::new();
+        for (i, &rule) in rules.iter().enumerate() {
+            kronik_log::encode_entry(i as u64 + 1, &policy(rule), &mut entries);
+        }
+        let msg = Envelope {
+            from: 1,
+            to: 2,
+            term: *terms.last().unwrap(),
+            msg: Msg::Append {
+                prev_index: 0,
+                prev_term: 0,
+                terms,
+                configs: vec![],
+                commit,
+                probe: 0,
+                matched: 0,
+            },
+        };
+        wire::encode(0, &msg, Bytes::from(entries))
+    };
+    let mut busy = Vec::new();
+    kronik_log::encode_entry(
+        1,
+        &Record::Policy(pb::Policy {
+            epoch: 1,
+            rules_toml: "x".repeat(1 << 20),
+            ..Default::default()
+        }),
+        &mut busy,
+    );
+    let frame = wire::Frame {
+        version: wire::FRAME_VERSION,
+        messages: vec![
+            wire::WireMessage {
+                group: 1,
+                entries: Bytes::from(busy),
+                ..append(vec![1], &[1], 1)
+            },
+            append(vec![1, 1], &[1, 2], 1),
+        ],
+    };
+    let storage: Arc<[u8]> = frame.encode_to_vec().into();
+    let backing = Arc::downgrade(&storage);
+    let mut decoded = wire::Frame::decode(Bytes::from_owner(storage)).unwrap();
+    let quiet = decoded.messages.pop().unwrap();
+    drop(decoded);
+    assert!(backing.upgrade().is_some());
+    let deliver = |message| {
+        let (_, env, entries) = wire::decode(1, message).unwrap();
+        g.deliver(env, entries);
+    };
+    reads.store(0, Ordering::Relaxed);
+    deliver(quiet);
+    committed_until(&g, 1).await;
+    assert!(backing.upgrade().is_none(), "cache pinned the other shard");
+    assert_eq!(g.try_committed(), Some((1, policy(1))));
+    assert_eq!(reads.load(Ordering::Relaxed), 0);
+
+    deliver(append(vec![1, 2, 2], &[1, 20, 30], 2));
+    committed_until(&g, 2).await;
+    assert_eq!(g.try_committed(), Some((2, policy(20))));
+
+    reads.store(0, Ordering::Relaxed);
+    deliver(append(vec![1, 2, 2, 2], &[1, 20, 30, 40], 4));
+    committed_until(&g, 4).await;
+    assert!(reads.load(Ordering::Relaxed) > 0, "no read after eviction");
+    assert_eq!(g.try_committed(), Some((3, policy(30))));
+    assert_eq!(g.try_committed(), Some((4, policy(40))));
+}
+
 /// A follower that is behind what its leader keeps in memory is served from
 /// the leader's disk, also once the segment it was first served from, then
 /// the active one, has gained entries and closed (#1171).

@@ -9,7 +9,8 @@
   the simulation; the group simulation's seeds, a planted bug and failing
   fetches), 2026-12-09 (what a heartbeat commits; a reseal's old
   envelopes on their way), 2026-12-15 (the full fault grid), 2026-12-19
-  (a transfer holds the writer's batch) and 2026-12-21 (catch-up reads)
+  (a transfer holds the writer's batch), 2026-12-21 (catch-up reads) and
+  2026-12-22 (entry cache ownership)
 
 ## Context
 
@@ -434,3 +435,16 @@ the bytes, and reads ahead from there up to the file length it sees on
 each request. A roll starts a new read of the closed image. A truncation,
 snapshot install or reseal drops the corresponding position with the
 image. No index is written to the log or allocated per entry.
+
+## Amendment 2026-12-22: cache a group's own batches
+
+A follower used to cache slices of the incoming frame. A small entry
+could keep several other groups' appends in memory while only its own
+length counted against the cache limit (#2561).
+
+The follower now caches slices of the buffer it writes to its log, with
+only the entries it had to append. A leader already has its writer's
+batch. Both evict a batch as a unit, including when a truncation or a
+segment rewrite touches only part of it: a surviving slice would keep
+the whole allocation alive. A batch larger than the group's budget
+bypasses the cache. A miss still reads from the log.

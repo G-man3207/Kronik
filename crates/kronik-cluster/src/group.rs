@@ -592,42 +592,65 @@ impl kronik_log::Replication for Hook {
 /// Recent envelopes by LSN, so that followers are served from memory.
 #[derive(Default)]
 struct Cache {
-    entries: BTreeMap<Lsn, Bytes>,
+    batches: BTreeMap<Lsn, Box<[(Lsn, Bytes)]>>,
     bytes: usize,
     limit: usize,
 }
 
 impl Cache {
+    fn get(&self, lsn: Lsn) -> Option<&Bytes> {
+        let (&first, batch) = self.batches.range(..=lsn).next_back()?;
+        let index = usize::try_from(lsn - first).ok()?;
+        batch.get(index).map(|(_, bytes)| bytes)
+    }
+
     fn insert(&mut self, lsn: Lsn, bytes: Bytes) {
-        self.bytes += bytes.len();
-        if let Some(old) = self.entries.insert(lsn, bytes) {
-            self.bytes -= old.len();
+        self.insert_batch(vec![(lsn, bytes)]);
+    }
+
+    fn insert_batch(&mut self, batch: Vec<(Lsn, Bytes)>) {
+        let Some(&(first, _)) = batch.first() else {
+            return;
+        };
+        let size = Self::size(&batch);
+        if size > self.limit {
+            return;
+        }
+        self.bytes += size;
+        if let Some(old) = self.batches.insert(first, batch.into_boxed_slice()) {
+            self.bytes -= Self::size(&old);
         }
         while self.bytes > self.limit {
-            let Some((_, b)) = self.entries.pop_first() else {
+            let Some((_, old)) = self.batches.pop_first() else {
                 break;
             };
-            self.bytes -= b.len();
+            self.bytes -= Self::size(&old);
         }
+    }
+
+    fn size(batch: &[(Lsn, Bytes)]) -> usize {
+        batch.iter().map(|(_, b)| b.len()).sum()
     }
 
     fn cut(&mut self, from: Lsn) {
-        for (_, b) in self.entries.split_off(&from) {
-            self.bytes -= b.len();
-        }
+        self.drop_range(from, Lsn::MAX);
     }
 
-    /// Drops entries from `from` through `through`, inclusive: that segment
-    /// was rewritten in place.
+    /// Drops whole allocations that overlap a truncated or rewritten range.
     fn drop_range(&mut self, from: Lsn, through: Lsn) {
         if through < from {
             return;
         }
-        let kept = self.entries.split_off(&through.saturating_add(1));
-        for (_, bytes) in self.entries.split_off(&from) {
-            self.bytes = self.bytes.saturating_sub(bytes.len());
+        let start = self
+            .batches
+            .range(..=from)
+            .next_back()
+            .map_or(from, |(&first, _)| first);
+        for (_, batch) in self.batches.extract_if(start..=through, |_, batch| {
+            batch.last().is_some_and(|(last, _)| *last >= from)
+        }) {
+            self.bytes -= Self::size(&batch);
         }
-        self.entries.extend(kept);
     }
 }
 
@@ -1135,9 +1158,7 @@ impl Driver {
             ));
         }
         if !self.raft.waiting_for_promotion() {
-            for (lsn, bytes) in parts {
-                self.cache.insert(lsn, bytes);
-            }
+            self.cache.insert_batch(parts);
         }
         self.persist().await
     }
@@ -1206,36 +1227,41 @@ impl Driver {
         }
         self.persist().await?;
         if let Some((lo, hi)) = range {
-            let parts = split_envelopes(first, &entries).map_err(|e| e.to_string())?;
+            let mut parts = split_envelopes(first, &entries).map_err(|e| e.to_string())?;
             let skip = (lo - first) as usize;
-            let mut buf = BytesMut::new();
-            for (_, b) in parts.iter().skip(skip) {
-                buf.extend_from_slice(b);
-            }
+            let start: usize = parts.drain(..skip).map(|(_, b)| b.len()).sum();
+            let buf = if entries.len() - start <= self.cache.limit {
+                let buf = Bytes::copy_from_slice(&entries[start..]);
+                let mut rest = buf.clone();
+                for (_, b) in &mut parts {
+                    *b = rest.split_to(b.len());
+                }
+                buf
+            } else {
+                entries.slice(start..)
+            };
+            drop(entries);
             let replica = self
                 .replica
                 .as_mut()
                 .ok_or_else(|| "the replica is gone".to_owned())?;
-            let last = replica
-                .append(lo, buf.freeze())
-                .await
-                .map_err(|e| e.to_string())?;
+            let last = replica.append(lo, buf).await.map_err(|e| e.to_string())?;
             if last != hi {
                 return Err(Stop::Failed(format!(
                     "STORAGE_CORRUPT: wrote through {last}, expected {hi}"
                 )));
             }
             let mut erasures = Vec::new();
-            for (lsn, b) in parts.into_iter().skip(skip) {
+            for (lsn, b) in &parts {
                 if b[16] == kronik_proto::kind::ERASURE
                     && let Record::Erasure(e) =
                         Record::decode(b[16], &b[kronik_log::ENVELOPE_LEN..])
                             .map_err(|e| format!("erasure at {lsn}: {e}"))?
                 {
-                    erasures.push((lsn, e));
+                    erasures.push((*lsn, e));
                 }
-                self.cache.insert(lsn, b);
             }
+            self.cache.insert_batch(parts);
             if !erasures.is_empty()
                 && let Some(log) = &self.follower_log
             {
@@ -1463,10 +1489,7 @@ impl Driver {
         let fits = |size: usize, b: &Bytes| size == 0 || size + b.len() <= MAX_MESSAGE_BYTES;
         while lsn <= to {
             let staged = self.promotion.as_ref().filter(|p| p.at == lsn);
-            if let Some(b) = staged
-                .map(|p| &p.bytes)
-                .or_else(|| self.cache.entries.get(&lsn))
-            {
+            if let Some(b) = staged.map(|p| &p.bytes).or_else(|| self.cache.get(lsn)) {
                 if !fits(size, b) {
                     break;
                 }
@@ -1633,6 +1656,39 @@ mod cache_tests {
     use super::*;
 
     #[test]
+    fn a_partial_cut_or_eviction_releases_the_whole_batch() {
+        let mut cache = Cache {
+            limit: 6,
+            ..Default::default()
+        };
+        let batch = || {
+            let storage: Arc<[u8]> = Arc::from(&b"first2"[..]);
+            let backing = Arc::downgrade(&storage);
+            let bytes = Bytes::from_owner(storage);
+            (backing, vec![(1, bytes.slice(..5)), (2, bytes.slice(5..))])
+        };
+        let (backing, entries) = batch();
+        cache.insert_batch(entries);
+        assert_eq!(&cache.get(2).unwrap()[..], b"2");
+        cache.cut(2);
+        assert!(backing.upgrade().is_none());
+        assert_eq!(cache.bytes, 0);
+
+        let (backing, entries) = batch();
+        cache.insert_batch(entries);
+        cache.insert(3, Bytes::from_static(b"3"));
+        assert!(backing.upgrade().is_none());
+        assert_eq!(cache.bytes, 1);
+        assert_eq!(&cache.get(3).unwrap()[..], b"3");
+
+        cache.limit = 5;
+        let (backing, entries) = batch();
+        cache.insert_batch(entries);
+        assert!(backing.upgrade().is_none());
+        assert_eq!(cache.bytes, 1);
+    }
+
+    #[test]
     fn a_rewritten_segment_drops_only_its_cached_entries() {
         let mut cache = Cache {
             limit: 64,
@@ -1642,11 +1698,11 @@ mod cache_tests {
         cache.insert(2, Bytes::from_static(b"also"));
         cache.insert(4, Bytes::from_static(b"later"));
         cache.drop_range(1, 2);
-        assert!(!cache.entries.contains_key(&1));
-        assert!(!cache.entries.contains_key(&2));
-        assert_eq!(&cache.entries[&4][..], b"later");
+        assert!(cache.get(1).is_none());
+        assert!(cache.get(2).is_none());
+        assert_eq!(&cache.get(4).unwrap()[..], b"later");
         assert_eq!(cache.bytes, 5);
         cache.drop_range(9, 8);
-        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.batches.len(), 1);
     }
 }
