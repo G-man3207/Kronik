@@ -392,7 +392,7 @@ const SNAPSHOT_INTERLEAVED_PASSES: usize = 8;
 const COPY_RETRIES: usize = 8;
 
 #[cfg(test)]
-type CopyHook = Box<dyn Fn(&Path)>;
+type CopyHook = Box<dyn Fn(&Path) -> std::io::Result<()>>;
 
 #[cfg(test)]
 thread_local! {
@@ -406,9 +406,15 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+fn open_hash_db(path: &Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
+    Ok(conn)
+}
+
 /// SQL actors from a `state.db` copy.
 fn sql_actors_at(state: &Path) -> Result<Vec<String>, StoreError> {
-    let conn = Connection::open(state).map_err(sqlite)?;
+    let conn = open_hash_db(state)?;
     let mut st = conn
         .prepare("SELECT kind, key FROM actors WHERE sql = 1 ORDER BY kind, key")
         .map_err(sqlite)?;
@@ -425,11 +431,11 @@ fn sql_actors_at(state: &Path) -> Result<Vec<String>, StoreError> {
 /// State hash from on-disk snapshot copies (not the live store).
 fn hash_snapshot_at(dir: &Path, state: &Path, actors: &[String]) -> Result<String, StoreError> {
     let mut h = blake3::Hasher::new();
-    let conn = Connection::open(state).map_err(sqlite)?;
+    let conn = open_hash_db(state)?;
     hash_tables(&conn, HASHED_TABLES, HashScope::Integrity, &mut h).map_err(sqlite)?;
     for name in actors {
         let rel = actor_file(Path::new("sql"), name);
-        let copy = Connection::open(dir.join(&rel)).map_err(sqlite)?;
+        let copy = open_hash_db(&dir.join(&rel))?;
         let hash = crate::sql::canonical_hash_raw(&copy).map_err(sqlite)?;
         h.update(format!("sql|{name}|{hash}\n").as_bytes());
     }
@@ -499,7 +505,7 @@ fn hash_moved(store: &Store, waiting: bool) -> StoreError {
     if waiting {
         erasure_waits(store, "state hash")
     } else {
-        StoreError::Corrupt("state hash: the applied state kept moving".into())
+        StoreError::Busy("state hash: the applied state kept moving".into())
     }
 }
 
@@ -522,7 +528,7 @@ fn erasure_waits(store: &Store, what: &str) -> StoreError {
 struct HashStaging(PathBuf);
 
 impl HashStaging {
-    fn create(state_db: &Path) -> Result<Self, StoreError> {
+    fn create(state_db: &Path, reserve: u64) -> std::io::Result<Self> {
         static N: AtomicU64 = AtomicU64::new(0);
         let n = N.fetch_add(1, Ordering::Relaxed);
         let dir = state_db
@@ -530,7 +536,8 @@ impl HashStaging {
             .unwrap_or(Path::new("."))
             .join("sql")
             .join(format!("{HASH_COPY_PREFIX}{}-{n}", std::process::id()));
-        std::fs::create_dir_all(&dir).map_err(io)?;
+        check_copy_space(&dir, 0, reserve)?;
+        std::fs::create_dir_all(&dir)?;
         Ok(Self(dir))
     }
 }
@@ -541,33 +548,57 @@ impl Drop for HashStaging {
     }
 }
 
+fn check_copy_space(mut dir: &Path, bytes: u64, reserve: u64) -> std::io::Result<()> {
+    if reserve == 0 {
+        return Ok(());
+    }
+    let mut directory_blocks = 1;
+    while !dir.try_exists()?
+        && let Some(parent) = dir.parent()
+    {
+        dir = parent;
+        directory_blocks += 1;
+    }
+    let fs = rustix::fs::statvfs(dir)?;
+    let block = fs.f_frsize.max(1);
+    let room = fs.f_bavail.saturating_mul(block).saturating_sub(reserve);
+    let needed = bytes.div_ceil(block).saturating_add(directory_blocks);
+    if needed > room / block {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            format!(
+                "not enough space for the state copy: {room} bytes free above \
+                 [log] disk_reserve ({reserve} bytes)"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Copies a database and its WAL or journal. Skips `-shm`: SQLite rebuilds it,
 /// and a partial index would hide frames the copy should see.
 ///
 /// A checkpoint needs no apply lock. One that empties the WAL between the two
 /// copies would leave its pages in neither, so the copy is made again when
 /// the WAL was emptied or begun again meanwhile.
-fn copy_db(from: &Path, to: &Path) -> std::io::Result<()> {
-    if let Some(parent) = to.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+fn copy_db(from: &Path, to: &Path, reserve: u64) -> std::io::Result<()> {
     let wal = with_suffix(from, "-wal");
     for _ in 0..COPY_RETRIES {
         let begun = wal_header(&wal)?;
-        copy_private(from, to)?;
+        let mut complete = copy_private(std::fs::File::open(from)?, to, reserve)?;
         #[cfg(test)]
-        COPY_DB_HOOK.with_borrow(|hook| {
-            if let Some(f) = hook {
-                f(from);
-            }
-        });
+        COPY_DB_HOOK.with_borrow(|hook| hook.as_ref().map_or(Ok(()), |f| f(from)))?;
         for suffix in ["-wal", "-journal"] {
-            let src = with_suffix(from, suffix);
-            if src.is_file() {
-                copy_private(&src, &with_suffix(to, suffix))?;
+            match std::fs::File::open(with_suffix(from, suffix)) {
+                Ok(src) => complete &= copy_private(src, &with_suffix(to, suffix), reserve)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
             }
         }
         if wal_header(&wal)? == begun {
+            if !complete {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
             return Ok(());
         }
         for suffix in ["", "-wal", "-journal"] {
@@ -725,6 +756,11 @@ impl Store {
     /// (ADR 0153). An in-memory store has no file to copy: it hashes the
     /// live connections and retries if an apply lands mid-hash.
     pub fn state_hash(&self) -> Result<String, StoreError> {
+        self.state_hash_with_reserve(0)
+    }
+
+    /// Like [`Self::state_hash`], leaving `reserve` bytes free on the copy's file system.
+    pub fn state_hash_with_reserve(&self, reserve: u64) -> Result<String, StoreError> {
         if self.cow.is_some() {
             return self.state_hash_consistent(HashScope::Integrity);
         }
@@ -736,7 +772,7 @@ impl Store {
                 .map(PathBuf::from)
         };
         if let Some(path) = path {
-            self.state_hash_from_files(&path)
+            self.state_hash_from_files(&path, reserve)
         } else {
             // shortcut: in-memory (DST, forks) has no file; retry covers an apply.
             self.state_hash_consistent(HashScope::Integrity)
@@ -749,8 +785,7 @@ impl Store {
         self.state_hash_consistent(HashScope::Replay)
     }
 
-    fn state_hash_from_files(&self, state_path: &Path) -> Result<String, StoreError> {
-        let mut last = None;
+    fn state_hash_from_files(&self, state_path: &Path, reserve: u64) -> Result<String, StoreError> {
         let mut waiting = false;
         for _ in 0..SNAPSHOT_LSN_RETRIES {
             #[cfg(test)]
@@ -766,16 +801,12 @@ impl Store {
                 waiting |= self.sql.erasure_deferred();
                 continue;
             }
-            match self.copy_and_hash(state_path, epoch, cut) {
-                Ok(Some(hash)) => return Ok(hash),
-                Ok(None) => {
-                    waiting |= self.sql.erasure_deferred();
-                    continue;
-                }
-                Err(e) => last = Some(e),
+            if let Some(hash) = self.copy_and_hash(state_path, epoch, cut, reserve)? {
+                return Ok(hash);
             }
+            waiting |= self.sql.erasure_deferred();
         }
-        Err(last.unwrap_or_else(|| hash_moved(self, waiting)))
+        Err(hash_moved(self, waiting))
     }
 
     /// Copies `state.db` and every actor database, then hashes the copies.
@@ -785,15 +816,16 @@ impl Store {
         state_path: &Path,
         epoch: u64,
         cut: u64,
+        reserve: u64,
     ) -> Result<Option<String>, StoreError> {
-        let staging = HashStaging::create(state_path)?;
+        let staging = HashStaging::create(state_path, reserve).map_err(StoreError::HashCopy)?;
         let dest_state = staging.0.join("state.db");
-        copy_db(state_path, &dest_state).map_err(io)?;
+        copy_db(state_path, &dest_state, reserve).map_err(StoreError::HashCopy)?;
         let actors = sql_actors_at(&dest_state)?;
         for name in &actors {
             let src = self.actor_db_path(name)?;
             let dest = staging.0.join(actor_file(Path::new("sql"), name));
-            copy_db(&src, &dest).map_err(io)?;
+            copy_db(&src, &dest, reserve).map_err(StoreError::HashCopy)?;
         }
         if !hash_cut_stable(self, epoch, cut) {
             return Ok(None);
@@ -1729,11 +1761,15 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// Copies `from` to a new file `to`. On Unix the destination is created at
+/// Copies `src` to a new file `to`. On Unix the destination is created at
 /// mode `0600` before any byte is written: an actor database holds plaintext
 /// rows, and this copy must not be briefly world-readable.
-fn copy_private(from: &Path, to: &Path) -> std::io::Result<()> {
-    let mut src = std::fs::File::open(from)?;
+/// Returns false if the source shrank, as a WAL can during a checkpoint.
+fn copy_private(mut src: std::fs::File, to: &Path, reserve: u64) -> std::io::Result<bool> {
+    let parent = to.parent().unwrap_or(Path::new("."));
+    let mut remaining = src.metadata()?.len();
+    check_copy_space(parent, remaining, reserve)?;
+    std::fs::create_dir_all(parent)?;
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -1742,8 +1778,18 @@ fn copy_private(from: &Path, to: &Path) -> std::io::Result<()> {
         opts.mode(0o600);
     }
     let mut dest = opts.open(to)?;
-    std::io::copy(&mut src, &mut dest)?;
-    Ok(())
+    while remaining > 0 {
+        let chunk = remaining.min(8 << 20);
+        let copied = std::io::copy(&mut (&mut src).take(chunk), &mut dest)?;
+        if copied < chunk {
+            return Ok(false);
+        }
+        remaining -= copied;
+        if remaining > 0 {
+            check_copy_space(parent, remaining, reserve)?;
+        }
+    }
+    Ok(true)
 }
 
 /// The applied LSN of `file` read without taking a lock another process holds.
@@ -1759,7 +1805,7 @@ fn copy_private(from: &Path, to: &Path) -> std::io::Result<()> {
 fn applied_lsn_from_private_copy(file: &Path) -> Option<Lsn> {
     let dir = PrivateDir::create()?;
     let dest = dir.0.join("actor.db");
-    copy_db(file, &dest).ok()?;
+    copy_db(file, &dest, 0).ok()?;
     // Read-write so SQLite can recover the WAL into the copy only.
     open_applied_lsn(&dest, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).ok()
 }
@@ -2249,6 +2295,28 @@ mod tests {
         assert!(!actor_file(&dir.path().join("sql"), "notes/none").exists());
     }
 
+    #[test]
+    fn an_actor_copy_failure_stops_the_first_state_hash_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with(dir.path(), 1, &[("notes/a", 1)]);
+        let attempts = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = attempts.clone();
+        COPY_DB_HOOK.set(Some(Box::new(move |path| {
+            if path.ends_with("state.db") {
+                return Ok(());
+            }
+            count.set(count.get() + 1);
+            Err(std::io::ErrorKind::StorageFull.into())
+        })));
+        let err = store.state_hash().unwrap_err();
+        COPY_DB_HOOK.set(None);
+        assert!(
+            matches!(err, StoreError::HashCopy(e) if e.kind() == std::io::ErrorKind::StorageFull)
+        );
+        assert_eq!(attempts.get(), 1);
+        assert_eq!(sweep_hash_copies(&dir.path().join("sql")).unwrap(), 0);
+    }
+
     /// Checkpoints run outside the apply lock, so the apply epoch does not
     /// move with one: an integrity copy that overlaps it must still hold
     /// every committed page.
@@ -2273,6 +2341,7 @@ mod tests {
                 assert!(db.lock().unwrap().checkpoint_durable().unwrap());
             }
             assert_eq!(wal_len(path), 0, "the checkpoint ran");
+            Ok(())
         })));
         let during = store.state_hash();
         COPY_DB_HOOK.set(None);
@@ -2809,7 +2878,9 @@ mod tests {
             notes(&store);
             {
                 let _committing = store.sql_cut.begin();
-                let err = store.state_hash().unwrap_err().to_string();
+                let err = store.state_hash().unwrap_err();
+                assert!(matches!(err, StoreError::Busy(_)), "{err}");
+                let err = err.to_string();
                 assert!(err.contains("kept moving"), "{err}");
                 assert!(!err.contains("erasure"), "{err}");
             }

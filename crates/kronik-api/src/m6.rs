@@ -100,12 +100,7 @@ impl Api {
     async fn integrity(&self, req: &AuthorizedRequest) -> Result<ApiResponse> {
         let through = crate::Query::parse(&req.query)?.num("through")?;
         let store = self.node.store();
-        let state_hash = store.state_hash().map_err(|e| match e {
-            // An erasure waits for an open SQL turn, or for the retry of a
-            // delete that failed: retry after it (#1459, #1662).
-            kronik_store::StoreError::Busy(m) => ApiError::new(ErrorCode::Unavailable, m),
-            e => internal(e),
-        })?;
+        let state_hash = self.node.integrity_state_hash().await?;
         let applied = self.node.applied_lsn();
         if let Some(t) = through.filter(|t| *t == 0 || *t > applied) {
             return Err(ApiError::new(

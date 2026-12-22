@@ -109,6 +109,51 @@ async fn snapshots_and_integrity() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn integrity_respects_the_log_reserve_before_staging() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let node = kronik_sched::start_local(
+        kronik_core::env::Env::real(tokio::runtime::Handle::current()),
+        dir.path(),
+        kronik_sched::NodeConfig {
+            disk_reserve: u64::MAX,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let api = Api::new(node);
+    let (s, v) = call(&api, "GET", "/v1/integrity", Value::Null).await;
+    assert_eq!(s, 503, "{v}");
+    assert_eq!(v["error"]["code"], "UNAVAILABLE");
+    let message = v["error"]["message"].as_str().unwrap();
+    assert!(message.contains("[log] disk_reserve"), "{v}");
+    assert!(!message.contains("STORAGE_CORRUPT"), "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn integrity_distinguishes_an_unreadable_state_file_from_a_corrupt_one() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let node = start_node(dir.path()).await;
+    node.store().db().checkpoint();
+    let api = Api::new(node);
+    let state = dir.path().join("branches/main/state.db");
+    let saved = dir.path().join("saved.db");
+    std::fs::rename(&state, &saved).unwrap();
+    let (s, v) = call(&api, "GET", "/v1/integrity", Value::Null).await;
+    assert_eq!(s, 503, "{v}");
+    assert_eq!(v["error"]["code"], "UNAVAILABLE");
+    let message = v["error"]["message"].as_str().unwrap();
+    assert!(message.contains("state hash copy"), "{v}");
+    std::fs::write(&state, [0xff; 4096]).unwrap();
+    let (s, v) = call(&api, "GET", "/v1/integrity", Value::Null).await;
+    assert_eq!(s, 500, "{v}");
+    assert_eq!(v["error"]["code"], "STORAGE_CORRUPT");
+    std::fs::rename(saved, state).unwrap();
+    let (s, v) = call(&api, "GET", "/v1/integrity", Value::Null).await;
+    assert_eq!(s, 200, "{v}");
+}
+
 /// Issue #1459: an erasure whose deletes wait for an open SQL turn holds
 /// back a snapshot and the state hash. Both answer a retryable
 /// `UNAVAILABLE` that says to retry once the turn has ended, not
