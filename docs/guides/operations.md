@@ -2115,9 +2115,11 @@ member says so when it starts to ship, with the warning `shipping covers
 only shard 0 of the cluster's 256 shards ...` in its log. `--shards 1` is the
 one cluster whose whole history reaches the bucket. With more shards, the
 other shards' only copies are the members' own disks, so do not let the
-members fail together. With any number of shards, the bucket's segments can
-overlap after a change of shard 0's leader, and `kronik restore` then refuses
-it ([what to do](#shipping-to-object-storage)).
+members fail together. Even with `--shards 1`, a failover or planned
+transfer of shard 0's leadership can leave
+[overlapping segments](#missing-or-overlapping-log-segments) in the bucket.
+Once the new leader ships, repeat the [restore drill](https://github.com/G-man3207/Kronik/wiki/Restore)
+in a separate directory and compare `kronik integrity` with the source.
 
 A message, a call or a `kronik send` for an actor of another shard goes to
 that shard's leader, which answers once its turn has committed (ADR 0173).
@@ -3493,6 +3495,8 @@ large snapshots or blobs; a restart of the daemon starts it at 0. Alert on it:
 what the bucket lacks is lost with the machine. On a cluster of more than one
 shard, all three describe shard 0 only.
 
+### Restoring from the bucket
+
 Restoring onto a new machine (the daemon must not be running on the
 directory):
 
@@ -3517,16 +3521,18 @@ component may be at most 64 MiB after decompression. If either exceeds
 its limit, `restore` names the object and the limit in bytes and stops
 before replacing any files, even with `--force`.
 
+#### Missing or overlapping log segments
+
 A `Skipped` line (`snapshots_skipped` in the JSON) means that the bucket is
 incomplete: it may hold less than the source acknowledged, and the restored
 node has nothing after `Log last LSN`. Do not restore the same bucket
 again. Nothing is added to it by restoring it, and a source that goes on
 shipping to it uploads its newer segments but none that the bucket has
 lost: the next restore then refuses the gap. When the log reaches no
-snapshot at all, or has a gap, restore refuses and writes nothing, also with
-`--force`: put the lost segment objects back from a copy of the bucket, or
-ship to a fresh path as below. If the gap matters, and the source or its data
-directory is still there, ship to a fresh path and restore from that one:
+snapshot at all, or has a gap or an overlap, restore refuses and writes
+nothing, also with `--force`. Put missing segment objects back from a copy
+of the bucket. For an overlap, or if you cannot replace missing segments,
+ship to a fresh path if the source or its data directory is still there:
 
 1. Stop the source's daemon.
 2. Move `ship.json` and every `ship-blobs.db*` out of its data directory.
@@ -3563,6 +3569,8 @@ with a `manifest.json` under `main/snapshots/`):
 
 Set that node's `[ship] url` to a fresh path before it starts. The old path
 keeps its break, so what the node shipped there could not be restored.
+
+#### Restore options and interrupted installs
 
 `--endpoint` is the same URL as `[ship] endpoint` when the bucket is not
 AWS. An existing `state.db` is refused unless `--force`. Each staged file
