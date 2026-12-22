@@ -146,6 +146,54 @@ assert c["next"][2] == "go test ./test", c
     rm "$KRONIK_BIN"
 )
 (cd shop-go && KRONIK_SDK_TOOLS="$tools" "$bin" build && test -s dist/shop-go.wasm)
+(
+    cd shop-go
+    export GOWORK=off
+    mkdir ../shared external
+    printf 'module example.com/step\n\ngo 1.27\n' >../shared/go.mod
+    printf '\nrequire example.com/step v0.0.0\nreplace example.com/step => ../shared\n' >>go.mod
+    sed -e 's|^import "kronik.dev/sdk"|&\nimport "example.com/step"|' \
+        -e 's/n++/n += step.Value/' main.go >external/main.go
+
+    check_step() {
+        local cached
+        cached=$("$bin" --json build --entry ./external | json 'd["cached"]')
+        expect "Go build with step $1: cached" "$2" "$cached"
+        "$bin" test-host --wasm dist/shop-go-external.wasm \
+            <<<'{"op":"http","method":"POST","path":"/shop-go/alice/increment"}' | python3 -c '
+import json, sys
+ready, response = map(json.loads, sys.stdin)
+assert ready["ready"] and response["status"] == 200, response
+assert json.loads(response["body"]) == {"n": int(sys.argv[1])}, response
+' "$1"
+    }
+
+    printf 'package step\nconst Value = 2\n' >../shared/step.go
+    check_step 2 False
+    printf 'package step\nconst Value = 3\n' >../shared/step.go
+    check_step 3 False
+    check_step 3 True
+
+    cp -R ../shared ../alternate
+    printf 'go 1.27\nuse ./shop-go\nreplace example.com/step => ./alternate\n' >../go.work
+    export GOWORK=auto
+    printf 'package step\nconst Value = 4\n' >../alternate/step.go
+    check_step 4 False
+    printf 'package step\nconst Value = 5\n' >../alternate/step.go
+    check_step 5 False
+    check_step 5 True
+    mv ../alternate/step.go ../alternate/step.go.off
+    if result=$("$bin" --json build --entry ./external); then
+        echo "error: the Go build accepted a missing workspace dependency" >&2
+        exit 1
+    fi
+    python3 -c '
+import json, sys
+error = json.load(sys.stdin)["error"]
+assert "example.com/step" in error["message"], error
+' <<<"$result"
+    mv ../alternate/step.go.off ../alternate/step.go
+)
 fi
 
 echo "PASS: kronik init, the projects' tests and kronik build, for ${langs[*]} (in $dir)"

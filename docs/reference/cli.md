@@ -1237,8 +1237,11 @@ A Python project (`pyproject.toml`) is built with componentize-py from the modul
 `[tool.kronik] entry` (default `actor`, in `src/`), a Go project (`go.mod`)
 with TinyGo from the package `.`; both are then composed with WASI-Virt's
 adapter, which keeps the filesystem and sockets out of the component, and
-keep the previous component when no input changed (ADR 0030). `--entry
-step2` (Python) or `--entry ./step2` (Go) builds a variant
+keep the previous component when no input changed (ADR 0030). For Go, Kronik
+asks TinyGo which packages the entry imports for `wasip2` before reusing a
+component. Changes to a sibling module selected by `replace` or `go.work`
+therefore take effect without `--force`. `--entry step2` (Python) or
+`--entry ./step2` (Go) builds a variant
 `dist/<name>-step2.wasm`. Their tools come from `$KRONIK_SDK_TOOLS/bin`
 (default `~/.cache/kronik/sdk-tools/bin`, `scripts/install-sdk-tools.sh`)
 and must be the pinned versions. Progress goes to stderr. A TypeScript

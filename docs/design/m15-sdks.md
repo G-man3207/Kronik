@@ -69,8 +69,11 @@ the component is built (Python, pre-initialized) or in every fresh instance
   .kronik -p src -p <sdk> kronik_entry -o .kronik/<name>.raw.wasm`.
 - **Go.** `go.mod`: the module path's last element is the name; the SDK is
   the directory of `replace kronik.dev/sdk => <dir>`; the entry (default
-  `.`) is a package that calls `kronik.Export` in `init`. `kronik build`
-  runs `tinygo build -target=wasip2 --wit-package <sdk>/wit --wit-world
+  `.`) is a package that calls `kronik.Export` in `init`. Before looking up
+  the component, `kronik build` uses `tinygo list -target=wasip2 -deps -json
+  <entry>` to include the sources and embedded files of imported packages
+  outside the project and SDK, including local replacements and workspace
+  modules. It then runs `tinygo build -target=wasip2 --wit-package <sdk>/wit --wit-world
   actor-go -o .kronik/<name>.raw.wasm <entry>`.
 - **Both.** Then `wasi-virt <raw> --allow-clocks --allow-random
   --allow-stdio --allow-exit --allow-env -o <component>`, the allowlist
