@@ -586,11 +586,19 @@ fn approval_holds(
 
 /// The latest `Policy` record, or the defaults. Recovery needs the same
 /// rules as approval before `Proposals::open` has built the entries.
-fn current_rules(node: &Node) -> Result<(RuleSet, Option<pb::Policy>), ApiError> {
+pub fn current_rules(node: &Node) -> Result<(RuleSet, Option<pb::Policy>), ApiError> {
     match node.store().db().policy().map_err(internal)? {
         Some((_, p)) => {
-            let rules = RuleSet::parse_toml(&p.rules_toml)
-                .map_err(|e| internal(format!("the recorded policy no longer parses: {e}")))?;
+            let rules = RuleSet::parse_toml(&p.rules_toml).map_err(|e| {
+                let message = format!("the recorded policy no longer parses: {e}");
+                if e.limit_exceeded {
+                    ApiError::new(ErrorCode::BadRequest, message).with_hint(
+                        "Set a smaller policy with `kronik policy set <rules.toml> --reason \"...\"`.",
+                    )
+                } else {
+                    internal(message)
+                }
+            })?;
             Ok((rules, Some(p)))
         }
         None => Ok((RuleSet::defaults(), None)),

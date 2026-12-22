@@ -7,7 +7,7 @@ use kronik_core::error::{ApiError, ErrorCode};
 use kronik_core::time::parse_rfc3339;
 use kronik_fork::cluster::Point;
 use kronik_fork::diff::{DiffOptions, Mode};
-use kronik_fork::proposal::{Proposal, Proposals, ProposeRequest as Propose};
+use kronik_fork::proposal::{Proposal, Proposals, ProposeRequest as Propose, current_rules};
 use kronik_fork::watch::{Watch, Watches};
 use kronik_policy::{DEFAULT_RULES_TOML, RuleSet};
 use kronik_proto::log::v1 as pb;
@@ -1068,16 +1068,10 @@ impl Api {
     }
 
     fn policy(&self) -> Result<ApiResponse> {
-        let policy = self.node.store().db().policy().map_err(internal)?;
+        let (rules, policy) = current_rules(&self.node)?;
         let (rules_toml, epoch, default) = match policy {
-            Some((_, p)) => (p.rules_toml, p.epoch, false),
+            Some(p) => (p.rules_toml, p.epoch, false),
             None => (DEFAULT_RULES_TOML.to_owned(), 0, true),
-        };
-        let rules = if default {
-            RuleSet::defaults()
-        } else {
-            RuleSet::parse_toml(&rules_toml)
-                .map_err(|e| internal(format!("the recorded policy no longer parses: {e}")))?
         };
         let guards = rules
             .effective_guards()

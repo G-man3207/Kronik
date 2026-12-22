@@ -560,7 +560,8 @@ This section is the contract for `kronik-policy`.
   action = "require_approval"         # allow | require_approval | deny
   ```
 
-  Unknown keys and duplicate names are parse errors.
+  The file is at most 64 KiB of UTF-8 with at most 64 rules and guards
+  combined. Unknown keys and duplicate names are parse errors.
 - **CEL subset that must work**: literals, field selection, indexing,
   `== != < <= > >=`, `&& || !`, `+ - * /`, `in`, `size()`,
   `.exists(x, p)`, `.all(x, p)`, `.exists_one(x, p)`, `.filter(x, p)`,

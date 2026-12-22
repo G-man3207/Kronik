@@ -1571,6 +1571,7 @@ pub struct PolicyGuard {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PolicySetRequest {
+    /// At most 64 KiB of UTF-8 and 64 rules and guards combined.
     pub rules_toml: String,
     /// Required: missing or blank answers REASON_REQUIRED.
     #[serde(default)]
@@ -1590,6 +1591,7 @@ pub struct PolicySetResponse {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PolicyTestRequest {
     /// Rules to test; the rules in force when absent.
+    /// At most 64 KiB of UTF-8 and 64 rules and guards combined.
     #[serde(default)]
     pub rules_toml: Option<String>,
     /// The proposal (or fork) whose diff is evaluated.

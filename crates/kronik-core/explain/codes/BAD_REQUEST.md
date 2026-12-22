@@ -4,6 +4,8 @@ MCP rejects unknown tool arguments before running the tool. Check the names in `
 
 The gateway also answers with this code when a request body does not arrive in time. A body that it holds in memory must arrive within 30 s. A body that it reads as it arrives, or that a cluster follower reads to forward to the leader, may send nothing for at most 30 s.
 
+`kronik policy set` and `kronik policy test` accept at most 64 KiB of UTF-8 TOML, including comments and whitespace, and at most 64 rules and guards combined. If the recorded policy exceeds either limit, replace it with a smaller file using `kronik policy set <rules.toml> --reason "..."`.
+
 `kronik watch` needs both windows, including on a dry run. If retention left a gap, try a shorter `--for` or a newer deployment. Keep enough `[retention] history` for both windows so a restart can rebuild them.
 
 The CLI and `kronik mcp` report this code if they need the file named by `KRONIK_CONFIG` and it is missing or invalid. Check the path and the setting named in the message. An explicit socket skips the file for socket lookup, but `propose` and `replay` still read it for their replay defaults.

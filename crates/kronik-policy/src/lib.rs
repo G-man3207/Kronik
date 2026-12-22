@@ -35,6 +35,11 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::{Arc, LazyLock};
 
+/// Maximum size of a policy file in bytes, including comments and whitespace.
+pub const MAX_POLICY_BYTES: usize = 64 * 1024;
+/// Maximum number of rules and guards combined in one policy file.
+pub const MAX_POLICY_ENTRIES: usize = 64;
+
 /// What a rule asks for when it fires. Ordered from the most lenient to the
 /// strictest: `Allow < RequireApproval < Deny`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -194,6 +199,9 @@ pub struct PolicyError {
     /// has a name.
     pub name: Option<String>,
     pub message: String,
+    /// The file exceeds a policy size or entry limit, even if an older
+    /// version accepted it.
+    pub limit_exceeded: bool,
 }
 
 fn entry_prefix(table: &str, name: &Option<String>) -> String {
@@ -208,6 +216,14 @@ impl PolicyError {
             table: "rule",
             name: None,
             message: message.into(),
+            limit_exceeded: false,
+        }
+    }
+
+    fn limit(message: String) -> Self {
+        Self {
+            limit_exceeded: true,
+            ..Self::file(message)
         }
     }
 
@@ -215,7 +231,7 @@ impl PolicyError {
         Self {
             table,
             name: Some(name.to_owned()),
-            message: message.into(),
+            ..Self::file(message)
         }
     }
 }
@@ -394,8 +410,15 @@ impl RuleSet {
     /// Parses a rules file: `[[rule]]` and `[[guard]]` tables with exactly
     /// `name`, `when` and `action`. Names are unique per table and match
     /// `[a-z0-9-]+`; every `when` is compiled, so a CEL syntax error is an
-    /// error here.
+    /// error here. The file may contain at most [`MAX_POLICY_BYTES`] bytes
+    /// and [`MAX_POLICY_ENTRIES`] rules and guards in total.
     pub fn parse_toml(text: &str) -> Result<RuleSet, PolicyError> {
+        if text.len() > MAX_POLICY_BYTES {
+            return Err(PolicyError::limit(format!(
+                "the policy is {} bytes long; at most {MAX_POLICY_BYTES} are allowed",
+                text.len()
+            )));
+        }
         let file: toml::Table =
             toml::from_str(text).map_err(|e| PolicyError::file(toml_error(text, &e)))?;
         if let Some(key) = file
@@ -404,6 +427,16 @@ impl RuleSet {
         {
             return Err(PolicyError::file(format!(
                 "unknown key `{key}`: a rules file has only [[rule]] and [[guard]] tables"
+            )));
+        }
+        let count: usize = file
+            .values()
+            .filter_map(toml::Value::as_array)
+            .map(Vec::len)
+            .sum();
+        if count > MAX_POLICY_ENTRIES {
+            return Err(PolicyError::limit(format!(
+                "the policy has {count} rules and guards; at most {MAX_POLICY_ENTRIES} are allowed in total"
             )));
         }
         let mut set = RuleSet::empty();
