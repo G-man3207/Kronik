@@ -155,11 +155,11 @@ fn show<T: serde::de::DeserializeOwned + serde::Serialize>(
 ) -> Result<ExitCode, Error> {
     let value: T = ctx.decode(body)?;
     if ctx.json {
-        ctx.print_raw(body);
+        ctx.print_raw(body)?;
     } else {
         let text = serde_json::to_string_pretty(&value)
             .map_err(|_| ApiError::new(ErrorCode::Internal, "cannot render the API response"))?;
-        ctx.print(&format!("{text}\n"));
+        ctx.print(&format!("{text}\n"))?;
     }
     Ok(ExitCode::SUCCESS)
 }

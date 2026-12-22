@@ -29,10 +29,14 @@ not an error, and then print their own object, not `Error`:
 - `send` (also with `--fork`) and `dead-letters resend`: the turn, when it
   ran and did not commit.
 
-So on exit 1 a script looks for the `error` member before it reads the
-command's own schema. A usage error, such as an unknown flag, exits 2 with a
-message on standard error and prints no JSON. The
-schemas are JSON Schema 2020-12; `$ref`s name the definitions below.
+If a client command cannot write or flush stdout, it exits 1 and reports
+the failure on stderr. Discard any partial JSON and check whether the
+daemon applied the change before repeating a mutation.
+
+With a complete response on exit 1, look for the `error` member before
+reading the command's own schema. A usage error, such as an unknown flag,
+exits 2 with a message on standard error and prints no JSON. The schemas
+are JSON Schema 2020-12; `$ref`s name the definitions below.
 
 Two bodies are not generated from types but written by hand, and also
 stand alone for validators: the behavior diff,

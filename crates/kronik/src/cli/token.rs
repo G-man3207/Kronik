@@ -80,6 +80,14 @@ fn create(
         },
     )?;
     ctx.show(&body, |r: TokenCreateResponse| render_created(&r, &rerun))
+        .map_err(|error| match error {
+            Error::Stdout(e) if !mutation.dry_run => Error::Stdout(e.with_hint(
+                "Check `kronik token list` on the same daemon. If the new token is live, \
+                 revoke it with `kronik token revoke <name> --reason \"lost output\"` and \
+                 use a new name. The secret cannot be retrieved.",
+            )),
+            other => other,
+        })
 }
 
 fn list(ctx: &Ctx) -> Result<ExitCode, Error> {

@@ -237,12 +237,12 @@ fn cleanup(
         ctx.print(&format!(
             "Removed {} sandboxes, {} network namespaces and {} config.json files.\n",
             out.sandboxes, out.namespaces, out.configs
-        ));
+        ))?;
         if out.failed > 0 {
             ctx.print(&format!(
                 "{} could not be removed or listed; the warnings above say which.\n",
                 out.failed
-            ));
+            ))?;
         }
     }
     Ok(if out.failed > 0 {

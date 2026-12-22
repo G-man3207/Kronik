@@ -1587,6 +1587,8 @@ HTTP status 503, milestone M1. The daemon is not accepting requests.
 
 Default hint: Retry shortly; if it persists, check the daemon log.
 
+If the CLI reports that writing to stdout failed, fix the output destination. A change may already have succeeded. Check the state or history on the same daemon rather than retrying automatically. For `token create`, check `kronik token list`; if the new token is live, revoke it and use a new name. The secret cannot be retrieved.
+
 The daemon cannot serve the request right now: it is starting or shutting down, it stopped accepting turns after a fatal error such as a failed log write, or the data directory's file system is below `[log] disk_reserve`, where new inputs and changes are refused until there is room. This code exists so that clients can tell a temporary state of the daemon from an error in their request.
 
 To fix it, retry shortly. If it persists, read the message and the daemon log. Below the reserve, free disk space (old snapshots, foreign actors' data; `kronik foreign remove` and rollback still work) or lower the reserve. After a fatal error, fix the cause, for example a full disk, and restart the daemon. A `privacy erase` that fails after the subject's keys were deleted stops the daemon this way: the rows are already hidden, `privacy status` still counts the erasure, and the restart records it. Do not erase again before that restart.

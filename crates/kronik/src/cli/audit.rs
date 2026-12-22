@@ -82,14 +82,7 @@ fn show(ctx: &Ctx, from: Option<u64>, limit: Option<u64>) -> Result<ExitCode, Er
             ("limit", limit.map(|l| l.to_string())),
         ])
     );
-    let body = ctx.get(&target)?;
-    let r: AuditResponse = ctx.decode(&body)?;
-    if ctx.json {
-        ctx.print_raw(&body);
-        return Ok(ExitCode::SUCCESS);
-    }
-    ctx.print(&render_show(&r));
-    Ok(ExitCode::SUCCESS)
+    ctx.get_show(&target, |r: AuditResponse| render_show(&r))
 }
 
 fn render_show(r: &AuditResponse) -> String {
@@ -166,12 +159,9 @@ fn verify(ctx: &Ctx, a: VerifyArgs) -> Result<ExitCode, Error> {
         a.to,
     ))?;
     if ctx.json {
-        ctx.print(&format!(
-            "{}\n",
-            serde_json::to_string(&report).unwrap_or_default()
-        ));
+        super::print_json(ctx, &report)?;
     } else {
-        ctx.print(&render_verify(&report, &sink.shown()));
+        ctx.print(&render_verify(&report, &sink.shown()))?;
     }
     Ok(if report.complete {
         ExitCode::SUCCESS

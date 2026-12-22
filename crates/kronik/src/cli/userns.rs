@@ -290,7 +290,7 @@ pub(super) fn userns(ctx: &Ctx, command: UsernsCommand) -> Result<ExitCode, Erro
     if ctx.json {
         super::print_json(ctx, &report)?;
     } else {
-        ctx.print(&render(&report));
+        ctx.print(&render(&report))?;
     }
     Ok(ExitCode::SUCCESS)
 }
