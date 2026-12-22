@@ -1403,18 +1403,30 @@ impl Config {
         })
     }
 
-    /// The gateway's public host and port for preview URLs under the path
-    /// prefix (P-F5): the first `[tls] domains` name, else the bound
-    /// address with an unspecified IP (`0.0.0.0`, `::`) as loopback; the
-    /// port is left out when it is the scheme's default.
-    pub fn public_host(&self, bound: SocketAddr) -> String {
-        let mut addr = bound;
+    fn client_addr(mut addr: SocketAddr) -> SocketAddr {
         if addr.ip().is_unspecified() {
             addr.set_ip(match addr {
                 SocketAddr::V4(_) => std::net::Ipv4Addr::LOCALHOST.into(),
                 SocketAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
             });
         }
+        addr
+    }
+
+    pub fn gateway_url(&self, bound: SocketAddr) -> Option<String> {
+        if self.tls.mode == TlsMode::Off {
+            return Some(format!("http://{}", Self::client_addr(bound)));
+        }
+        rustls::pki_types::DnsName::try_from(self.tls.domains.first()?.as_str()).ok()?;
+        Some(format!("https://{}", self.public_host(bound)))
+    }
+
+    /// The gateway's public host and port for preview URLs under the path
+    /// prefix (P-F5): the first `[tls] domains` name, else the bound
+    /// address with an unspecified IP (`0.0.0.0`, `::`) as loopback; the
+    /// port is left out when it is the scheme's default.
+    pub fn public_host(&self, bound: SocketAddr) -> String {
+        let addr = Self::client_addr(bound);
         let host = match (self.tls.domains.first(), addr) {
             (Some(name), _) => name.clone(),
             (None, SocketAddr::V6(a)) => format!("[{}]", a.ip()),
@@ -2053,15 +2065,28 @@ gc_interval = "1h"
         assert_eq!(off.public_host(at("127.0.0.1:8080")), "127.0.0.1:8080");
         assert_eq!(off.public_host(at("0.0.0.0:80")), "127.0.0.1");
         assert_eq!(off.public_host(at("[::]:8080")), "[::1]:8080");
+        assert_eq!(
+            off.gateway_url(at("0.0.0.0:80")).as_deref(),
+            Some("http://127.0.0.1:80")
+        );
+        assert_eq!(
+            off.gateway_url(at("[::]:8080")).as_deref(),
+            Some("http://[::1]:8080")
+        );
         let files = parse(files).unwrap();
         assert_eq!(files.public_host(at("0.0.0.0:443")), "127.0.0.1");
         assert_eq!(files.public_host(at("0.0.0.0:8443")), "127.0.0.1:8443");
+        assert_eq!(files.gateway_url(at("0.0.0.0:443")), None);
         let acme = parse(&format!(
             "{acme}dns01_hook = \"/h\"\n[gateway]\npreview_domain = \"p.example\"\n"
         ))
         .unwrap();
         assert_eq!(acme.public_host(at("0.0.0.0:443")), "www.app.example");
         assert_eq!(acme.public_host(at("0.0.0.0:8443")), "www.app.example:8443");
+        assert_eq!(
+            acme.gateway_url(at("0.0.0.0:443")).as_deref(),
+            Some("https://www.app.example")
+        );
     }
 
     /// `[audit]` (m28-otel §6.1): the sink's scheme, plain HTTP only to

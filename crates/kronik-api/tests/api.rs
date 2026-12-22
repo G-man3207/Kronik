@@ -351,9 +351,12 @@ async fn a_log_read_is_corrupt_only_when_the_record_is() {
 async fn m2_endpoints() {
     let dir = tempfile::tempdir().unwrap();
     let node = start_node(dir.path()).await;
-    let api = Arc::new(Api::new(node).with_http_listen("127.0.0.1:1".into()));
+    let api = Arc::new(
+        Api::new(node).with_http_listen("0.0.0.0:443".into(), Some("https://app.example".into())),
+    );
     let (_, v) = call(&api, "GET", "/v1/health", Value::Null).await;
-    assert_eq!(v["http_listen"], "127.0.0.1:1");
+    assert_eq!(v["http_listen"], "0.0.0.0:443");
+    assert_eq!(v["gateway_url"], "https://app.example");
     call(
         &api,
         "POST",

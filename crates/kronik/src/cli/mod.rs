@@ -1302,34 +1302,21 @@ fn actor_path(a: &ActorRef) -> String {
     )
 }
 
-/// The gateway address for the hints after a deploy: `http_listen` from
-/// `GET /v1/health` where the daemon reports it, else `$KRONIK_HTTP_LISTEN`
-/// (which serve reads too) or serve's default.
-fn gateway(ctx: &Ctx) -> String {
-    let reported = ctx
-        .get("/v1/health")
-        .ok()
-        .and_then(|body| serde_json::from_slice::<serde_json::Value>(&body).ok())
-        .and_then(|v| v.get("http_listen")?.as_str().map(str::to_owned));
-    let addr = reported
-        .or_else(|| std::env::var("KRONIK_HTTP_LISTEN").ok())
-        .unwrap_or_else(|| "127.0.0.1:8080".to_owned());
-    loopback(&addr)
-}
-
-/// A listen address as a client reaches it: an unspecified IP (0.0.0.0 or
-/// ::) becomes loopback.
-fn loopback(addr: &str) -> String {
-    match addr.parse::<std::net::SocketAddr>() {
-        Ok(mut a) if a.ip().is_unspecified() => {
-            a.set_ip(match a {
-                std::net::SocketAddr::V4(_) => std::net::Ipv4Addr::LOCALHOST.into(),
-                std::net::SocketAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
-            });
-            a.to_string()
+fn gateway(ctx: &Ctx) -> Option<String> {
+    let body = ctx.get("/v1/health").ok()?;
+    let health: kronik_api::types::HealthResponse = ctx.decode(&body).ok()?;
+    let url = health.gateway_url?;
+    if matches!(ctx.endpoint, Ok(http::Endpoint::Tcp { .. })) {
+        let host = kronik_otel::http::host(&url)?.trim_end_matches('.');
+        let local = match host.parse::<std::net::IpAddr>() {
+            Ok(ip) => ip.to_canonical().is_loopback(),
+            Err(_) => host.rsplit('.').next()?.eq_ignore_ascii_case("localhost"),
+        };
+        if local {
+            return None;
         }
-        _ => addr.to_owned(),
     }
+    Some(url)
 }
 
 fn turn_exit(id: &str, kind: &str) -> Result<ExitCode, Error> {
@@ -1406,7 +1393,7 @@ fn deploy(ctx: &Ctx, a: DeployArgs) -> Result<ExitCode, Error> {
             shell_quote(&a.wasm.to_string_lossy()),
             shell_quote(reason)
         );
-        render::deploy(&r, &rerun, &gateway(ctx))
+        render::deploy(&r, &rerun, || gateway(ctx))
     });
     Ok(ExitCode::SUCCESS)
 }

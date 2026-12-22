@@ -28,12 +28,22 @@ impl Daemon {
     /// `kronik serve` in `dir` with the API on TCP; with TLS from a
     /// self-signed certificate for `localhost` and 127.0.0.1 when `tls`.
     fn start(dir: &Path, tls: bool, extra: &[&str]) -> (Daemon, String) {
-        Daemon::start_with(dir, tls.then_some(&["localhost", "127.0.0.1"][..]), extra)
+        Daemon::start_with(
+            dir,
+            tls.then_some(&["localhost", "127.0.0.1"][..]),
+            &[],
+            extra,
+        )
     }
 
     /// [`Daemon::start`] with TLS from a self-signed certificate for
     /// `cert_names`, when given. The daemon and the `host:port` of its API.
-    fn start_with(dir: &Path, cert_names: Option<&[&str]>, extra: &[&str]) -> (Daemon, String) {
+    fn start_with(
+        dir: &Path,
+        cert_names: Option<&[&str]>,
+        domains: &[&str],
+        extra: &[&str],
+    ) -> (Daemon, String) {
         let mut tls = String::new();
         if let Some(names) = cert_names {
             let key = rcgen::KeyPair::generate().unwrap();
@@ -45,7 +55,7 @@ impl Daemon {
             std::fs::write(dir.join("cert.pem"), cert.pem()).unwrap();
             std::fs::write(dir.join("key.pem"), key.serialize_pem()).unwrap();
             tls = format!(
-                "[tls]\nmode = \"files\"\ncert_file = {:?}\nkey_file = {:?}\n",
+                "[tls]\nmode = \"files\"\ndomains = {domains:?}\ncert_file = {:?}\nkey_file = {:?}\n",
                 dir.join("cert.pem"),
                 dir.join("key.pem"),
             );
@@ -236,6 +246,69 @@ fn a_dry_run_reminds_of_the_socket_that_overrode_the_url() {
     assert_eq!(json["deployment"]["lsn"], 0);
 }
 
+#[test]
+fn remote_deploy_suggests_only_a_known_public_gateway() {
+    for domains in [
+        &["app.example", "localhost"][..],
+        &[],
+        &["localhost"],
+        &["localHost."],
+        &["app.localhost"],
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, api) = Daemon::start_with(
+            dir.path(),
+            Some(&["localhost", "127.0.0.1", "app.example"]),
+            domains,
+            &[],
+        );
+        let out: common::Out = remote(
+            &[
+                ("KRONIK_URL", &format!("https://{api}")),
+                ("KRONIK_TOKEN", &d.token()),
+                ("SSL_CERT_FILE", d.dir.join("cert.pem").to_str().unwrap()),
+                ("KRONIK_HTTP_LISTEN", "127.0.0.1:8080"),
+            ],
+            &["deploy", &guest("counter"), "--reason", "remote"],
+        )
+        .into();
+        assert_eq!(out.code, 0, "{out:?}");
+        if domains.first() == Some(&"app.example") {
+            let port = d.http.rsplit_once(':').unwrap().1;
+            let hint =
+                format!("Next     curl -X POST 'https://app.example:{port}/counter/<key>/<op>'");
+            assert!(out.stdout.contains(&hint), "{out:?}");
+        } else {
+            assert!(!out.stdout.contains("curl"), "{out:?}");
+            assert!(
+                out.stdout.contains("Next     kronik send counter/"),
+                "{out:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn deploy_over_a_url_does_not_suggest_the_daemons_loopback_listener() {
+    let dir = tempfile::tempdir().unwrap();
+    let (d, api) = Daemon::start(dir.path(), false, &[]);
+    let out: common::Out = remote(
+        &[("KRONIK_TOKEN", &d.token())],
+        &[
+            "--url",
+            &format!("http://{api}"),
+            "deploy",
+            &guest("counter"),
+            "--reason",
+            "remote",
+        ],
+    )
+    .into();
+    assert_eq!(out.code, 0, "{out:?}");
+    assert!(!out.stdout.contains("curl"), "{out:?}");
+    assert!(out.stdout.contains("kronik history counter/"), "{out:?}");
+}
+
 /// Criterion 1: the CLI against a remote API with `$KRONIK_URL` and
 /// `$KRONIK_TOKEN`, over TLS; plain HTTP only to this machine.
 #[test]
@@ -327,7 +400,7 @@ fn the_cli_drives_a_remote_api_over_tls() {
 #[test]
 fn a_certificate_for_another_name_fails_at_once() {
     let dir = tempfile::tempdir().unwrap();
-    let (d, api) = Daemon::start_with(dir.path(), Some(&["kronik.example"]), &[]);
+    let (d, api) = Daemon::start_with(dir.path(), Some(&["kronik.example"]), &[], &[]);
     let token = d.token();
     let url = format!("https://{api}");
     let ca = d.dir.join("cert.pem");

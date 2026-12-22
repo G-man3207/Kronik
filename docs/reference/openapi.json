@@ -5701,6 +5701,13 @@
           "engine": {
             "type": "string"
           },
+          "gateway_url": {
+            "description": "Gateway origin, possibly local. Omitted for TLS without a configured domain.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "http_listen": {
             "default": null,
             "description": "The gateway's bound address, e.g. 127.0.0.1:8080.",
