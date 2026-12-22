@@ -833,3 +833,17 @@ short retention of `cluster-docker.py`, stopped following its proposal with
 `SECRET_UNAVAILABLE` while the proposal ran on (`cluster-m16.py` follows it
 again with `kronik proposal wait`). Accepting M16 is the maintainers'
 decision.
+
+The release build of v0.7.0 (engine `kronik-0.7.0+wasmtime-50.0.5`) passed
+the checks again on three VPSs on 2026-12-21 and 2026-12-22 (#2406):
+`cluster-m16.py`'s default checks, `clock` and `disk`, and
+`cluster-partition.py`, `cluster-slow-call.py`, `cluster-failover.py`,
+`cluster-lists.py`, `cluster-secrets.py`, `cluster-connections.py`,
+`cluster-retention.py`, `cluster-privacy.py` and `cluster-leave.py`. In
+`rate`, 30 fetches arrived from all three members, at most 2 in any 1 s; in
+`epoch`, the last turn of the old code began 431 and 195 ms before the first
+of the new in its two switches. A drill of fleet credentials and webhooks ran
+on the same cluster: the 167 events acknowledged before the leader of shard 0
+was killed were sent again with the same IDs, the 15 pending deliveries
+arrived from the new leader, with no gap, and revoked fleet credentials were
+answered 401 by every member.

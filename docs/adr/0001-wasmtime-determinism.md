@@ -629,4 +629,35 @@ of the frozen `tests/compatibility/v0.6.5` data, written by the published
 fork LSN 12, checked through LSN 66, 33 root inputs, 37 turns, none
 unverifiable. The daemon started after it. The corpus cases of the other seven
 releases passed `scripts/verify-compatibility.py` with the same binary. A
-release candidate still needs its own upgrade drill.
+release candidate still needs its own upgrade drill. The amendment of
+2026-12-22 records it.
+
+## Amendment (2026-12-22): the upgrade check from 50.0.3 to 50.0.5 on a release build
+
+The release build of v0.7.0's commit (`db6366ff`, x86_64 glibc, engine
+`kronik-0.7.0+wasmtime-50.0.5`, SHA-256 `e0fc29111e44…`) ran the upgrade
+drill on data that the published v0.6.5 binary (engine
+`kronik-0.6.5+wasmtime-50.0.3`, SHA-256 `7dd5fd8a9c6f…`, the corpus index's
+pin) wrote with privacy mode on (#2406). Builds of `de5e566a` and
+`6d6fd85d`, which differ from that commit only in tests and scripts, were
+identical to it byte for byte.
+
+1. A start before the check stopped with `ENGINE_VERSION_MISMATCH`.
+2. `kronik upgrade check` passed: `kronik-0.6.5+wasmtime-50.0.3 ->
+   kronik-0.7.0+wasmtime-50.0.5`, fork lsn 12 through 90, 49 root inputs and
+   54 turns, none of them unverifiable.
+3. The first start appended one `engine.upgrade` audit line (LSN 91), and a
+   second start appended none. Isolated and continuous replays of the 49
+   root inputs had no divergent turn, retried idempotency keys made no new
+   turn, and a timer that v0.6.5 had scheduled fired. An erasure of `user:1`
+   removed the values that v0.6.5 had written for it, and `kronik privacy
+   reseal` ran.
+4. v0.6.5 took the data back after its own check passed, and the release
+   build took it forward again after its check.
+5. In a cluster of three v0.6.5 members and 16 shards, `kronik upgrade roll`
+   and `kronik node drain` refused a v0.6.5 member and changed nothing. Each
+   member's check covered 737 root inputs and 741 turns, none unverifiable.
+   With every member changed at once, and again with one member started on
+   the new binary after the other two led every shard, no shard was left
+   without a leader, no member exited, and each member's copy of each shard
+   held one `EngineUpgrade`.

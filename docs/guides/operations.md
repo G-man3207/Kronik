@@ -4149,7 +4149,10 @@ appended one `engine.upgrade` and the second none; the log's hash through
 v0.6.5's last record and the state hash were unchanged; isolated and
 continuous replays of the 49 root inputs showed no change; retried
 idempotency keys got their saved responses; and a timer that v0.6.5 had
-scheduled fired.
+scheduled fired. The v0.7.0 release build passed the same drill
+([#2406](https://github.com/G-man3207/Kronik/issues/2406)): the check covered
+LSN 12 through 90 with 49 root inputs and 54 turns, none unverifiable, and an
+erasure removed the values that v0.6.5 had written for one subject.
 
 - **The service stays as it is.** An upgrade replaces the binary and does
   not run `serve --init`, so a root service that v0.6.5 or older installed
@@ -4199,7 +4202,11 @@ scheduled fired.
   450 root inputs and none unverifiable, and after the start every shard
   had a leader, each member's copy of each shard held one `EngineUpgrade`,
   retries of v0.6.5's requests got their saved responses, and every counter
-  was kept. A cluster cannot go back to v0.6.5: a call between shards
+  was kept. With the v0.7.0 release build, each member's check covered 737
+  root inputs and 741 turns, none unverifiable, and no shard was left
+  without a leader and no member exited, also when one member started on the
+  new binary after the other two led every shard. A cluster cannot go back
+  to v0.6.5: a call between shards
   writes a record that v0.6.5 does not know, and a cluster's backup ships
   shard 0 only ([#2000](https://github.com/G-man3207/Kronik/issues/2000)).
   Try the upgrade on a copy of the members first.
