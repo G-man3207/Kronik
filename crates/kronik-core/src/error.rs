@@ -344,7 +344,7 @@ codes! {
         "Retry shortly; if it persists, check the daemon log.";
     UploadTooSlow = "UPLOAD_TOO_SLOW", 408, "M25",
         "The request body arrived too slowly",
-        "Send the body faster; an operator can lower `[gateway] upload_min_rate` (0 turns the check off).";
+        "Send the body faster. Under `[gateway]`, an operator can lower the minimum rate or set `upload_min_rate = \"0B\"` to turn the check off.";
     VerifyRequired = "VERIFY_REQUIRED", 409, "M1",
         "The actor type has history; verify the change first",
         "A kind with history changes through `kronik propose <wasm> --reason '...'` and `kronik promote <proposal> --reason '...'`.";

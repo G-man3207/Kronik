@@ -11,6 +11,11 @@ until the v1.0 compatibility promise takes effect.
   protection. `kronik serve` now stops with `BAD_REQUEST`. Use the header
   name alone, such as `"X-Idem"`, or omit the setting for `"Idempotency-Key"`.
 
+- **Gateway errors give the correct settings (#2482).** `UPLOAD_TOO_SLOW`
+  now shows `upload_min_rate = "0B"` to disable the check. `kronik explain
+  CONNECTION_LIMIT` explains how `max_per_client` counts clients behind
+  trusted proxies. Neither limit has changed.
+
 - **Kronik rejects a zero `[retention] snapshot_interval` (#2465).**
   A zero interval made the daemon check for changes without pausing, even
   on an idle node. Set a positive duration or omit the key for the `"60m"`

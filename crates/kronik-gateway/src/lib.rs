@@ -93,9 +93,9 @@ pub struct GatewayConfig {
     /// Ingress idempotency header (`gateway.idempotency_header`). Compared
     /// ASCII case-insensitively. Default `Idempotency-Key`.
     pub idempotency_header: String,
-    /// Reverse proxies (`gateway.trusted_proxies`): their connections are
-    /// exempt from the per-client connection cap, and only they may set a
-    /// request's subject. An empty list trusts no peer.
+    /// Reverse proxies (`gateway.trusted_proxies`): only they may set a
+    /// request's subject. An empty list trusts no peer. The HTTP connection
+    /// cap per peer exempts them; `max_per_client` counts their clients.
     pub trusted_proxies: Vec<IpNet>,
     /// Requests for the host `<id>.<preview_domain>` go to preview `<id>`
     /// (`gateway.preview_domain`, M11).
