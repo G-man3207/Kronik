@@ -636,6 +636,17 @@ fn a_restore_refuses_a_break_before_its_snapshot_but_not_a_compacted_log() {
     let segments = bucket_segments(bucket.path());
     let (first, second, third) = (segments[0], segments[1], segments[2]);
     assert!(third <= snapshot, "{segments:?}");
+    let check_restore = |remote: &Remote, data: &Path, expected_first| {
+        let report = restore_main(remote, data).unwrap();
+        assert_eq!(report.log_first_lsn, expected_first);
+        assert_eq!(report.snapshot_lsn, snapshot);
+        assert_eq!(report.log_last_lsn, source.0);
+        let recovered = start(data, None);
+        assert_eq!(log_first(&recovered), expected_first);
+        assert_eq!(state(&recovered), source);
+    };
+    check_restore(&remote, destination("ship-drill-", &key).path(), first);
+
     let dst = destination("ship-break-dst-", &key);
     let refused = |found: u64, expected: u64| {
         let err = restore_main(&remote, dst.path()).expect_err("the break was installed");
@@ -657,18 +668,25 @@ fn a_restore_refuses_a_break_before_its_snapshot_but_not_a_compacted_log() {
     let packed = zstd::encode_all(overlap.as_slice(), 3).unwrap();
     std::fs::write(segment_object(bucket.path(), inside), packed).unwrap();
     refused(inside, third);
+
+    let copy = tempdir("ship-salvage-");
+    kronik_store::snapshot::copy_tree(bucket.path(), copy.path()).unwrap();
+    let keep = *segments.iter().rfind(|&&s| s <= snapshot + 1).unwrap();
+    for s in bucket_segments(copy.path()) {
+        if s < keep {
+            std::fs::remove_file(segment_object(copy.path(), s)).unwrap();
+        }
+    }
+    let trimmed = Remote::open(&format!("file://{}", copy.path().display()), None).unwrap();
+    check_restore(&trimmed, destination("ship-trimmed-", &key).path(), keep);
+
     std::fs::remove_file(segment_object(bucket.path(), inside)).unwrap();
 
     std::fs::remove_file(segment_object(bucket.path(), second)).unwrap();
     refused(third, second);
 
     std::fs::remove_file(segment_object(bucket.path(), first)).unwrap();
-    let report = restore_main(&remote, dst.path()).unwrap();
-    assert_eq!(
-        (report.log_first_lsn, report.snapshot_lsn),
-        (third, snapshot)
-    );
-    assert_eq!(state(&start(dst.path(), None)), source);
+    check_restore(&remote, dst.path(), third);
 }
 
 /// A restore interrupted before the staged files are fsynced, or before the
