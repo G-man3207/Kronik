@@ -15,6 +15,7 @@ use kronik_core::sync::lock;
 use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
 use serde::{Deserialize, Serialize};
+use tokio::sync::OwnedMutexGuard;
 
 use crate::node::Node;
 
@@ -593,11 +594,9 @@ fn io_err(what: &str, e: std::io::Error) -> ApiError {
 }
 
 fn hash_file(path: &Path) -> std::io::Result<(u64, String)> {
-    let bytes = std::fs::read(path)?;
-    Ok((
-        bytes.len() as u64,
-        blake3::hash(&bytes).to_hex().to_string(),
-    ))
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(std::fs::File::open(path)?)?;
+    Ok((hasher.count(), hasher.finalize().to_string()))
 }
 
 pub use crate::durable::write_synced;
@@ -1024,7 +1023,7 @@ pub async fn adopt(
         let adopted = if lsn + 1 < first || dest.join("manifest.json").exists() {
             discard(&dir).map_err(|e| e.to_string())
         } else {
-            relocate(&reader, &dir, lsn, &starts, &dest).await
+            relocate(env, &reader, &dir, lsn, &starts, &dest).await
         };
         if let Err(e) = adopted {
             result = result.and(Err(format!("adopting the snapshot at lsn {lsn}: {e}")));
@@ -1035,6 +1034,7 @@ pub async fn adopt(
 
 /// Adopts the snapshot fetched into `dir` as `dest`.
 async fn relocate(
+    env: &kronik_core::env::Env,
     reader: &kronik_log::LogReader,
     dir: &Path,
     lsn: Lsn,
@@ -1070,10 +1070,12 @@ async fn relocate(
         .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
         .map_err(|e| format!("its manifest: {e}"))?;
     manifest.segments = start_segments(dir, lsn, starts).map_err(|e| failed(&e))?;
-    for file in &mut manifest.files {
-        if file.path == "state.db" {
-            (file.size, file.blake3) = hash_file(&state).map_err(|e| failed(&e))?;
-        }
+    if let Some(file) = manifest.files.iter_mut().find(|f| f.path == "state.db") {
+        (file.size, file.blake3) = env
+            .blocking("hash-relocated-state", move || hash_file(&state))
+            .await
+            .ok_or("state.db: hashing stopped")?
+            .map_err(|e| failed(&e))?;
     }
     (|| {
         write_synced(&path, &serde_json::to_vec_pretty(&manifest)?)?;
@@ -1311,32 +1313,35 @@ impl Node {
         let node = self.arc()?;
         let reason = reason.to_owned();
         self.authorized_effect(authority, move || async move {
-            let _held = held;
-            if let Err(error) = node.check_running() {
-                if node.fatal().is_none()
-                    && let Ok(storage) = node.storage()
-                {
-                    node.retain(storage, None);
-                }
-                return Err(error);
-            }
-            node.take_snapshot_locked(&reason).await
+            node.snapshot_checked(held, &reason).await
         })
         .await
     }
 
     /// Fixed configured interval/shutdown path, never an operator fallback.
     async fn snapshot_configured(&self, reason: &str) -> Result<Manifest, ApiError> {
+        let held = self.snapshot_lock.clone().lock_owned().await;
+        self.snapshot_checked(held, reason).await
+    }
+
+    async fn snapshot_checked(
+        &self,
+        held: OwnedMutexGuard<()>,
+        reason: &str,
+    ) -> Result<Manifest, ApiError> {
         if let Err(e) = self.check_running() {
-            if self.fatal().is_none()
-                && let Ok(storage) = self.storage()
-            {
-                let _one = self.snapshot_lock.lock().await;
-                self.retain(storage, None);
+            if self.fatal().is_none() && self.storage_config().is_some() {
+                drop(
+                    self.snapshot_io(held, |node, storage| {
+                        node.retain(storage, None);
+                        Ok(())
+                    })
+                    .await?,
+                );
             }
             return Err(e);
         }
-        self.take_snapshot(reason).await
+        self.take_snapshot_locked(held, reason).await
     }
 
     /// [`Node::snapshot`] without the disk reserve check: an erasure and a
@@ -1344,47 +1349,45 @@ impl Node {
     /// too. A copy that fails (no space, I/O) is deleted at once, so a
     /// failed attempt never keeps what little space is left.
     pub(crate) async fn take_snapshot(&self, reason: &str) -> Result<Manifest, ApiError> {
-        let _one = self.snapshot_lock.lock().await;
-        self.take_snapshot_locked(reason).await
+        let held = self.snapshot_lock.clone().lock_owned().await;
+        self.take_snapshot_locked(held, reason).await
     }
 
-    async fn take_snapshot_locked(&self, reason: &str) -> Result<Manifest, ApiError> {
-        self.check_alive()?;
-        let storage = self.storage()?.clone();
-        let branch = self.branch().to_owned();
-        let root = snapshots_dir(&storage.data_dir, &branch);
-        sweep_partial(&root);
-        // Not one that still holds rows an erasure deletes, as v0.6.1 and
-        // v0.6.5 took while the delete waited for an open turn: returning it
-        // again would keep it forever when nothing more is applied. A new
-        // cut replaces it; `snapshot_to` refuses one until the delete has
-        // committed (#1457). One that cannot be checked is replaced too.
-        let applied = self.store().applied.get();
-        if let Some((dir, newest)) = list(&storage.data_dir, &branch).pop()
-            && newest.lsn == applied
-            && self.reuse_clean_head(&storage, &dir, newest.lsn).await
-        {
-            return Ok(newest);
-        }
-        let tmp = root.join(format!(
-            ".tmp-{}",
-            kronik_core::ids::hex(&self.env.random_bytes::<8>()?)
-        ));
-        let (manifest, bytes) = match self.write_snapshot(&storage, &branch, &tmp, reason) {
-            Ok(done) => done,
-            Err(e) => {
-                // Neither the copy nor a directory without its manifest
-                // stays; `list` would never see them and nothing else
-                // deletes them. A snapshot it was replacing is put back.
-                let _ = std::fs::remove_dir_all(&tmp);
-                sweep_partial(&root);
-                return Err(e);
-            }
+    /// The worker owns the lock until its last file operation, even if the
+    /// task awaiting it is cancelled and the shard changes hands.
+    async fn snapshot_io<T: Send + 'static>(
+        &self,
+        held: OwnedMutexGuard<()>,
+        work: impl FnOnce(&Node, &StorageConfig) -> Result<T, ApiError> + Send + 'static,
+    ) -> Result<(OwnedMutexGuard<()>, T), ApiError> {
+        let node = self.arc()?;
+        self.env
+            .blocking("snapshot", move || {
+                let result = work(&node, node.storage()?)?;
+                Ok((held, result))
+            })
+            .await
+            .ok_or_else(|| ApiError::new(ErrorCode::Unavailable, "snapshot worker stopped"))?
+    }
+
+    async fn take_snapshot_locked(
+        &self,
+        held: OwnedMutexGuard<()>,
+        reason: &str,
+    ) -> Result<Manifest, ApiError> {
+        let why = reason.to_owned();
+        let (held, (manifest, hash)) = self
+            .snapshot_io(held, move |node, storage| {
+                node.prepare_snapshot(storage, &why)
+            })
+            .await?;
+        let Some(hash) = hash else {
+            return Ok(manifest);
         };
         self.append(Record::SnapshotMarker(pb::SnapshotMarker {
             snapshot_id: manifest.id.clone(),
             lsn: manifest.lsn,
-            manifest_hash: blake3::hash(&bytes).as_bytes().to_vec(),
+            manifest_hash: hash.as_bytes().to_vec(),
             engine_version: manifest.engine_version.clone(),
         }))
         .await?;
@@ -1394,48 +1397,88 @@ impl Node {
             reason,
             "snapshot taken"
         );
-        self.discard_erased_snapshots(&storage, manifest.lsn).await;
-        self.retain(&storage, Some(manifest.logical_time_ms));
+        let (lsn, mark) = (manifest.lsn, manifest.logical_time_ms);
+        let _held = self
+            .snapshot_io(held, move |node, storage| {
+                node.discard_erased_snapshots(storage, lsn);
+                node.retain(storage, Some(mark));
+                Ok(())
+            })
+            .await?;
         // Foreign actors for forks, in step with snapshots (M14).
         self.checkpoint_foreign().await;
         Ok(manifest)
     }
 
+    /// A reused head needs no new marker.
+    fn prepare_snapshot(
+        &self,
+        storage: &StorageConfig,
+        reason: &str,
+    ) -> Result<(Manifest, Option<blake3::Hash>), ApiError> {
+        self.check_alive()?;
+        let branch = self.branch();
+        let root = snapshots_dir(&storage.data_dir, branch);
+        sweep_partial(&root);
+        // Not one that still holds rows an erasure deletes, as v0.6.1 and
+        // v0.6.5 took while the delete waited for an open turn: returning it
+        // again would keep it forever when nothing more is applied. A new
+        // cut replaces it; `snapshot_to` refuses one until the delete has
+        // committed (#1457). One that cannot be checked is replaced too.
+        let applied = self.store().applied.get();
+        if let Some((dir, newest)) = list(&storage.data_dir, branch).pop()
+            && newest.lsn == applied
+            && self.reuse_clean_head(storage, &dir, newest.lsn)
+        {
+            return Ok((newest, None));
+        }
+        let tmp = root.join(format!(
+            ".tmp-{}",
+            kronik_core::ids::hex(&self.env.random_bytes::<8>()?)
+        ));
+        match self.write_snapshot(storage, branch, &tmp, reason) {
+            Ok((manifest, bytes)) => Ok((manifest, Some(blake3::hash(&bytes)))),
+            Err(e) => {
+                // Neither the copy nor a directory without its manifest
+                // stays; `list` would never see them and nothing else
+                // deletes them. A snapshot it was replacing is put back.
+                let _ = std::fs::remove_dir_all(&tmp);
+                sweep_partial(&root);
+                Err(e)
+            }
+        }
+    }
+
     /// A clean head is already durable, but a stop after its marker or a
     /// failed check or delete may have left an older copy to discard. Retry
     /// under the snapshot lock even if no new cut will follow (#1858).
-    async fn reuse_clean_head(&self, storage: &StorageConfig, dir: &Path, lsn: Lsn) -> bool {
+    fn reuse_clean_head(&self, storage: &StorageConfig, dir: &Path, lsn: Lsn) -> bool {
         if !matches!(kronik_store::snapshot::holds_erased_sql(dir), Ok(false)) {
             return false;
         }
-        self.discard_erased_snapshots(storage, lsn).await;
+        self.discard_erased_snapshots(storage, lsn);
         true
     }
 
     /// The copy can finish past the LSN sampled for reuse. Once published,
     /// it replaced only the directory at its own LSN. Check every other
     /// snapshot the shipper can still see, even behind a clean one (#1761).
-    async fn discard_erased_snapshots(&self, storage: &StorageConfig, published: Lsn) {
-        let data = storage.data_dir.clone();
-        let branch = self.branch().to_owned();
+    fn discard_erased_snapshots(&self, storage: &StorageConfig, published: Lsn) {
         // Checking all the actor files can take time. Keep the deletes
         // under the snapshot lock even if the caller stops waiting.
-        let checked = self.env.blocking("check-snapshot-erasures", move || {
-            let mut stale = Vec::new();
-            for (dir, m) in list(&data, &branch) {
-                if m.lsn == published {
+        for (dir, m) in list(&storage.data_dir, self.branch()) {
+            let lsn = m.lsn;
+            if lsn == published {
+                continue;
+            }
+            match kronik_store::snapshot::holds_erased_sql(&dir) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => {
+                    tracing::warn!(lsn, error = %e, "could not check a snapshot for erased SQL rows");
                     continue;
                 }
-                match kronik_store::snapshot::holds_erased_sql(&dir) {
-                    Ok(true) => stale.push((dir, m.lsn)),
-                    Ok(false) => {}
-                    Err(e) => tracing::warn!(lsn = m.lsn, error = %e, "could not check a snapshot for erased SQL rows"),
-                }
             }
-            stale
-        });
-        let Some(stale) = checked.await else { return };
-        for (dir, lsn) in stale {
             match discard(&dir) {
                 Ok(()) => tracing::info!(lsn, "deleted a snapshot that held erased SQL rows"),
                 Err(e) => {
@@ -1467,7 +1510,7 @@ impl Node {
                 kronik_store::StoreError::Busy(m) => ApiError::new(ErrorCode::Unavailable, m),
                 e => ApiError::new(ErrorCode::Internal, format!("snapshot: {e}")),
             })?;
-        let mut rel: Vec<PathBuf> = copy.files.clone();
+        let mut rel = copy.files;
         if let Some(s) = &self.secrets {
             let stage = s.stage_encrypted_snapshot(tmp).map_err(|e| {
                 ApiError::new(ErrorCode::Internal, format!("snapshot of secrets: {e}"))
@@ -1609,12 +1652,17 @@ impl Node {
     /// the raise before a compaction runs only after a snapshot, and no
     /// snapshot is cut while they are queued (#1662).
     async fn snapshot_if_changed(&self, reason: &str) -> Result<Option<Manifest>, ApiError> {
-        let storage = self.storage()?;
+        self.storage()?;
         let store = self.store().clone();
         let retry = move || store.sql.retry_deferred_erasures();
         let _ = self.env.blocking("retry-deferred-erasures", retry).await;
-        let one = self.snapshot_lock.lock().await;
-        if let Some((dir, newest)) = list(&storage.data_dir, self.branch()).pop() {
+        let one = self.snapshot_lock.clone().lock_owned().await;
+        let (mut one, newest) = self
+            .snapshot_io(one, |node, storage| {
+                Ok(list(&storage.data_dir, node.branch()).pop())
+            })
+            .await?;
+        if let Some((dir, newest)) = newest {
             let applied = self.store().applied.get();
             // A head past the applied LSN (a forced restore can leave one,
             // #1630) is not checked: a cut would not replace it.
@@ -1631,8 +1679,16 @@ impl Node {
                     .await
                     .map_err(|e| ApiError::new(ErrorCode::Internal, format!("log: {e}")))?;
             }
-            if idle && self.reuse_clean_head(storage, &dir, newest.lsn).await {
-                return Ok(None);
+            if idle {
+                let reused;
+                (one, reused) = self
+                    .snapshot_io(one, move |node, storage| {
+                        Ok(node.reuse_clean_head(storage, &dir, newest.lsn))
+                    })
+                    .await?;
+                if reused {
+                    return Ok(None);
+                }
             }
         }
         drop(one);
@@ -1747,7 +1803,7 @@ impl Node {
         let Some(erased) = last.map_err(crate::node::store_err)? else {
             return Ok(());
         };
-        let _one = self.snapshot_lock.lock().await;
+        let one = self.snapshot_lock.clone().lock_owned().await;
         let all = list(&storage.data_dir, self.branch());
         // Finish a published cut's cleanup before the shipper starts. A
         // mixed snapshot can be at the erasure's LSN, not before it.
@@ -1755,7 +1811,13 @@ impl Node {
             && let Some((dir, newest)) = all.last()
             && (erased..=self.applied_lsn()).contains(&newest.lsn)
         {
-            self.reuse_clean_head(storage, dir, newest.lsn).await;
+            let (dir, lsn) = (dir.clone(), newest.lsn);
+            drop(
+                self.snapshot_io(one, move |node, storage| {
+                    Ok(node.reuse_clean_head(storage, &dir, lsn))
+                })
+                .await?,
+            );
         }
         if all.iter().any(|(_, m)| m.lsn < erased)
             && let Some(node) = self.me()
