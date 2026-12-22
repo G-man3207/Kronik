@@ -1198,6 +1198,12 @@ Kronik checkout), which the next steps name first. The name may have lowercase l
 and starts with a letter; an existing directory must be empty. See
 [Writing actors](https://github.com/G-man3207/Kronik/wiki/Writing-actors).
 
+The generated `.gitignore` excludes `cloudflare.env`, `ship.env`,
+`keys/master.key` and local `.env` files (including `.env.local` and
+`.env.production`) at any depth. Use a name such as `.env.example`,
+`.env.sample` or `.env.template` for a file of placeholders you want to
+commit. Git ignore rules do not protect files Git already tracks.
+
 ```text
 $ kronik init --lang ts billing
 created billing/ with the actor type billing and the SDK in vendor/kronik-sdk
