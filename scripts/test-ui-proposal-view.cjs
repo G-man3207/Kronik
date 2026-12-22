@@ -37,9 +37,26 @@ const allowed = { ...proposal, status: 'evaluated', policy: { outcome: 'allow', 
 const review = { ...proposal, status: 'evaluated', policy: { outcome: 'require_approval', fired: [], errors: [] } };
 const approval = { diff_hash: review.diff_hash, token_id: 'reviewer', reason: 'Reviewed', verified_through_lsn: 300, lsn: 301, wall_time_ms: 1000 };
 const previous = { ...approval, diff_hash: 'b3:02', verified_through_lsn: 290, lsn: 291 };
+const cluster = {
+  start_shortened: false, end_shortened: true,
+  windows: [
+    { shard: 0, fork_lsn: 40, to_lsn: 40, verified_through_lsn: 40 },
+    { shard: 1, fork_lsn: 19, to_lsn: 26, verified_through_lsn: 26 },
+  ],
+};
+const earlier = {
+  ...previous, verified_through_lsn: 40,
+  cluster: { start_shortened: true, end_shortened: false, windows: [
+    cluster.windows[0], { shard: 1, fork_lsn: 19, to_lsn: 23, verified_through_lsn: 23 },
+  ] },
+};
+const multi = { ...review, id: 'p-9', fork_lsn: 40, verified_through_lsn: 40, cluster,
+  approvals: [{ ...previous, lsn: 80, diff_hash: 'b3:01', verified_through_lsn: 35 }, earlier] };
 const proposals = [
   proposal,
-  { ...proposal, id: 'p-2', status: 'running', policy: null },
+  { ...multi, id: 'p-2', status: 'running', policy: null, approvals: [], cluster: { ...cluster, windows: [
+    cluster.windows[0], { shard: 1, fork_lsn: 19, to_lsn: JSON.rawJSON('9007199254740993'), verified_through_lsn: 19 },
+  ] } },
   { ...allowed, id: 'p-3' },
   { ...review, id: 'p-4' },
   { ...review, id: 'p-5', status: 'approved', approvals: [previous, approval] },
@@ -47,6 +64,7 @@ const proposals = [
   { ...review, id: 'p-7', status: 'promoted' },
   { ...review, id: 'p-8', status: 'stale' },
   { ...allowed, id: 'r-1', rebase: { rolled_back_epoch: 2, base_lsn: 9, irreversible_effects: 0 } },
+  multi,
 ];
 
 function response(n, body, status = { prod: 200, fork: 200 }, headers = []) {
@@ -124,6 +142,10 @@ const diff = {
   samples: { origins: sampleIds(1201), consequences: [], responses_changed: sampleIds(1201), effects_changed: [], errors_introduced: [], synthetic: [], preview: previews },
 };
 
+const fixture = require('../docs/design/fixtures/diff-cluster.json');
+const clusterDiff = { ...fixture, base: { branch: 'main', fork_lsn: 40, from_lsn: 41, to_lsn: 40, cluster },
+  summary: { ...fixture.summary, verified_through_lsn: 40 } };
+
 const READ_LIST = `[...document.querySelectorAll('#view-content tbody tr')].map((row) => row.cells[4].textContent)`;
 const READ_POLICY = `(() => {
   const dd = [...document.querySelectorAll('#proposal-detail dt')].find((dt) => dt.textContent === 'policy').nextElementSibling;
@@ -184,8 +206,9 @@ async function main() {
     const changes = proposals.find((entry) => url.pathname === `/v1/proposals/${entry.id}/diff`);
     const body = url.pathname === '/v1/auth/session' ? { authenticated: true, oidc_enabled: false, scopes: ['read', 'approve', 'promote'], principal: 'fixture-reviewer', csrf_token: null, expires_at_ms: null }
       : url.pathname === '/v1/proposals' ? { proposals }
-        : changes === proposal ? diff
-          : changes ? { ...diff, frames: undefined } : item;
+        : changes === multi ? clusterDiff
+          : changes === proposal ? diff
+            : changes ? { ...diff, frames: undefined } : item;
     res.writeHead(body ? 200 : 404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
     res.end(JSON.stringify(body || { error: { code: 'NOT_FOUND', message: url.pathname } }));
   });
@@ -223,7 +246,8 @@ async function main() {
     await width(1280);
     await loaded(null);
     assert.deepEqual(await evaluate(READ_LIST), ['Deny: no-new-errors, broken-rule, pii-masked-needs-approval', '—', 'Allow',
-      ...Array(5).fill('Approval required'), 'Allow']);
+      ...Array(5).fill('Approval required'), 'Allow', 'Approval required']);
+    assert.deepEqual(await evaluate(`[...document.querySelectorAll('#view-content tbody tr')].slice(-2).map((row) => row.cells[3].innerText)`), ['300', 'Shard 0: 40']);
 
     await readOnly('p-1', 'rejected');
     assert.deepEqual(await evaluate(READ_POLICY), { first: 'Deny', rules: [
@@ -312,12 +336,48 @@ async function main() {
     assert.deepEqual(await openProposal('p-3'), ['promote-form'], 'allow needs no approval');
     assert.ok(await evaluate(`!document.getElementById('diff-frames') && !!document.getElementById('diff-effects')`), 'no frames section without frames');
     assert.deepEqual(await openProposal('p-4'), ['approve-form', 'promote-form'], 'the current diff needs approval');
+    assert.match(await evaluate(`document.getElementById('approve-effect').innerText`), /and the verified-through LSN to/);
+    assert.ok(await evaluate(`!document.querySelector('.replay-windows')`));
     assert.deepEqual(await openProposal('p-5'), ['promote-form'], 'the current diff already has approval');
     assert.deepEqual(await openProposal('p-6'), ['approve-form', 'promote-form'], 'only the old diff has approval');
     await readOnly('p-7', 'promoted');
     await readOnly('p-8', 'stale');
     assert.deepEqual(await openProposal('r-1'), ['promote-form']);
     assert.match(await evaluate(`document.querySelector('#view-content > .notice').textContent`), /kronik approve.*--diff-hash/);
+
+    await width(320);
+    await evaluate(`location.hash = '#proposals/p-2'`);
+    await loaded('p-2');
+    assert.deepEqual(await evaluate(`[...document.querySelector('.replay-windows tbody tr:last-child').cells].map((cell) => cell.innerText)`),
+      ['1', '19', '9007199254740993', '19']);
+
+    assert.deepEqual(await openProposal('p-9'), ['approve-form', 'promote-form']);
+    assert.ok(await evaluate('document.documentElement.scrollWidth <= innerWidth'), 'horizontal overflow at 320 CSS px');
+    assert.match(await evaluate(`document.getElementById('approve-effect').innerText`), /each shard's verified-through LSN/);
+    const coverage = await evaluate(`(() => {
+      const windows = [...document.querySelectorAll('.replay-windows')].map((area) => ({
+        caption: area.querySelector('caption').innerText,
+        rows: [...area.querySelectorAll('tbody tr')].map((row) => [...row.cells].map((cell) => cell.innerText)),
+        notices: [...area.querySelectorAll('.notice')].map((note) => note.innerText),
+      }));
+      const positions = [...document.querySelectorAll('#proposal-detail dt, #diff-summary dt')]
+        .filter((dt) => dt.innerText.endsWith('lsn')).map((dt) => dt.nextElementSibling.innerText);
+      const approvals = [...document.querySelectorAll('[aria-label="Completed approvals"] tbody tr')].map((row) => row.cells[4].innerText);
+      return { windows, positions, approvals };
+    })()`);
+    assert.deepEqual(coverage.positions, ['Shard 0: 40', 'Shard 0: 40', 'Shard 0: 40']);
+    assert.deepEqual(coverage.approvals, ['Shard 0: 35. Per-shard coverage unavailable.', 'Shard 0: 40']);
+    assert.deepEqual(coverage.windows, [
+      { caption: 'Replay coverage for approval at LSN 291', rows: [['0', '40', '40', '40'], ['1', '19', '23', '23']], notices: ['Replay start shortened for retention or consistency.'] },
+      { caption: 'Replay coverage by shard', rows: [['0', '40', '40', '40'], ['1', '19', '26', '26']], notices: ['Replay end shortened for consistency.'] },
+    ]);
+    await evaluate(`document.querySelector('[aria-label="Completed approvals"]').focus()`);
+    const tab = { key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9, nativeVirtualKeyCode: 9 };
+    for (const section of ['proposal-detail', 'diff-summary']) {
+      await page.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...tab });
+      await page.send('Input.dispatchKeyEvent', { type: 'keyUp', ...tab });
+      assert.ok(await evaluate(`document.activeElement.matches('#${section} .replay-windows [role="region"]:focus-visible')`), `Tab reaches ${section} coverage`);
+    }
   } finally {
     page.close();
     try { process.kill(-child.pid, 'SIGKILL'); } catch {}
