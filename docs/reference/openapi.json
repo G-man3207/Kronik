@@ -11353,7 +11353,7 @@
   "info": {
     "description": "The daemon's API, versioned under /v1, on the Unix socket and, with a bearer token, over TCP (`--api-listen`). The admin listener serves the same operations to bearer callers or OIDC sessions and the admin-only /v1/auth transport operations. Mutations require a nonblank reason. They support dry_run except for fork messages and fork replay. Errors use the stable error JSON. x-kronik-scope declares the required scope.",
     "title": "Kronik JSON API",
-    "version": "0.7.0"
+    "version": "0.8.0-dev"
   },
   "openapi": "3.1.0",
   "paths": {

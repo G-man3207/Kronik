@@ -4,6 +4,8 @@ All notable changes to Kronik are recorded here. The project is in beta; the
 formats, the API, the WIT interface and the CLI may change between releases
 until the v1.0 compatibility promise takes effect.
 
+## Unreleased
+
 ## v0.7.0 — 2026-12-22
 
 "Controllable from outside", v0.7 of the build brief. The maintainers
