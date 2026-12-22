@@ -62,9 +62,7 @@ impl Daemon {
         let reached = self.data().join("test-hold-reached");
         for _ in 0..800 {
             if reached.exists() {
-                let mut child = self.child.take().unwrap();
-                child.kill().unwrap();
-                child.wait().unwrap();
+                self.kill9();
                 std::fs::remove_file(self.data().join("test-hold-armed")).unwrap();
                 std::fs::remove_file(reached).unwrap();
                 return;

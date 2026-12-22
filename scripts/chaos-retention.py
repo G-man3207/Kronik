@@ -140,10 +140,12 @@ def main():
 
             thread = threading.Thread(target=load)
             thread.start()
-            time.sleep(1.5 + rng.random() * 2.0)
-            daemon.kill9()
-            stop.set()
-            thread.join()
+            try:
+                time.sleep(1.5 + rng.random() * 2.0)
+                daemon.kill9()
+            finally:
+                stop.set()
+                thread.join()
             report["sent"] += sent[0]
             try:
                 seconds, _ = daemon.start()

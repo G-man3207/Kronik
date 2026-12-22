@@ -164,8 +164,15 @@ class Daemon:
         raise Violation(f"the daemon was not healthy within {self.healthy_timeout} s")
 
     def kill9(self):
+        if self.proc is None:
+            raise Violation("no daemon to kill with SIGKILL")
+        status = self.proc.poll()
+        if status is not None:
+            raise Violation(f"the daemon exited with status {status} before SIGKILL")
         self.proc.send_signal(signal.SIGKILL)
-        self.proc.wait()
+        status = self.proc.wait()
+        if status != -signal.SIGKILL:
+            raise Violation(f"expected SIGKILL ({-signal.SIGKILL}), but the daemon exited with status {status}")
 
     def stop(self):
         self.proc.send_signal(signal.SIGTERM)

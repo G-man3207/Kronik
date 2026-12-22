@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
+use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -220,6 +221,19 @@ fn assert_same_wire_request(seen: &[Seen]) {
 
 fn committed(turn: &Value) -> bool {
     turn["outcome"]["kind"] == "committed"
+}
+
+#[test]
+#[should_panic(expected = "exited before SIGKILL: exit status: 0")]
+fn kill9_rejects_a_daemon_that_already_exited_cleanly() {
+    let mut child = Command::new("true").spawn().unwrap();
+    assert!(child.wait().unwrap().success());
+    let mut d = Daemon {
+        dir: Path::new(".").to_owned(),
+        child: Some(child),
+        http: String::new(),
+    };
+    d.kill9();
 }
 
 #[test]
