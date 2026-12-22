@@ -515,8 +515,13 @@
 
   async function historyView(signal) {
     const form = element("form", null, { id: "actor-filter" });
-    const kind = element("input", null, { id: "actor-kind", autocomplete: "off" });
-    form.append(element("label", "Actor kind", { for: kind.id }), kind, element("button", "Filter actors", { type: "submit" }));
+    const input = element("input", null, {
+      id: "actor-kind", autocomplete: "off", autocapitalize: "none", spellcheck: "false",
+      pattern: "[a-z][a-z0-9\\-]{0,62}(/[^\\/].*)?", title: "Enter a kind such as cart or an actor such as cart/u-4821.",
+    });
+    const submit = element("button", "Filter actors", { type: "submit" });
+    input.addEventListener("input", () => { submit.textContent = input.value.includes("/") ? "Open history" : "Filter actors"; });
+    form.append(element("label", "Actor kind or kind/key", { for: input.id }), input, submit);
     content.append(form);
     const actors = section(content, "Actors", "actors");
     const selected = section(content, "Actor history", "actor-history");
@@ -534,7 +539,8 @@
       const current = ++selection;
       // A load in flight replaced the line already: what it said before that one is kept.
       if (selected.getAttribute("aria-busy") !== "true") statusBefore = $("status").textContent;
-      selected.replaceChildren(heading(selected, `Actor history: ${actor.kind}/${actor.key}`));
+      const title = heading(selected, `Actor history: ${actor.kind}/${actor.key}`);
+      selected.replaceChildren(title);
       const expectedFocus = control.isConnected ? control : document.body;
       selected.append(element("p", "Loading turns…"));
       selected.setAttribute("aria-busy", "true");
@@ -562,7 +568,8 @@
         selected.replaceChildren(...shown);
         noFurther(selected, "history-next", "Turns (newest first)");
       } else {
-        selected.replaceChildren(heading(selected, `Actor history: ${actor.kind}/${actor.key}`), fields({ schema_version: actor.schema_version, turns: actor.turns, sql: actor.sql }));
+        selected.replaceChildren(title);
+        if ("schema_version" in actor) selected.append(fields({ schema_version: actor.schema_version, turns: actor.turns, sql: actor.sql }));
         table(selected, "Turns (newest first)", [
           ["Turn", (turn) => turnLink(turn.turn_id)], ["LSN / logical time (ms)", (turn) => `${turn.lsn} / ${turn.logical_time_ms}`],
           ["Input", (turn) => `${turn.input.type}: ${turn.input.summary}`], ["Outcome", (turn) => turn.outcome],
@@ -612,15 +619,20 @@
     }
     form.addEventListener("submit", (event) => {
       event.preventDefault();
+      shown = [heading(selected, "Actor history"), element("p", "Select an actor to read its turns.")];
+      const slash = input.value.indexOf("/");
+      if (slash !== -1) {
+        const actor = { kind: input.value.slice(0, slash), key: input.value.slice(slash + 1) };
+        return perform(() => loadActor(document.activeElement, actor));
+      }
       // A filter closes the open actor, and its load in flight no longer fills the section (#1623).
       // Next and First keep it.
       selection += 1;
-      shown = [heading(selected, "Actor history"), element("p", "Select an actor to read its turns.")];
       selected.replaceChildren(...shown);
       selected.setAttribute("aria-busy", "false");
       // A load the filter ended left the line saying the turns are loading: back to what it said before.
       if ($("status").textContent === "Loading turns…") $("status").textContent = statusBefore;
-      perform(() => loadActors(kind.value));
+      perform(() => loadActors(input.value));
     });
     await loadActors();
   }
