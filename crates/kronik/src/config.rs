@@ -78,7 +78,7 @@ pub struct Connections {
     pub max_open: usize,
     /// Live connections per owner.
     pub max_per_actor: usize,
-    /// Live connections per client address; trusted proxies are exempt.
+    /// Live connections per client address, including forwarded addresses.
     pub max_per_client: usize,
     /// The largest incoming message (never above the kind's message limit).
     pub max_frame_bytes: usize,
@@ -365,8 +365,8 @@ pub struct Gateway {
     pub timeout: Dur,
     pub idempotency_header: String,
     pub idempotency_ttl: Dur,
-    /// Reverse proxies, as addresses or CIDR blocks: their connections are
-    /// exempt from the per-client connection cap.
+    /// Reverse proxies, as addresses or CIDR blocks. The HTTP connection
+    /// cap per peer exempts them; `max_per_client` counts their clients.
     pub trusted_proxies: Vec<String>,
     /// The domain whose subdomains serve preview forks (`<id>.<domain>`);
     /// see M11.
@@ -1796,6 +1796,14 @@ gc_interval = "1h"
         }
         let config = parse("[gateway]\nidempotency_header = \"X-Idem\"\n").unwrap();
         assert_eq!(config.gateway.idempotency_header, "X-Idem");
+    }
+
+    #[test]
+    fn the_upload_too_slow_hint_disables_the_rate_check() {
+        let hint = kronik_core::error::ErrorCode::UploadTooSlow.hint();
+        let setting = hint.split('`').find(|s| s.contains('=')).unwrap();
+        let config = parse(&format!("[gateway]\n{setting}")).unwrap();
+        assert_eq!(config.gateway.upload_min_rate, Size(0));
     }
 
     #[test]

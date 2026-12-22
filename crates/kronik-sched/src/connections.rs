@@ -55,7 +55,7 @@ pub struct ConnectionsConfig {
     pub max_open: usize,
     /// Live connections per owner.
     pub max_per_actor: usize,
-    /// Live connections per client address; trusted proxies are exempt.
+    /// Live connections per client address, including forwarded addresses.
     pub max_per_client: usize,
     /// The largest incoming message (never above the kind's message limit).
     pub max_frame_bytes: usize,

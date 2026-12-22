@@ -422,7 +422,7 @@ admin_listen = "{admin_listen}"      # {admin_comment}
 timeout = "{gateway_timeout}"
 idempotency_header = "Idempotency-Key"
 idempotency_ttl = "24h"
-trusted_proxies = []                 # a reverse proxy here has no per-client connection cap
+trusted_proxies = []                 # these proxies are exempt from the HTTP connection cap per peer
 # preview_domain = "example-preview.com"   # previews only at https://<id>.<domain>/; acme needs dns01_hook
 upload_min_rate = "8KiB"              # per second, averaged over upload_rate_window, for uploads that become blobs
 upload_rate_window = "30s"
@@ -431,7 +431,7 @@ upload_rate_grace = "30s"             # before upload_min_rate applies
 # [connections]                      # WebSocket and SSE connections (M24)
 # max_open = 4096                    # live connections in total (the open-file limit may lower it)
 # max_per_actor = 2048               # per owner
-# max_per_client = 256               # per client address; trusted_proxies are exempt
+# max_per_client = 256               # per client address, including those forwarded by trusted_proxies
 # max_frame_bytes = 65536            # largest incoming message
 # inflight_frames = 16               # incoming frames per connection admitted and not finished
 # inbound_rate = "50/s"              # reads per connection are paced to this
