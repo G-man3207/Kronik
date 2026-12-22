@@ -33,6 +33,11 @@ until the v1.0 compatibility promise takes effect.
   once. `promote` retries the catch-up round within `catch_up_timeout`.
   The refusing member logs its view of the leadership at WARN.
 
+- **A quiet shard no longer keeps other shards' log entries in memory
+  (#2561).** On a follower, a small cached entry could keep an entire
+  network frame alive, well beyond the shard's cache budget. Entries
+  evicted from the cache are still available from the log.
+
 - **`kronik restore --allow-missing-blobs` counts only installed blobs
   (#2542).** A blob that fails verification with its subject's key appears
   in the missing list, not in the restored count or byte total.
