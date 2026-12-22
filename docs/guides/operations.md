@@ -3277,6 +3277,12 @@ advanced past a delete, startup removes the remaining rows when the
 indexes show that the actor could not have written them after the erasure.
 Kronik refuses to install a snapshot that still holds those rows (#1757).
 
+Writes can continue while the daemon copies the SQL databases. The first
+write to an actor the snapshot has not reached yet waits for that actor's
+copy, not for the remaining databases. The snapshot keeps the log position
+at which it copied `state.db`, even if the live node has advanced by the
+time `kronik snapshot create` returns.
+
 A snapshot lives in
 `<data_dir>/snapshots/main/<lsn>/`, with a `manifest.json` listing every
 file's size and BLAKE3 hash. The daemon takes one:

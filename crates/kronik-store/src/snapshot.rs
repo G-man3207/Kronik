@@ -2,9 +2,11 @@
 //! §8): consistent copies of `state.db` and every actor database at one
 //! LSN, their installation, and the state hash.
 
+use std::collections::BTreeMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use kronik_core::ids::Lsn;
 use kronik_core::sync::lock;
@@ -173,10 +175,9 @@ fn hash_tables(
 /// writes live rows only, so free pages that held deleted rows never reach
 /// a snapshot (H11); the logical content, and so the state hash, is equal.
 ///
-/// A snapshot's caller holds the apply lock for this database only, so
-/// what is copied is the applied state: an actor turn's
+/// The caller holds the database mutex. An actor turn's
 /// `SAVEPOINT kronik_turn` is always rolled back, and its changeset is
-/// applied under the store's apply lock. `VACUUM INTO` refuses to
+/// applied only after saving any pending snapshot copy. `VACUUM INTO` refuses to
 /// run inside a transaction, and the connection can be inside one (a turn
 /// keeps its savepoint open between its statements, v0.1 re-review R1).
 /// Then the copy is made from the committed state on disk instead: the
@@ -371,13 +372,8 @@ impl SqlActor {
     }
 }
 
-/// Retries when the applied LSN moves between per-database copies.
-const SNAPSHOT_LSN_RETRIES: usize = 128;
-
-/// Snapshot passes that release the apply lock between databases. Later
-/// passes hold it from the LSN read through the last copy, so that steady
-/// applies cannot move the LSN under every pass.
-const SNAPSHOT_INTERLEAVED_PASSES: usize = 8;
+/// Attempts to find a quiet cut for an integrity hash.
+const HASH_RETRIES: usize = 128;
 
 /// Attempts of [`copy_db`] at one database.
 const COPY_RETRIES: usize = 8;
@@ -387,8 +383,9 @@ type CopyHook = Box<dyn Fn(&Path) -> std::io::Result<()>>;
 
 #[cfg(test)]
 thread_local! {
-    static SNAPSHOT_APPLY_LOCK_HOLDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Once between the state copy and the first actor copy, outside the lock.
+    static STATE_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BEFORE_ACTOR_COPY: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
     static AFTER_STATE_COPY: std::cell::Cell<Option<fn(&Store)>> = const { std::cell::Cell::new(None) };
     /// Runs once inside `state_hash`, on the hashing thread, not under the apply lock.
     static STATE_HASH_HOOK: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
@@ -421,6 +418,8 @@ fn sql_actors_at(state: &Path) -> Result<Vec<String>, StoreError> {
 
 /// State hash from on-disk snapshot copies (not the live store).
 fn hash_snapshot_at(dir: &Path, state: &Path, actors: &[String]) -> Result<String, StoreError> {
+    #[cfg(test)]
+    assert!(!crate::apply_lock_held());
     let mut h = blake3::Hasher::new();
     let conn = open_hash_db(state)?;
     hash_tables(&conn, HASHED_TABLES, HashScope::Integrity, &mut h).map_err(sqlite)?;
@@ -433,18 +432,34 @@ fn hash_snapshot_at(dir: &Path, state: &Path, actors: &[String]) -> Result<Strin
     Ok(format!("b3:{}", h.finalize().to_hex()))
 }
 
-fn remove_snapshot_copies(dir: &Path, actors: &[String]) -> Result<(), StoreError> {
-    let _ = std::fs::remove_file(dir.join("state.db"));
-    for name in actors {
-        let _ = std::fs::remove_file(dir.join(actor_file(Path::new("sql"), name)));
-    }
-    Ok(())
+pub(crate) struct SqlSnapshot {
+    root: PathBuf,
+    actors: BTreeMap<String, OnceLock<()>>,
+    error: Mutex<Option<StoreError>>,
 }
 
-fn snapshot_apply_lock(store: &Store) -> crate::ApplyLock<'_> {
-    #[cfg(test)]
-    SNAPSHOT_APPLY_LOCK_HOLDS.with(|c| c.set(c.get() + 1));
-    store.apply_lock()
+impl SqlSnapshot {
+    fn copy(&self, store: &Store, name: &str, done: &OnceLock<()>) {
+        done.get_or_init(|| {
+            if lock(&self.error).is_some() {
+                return;
+            }
+            if let Err(e) = self.backup(store, name) {
+                *lock(&self.error) = Some(e);
+            }
+        });
+    }
+
+    fn backup(&self, store: &Store, name: &str) -> Result<(), StoreError> {
+        #[cfg(test)]
+        assert!(!crate::apply_lock_held());
+        let dest = actor_file(&self.root, name);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(io)?;
+        }
+        let db = store.sql.get(name)?;
+        lock(&db).backup_to(&dest)
+    }
 }
 
 #[cfg(test)]
@@ -623,15 +638,37 @@ fn wal_header(wal: &Path) -> std::io::Result<Option<[u8; 32]>> {
 }
 
 impl Store {
-    /// Copies `state.db` and every actor database at the applied LSN into
-    /// `dir` (created). The apply lock is taken only to read the LSN and for
-    /// each database copy, never for the whole-state hash (v0.1 re-review R1
-    /// hashes actor copies, not live savepoints). If the applied LSN moves
-    /// during the copies the pass retries; after
-    /// [`SNAPSHOT_INTERLEAVED_PASSES`] such passes, one hold of the lock
-    /// covers every copy of a pass (#2406). A deferred SQL erasure is the
-    /// same: the actor file still has the rows, so the pass waits it out
-    /// and does not publish that mix (#1277).
+    pub(super) fn apply_lock_for<T: AsRef<str>>(
+        &self,
+        names: impl Iterator<Item = T> + Clone,
+    ) -> crate::ApplyLock<'_> {
+        let mut apply = self.apply_lock();
+        if names.size_hint().1 == Some(0) {
+            return apply;
+        }
+        while let Some(cut) = apply.snapshot.clone() {
+            drop(apply);
+            for name in names.clone() {
+                if let Some(done) = cut.actors.get(name.as_ref()) {
+                    cut.copy(self, name.as_ref(), done);
+                }
+            }
+            apply = self.apply_lock();
+            if apply
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| Arc::ptr_eq(s, &cut))
+            {
+                break;
+            }
+        }
+        apply
+    }
+
+    /// Copies `state.db` and every actor database at one applied LSN into
+    /// `dir` (created). The apply lock covers the state copy and registration
+    /// of the SQL actors. Each actor is copied once, by this pass or by the
+    /// first writer to reach it, before that writer applies its batch.
     pub fn snapshot_to(&self, dir: &Path) -> Result<SnapshotCopy, StoreError> {
         self.snapshot_to_with_ingress_ttl(dir, None)
     }
@@ -645,98 +682,65 @@ impl Store {
     ) -> Result<SnapshotCopy, StoreError> {
         std::fs::create_dir_all(dir.join("sql")).map_err(io)?;
         let state_path = dir.join("state.db");
-        let mut waiting = false;
-        for pass in 0..SNAPSHOT_LSN_RETRIES {
+        let (lsn, logical_time_ms, cut) = {
+            let mut apply = self.apply_lock();
+            if apply.snapshot.is_some() {
+                return Err(StoreError::Busy("a snapshot is already in progress".into()));
+            }
             if self.sql.erasure_deferred() {
-                waiting = true;
-                std::thread::yield_now();
-                continue;
+                return Err(erasure_waits(self, "snapshot"));
             }
-            let held = (pass >= SNAPSHOT_INTERLEAVED_PASSES).then(|| snapshot_apply_lock(self));
-            let apply_lock = || held.is_none().then(|| snapshot_apply_lock(self));
-            let (lsn, logical_time_ms, actors) = {
-                let _apply = apply_lock();
-                if self.sql.erasure_deferred() {
-                    waiting = true;
-                    continue;
-                }
-                let db = self.db();
-                (self.applied.get(), db.time_hwm()?, db.sql_actors()?)
-            };
-            {
-                let _apply = apply_lock();
-                if self.applied.get() != lsn || self.sql.erasure_deferred() {
-                    waiting |= self.sql.erasure_deferred();
-                    continue;
-                }
-                // Ingress expiry changes the hash without a log record.
-                // Keep both locks from the mark check through the copy,
-                // and repeat expiry on every retry at its own mark (#1762).
-                let mut db = self.db();
-                if db.time_hwm()? != logical_time_ms {
-                    continue;
-                }
-                if let Some(ttl) = ttl_ms {
-                    db.expire_ingress_before(logical_time_ms.saturating_sub(ttl))?;
-                }
-                db.backup_to(&state_path)?;
+            let mut db = self.db();
+            let logical_time_ms = db.time_hwm()?;
+            if let Some(ttl) = ttl_ms {
+                db.expire_ingress_before(logical_time_ms.saturating_sub(ttl))?;
             }
+            db.backup_to(&state_path)?;
             #[cfg(test)]
-            if held.is_none()
-                && let Some(hook) = AFTER_STATE_COPY.take()
-            {
-                hook(self);
-            }
-            let mut files = vec![PathBuf::from("state.db")];
-            let mut complete = true;
-            for name in &actors {
-                let rel = actor_file(Path::new("sql"), name);
-                let dest = dir.join(&rel);
-                if let Some(parent) = dest.parent() {
-                    std::fs::create_dir_all(parent).map_err(io)?;
-                }
-                let _apply = apply_lock();
-                if self.applied.get() != lsn {
-                    complete = false;
-                    break;
-                }
-                let db = self.sql.get(name)?;
-                let actor = lock(&db);
-                if actor.erasure_deferred() {
-                    waiting = true;
-                    complete = false;
-                    break;
-                }
-                actor.backup_to(&dest)?;
-                files.push(rel);
-            }
-            drop(held);
-            if !complete {
-                remove_snapshot_copies(dir, &actors)?;
-                if waiting {
-                    std::thread::yield_now();
-                }
-                continue;
-            }
-            if holds_erased_sql(dir)? {
-                waiting = true;
-                remove_snapshot_copies(dir, &actors)?;
-                std::thread::yield_now();
-                continue;
-            }
-            let actors = sql_actors_at(&state_path)?;
-            let state_hash = hash_snapshot_at(dir, &state_path, &actors)?;
-            return Ok(SnapshotCopy {
-                lsn,
-                logical_time_ms,
-                state_hash,
-                files,
+            STATE_COPIES.with(|n| n.set(n.get() + 1));
+            let cut = Arc::new(SqlSnapshot {
+                root: dir.join("sql"),
+                actors: db
+                    .sql_actors()?
+                    .into_iter()
+                    .map(|n| (n, OnceLock::new()))
+                    .collect(),
+                error: Mutex::new(None),
             });
+            *apply.snapshot = Some(cut.clone());
+            (self.applied.get(), logical_time_ms, cut)
+        };
+        #[cfg(test)]
+        if let Some(hook) = AFTER_STATE_COPY.take() {
+            hook(self);
         }
-        Err(if waiting {
-            erasure_waits(self, "snapshot")
-        } else {
-            StoreError::Corrupt("snapshot: the applied LSN kept moving during copy".into())
+        for (name, done) in &cut.actors {
+            #[cfg(test)]
+            BEFORE_ACTOR_COPY.with_borrow(|hook| {
+                if let Some(f) = hook {
+                    f();
+                }
+            });
+            cut.copy(self, name, done);
+        }
+        self.apply_lock().snapshot.take();
+        if let Some(e) = lock(&cut.error).take() {
+            return Err(e);
+        }
+        drop(cut);
+        if holds_erased_sql(dir)? {
+            return Err(erasure_waits(self, "snapshot"));
+        }
+        let actors = sql_actors_at(&state_path)?;
+        let state_hash = hash_snapshot_at(dir, &state_path, &actors)?;
+        let mut files = Vec::with_capacity(actors.len() + 1);
+        files.push(PathBuf::from("state.db"));
+        files.extend(actors.iter().map(|name| actor_file(Path::new("sql"), name)));
+        Ok(SnapshotCopy {
+            lsn,
+            logical_time_ms,
+            state_hash,
+            files,
         })
     }
 
@@ -778,7 +782,7 @@ impl Store {
 
     fn state_hash_from_files(&self, state_path: &Path, reserve: u64) -> Result<String, StoreError> {
         let mut waiting = false;
-        for _ in 0..SNAPSHOT_LSN_RETRIES {
+        for _ in 0..HASH_RETRIES {
             #[cfg(test)]
             fire_state_hash_hook();
             let Some((epoch, cut)) = hash_cut(self) else {
@@ -837,7 +841,7 @@ impl Store {
 
     fn state_hash_consistent(&self, scope: HashScope) -> Result<String, StoreError> {
         let mut waiting = false;
-        for _ in 0..SNAPSHOT_LSN_RETRIES {
+        for _ in 0..HASH_RETRIES {
             #[cfg(test)]
             fire_state_hash_hook();
             let Some((epoch, cut)) = hash_cut(self) else {
@@ -2338,23 +2342,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_takes_the_apply_lock_once_per_database_not_for_the_hash() {
-        SNAPSHOT_APPLY_LOCK_HOLDS.with(|c| c.set(0));
-        let dir = tempfile::tempdir().unwrap();
-        let store = store_with(dir.path(), 100, &[("a/idle", 5), ("b/recent", 90)]);
-        let snap = dir.path().join("snap");
-        let before = store.state_hash().unwrap();
-        SNAPSHOT_APPLY_LOCK_HOLDS.with(|c| c.set(0));
-        let copy = store.snapshot_to(&snap).unwrap();
-        assert_eq!(copy.state_hash, before);
-        // LSN read, `state.db`, two actors — never one hold for copy and hash.
-        SNAPSHOT_APPLY_LOCK_HOLDS.with(|c| assert_eq!(c.get(), 4));
-    }
-
-    /// The first state copy keeps a response exactly at the TTL. An apply
-    /// before the actor copy forces a retry one millisecond later (#1762).
-    #[test]
-    fn a_retried_snapshot_expires_ingress_again_at_the_new_mark() {
+    fn a_snapshot_expires_ingress_at_its_own_mark_despite_a_later_commit() {
         fn commit(store: &Store, lsn: Lsn, ms: u64, key: &str) {
             let mut row = row_turn(store, "n", lsn, key);
             let kronik_proto::Record::TurnRecord(t) = &mut row.record else {
@@ -2380,10 +2368,20 @@ mod tests {
         }));
         let snap = dir.path().join("snap");
         let copy = store.snapshot_to_with_ingress_ttl(&snap, Some(10)).unwrap();
-        assert_eq!((copy.lsn, copy.logical_time_ms), (4, 111));
+        assert_eq!((copy.lsn, copy.logical_time_ms), (3, 110));
         let saved = Store::open_snapshot_in_memory(&snap).unwrap();
         let cursor = SnapshotImage::load(&snap).unwrap().open().unwrap();
-        for s in [&saved, &store, &cursor] {
+        for s in [&saved, &cursor] {
+            assert!(s.db().ingress("notes", "n", "old").unwrap().is_some());
+            assert!(s.db().ingress("notes", "n", "new").unwrap().is_some());
+            assert!(s.db().ingress("notes", "n", "latest").unwrap().is_none());
+            assert_eq!(s.state_hash().unwrap(), copy.state_hash);
+        }
+        let next = dir.path().join("next");
+        let copy = store.snapshot_to_with_ingress_ttl(&next, Some(10)).unwrap();
+        assert_eq!((copy.lsn, copy.logical_time_ms), (4, 111));
+        let saved = Store::open_snapshot_in_memory(&next).unwrap();
+        for s in [&saved, &store] {
             assert!(s.db().ingress("notes", "n", "old").unwrap().is_none());
             assert!(s.db().ingress("notes", "n", "new").unwrap().is_some());
             assert!(s.db().ingress("notes", "n", "latest").unwrap().is_some());
@@ -2391,24 +2389,96 @@ mod tests {
         }
     }
 
-    /// #2406: an apply between the copies of every pass that releases the
-    /// apply lock does not starve the snapshot; a later pass holds the lock
-    /// across its copies.
     #[test]
-    fn applies_between_the_copies_of_every_pass_do_not_starve_a_snapshot() {
-        fn apply_between(s: &Store) {
-            commit_row(s, s.applied.get() + 1, "between");
-            AFTER_STATE_COPY.set(Some(apply_between));
+    fn a_snapshot_of_two_hundred_sql_actors_copies_state_once_under_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::file_store(dir.path(), 8);
+        for i in 0..200 {
+            store
+                .apply(&[crate::sql_turn(
+                    i + 1,
+                    &format!("{i:03}"),
+                    "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, _subject TEXT)",
+                )])
+                .unwrap();
         }
+        let before = store.state_hash().unwrap();
+        let (write, requests) = std::sync::mpsc::sync_channel(0);
+        let (ack, committed) = std::sync::mpsc::sync_channel(0);
+        let writer = store.clone();
+        let handle = std::thread::spawn(move || {
+            for i in requests {
+                commit_row_of(
+                    &writer,
+                    &format!("{i:03}"),
+                    writer.applied.get() + 1,
+                    "later",
+                );
+                ack.send(()).unwrap();
+            }
+        });
+        let next = std::cell::Cell::new(200);
+        BEFORE_ACTOR_COPY.set(Some(Box::new(move || {
+            assert!(!crate::apply_lock_held());
+            next.set(next.get() - 1);
+            write.send(next.get()).unwrap();
+            committed.recv_timeout(Duration::from_secs(5)).unwrap();
+        })));
+        STATE_COPIES.set(0);
+        let snap = dir.path().join("snap");
+        let copy = store.snapshot_to(&snap).unwrap();
+        BEFORE_ACTOR_COPY.set(None);
+        handle.join().unwrap();
+        assert_eq!(STATE_COPIES.get(), 1);
+        assert_eq!(store.applied.get(), 400);
+        assert_eq!(copy.lsn, 200);
+        assert_eq!(copy.files.len(), 201);
+        assert_eq!(copy.state_hash, before);
+        let saved = Store::open_snapshot_in_memory(&snap).unwrap();
+        assert_eq!(saved.state_hash().unwrap(), before);
+        assert_ne!(store.state_hash().unwrap(), before);
+    }
+
+    #[test]
+    fn an_erasure_and_a_new_actor_do_not_change_an_earlier_cut() {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::file_store(dir.path(), 4);
         notes(&store);
         commit_row(&store, 2, "first");
-        AFTER_STATE_COPY.set(Some(apply_between));
-        let copy = store.snapshot_to(&dir.path().join("snap")).unwrap();
-        AFTER_STATE_COPY.set(None);
-        assert_eq!(copy.lsn, 2 + SNAPSHOT_INTERLEAVED_PASSES as u64);
+        let before = store.state_hash().unwrap();
+        AFTER_STATE_COPY.set(Some(|s| {
+            s.apply(&[
+                erasure_of(3),
+                crate::sql_turn(4, "new", "CREATE TABLE t (x)"),
+            ])
+            .unwrap();
+        }));
+        let snap = dir.path().join("snap");
+        let copy = store.snapshot_to(&snap).unwrap();
+        assert_eq!(copy.lsn, 2);
+        assert_eq!(copy.files.len(), 2);
+        assert_eq!(copy.state_hash, before);
+        let next = dir.path().join("next");
+        let copy = store.snapshot_to(&next).unwrap();
+        assert_eq!(copy.lsn, 4);
+        assert_eq!(copy.files.len(), 3);
+        assert!(!holds_erased_sql(&next).unwrap());
         assert_eq!(copy.state_hash, store.state_hash().unwrap());
+    }
+
+    #[test]
+    fn a_failed_copy_on_write_fails_only_the_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::file_store(dir.path(), 4);
+        notes(&store);
+        let snap = dir.path().join("snap");
+        std::fs::create_dir_all(actor_file(&snap.join("sql"), "notes/n")).unwrap();
+        AFTER_STATE_COPY.set(Some(|s| commit_row(s, 2, "committed")));
+        assert!(store.snapshot_to(&snap).is_err());
+        let next = dir.path().join("next");
+        let copy = store.snapshot_to(&next).unwrap();
+        assert_eq!(copy.lsn, 2);
+        assert_eq!(note_rows(&actor_file(&next.join("sql"), "notes/n")), 1);
     }
 
     static HASH_ENTERED: AtomicBool = AtomicBool::new(false);

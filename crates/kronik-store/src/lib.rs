@@ -160,7 +160,7 @@ fn mark_lock_exit() {
 /// The apply lock. Dropping it publishes the even epoch a state-hash copy
 /// waits for, and in tests clears the depth a checkpoint asserts.
 pub(crate) struct ApplyLock<'a> {
-    _guard: MutexGuard<'a, ()>,
+    snapshot: MutexGuard<'a, Option<Arc<snapshot::SqlSnapshot>>>,
     epoch: &'a AtomicU64,
 }
 
@@ -349,10 +349,9 @@ pub struct Store {
     db: Arc<Mutex<StateDb>>,
     pub sql: sql::SqlPool,
     pub applied: AppliedLsn,
-    /// Held for a whole `apply` batch, and briefly by snapshots per database
-    /// copy, so a snapshot sees `state.db` and every actor database at one
-    /// LSN. An integrity state hash does not take it (ADR 0153).
-    apply_lock: Mutex<()>,
+    /// Serializes apply batches and the snapshot cut. A writer saves the
+    /// cut's version of its SQL targets before changing them.
+    apply_lock: Mutex<Option<Arc<snapshot::SqlSnapshot>>>,
     /// Odd while [`Self::apply_lock`] is held. A state hash copies files only
     /// while this stays even, so the copy does not take the lock.
     apply_epoch: AtomicU64,
@@ -388,7 +387,7 @@ impl Store {
             db,
             sql,
             applied,
-            apply_lock: Mutex::new(()),
+            apply_lock: Mutex::new(None),
             apply_epoch: AtomicU64::new(0),
             sql_cut,
             sql_rewrite: Mutex::new(None),
@@ -459,7 +458,7 @@ impl Store {
             mark_lock_enter();
         }
         ApplyLock {
-            _guard: guard,
+            snapshot: guard,
             epoch: &self.apply_epoch,
         }
     }
@@ -492,13 +491,14 @@ impl Store {
             return Err(StoreError::Corrupt("test: apply failed".into()));
         }
         let (actors, checkpoint_state) = loop {
-            let names = self.sql_targets(batch)?;
+            let (names, _) = self.sql_targets(batch)?;
             let pinned = self.pin_sql(names.iter())?;
             let done = {
-                let _apply = self.apply_lock();
+                let _apply = self.apply_lock_for(names.iter());
                 // A concurrent apply may have created an actor this erasure
                 // must open. Drop the lock and pin it; do not open under it.
-                if self.sql_targets(batch)? != names {
+                let (now, sessions) = self.sql_targets(batch)?;
+                if now != names {
                     continue;
                 }
                 let mut actors = Vec::new();
@@ -508,7 +508,7 @@ impl Store {
                         Record::TurnRecord(t) => self.apply_sql(c.lsn, t)?,
                         Record::Erasure(e) => {
                             let (names, deferred) =
-                                self.erase_sql(c.lsn, &e.subject, &batch[..i])?;
+                                self.erase_sql(c.lsn, &e.subject, &batch[..i], &sessions)?;
                             actors.extend(names);
                             keep.extend(deferred.into_iter().map(|a| (e.subject.clone(), a)));
                         }
@@ -557,7 +557,8 @@ impl Store {
                     let s = shadow(c)?;
                     let pinned = self.pin_copies(&lost, &s)?;
                     {
-                        let _apply = self.apply_lock();
+                        let _apply =
+                            self.apply_lock_for(lost.iter().map(|(k, a)| format!("{k}/{a}")));
                         self.copy_actors(c.lsn, &lost, &s)?;
                     }
                     drop(pinned);
@@ -612,7 +613,7 @@ impl Store {
         let actors = self.db().rebase_actors(&shadow.db(), sw.base_lsn, c.lsn)?;
         let pinned = self.pin_copies(&actors, shadow)?;
         {
-            let _apply = self.apply_lock();
+            let _apply = self.apply_lock_for(actors.iter().map(|(k, a)| format!("{k}/{a}")));
             // shortcut: one applier, so this list cannot change before the
             // lock; re-read if apply becomes concurrent
             self.copy_actors(c.lsn, &actors, shadow)?;
@@ -751,7 +752,7 @@ impl Store {
             let mut raised = Vec::new();
             let mut busy = Vec::new();
             {
-                let _apply = self.apply_lock();
+                let _apply = self.apply_lock_for(dbs.iter().map(|(name, _)| name));
                 let to = self.applied.get();
                 for (name, db) in dbs {
                     let mut guard = lock(&db);
@@ -769,7 +770,7 @@ impl Store {
                     break;
                 }
                 std::thread::sleep(BUSY_WAIT);
-                let _apply = self.apply_lock();
+                let _apply = self.apply_lock_for(busy.iter().map(|(name, _)| name));
                 let to = self.applied.get();
                 let mut still = Vec::new();
                 for (name, db) in busy {
@@ -903,7 +904,7 @@ impl Store {
     /// another record is appended: the caller holds the turns' records back
     /// from this check until the `Erasure` is applied.
     pub fn erasure_blocked(&self, subject: &str) -> Result<Option<String>, StoreError> {
-        for name in self.actors_for_erasure(subject, &[])? {
+        for name in self.actors_for_erasure(subject, &[], self.sql.open_sessions())? {
             let db = self.sql.get(&name)?;
             let db = lock(&db);
             if let Some(blocked) = db
@@ -931,10 +932,11 @@ impl Store {
         lsn: Lsn,
         subject: &str,
         earlier: &[Committed],
+        sessions: &[String],
     ) -> Result<(Vec<String>, Vec<String>), StoreError> {
         let mut checkpoint = Vec::new();
         let mut deferred = Vec::new();
-        for name in self.actors_for_erasure(subject, earlier)? {
+        for name in self.actors_for_erasure(subject, earlier, sessions.iter().cloned())? {
             let db = self.sql.get(&name)?;
             let mut db = lock(&db);
             if db.applied_lsn()? >= lsn {
@@ -961,6 +963,7 @@ impl Store {
         &self,
         subject: &str,
         records: &[Committed],
+        sessions: impl IntoIterator<Item = String>,
     ) -> Result<BTreeSet<String>, StoreError> {
         let mut actors: BTreeSet<String> = self
             .db()
@@ -980,7 +983,7 @@ impl Store {
                 actors.insert(name);
             }
         }
-        actors.extend(self.sql.open_sessions());
+        actors.extend(sessions);
         Ok(actors)
     }
 
@@ -1076,11 +1079,11 @@ impl Store {
     /// is released.
     pub fn erase_again(&self, subject: &str, key_version: u32) -> Result<(), StoreError> {
         let checkpoint = loop {
-            let names = self.actors_for_erasure(subject, &[])?;
+            let names = self.actors_for_erasure(subject, &[], self.sql.open_sessions())?;
             let pinned = self.pin_sql(names.iter())?;
             let checkpoint = {
-                let _apply = self.apply_lock();
-                let now = self.actors_for_erasure(subject, &[])?;
+                let _apply = self.apply_lock_for(names.iter());
+                let now = self.actors_for_erasure(subject, &[], self.sql.open_sessions())?;
                 if now != names {
                     continue;
                 }
@@ -1121,7 +1124,10 @@ impl Store {
 
     /// Actors `apply` will open: committed SQL turns, and, when the batch
     /// erases, the actors that have the subject's rows (plus an open session).
-    fn sql_targets(&self, batch: &[Committed]) -> Result<BTreeSet<String>, StoreError> {
+    fn sql_targets(
+        &self,
+        batch: &[Committed],
+    ) -> Result<(BTreeSet<String>, Vec<String>), StoreError> {
         let mut names = BTreeSet::new();
         let mut subjects = Vec::new();
         for c in batch {
@@ -1135,10 +1141,15 @@ impl Store {
                 _ => {}
             }
         }
+        let sessions = if subjects.is_empty() {
+            Vec::new()
+        } else {
+            self.sql.open_sessions()
+        };
         for subject in subjects {
-            names.extend(self.actors_for_erasure(subject, batch)?);
+            names.extend(self.actors_for_erasure(subject, batch, sessions.iter().cloned())?);
         }
-        Ok(names)
+        Ok((names, sessions))
     }
 
     fn pin_sql<'a>(

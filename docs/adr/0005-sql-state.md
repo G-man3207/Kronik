@@ -843,3 +843,25 @@ pass holds it from the LSN read through the copy of the last actor database,
 so applies wait for the whole copy once instead of starving it. The hash of
 the copies stays off the lock. A deferred SQL erasure still ends a pass, and
 the lock is released before the pass waits for it.
+
+## Amendment (2026-12-22): copy a snapshot's SQL actors before their next write
+
+The fallback of 2026-12-21 guaranteed progress by stopping all applies for
+the whole copy. With many SQL actors that brought back the pause of #128
+and still copied `state.db` up to nine times (#2459).
+
+Instead, under the apply lock, expire ingress at the current mark, copy
+`state.db` once and register one copy slot per SQL actor at that LSN. The
+snapshot walks the slots. Before applying a batch, a writer fills or waits
+for the slots of the actors it can change, including erasures, rebase
+copies and idle marker raises. It takes the apply lock again and checks
+that a different cut did not start meanwhile. Both paths use the same
+committed `VACUUM INTO` copy, under the actor mutex, not the apply lock.
+New actors need no copy. An erasure already waiting for a turn still
+prevents the cut.
+
+The first write of an actor can pay for its copy. This costs one slot per
+actor rather than an open transaction and connection per actor, and keeps
+the exact-LSN restore and snapshot format. A copy failure belongs to the
+snapshot, never to the durable batch. The snapshot joins every slot even
+on failure, before the caller can remove its staging directory.

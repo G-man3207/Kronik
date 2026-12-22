@@ -645,15 +645,14 @@ seconds" (docs/design/m6-storage.md §9).
 
 ### Snapshot apply-lock hold
 
-`Store::snapshot_to` holds the apply lock only to read the LSN and during
-each on-disk database copy; the state hash runs on the copies afterward with
-no lock. On the development machine (2026-11-17), the unit test
-`snapshot_takes_the_apply_lock_once_per_database_not_for_the_hash` in
-`crates/kronik-store/src/snapshot.rs` checks that a snapshot of two on-disk
-actor databases takes four apply-lock holds (LSN read, `state.db`, two
-actors), not one hold across copy and hash. That test is the regression
-guard for apply-lock pause during snapshots. Wall-clock `snapshot_ms` from
-`scripts/benchmark-single-node.py` still measures the public CLI path on a
+`Store::snapshot_to` holds the apply lock for one `state.db` copy and
+the list of SQL actors at that LSN, not for actor copies or hashing.
+`a_snapshot_of_two_hundred_sql_actors_copies_state_once_under_writes`
+in `crates/kronik-store/src/snapshot.rs` commits a SQL turn on another
+thread at every actor step, in reverse actor order. It checks the copy
+count and the restored hash at the original LSN. The actor backup and
+hash paths assert that they run outside the apply lock. Wall-clock
+`snapshot_ms` from `scripts/benchmark-single-node.py` still measures the public CLI path on a
 small fixture only.
 
 ### Integrity apply-lock hold
