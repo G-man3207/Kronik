@@ -54,6 +54,8 @@ caption { text-align: left; font-weight: 650; margin-bottom: .5rem; }
 th, td { border: 1px solid #8b96a5; padding: .6rem; vertical-align: top; overflow-wrap: anywhere; min-width: 5rem; }
 th { background: #e7ecf3; }
 tbody tr:nth-child(even) { background: #f4f6f8; }
+.replay-windows .table-scroll { max-height: 24rem; }
+.replay-windows thead { position: sticky; top: 0; }
 dl { display: grid; grid-template-columns: minmax(8rem, 1fr) minmax(0, 3fr); gap: .4rem 1rem; }
 dt { font-weight: 650; overflow-wrap: anywhere; }
 dd { margin: 0; overflow-wrap: anywhere; }
@@ -82,6 +84,8 @@ footer { border-top: 1px solid #8b96a5; font-size: .9rem; }
   dd { margin-bottom: .6rem; }
   .brand span { display: block; }
   .table-scroll table { min-width: 35rem; }
+  .replay-windows table { min-width: 0; }
+  .replay-windows :is(th, td) { min-width: 0; padding: .25rem; overflow-wrap: normal; }
 }
 @media (forced-colors: active) {
   nav a[aria-current="page"] { border: 3px solid LinkText; }

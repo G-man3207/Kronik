@@ -690,6 +690,14 @@ after catch-up changes the diff. A rollback via replay needs approval even
 when policy says `allow`; in that case, review the diff and use
 `kronik approve <proposal> --diff-hash <hash> --reason "..."`.
 
+For a multi-shard proposal, the LSNs in the list and proposal details
+refer to shard 0 only. Before approving, read **Replay coverage by shard**
+in **Diff summary**. Compare each shard's verified position with its
+target, even if shard 0 was idle. Check the notices for a shortened start
+or end. **Completed approvals** shows a separate table for each approval
+whose replay windows are still available. If they are unavailable, the
+current diff cannot tell you what that earlier approval covered.
+
 While an approve, promote or resend is in flight, dry run or real, the
 status line says Working… and the form's result is marked busy, so
 assistive technology waits for it. A dry-run promote replays the proposal

@@ -765,6 +765,21 @@
     return /^-?\d+$/.test(context.source) ? BigInt(context.source) : value;
   }
 
+  function coverageLsn(lsn, cluster) {
+    return cluster ? `Shard 0: ${lsn}` : lsn;
+  }
+
+  function replayWindows(parent, caption, cluster) {
+    const area = element("div", null, { class: "replay-windows" });
+    table(area, caption, [
+      ["Shard", (row) => row.shard], ["Fork LSN", (row) => row.fork_lsn],
+      ["Target LSN", (row) => row.to_lsn], ["Verified through LSN", (row) => row.verified_through_lsn],
+    ], cluster.windows);
+    if (cluster.start_shortened) notice(area, "Replay start shortened for retention or consistency.");
+    if (cluster.end_shortened) notice(area, "Replay end shortened for consistency.");
+    parent.append(area);
+  }
+
   function renderDiff(parent, diff) {
     // A turn of a fork with personal data needs pii:read, and its refusal,
     // SCOPE_MISSING, clears the session: without the scope, the fork's turn
@@ -772,7 +787,11 @@
     const fork = `${diff.fork}:`;
     const link = has("pii:read") || diff.options?.no_pii ? turnLink : (id) => (id?.startsWith(fork) ? element("span", id) : turnLink(id));
     const summary = section(parent, "Diff summary", "diff-summary");
-    summary.append(fields(diff.summary));
+    const cluster = diff.base?.cluster;
+    if (cluster) replayWindows(summary, "Replay coverage by shard", cluster);
+    summary.append(fields(cluster || diff.base?.shards
+      ? { ...diff.summary, verified_through_lsn: `Shard 0: ${diff.summary.verified_through_lsn}` }
+      : diff.summary));
     raw(summary, "Replay base, code and options", { base: diff.base, code: diff.code, options: diff.options });
     if (diff.kinds?.length) raw(summary, "Per-kind summaries", diff.kinds);
     const grounding = section(parent, "Grounding per target", "diff-grounding");
@@ -878,24 +897,36 @@
 
   async function proposalView(id, signal) {
     if (!id) {
-      const data = await request("/v1/proposals", { signal });
-      table(content, "Proposals", [["Proposal", (proposal) => element("a", proposal.id, { href: `#proposals/${encodeURIComponent(proposal.id)}`, "data-testid": "proposal-open" })], ["Status", (proposal) => proposal.status], ["Kinds", (proposal) => proposal.kinds.map((kind) => kind.kind).join(", ")], ["Verified through LSN", (proposal) => proposal.verified_through_lsn], ["Policy", (proposal) => policySummary(proposal.policy)]], data.proposals);
+      const data = await request("/v1/proposals", { signal, reviver: diffValue });
+      table(content, "Proposals", [["Proposal", (proposal) => element("a", proposal.id, { href: `#proposals/${encodeURIComponent(proposal.id)}`, "data-testid": "proposal-open" })], ["Status", (proposal) => proposal.status], ["Kinds", (proposal) => proposal.kinds.map((kind) => kind.kind).join(", ")], ["Verified through LSN", (proposal) => coverageLsn(proposal.verified_through_lsn, proposal.cluster)], ["Policy", (proposal) => policySummary(proposal.policy)]], data.proposals);
       return;
     }
-    const proposal = await request(`/v1/proposals/${encodeURIComponent(id)}`, { signal });
+    const proposal = await request(`/v1/proposals/${encodeURIComponent(id)}`, { signal, reviver: diffValue });
     const detail = section(content, `Proposal ${proposal.id}`, "proposal-detail");
-    detail.append(fields({ status: proposal.status, fork: proposal.fork, fork_lsn: proposal.fork_lsn, verified_through_lsn: proposal.verified_through_lsn, diff_hash: proposal.diff_hash, kinds: proposal.kinds, unchanged: proposal.unchanged, policy: policyDetail(proposal.policy) }));
+    detail.append(fields({
+      status: proposal.status, fork: proposal.fork, fork_lsn: coverageLsn(proposal.fork_lsn, proposal.cluster),
+      verified_through_lsn: coverageLsn(proposal.verified_through_lsn, proposal.cluster), diff_hash: proposal.diff_hash,
+      kinds: proposal.kinds, unchanged: proposal.unchanged, policy: policyDetail(proposal.policy),
+    }));
     for (const warning of proposal.warnings || []) notice(detail, warning);
     if (proposal.progress) detail.append(fields({ progress: proposal.progress }));
     if (proposal.error) detail.append(fields({ error: proposal.error }));
     if (proposal.rebase) raw(detail, "Rollback via replay", proposal.rebase);
     raw(detail, "Approval requests", proposal.approval_requests);
     const approvals = proposal.approvals || [];
-    table(detail, "Completed approvals", [["Authenticated principal", (approval) => approval.token_id], ["Historical verified OIDC identity (pii:read)", (approval) => approval.verified_identity || "Not disclosed or not recorded"], ["Reason", (approval) => approval.reason], ["Diff hash", (approval) => approval.diff_hash], ["Verified through LSN", (approval) => approval.verified_through_lsn], ["Approval LSN", (approval) => approval.lsn], ["Time", (approval) => new Date(approval.wall_time_ms).toLocaleString()]], approvals);
+    function approvedThrough(approval) {
+      if (proposal.cluster && !approval.cluster) return `Shard 0: ${approval.verified_through_lsn}. Per-shard coverage unavailable.`;
+      return coverageLsn(approval.verified_through_lsn, approval.cluster);
+    }
+    table(detail, "Completed approvals", [["Authenticated principal", (approval) => approval.token_id], ["Historical verified OIDC identity (pii:read)", (approval) => approval.verified_identity || "Not disclosed or not recorded"], ["Reason", (approval) => approval.reason], ["Diff hash", (approval) => approval.diff_hash], ["Verified through LSN", approvedThrough], ["Approval LSN", (approval) => approval.lsn], ["Time", (approval) => new Date(approval.wall_time_ms).toLocaleString()]], approvals);
+    for (const approval of approvals) {
+      if (approval.cluster) replayWindows(detail, `Replay coverage for approval at LSN ${approval.lsn}`, approval.cluster);
+    }
     if (!has("pii:read")) notice(detail, "No pii:read scope: values are displayed exactly as redacted by the server. Redacted does not mean verified.");
     // A running or failed proposal has no diff to approve or promote, and
     // the daemon refuses both: neither form is offered (#1624).
     if (proposal.status === "running" || proposal.status === "failed") {
+      if (proposal.cluster) replayWindows(detail, "Replay coverage by shard", proposal.cluster);
       notice(content, proposal.status === "running" ? "Replay is running. Refresh to read progress and the completed diff. Promotion is not available until replay finishes." : "Replay failed. Read the recorded error; no completed diff is available. Promotion is not available.");
       return;
     }
@@ -912,7 +943,8 @@
       // An approval is for the diff this page rendered (#1187). The proposal
       // that names it is read before the diff, so the name cannot belong to a
       // later diff: refused then, and the page reloads to the current one.
-      mutation(content, "approve", "Approve proposal", "approve", `/v1/proposals/${encodeURIComponent(id)}/approve`, "Approval binds the diff hash on this page and the verified-through LSN to your authenticated principal. When the proposal's diff has changed since this page loaded, the approval is refused and the proposal is reloaded. Verified OIDC issuer and subject are stored encrypted and revealed only with pii:read.", undefined, `Approve ${proposal.id}: record my approval`, {
+      const coverage = proposal.cluster ? "each shard's verified-through LSN shown in the diff summary" : "the verified-through LSN";
+      mutation(content, "approve", "Approve proposal", "approve", `/v1/proposals/${encodeURIComponent(id)}/approve`, `Approval binds the diff hash on this page and ${coverage} to your authenticated principal. When the proposal's diff has changed since this page loaded, the approval is refused and the proposal is reloaded. Verified OIDC issuer and subject are stored encrypted and revealed only with pii:read.`, undefined, `Approve ${proposal.id}: record my approval`, {
         fields: { diff_hash: proposal.diff_hash },
         done: "Your approval of this diff has been recorded.",
         refresh,
