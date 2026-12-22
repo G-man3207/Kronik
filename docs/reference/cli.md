@@ -1228,7 +1228,10 @@ a `Cargo.toml`) is built with `cargo build --release --target wasm32-wasip2`,
 and the same sources give the same component wherever they are. With `--dir`,
 Kronik runs Cargo in the project directory. It copies the component to
 `dist/` from the target directory selected by Cargo, including overrides in
-`.cargo/config.toml` or `CARGO_TARGET_DIR`.
+`.cargo/config.toml` or `CARGO_TARGET_DIR`. If the Cargo workspace root
+contains `Cargo.lock`, Kronik passes `--locked` so the build fails rather
+than rewriting the lockfile. If there is no lockfile, Cargo creates one
+on the first build.
 
 A Python project (`pyproject.toml`) is built with componentize-py from the module in
 `[tool.kronik] entry` (default `actor`, in `src/`), a Go project (`go.mod`)

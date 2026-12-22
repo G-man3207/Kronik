@@ -90,6 +90,24 @@ assert c["next"][-2:] == ["kronik build", "kronik deploy dist/shop-rs.wasm --rea
     rm shop-rs/.cargo/config.toml
     (cd shop-rs && KRONIK_BIN="$bin" "$scripts/cargo-test-ran.sh" && "$bin" build)
     cmp "$dist" "shop-rs/target/$artifact"
+
+    mkdir -p workspace/member/src
+    cp shop-rs/rust-toolchain.toml workspace/
+    cd workspace
+    printf '[workspace]\nresolver = "3"\nmembers = ["member"]\n' >Cargo.toml
+    printf '[package]\nname = "member"\nversion = "0.1.0"\nedition = "2024"\n' >member/Cargo.toml
+    printf '\n[lib]\ncrate-type = ["cdylib"]\n' >>member/Cargo.toml
+    touch member/src/lib.rs
+    "$bin" build --dir member
+    cp Cargo.lock Cargo.lock.before
+    sed -i.bak 's/^version = .*/version = "0.2.0"/' member/Cargo.toml
+    if output=$("$bin" build --dir member 2>&1) || [[ $output != *"--locked"* ]]; then
+        echo "error: expected Cargo to refuse a stale workspace lockfile: $output" >&2
+        exit 1
+    fi
+    cmp Cargo.lock.before Cargo.lock
+    mv member/Cargo.toml.bak member/Cargo.toml
+    "$bin" build --dir member
 )
 fi
 

@@ -6,6 +6,11 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **`kronik build` respects a Rust workspace's `Cargo.lock` (#2571).**
+  Building an actor in a workspace now fails if its dependencies require
+  changing the shared lockfile. Update the lockfile with Cargo before
+  rebuilding. A first build can still create a missing lockfile.
+
 - **Replay keeps the cause of a failed actor call (#2541).** A replay
   stopped by a missing prerequisite, a missing key, erased data or corrupt
   state now reports the same error code and recovery hint whether the

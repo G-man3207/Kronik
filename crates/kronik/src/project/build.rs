@@ -399,6 +399,10 @@ fn rust(dir: &Path) -> Result<PathBuf, Failure> {
         .as_str()
         .map(Path::new)
         .ok_or_else(|| Failure::new("cargo metadata returned no target directory"))?;
+    let workspace_root = metadata["workspace_root"]
+        .as_str()
+        .map(Path::new)
+        .ok_or_else(|| Failure::new("cargo metadata returned no workspace root"))?;
     eprintln!("building {name} (Rust, wasm32-wasip2)");
 
     let cargo_home = std::env::var_os("CARGO_HOME")
@@ -416,7 +420,7 @@ fn rust(dir: &Path) -> Result<PathBuf, Failure> {
         .env("RUSTFLAGS", rustflags.trim_start())
         .stdout(Stdio::from(std::io::stderr()))
         .current_dir(dir);
-    if dir.join("Cargo.lock").exists() {
+    if workspace_root.join("Cargo.lock").try_exists()? {
         cargo.arg("--locked");
     }
     step("cargo build --release --target wasm32-wasip2", || {
