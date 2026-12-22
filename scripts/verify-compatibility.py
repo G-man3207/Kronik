@@ -44,6 +44,17 @@ def fixture_file(root, relative):
     return path
 
 
+def check_payload(root, entry, label):
+    content = fixture_file(root, entry["path"]).read_bytes()
+    if (type(entry.get("bytes")) is not int or len(content) != entry["bytes"]
+            or hashlib.sha256(content).hexdigest() != entry.get("sha256")):
+        raise Violation(f"{label} differs from pinned source bytes")
+    blob = hashlib.sha1(f"blob {len(content)}\0".encode(), usedforsecurity=False)
+    blob.update(content)
+    if blob.hexdigest() != entry.get("git_blob"):
+        raise Violation(f"{label} differs from its declared Git blob")
+
+
 def release_tag_revisions(repository):
     """The commit each v0.x release tag names, or None outside a Git checkout."""
     try:
@@ -124,18 +135,13 @@ def load_index(path):
             if (not isinstance(snapshot, dict) or snapshot.get("source_path") != source_path
                     or snapshot.get("path") != f"{release}/contracts/{name}"):
                 raise Violation("released contract source lineage changed")
-            payload = fixture_file(path.parent, snapshot["path"])
-            content = payload.read_bytes()
-            git_blob = hashlib.sha1(b"blob " + str(len(content)).encode() + b"\0" + content, usedforsecurity=False).hexdigest()
-            if (type(snapshot.get("bytes")) is not int or len(content) != snapshot["bytes"]
-                    or corpus.digest(payload) != snapshot.get("sha256") or git_blob != snapshot.get("git_blob")):
-                raise Violation("released contract snapshot differs from pinned source bytes")
+            check_payload(path.parent, snapshot, f"{release} {role} contract snapshot")
             # A snapshot edited after its release says so: the Git blob the
             # release had, and what the edit changed (contract_lineage checks it).
             if "producer_git_blob" in snapshot or "edit" in snapshot:
                 original, edit = snapshot.get("producer_git_blob"), snapshot.get("edit")
                 if (not isinstance(original, str) or not re.fullmatch(r"[0-9a-f]{40}", original)
-                        or original == git_blob or not isinstance(edit, str) or not edit.strip()):
+                        or original == snapshot["git_blob"] or not isinstance(edit, str) or not edit.strip()):
                     raise Violation("an edited contract snapshot must name its release's Git blob and the edit")
         manifest_path = fixture_file(path.parent, case["manifest"])
         if corpus.digest(manifest_path) != case["manifest_sha256"]:
@@ -153,13 +159,9 @@ def load_index(path):
             raise Violation("each actual release needs its counter and SQL component, "
                             "and from v0.5.0 its media and room components")
         for component in components:
-            if not re.fullmatch(r"[0-9a-f]{40}", component.get("git_blob", "")) or not re.fullmatch(r"[0-9a-f]{64}", component.get("sha256", "")):
-                raise Violation("released component source and payload must be pinned")
             if component.get("source_path") != f"tests/guests/{component['role']}.wasm":
                 raise Violation("unexpected released component source path")
-            payload = fixture_file(path.parent, component["path"])
-            if type(component.get("bytes")) is not int or payload.stat().st_size != component["bytes"] or corpus.digest(payload) != component["sha256"]:
-                raise Violation("released component payload differs from source evidence")
+            check_payload(path.parent, component, f"{release} {component['role']} component payload")
     if seen != set(published):
         raise Violation("published release coverage is incomplete")
     revisions = release_tag_revisions(path.parent)
@@ -169,10 +171,10 @@ def load_index(path):
 
 
 def contract_lineage(cases, repository):
-    """Compares every contract snapshot with its source file at the producer revision.
+    """Compare every contract snapshot and component with its producer's source file.
 
-    A snapshot must be the bytes its release had, or declare the edit made to it
-    since (`producer_git_blob`, `edit`). The comparison needs the producer
+    Components must be unchanged. Only contract snapshots may declare an edit
+    (`producer_git_blob`, `edit`). The comparison needs the producer
     revisions in the Git repository; a shallow clone or a source archive has none.
     Returns whether the comparison ran.
     """
@@ -184,16 +186,21 @@ def contract_lineage(cases, repository):
             return None
         return result.stdout.strip() if result.returncode == 0 else None
 
+    def source_blob(case, entry):
+        return git("rev-parse", "--verify", "--quiet", f"{case['producer_revision']}:{entry['source_path']}")
+
     for case in cases:
         if git("cat-file", "-e", case["producer_revision"] + "^{commit}") is None:
             return False
     for case in cases:
         for role, snapshot in case["contracts"].items():
-            released = git("rev-parse", "--verify", "--quiet",
-                           f"{case['producer_revision']}:{snapshot['source_path']}")
-            if released != snapshot.get("producer_git_blob", snapshot["git_blob"]):
+            if source_blob(case, snapshot) != snapshot.get("producer_git_blob", snapshot["git_blob"]):
                 raise Violation(f"the {case['release']} {role} contract snapshot is not its release's "
                                 f"{snapshot['source_path']}, and declares no edit")
+        for component in case["components"]:
+            if source_blob(case, component) != component["git_blob"]:
+                raise Violation(f"the {case['release']} component does not match "
+                                f"{component['source_path']} at the producer revision")
     return True
 
 
@@ -393,7 +400,7 @@ def main():
     lineage = contract_lineage(cases, args.index.parent)
     if not lineage:
         print("compatibility verification: the producer revisions are not in this clone, so the "
-              "contract snapshots were not compared with them", file=sys.stderr)
+              "contract snapshots and components were not compared with them", file=sys.stderr)
     args.workdir = args.workdir.resolve()
     args.workdir.mkdir(mode=0o700)
     proofs = []

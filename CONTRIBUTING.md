@@ -180,8 +180,12 @@ from `kronik init`. Each of the four example crates must pass a test.
 The `ts` step reuses its already-built binary for the CLI/API/WIT/error
 documentation-surface gate, the frozen published log and genuine tagged
 component consumers, and the published v0.1.0 node that becomes a cluster's
-first member (`scripts/verify-cluster-migration.py`). A newly routed operation
-or error code requires the regenerated reference and usage examples in the same
+first member (`scripts/verify-cluster-migration.py`). The compatibility
+verifier checks each component's size, SHA-256 and Git blob ID against its
+bytes. With the full history and tags, as in CI, it also requires that blob
+at `tests/guests/<role>.wasm` in the release commit. Unlike contract
+snapshots, components cannot declare an edit. A newly routed operation or
+error code requires the regenerated reference and usage examples in the same
 change; results from an earlier revision are not evidence for the integrated
 build. Compatibility failures retain their fresh, printed fixture directory;
 success removes only that step's temporary parent directory. The same step
