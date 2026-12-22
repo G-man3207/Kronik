@@ -32,6 +32,10 @@ until the v1.0 compatibility promise takes effect.
   History, enter `cart/u-4821` and press Enter to read that actor's turns
   without paging through the list. Enter just `cart` to filter as before.
 
+- **Admin UI notices wrap long actor keys (#2487).** If history fails
+  to load, you can read the full key and reach **Retry loading turns**
+  without scrolling sideways at 320 CSS pixels.
+
 - **The admin UI shows approval requests on the proposal (#2484).**
   Reviewers can see who requested approval, the full reason and whether
   each request is pending or answered without opening the JSON.

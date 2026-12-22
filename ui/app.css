@@ -47,6 +47,7 @@ button:disabled { color: #414b58; background: #e0e4e9; cursor: not-allowed; bord
 .check { display: inline-flex; gap: .5rem; align-items: center; }
 [hidden] { display: none !important; }
 #status:not(:empty), #error:not([hidden]), .notice { padding: .8rem 1rem; margin-block: 1rem; border-left: .35rem solid #17459f; background: #e8effa; }
+.notice { overflow-wrap: anywhere; }
 #error:not([hidden]) { color: #631717; background: #fff0ef; border-color: #a22222; white-space: pre-wrap; overflow-wrap: anywhere; }
 .table-scroll { overflow-x: auto; margin-block: 1rem; }
 table { width: 100%; border-collapse: collapse; background: #fff; text-align: left; }
