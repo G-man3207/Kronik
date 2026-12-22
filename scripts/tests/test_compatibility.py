@@ -59,6 +59,26 @@ class CompatibilityIndexTest(unittest.TestCase):
         with self.assertRaisesRegex(VERIFY["Violation"], "payload differs"):
             self.load()
 
+    def test_component_git_object_cannot_be_relabelled_without_bytes(self):
+        self.component("v0.1.0", "counter")["git_blob"] = "a" * 40
+        with self.assertRaisesRegex(VERIFY["Violation"], "component payload differs from its declared Git blob"):
+            self.load()
+
+    def test_another_releases_counter_cannot_replace_the_original(self):
+        counter = self.component("v0.1.0", "counter")
+        replacement = self.component("v0.3.0", "counter")
+        original_blob = counter["git_blob"]
+        counter.update(replacement, git_blob=original_blob)
+        with self.assertRaisesRegex(VERIFY["Violation"], "component payload differs from its declared Git blob"):
+            self.load()
+
+        counter["git_blob"] = replacement["git_blob"]
+        for change in ({}, {"producer_git_blob": original_blob, "edit": "rebuilt"}):
+            with self.subTest(change=change), mock.patch.dict(counter, change):
+                cases = self.load()
+                with self.assertRaisesRegex(VERIFY["Violation"], r"v0\.1\.0.*tests/guests/counter\.wasm"):
+                    VERIFY["contract_lineage"](cases, FIXTURES)
+
     def test_release_revision_cannot_disagree_with_actual_producer_manifest(self):
         self.index["releases"][0]["producer_revision"] = "f" * 40
         with self.assertRaisesRegex(VERIFY["Violation"], "producer provenance disagrees"):
@@ -74,15 +94,8 @@ class CompatibilityIndexTest(unittest.TestCase):
         with self.assertRaisesRegex(VERIFY["Violation"], "SQL component"):
             self.load()
 
-    def add_component(self, case, role):
-        """`role`'s maintained guest, stored as a released payload of `case`."""
-        source = SCRIPTS.parent / f"tests/guests/{role}.wasm"
-        payload, sha256 = source.read_bytes(), VERIFY["corpus"].digest(source)
-        relative = f"components/{sha256}.wasm"
-        (self.root / relative).parent.mkdir(parents=True, exist_ok=True)
-        (self.root / relative).write_bytes(payload)
-        case["components"].append({"role": role, "path": relative, "sha256": sha256, "bytes": len(payload),
-                                   "git_blob": "0" * 40, "source_path": f"tests/guests/{role}.wasm"})
+    def component(self, release, role):
+        return next(item for item in self.case(release)["components"] if item["role"] == role)
 
     def case(self, release):
         return next(case for case in self.index["releases"] if case["release"] == release)
@@ -108,7 +121,7 @@ class CompatibilityIndexTest(unittest.TestCase):
     def test_a_release_before_v0_5_0_has_no_media_or_room_component(self):
         case = self.case("v0.4.1")
         for role in ("media", "room"):
-            self.add_component(case, role)
+            case["components"].append(self.component("v0.5.0", role))
         with self.assertRaisesRegex(VERIFY["Violation"], "media and room components"):
             self.load()
 
