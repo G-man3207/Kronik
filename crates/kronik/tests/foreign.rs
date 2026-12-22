@@ -908,6 +908,107 @@ fn a_successful_add_and_remove_are_audited_in_the_log_and_the_export() {
     );
 }
 
+#[test]
+fn committed_foreign_changes_finish_after_the_client_disconnects() {
+    if !should_run() {
+        return;
+    }
+    let dir = tempfile::Builder::new()
+        .prefix("kronik-m7-disconnect-")
+        .tempdir_in("/var/tmp")
+        .unwrap()
+        .keep();
+    let _cleanup = Cleanup(dir.clone());
+    let runtime = dir.join("runsc");
+    std::fs::write(
+        &runtime,
+        format!(
+            r#"#!/bin/sh
+if [ -f "$0.$3" ]; then
+    : > "$0.$3.waiting"
+    while [ -f "$0.$3" ]; do sleep 0.02; done
+fi
+exec {RUNSC} "$@"
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let d = Daemon::start_config(&dir, &[], &format!("runsc_path = {runtime:?}\n"));
+    add_sandbox_echo(&d, 512 << 20);
+    d.ok("POST", "/v1/snapshots", json!({"reason": "before remove"}));
+    assert_ne!(newest_checkpoint(&d, "echo"), 0, "{}", d.serve_log());
+    let echo = dir.join("data/foreign/actors/echo");
+    assert!(echo.join("bundle").is_dir());
+    assert!(echo.join("checkpoints").is_dir());
+
+    let request = |method: &str, path: &str, body: Value| {
+        let mut s = UnixStream::connect(dir.join("api.sock")).unwrap();
+        let body = body.to_string();
+        write!(
+            s,
+            "{method} {path} HTTP/1.1\r\nhost: kronik\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        s
+    };
+    let source = dir.join("layout");
+    std::os::unix::fs::symlink(layout().canonicalize().unwrap(), &source).unwrap();
+    let add = |name: &str| {
+        request(
+            "POST",
+            "/v1/foreign",
+            json!({"name": name, "image": format!("oci-layout:{}", source.display()),
+                   "port": 8080, "reason": "start"}),
+        )
+    };
+    let start = runtime.with_extension("port-forward");
+    std::fs::write(&start, "").unwrap();
+    let slow = add("slow");
+    d.wait_until("slow's readiness check", |_| {
+        dir.join("runsc.port-forward.waiting").exists()
+    });
+    let remove = request("DELETE", "/v1/foreign/echo", json!({"reason": "remove"}));
+    d.wait_until("echo's removal record", |d| {
+        d.api("GET", "/v1/foreign/echo", Value::Null).0 == 404
+    });
+    drop(remove);
+    assert_eq!(sandbox_status(&dir, "echo"), "running");
+    std::fs::remove_file(start).unwrap();
+    d.wait_until("echo's bundle and checkpoints to go", |_| {
+        !echo.join("bundle").exists() && !echo.join("checkpoints").exists()
+    });
+    assert!(echo.join("data").is_dir());
+    assert_eq!(
+        containers(RUNSC, &dir.join("run/runsc"), "-quiet"),
+        [kronik_foreign::container_id("slow")]
+    );
+    drop(slow);
+
+    let stop = runtime.with_extension("kill");
+    std::fs::write(&stop, "").unwrap();
+    let remove = request("DELETE", "/v1/foreign/slow", json!({"reason": "stop"}));
+    d.wait_until("slow's stop", |_| dir.join("runsc.kill.waiting").exists());
+    drop(remove);
+    let next = add("next");
+    d.wait_until("next's add record", |d| {
+        d.api("GET", "/v1/foreign/next", Value::Null).0 == 200
+    });
+    drop(next);
+    assert!(d.foreign("next")["status"].is_null());
+    std::fs::remove_file(source).unwrap();
+    std::fs::remove_file(stop).unwrap();
+    d.wait_until("next to start from the imported image", |d| {
+        d.foreign("next")["status"]["state"] == "running"
+    });
+    assert!(!dir.join("data/foreign/actors/slow/bundle").exists());
+    assert_eq!(
+        containers(RUNSC, &dir.join("run/runsc"), "-quiet"),
+        [kronik_foreign::container_id("next")]
+    );
+}
+
 /// The values behind `secret/payments#stripe`, by KV version.
 const LINKED: [&str; 3] = [
     "linked-one-5f3a9c21e7b04d68",

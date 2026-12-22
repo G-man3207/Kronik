@@ -2787,7 +2787,7 @@ impl ForeignHost for Link {
     /// Shard 0's node starts and stops them.
     fn reconcile(
         &self,
-        _declared: Vec<pb::ForeignActor>,
+        _declared: kronik_effects::foreign::Declarations,
         _secrets: Option<kronik_effects::foreign::SecretSource>,
     ) -> BoxFuture<'static, ()> {
         Box::pin(async {})

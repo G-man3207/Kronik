@@ -1616,7 +1616,7 @@ fn below_the_disk_reserve_incident_actions_and_retention_still_work() {
             platform: "systrap".into(),
             ..Default::default()
         };
-        p.rt.block_on(p.node.foreign_add(foreign, audit(), false, p.owner()))
+        p.rt.block_on(p.node.foreign_add(foreign, audit(), false, p.owner(), ()))
             .unwrap();
         assert!(keyed_increment(&p, "k1").unwrap().committed());
     }

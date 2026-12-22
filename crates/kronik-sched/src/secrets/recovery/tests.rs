@@ -1800,7 +1800,7 @@ struct SourceHost {
 impl kronik_effects::foreign::ForeignHost for SourceHost {
     fn reconcile(
         &self,
-        _declared: Vec<pb::ForeignActor>,
+        _declared: kronik_effects::foreign::Declarations,
         secrets: Option<kronik_effects::foreign::SecretSource>,
     ) -> BoxFuture<'static, ()> {
         *self.source.lock().unwrap() = secrets;

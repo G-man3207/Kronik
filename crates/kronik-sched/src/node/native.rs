@@ -154,7 +154,7 @@ mod tests {
     impl kronik_effects::foreign::ForeignHost for StartupForeignWait {
         fn reconcile(
             &self,
-            _declared: Vec<pb::ForeignActor>,
+            _declared: kronik_effects::foreign::Declarations,
             _secrets: Option<kronik_effects::foreign::SecretSource>,
         ) -> BoxFuture<'static, ()> {
             let release = self.release.lock().unwrap().take().unwrap();

@@ -54,8 +54,13 @@ mounted at `/data` (§10); no outbound network (§6).
 blob store is a cache, not history), but writes no record and starts
 nothing. Removing an undeclared name is `FOREIGN_NOT_FOUND`.
 
-Remove stops the sandbox (§5) and deletes its bundle; the data directory is
-kept.
+After an add or remove commits, the same task releases the deploy lock and
+waits for the foreign host to reconcile, even if the client disconnects.
+The host reads the current declarations under its reconcile lock, so a
+queued request cannot restore an older configuration. An add keeps its
+image until then. Removing an actor stops its sandbox (§5) and deletes its
+bundle and checkpoints, even if the name has since been reused; the data
+directory is kept.
 
 ## 3. Files
 
