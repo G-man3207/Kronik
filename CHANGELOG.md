@@ -25,6 +25,11 @@ until the v1.0 compatibility promise takes effect.
   state now reports the same error code and recovery hint whether the
   failure happened in the first actor or one it called.
 
+- **Python and Go builds notice edits to local helpers (#2614).** `kronik
+  build` and the SDK test hosts no longer reuse stale components after
+  changes under names like `target/` or `src/dist/`, or to files embedded
+  by a local Go package.
+
 - **Breaking: the gateway checks WebSocket origins by default (#2543).**
   A browser page on another host or port now gets `403
   WEBSOCKET_ORIGIN_REFUSED` before the actor runs. List trusted page

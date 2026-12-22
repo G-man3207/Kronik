@@ -12,8 +12,8 @@ use std::process::Command;
 
 use kronik_runtime::KRONIK_VERSION;
 
-use super::Failure;
-use super::build::{Built, cached, finish, hash_tree, sdk_world, step, tool};
+use super::build::{Built, cached, finish, hash_sources, sdk_world, step, tool};
+use super::{Failure, Lang};
 
 pub const COMPONENTIZE_PY: &str = "0.25.1";
 pub const TINYGO: &str = "0.43.0";
@@ -123,7 +123,7 @@ struct Job<'a> {
     dir: &'a Path,
     bin: &'a Path,
     name: String,
-    lang: &'a str,
+    lang: Lang,
     versions: Vec<String>,
     inputs: String,
     sdk: &'a Path,
@@ -136,7 +136,7 @@ impl Job<'_> {
         compile: impl FnOnce(&Path) -> Result<(), Failure>,
     ) -> Result<Built, Failure> {
         eprintln!(
-            "building {} ({}, {})",
+            "building {} ({:?}, {})",
             self.name,
             self.lang,
             self.versions.join(", ")
@@ -144,7 +144,7 @@ impl Job<'_> {
         let mut hasher = blake3::Hasher::new();
         hasher.update(
             format!(
-                "kronik build {}\0{KRONIK_VERSION}\0{}\0{}\0{}\0",
+                "kronik build {:?}\0{KRONIK_VERSION}\0{}\0{}\0{}\0",
                 self.lang,
                 self.versions.join(","),
                 self.inputs,
@@ -152,10 +152,7 @@ impl Job<'_> {
             )
             .as_bytes(),
         );
-        hash_tree(&mut hasher, self.dir, self.dir)?;
-        if !self.sdk.starts_with(self.dir) {
-            hash_tree(&mut hasher, self.sdk, self.sdk)?;
-        }
+        hash_sources(&mut hasher, self.dir, self.sdk, self.lang)?;
         let input = hasher.finalize().to_hex().to_string();
         let out = self.dir.join("dist").join(format!("{}.wasm", self.name));
         if let Some(kept) = cached(&out, &input, force)? {
@@ -236,7 +233,7 @@ pub fn python(dir: &Path, force: bool, entry: Option<&str>) -> Result<Built, Fai
         dir,
         bin: &bin,
         name,
-        lang: "Python",
+        lang: Lang::Python,
         versions,
         inputs: format!("{entry}\0{world}"),
         sdk: &sdk,
@@ -307,19 +304,12 @@ struct GoPackage {
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "PascalCase")]
 struct GoModule {
-    #[serde(skip_serializing)]
-    dir: Option<PathBuf>,
     path: String,
     version: Option<String>,
     go_version: Option<String>,
 }
 
-fn go_dependencies(
-    bin: &Path,
-    dir: &Path,
-    sdk: &Path,
-    entry: &str,
-) -> Result<blake3::Hash, Failure> {
+fn go_dependencies(bin: &Path, dir: &Path, entry: &str) -> Result<blake3::Hash, Failure> {
     let list = command(bin, "tinygo")?
         .args(["list", "-target=wasip2", "-deps", "-json", entry])
         .current_dir(dir)
@@ -339,10 +329,6 @@ fn go_dependencies(
             continue;
         }
         serde_json::to_writer(&mut hash, &(&p.import_path, &p.module))?;
-        let root = p.module.as_ref().and_then(|m| m.dir.as_deref());
-        if root == Some(dir) || root == Some(sdk) {
-            continue;
-        }
         for file in [p.go_files, p.cgo_files, p.c_files, p.h_files, p.embed_files]
             .into_iter()
             .flatten()
@@ -394,12 +380,12 @@ pub fn go(dir: &Path, force: bool, entry: Option<&str>) -> Result<Built, Failure
         version(&bin, "wasm-tools", &["--version"], &[WASM_TOOLS])?,
         wasi_virt(&bin)?,
     ];
-    let dependencies = go_dependencies(&bin, dir, &sdk, &entry)?;
+    let dependencies = go_dependencies(&bin, dir, &entry)?;
     let job = Job {
         dir,
         bin: &bin,
         name,
-        lang: "Go",
+        lang: Lang::Go,
         versions,
         inputs: format!("{entry}\0-target=wasip2\0actor-go\0{dependencies}"),
         sdk: &sdk,

@@ -27,7 +27,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use wasmparser::{Parser, Payload};
 
-use super::Failure;
+use super::{Failure, Lang};
 
 /// The custom section that records the build's input hash.
 pub(super) const INPUT_SECTION: &str = "kronik-build-input";
@@ -81,16 +81,6 @@ export {{ default as handler }} from '../{entry}';
 "
     )
 }
-
-/// Directories whose contents are not build inputs.
-const SKIPPED_DIRS: [&str; 6] = [
-    "node_modules",
-    "dist",
-    ".kronik",
-    ".git",
-    "target",
-    "__pycache__",
-];
 
 /// The oldest Node.js that runs the pinned TypeScript toolchain: every
 /// package's `engines` admits it (the strictest, `@napi-rs/lzma`, asks for
@@ -281,10 +271,7 @@ fn typescript(dir: &Path, force: bool, entry: Option<&str>) -> Result<Built, Fai
     );
     hasher.update(blake3::hash(&std::fs::read(&wit)?).as_bytes());
     hasher.update(&config.stdout);
-    hash_tree(&mut hasher, dir, dir)?;
-    if !sdk.starts_with(dir) {
-        hash_tree(&mut hasher, &sdk, &sdk)?;
-    }
+    hash_sources(&mut hasher, dir, &sdk, Lang::Ts)?;
 
     let out = dir.join("dist").join(format!("{name}.wasm"));
     let previous = if force {
@@ -570,23 +557,42 @@ fn find_up(dir: &Path, path: &str) -> Option<PathBuf> {
     dir.ancestors().map(|d| d.join(path)).find(|p| p.exists())
 }
 
-/// Hashes every file under `dir` (sorted, by path relative to `root`),
-/// skipping dependencies and build output.
-pub(super) fn hash_tree(
+pub(super) fn hash_sources(
+    hasher: &mut blake3::Hasher,
+    project: &Path,
+    sdk: &Path,
+    lang: Lang,
+) -> Result<(), Failure> {
+    let skip = |path: &Path| {
+        let name = path.file_name().unwrap_or_default();
+        path == project
+            || path == sdk
+            || (path.parent() == Some(project) && (name == "dist" || name == ".kronik"))
+            || name == ".git"
+            || (lang == Lang::Ts && name == "node_modules")
+            || (lang == Lang::Python && name == "__pycache__")
+    };
+    hash_tree(hasher, project, project, &skip)?;
+    if sdk != project {
+        hash_tree(hasher, sdk, sdk, &skip)?;
+    }
+    Ok(())
+}
+
+fn hash_tree(
     hasher: &mut blake3::Hasher,
     root: &Path,
     dir: &Path,
+    skip: &impl Fn(&Path) -> bool,
 ) -> Result<(), Failure> {
     let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<_, _>>()?;
     entries.sort_by_key(std::fs::DirEntry::file_name);
     for entry in entries {
         let path = entry.path();
-        let name = entry.file_name();
-        if SKIPPED_DIRS.iter().any(|skip| name == *skip) {
-            continue;
-        }
         if path.is_dir() {
-            hash_tree(hasher, root, &path)?;
+            if !skip(&path) {
+                hash_tree(hasher, root, &path, skip)?;
+            }
         } else if path.is_file() {
             let contents = std::fs::read(&path)?;
             let rel = path.strip_prefix(root).unwrap_or(&path);
@@ -643,6 +649,39 @@ pub(super) fn custom_section(bytes: &[u8], name: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_project_outputs_and_language_caches_are_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sdk = tmp.path();
+        let project = sdk.join("example");
+        std::fs::create_dir(&project).unwrap();
+        let digest = |lang| {
+            let mut hasher = blake3::Hasher::new();
+            hash_sources(&mut hasher, &project, sdk, lang).unwrap();
+            hasher.finalize()
+        };
+        let write = |file: &str| {
+            let path = project.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "input").unwrap();
+        };
+        let clean = digest(Lang::Python);
+        write("dist/example.wasm");
+        write(".kronik/build.lock");
+        write("src/__pycache__/actor.pyc");
+        assert_eq!(digest(Lang::Python), clean);
+        assert_ne!(digest(Lang::Go), clean);
+        let ts = digest(Lang::Ts);
+        write("node_modules/helper/index.js");
+        assert_eq!(digest(Lang::Ts), ts);
+        assert_ne!(digest(Lang::Python), clean);
+        for file in ["src/target/helper.py", "src/dist/data", "src/other/dist"] {
+            let before = digest(Lang::Python);
+            write(file);
+            assert_ne!(digest(Lang::Python), before, "{file}");
+        }
+    }
 
     #[test]
     fn custom_sections_round_trip() {
