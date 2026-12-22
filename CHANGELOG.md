@@ -17,6 +17,10 @@ until the v1.0 compatibility promise takes effect.
   once. `promote` retries the catch-up round within `catch_up_timeout`.
   The refusing member logs its view of the leadership at WARN.
 
+- **`kronik restore --allow-missing-blobs` counts only installed blobs
+  (#2542).** A blob that fails verification with its subject's key appears
+  in the missing list, not in the restored count or byte total.
+
 - **`kronik keys wrap` distinguishes service and foreground starts (#2478).**
   After wrapping a key, rerun `serve --init` with the KMS configuration
   and the existing service mode. Check `keys status` on the service's

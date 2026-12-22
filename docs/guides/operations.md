@@ -4232,10 +4232,11 @@ blob it checks the header, size, body digest, frames and identity before
 installing anything, using the subject's key for a subject's blob.
 Blobs of erased subjects are not downloaded. A blob missing from the
 bucket, or one that fails its check, fails the restore with `BLOB_MISSING`,
-and nothing is installed. `--allow-missing-blobs` installs anyway and lists
-them; the node then answers `BLOB_MISSING` for them. The report says how
-many blobs were restored, their bytes, and how many were of erased
-subjects.
+and nothing is installed. With `--allow-missing-blobs`, restore lists those
+blobs in `blobs.missing` and installs the rest. The node answers
+`BLOB_MISSING` for the listed blobs. `blobs.restored` and `blobs.bytes`
+count only installed blobs and their plaintext bytes. `blobs.erased`
+counts blobs of erased subjects separately.
 
 ## Upgrading to a new release
 

@@ -2303,10 +2303,6 @@ struct KeystoreStaged {
     backup_ms: Option<u64>,
     missing: Vec<String>,
     master: Option<kronik_privacy::MasterKey>,
-    /// Subjects' blobs that the keys show erased, and those that failed
-    /// their check (hash, why).
-    blobs_erased: Vec<kronik_blob::BlobMeta>,
-    blobs_failed: Vec<(String, String)>,
 }
 
 /// Everything after the key phase: the downloads into `stage`, the checks of
@@ -2486,17 +2482,7 @@ async fn stage_after_keys(
         backup_ms: keystore_backup_ms,
         master: keystore_master,
         missing: keys_missing,
-        blobs_erased,
-        blobs_failed,
-    } = stage_keystore(keystore_restore, step)?;
-    for meta in blobs_erased {
-        blob_report.restored = blob_report.restored.saturating_sub(1);
-        blob_report.bytes = blob_report.bytes.saturating_sub(meta.size);
-        blob_report.erased += 1;
-    }
-    for (hash, why) in blobs_failed {
-        blob_report.failed.push((hash, why));
-    }
+    } = stage_keystore(keystore_restore, step, &mut blob_report)?;
     let blob_report = blobs::finish(blob_report, allow_missing_blobs)?;
     // A rebase switch after the snapshot whose base is before it: the first
     // start rebuilds the shadow from a snapshot at or before that base
@@ -2567,6 +2553,7 @@ async fn stage_after_keys(
 fn stage_keystore(
     restore: &kronik_privacy::keystore::KeystoreRestore,
     step: KeystoreStep,
+    blob_report: &mut blobs::StagedBlobs,
 ) -> Result<KeystoreStaged, ShipError> {
     let KeystoreStep {
         backup,
@@ -2576,8 +2563,6 @@ fn stage_keystore(
         blobs: keyed,
         blob_keys,
     } = step;
-    let mut blobs_erased = Vec::new();
-    let mut blobs_failed = Vec::new();
     let subjects_of = |pairs: &[(String, u32)]| {
         let mut s: Vec<String> = pairs.iter().map(|(s, _)| s.clone()).collect();
         s.dedup();
@@ -2603,15 +2588,13 @@ fn stage_keystore(
                 let sealer = kronik_privacy::sealer::Sealer::new(ks.clone());
                 let access = sealer.blob_key_access();
                 for (meta, path) in &keyed {
-                    match blobs::check_file(path, meta, &access) {
-                        Ok(()) => {}
-                        Err(None) => {
-                            std::fs::remove_file(path)?;
-                            blobs_erased.push(meta.clone());
-                        }
-                        Err(Some(why)) => {
-                            let _ = std::fs::remove_file(path);
-                            blobs_failed.push((meta.id.to_string(), why));
+                    if let Err(reason) = blobs::check_file(path, meta, &access) {
+                        std::fs::remove_file(path)?;
+                        blob_report.restored -= 1;
+                        blob_report.bytes -= meta.size;
+                        match reason {
+                            None => blob_report.erased += 1,
+                            Some(why) => blob_report.failed.push((meta.id.to_string(), why)),
                         }
                     }
                 }
@@ -2698,8 +2681,6 @@ fn stage_keystore(
                     backup_ms: None,
                     missing: Vec::new(),
                     master,
-                    blobs_erased,
-                    blobs_failed,
                 });
             }
             if !allow {
@@ -2722,8 +2703,6 @@ fn stage_keystore(
         backup_ms,
         missing,
         master,
-        blobs_erased,
-        blobs_failed,
     })
 }
 
