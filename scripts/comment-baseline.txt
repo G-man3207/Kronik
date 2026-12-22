@@ -145,7 +145,7 @@
 2 b7718c7ccb1a840dc1f8 crates/kronik-keyhelper/src/platform.rs
 1 5c5894e4d8abd2d092bb crates/kronik-keyhelper/src/protocol.rs
 3 cf0f925788d8958cf66c crates/kronik-keyhelper/src/token.rs
-53 a764045e3949146e64c0 crates/kronik-log/src/lib.rs
+51 01dc977a1c617606ab03 crates/kronik-log/src/lib.rs
 3 4dc1faf65134c123b4f4 crates/kronik-log/src/native_lifecycle.rs
 8 61b4b82a6c4c3451e856 crates/kronik-log/src/readset.rs
 11 88425cc8fe766589bc13 crates/kronik-log/src/replica.rs

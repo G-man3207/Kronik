@@ -40,7 +40,7 @@
 //! footer's offset count is the same: one that does not fit in the payload is
 //! `STORAGE_CORRUPT`, not an allocation.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -53,7 +53,7 @@ use kronik_core::env::{Env, File, OpenMode};
 use kronik_core::error::{ApiError, ErrorCode};
 use kronik_core::ids::Lsn;
 use kronik_proto::Record;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 mod native_lifecycle;
 pub use native_lifecycle::NativeWriterState;
@@ -116,8 +116,8 @@ pub struct LogConfig {
     pub segment_max_bytes: u64,
     /// A segment is closed after this age at the next append (default 60 s).
     pub segment_max_age: Duration,
-    /// Appends arriving within this window after the first one share an
-    /// fsync (default 2 ms).
+    /// Appends arriving within this window after the first one can share
+    /// an fsync up to the batch limits (default window 2 ms).
     pub group_commit_window: Duration,
     /// Deliberate bug for testing the simulator.
     #[doc(hidden)]
@@ -224,7 +224,10 @@ pub enum AuthorizedAppendError {
     Storage(#[from] LogError),
 }
 
-const AUTHORIZED_QUEUE_CAPACITY: usize = 64;
+const MAX_BATCH_RECORDS: usize = 64;
+const MAX_BATCH_BYTES: usize = 8 << 20;
+const IN_FLIGHT_BYTES: usize = 2 * MAX_BATCH_BYTES;
+const MIN_CHARGE: usize = IN_FLIGHT_BYTES / MAX_BATCH_RECORDS;
 
 fn corrupt(msg: impl Into<String>) -> LogError {
     LogError::Corrupt(msg.into())
@@ -553,17 +556,22 @@ fn parse_header(image: &[u8]) -> Option<Header> {
 
 /// Encodes one entry.
 pub fn encode_entry(lsn: Lsn, record: &Record, out: &mut Vec<u8>) {
-    encode_raw_entry(lsn, record.kind(), &record.encode(), out);
+    encode_envelope(lsn, record.kind(), out, |out| record.encode_into(out));
 }
 
 /// Encodes an entry from raw parts (tests write invalid bodies with it).
 pub fn encode_raw_entry(lsn: Lsn, kind: u8, payload: &[u8], out: &mut Vec<u8>) {
+    encode_envelope(lsn, kind, out, |out| out.extend_from_slice(payload));
+}
+
+fn encode_envelope(lsn: Lsn, kind: u8, out: &mut Vec<u8>, body: impl FnOnce(&mut Vec<u8>)) {
     let start = out.len();
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&[0; 8]);
     out.extend_from_slice(&lsn.to_le_bytes());
     out.push(kind);
-    out.extend_from_slice(payload);
+    body(out);
+    let len = (out.len() - start - ENVELOPE_LEN) as u32;
+    out[start..start + 4].copy_from_slice(&len.to_le_bytes());
     let crc = crc32c::crc32c(&out[start + 8..]);
     out[start + 4..start + 8].copy_from_slice(&crc.to_le_bytes());
 }
@@ -1009,27 +1017,29 @@ pub struct Opened {
     pub last_record: Option<(Lsn, Position)>,
 }
 
+type Receipt = oneshot::Receiver<Result<Lsn, LogError>>;
+
 struct Append {
     /// None: a barrier, which is answered with the log's head but written
     /// nowhere.
     record: Option<Record>,
+    bytes: usize,
     done: oneshot::Sender<Result<Lsn, LogError>>,
-    _admission: AppendAdmission,
+    _slot: OwnedSemaphorePermit,
+    _authority: Option<AuthLease>,
 }
 
-enum AppendAdmission {
-    System,
-    Authorized {
-        _authority: AuthLease,
-        _slot: tokio::sync::OwnedSemaphorePermit,
-    },
+#[derive(Default)]
+struct Batch {
+    appends: Vec<Append>,
+    bytes: usize,
 }
 
 /// Handle to the group-commit writer task. Cheap to clone.
 #[derive(Clone)]
 pub struct Log {
     tx: mpsc::UnboundedSender<Append>,
-    authorized_slots: Arc<tokio::sync::Semaphore>,
+    capacity: Arc<Semaphore>,
     native_writer: Arc<NativeWriterState>,
     /// The writer task's fsynced head, shared so readers can tell whether
     /// the applier has drained every committed record.
@@ -1284,7 +1294,7 @@ impl Log {
 
     /// Refuses an inadmissible record before it reaches the writer, so
     /// nothing is written and no LSN is used.
-    fn admit_record(&self, record: &Record) -> Result<(), LogError> {
+    fn admit_record(&self, record: &Record) -> Result<usize, LogError> {
         if record.plain_ingress_subject().is_some() {
             return Err(LogError::PlainIngressKey);
         }
@@ -1296,7 +1306,7 @@ impl Log {
                 limit: self.max_record,
             });
         }
-        Ok(())
+        Ok(ENVELOPE_LEN + bytes)
     }
 
     /// Opens the log, truncates a torn tail durably and starts the writer.
@@ -1336,7 +1346,7 @@ impl Log {
         Ok((
             Log {
                 tx,
-                authorized_slots: Arc::new(tokio::sync::Semaphore::new(AUTHORIZED_QUEUE_CAPACITY)),
+                capacity: Arc::new(Semaphore::new(IN_FLIGHT_BYTES)),
                 native_writer,
                 committed_head,
                 max_record,
@@ -1353,6 +1363,30 @@ impl Log {
         LogError::Stopped(stop.unwrap_or_else(|| "writer task ended".into()))
     }
 
+    async fn reserve(&self, bytes: usize) -> Result<OwnedSemaphorePermit, LogError> {
+        let charge = bytes.clamp(MIN_CHARGE, IN_FLIGHT_BYTES);
+        self.capacity
+            .clone()
+            .acquire_many_owned(charge as u32)
+            .await
+            .map_err(|_| self.ended())
+    }
+
+    async fn enqueue(&self, record: Option<Record>, bytes: usize) -> Result<Receipt, LogError> {
+        let slot = self.reserve(bytes).await?;
+        let (done, rx) = oneshot::channel();
+        self.tx
+            .send(Append {
+                record,
+                bytes,
+                done,
+                _slot: slot,
+                _authority: None,
+            })
+            .map_err(|_| self.ended())?;
+        Ok(rx)
+    }
+
     /// Appends records in order; resolves with the last LSN once all are
     /// fsynced. Records queued together share writes and fsyncs. One record
     /// over the limit refuses them all ([`LogError::TooLarge`]): none is
@@ -1361,17 +1395,15 @@ impl Log {
         for record in &records {
             self.admit_record(record)?;
         }
-        let mut waiting = Vec::with_capacity(records.len());
+        let mut waiting = VecDeque::<Receipt>::with_capacity(records.len().min(MAX_BATCH_RECORDS));
         for record in records {
-            let (done, rx) = oneshot::channel();
-            self.tx
-                .send(Append {
-                    record: Some(record),
-                    done,
-                    _admission: AppendAdmission::System,
-                })
-                .map_err(|_| self.ended())?;
-            waiting.push(rx);
+            if waiting.len() == MAX_BATCH_RECORDS
+                && let Some(rx) = waiting.pop_front()
+            {
+                rx.await.map_err(|_| self.ended())??;
+            }
+            let bytes = ENVELOPE_LEN + record.encoded_len();
+            waiting.push_back(self.enqueue(Some(record), bytes).await?);
         }
         let mut last = None;
         for rx in waiting {
@@ -1384,15 +1416,8 @@ impl Log {
     /// Appends a record; resolves with its LSN once it is fsynced. A body
     /// over the limit is refused ([`LogError::TooLarge`]) and not written.
     pub async fn append(&self, record: Record) -> Result<Lsn, LogError> {
-        self.admit_record(&record)?;
-        let (done, rx) = oneshot::channel();
-        self.tx
-            .send(Append {
-                record: Some(record),
-                done,
-                _admission: AppendAdmission::System,
-            })
-            .map_err(|_| self.ended())?;
+        let bytes = self.admit_record(&record)?;
+        let rx = self.enqueue(Some(record), bytes).await?;
         rx.await.map_err(|_| self.ended())?
     }
 
@@ -1400,14 +1425,7 @@ impl Log {
     /// last LSN, writing nothing. The caller already serializes the appends
     /// it wants behind it.
     pub async fn barrier(&self) -> Result<Lsn, LogError> {
-        let (done, rx) = oneshot::channel();
-        self.tx
-            .send(Append {
-                record: None,
-                done,
-                _admission: AppendAdmission::System,
-            })
-            .map_err(|_| self.ended())?;
+        let rx = self.enqueue(None, 0).await?;
         rx.await.map_err(|_| self.ended())?
     }
 
@@ -1417,7 +1435,7 @@ impl Log {
         record: Record,
         authority: AuthLease,
     ) -> Result<Lsn, AuthorizedAppendError> {
-        self.admit_record(&record)?;
+        let bytes = self.admit_record(&record)?;
         let slot = tokio::select! {
             biased;
             () = authority.cancelled() => return Err(AuthorizedAppendError::Authority(
@@ -1425,17 +1443,15 @@ impl Log {
                     ErrorCode::Unauthenticated, "Mutation authority was revoked while waiting for log capacity",
                 )),
             )),
-            slot = self.authorized_slots.clone().acquire_owned() => slot
-                .map_err(|_| LogError::Stopped("writer admission closed".into()))?,
+            slot = self.reserve(bytes) => slot?,
         };
         let (done, receive) = oneshot::channel();
         let mut pending = Some(Append {
             record: Some(record),
+            bytes,
             done,
-            _admission: AppendAdmission::Authorized {
-                _authority: authority.clone(),
-                _slot: slot,
-            },
+            _slot: slot,
+            _authority: Some(authority.clone()),
         });
         let mut stopped = false;
         authority
@@ -1491,7 +1507,7 @@ async fn writer(
     // One batch for every group commit, emptied by each: a fresh one grew
     // by doubling every time, and above 32 KiB the release build's allocator
     // maps and unmaps each step (docs/perf.md).
-    let mut batch = Vec::new();
+    let mut batch = Batch::default();
     // A cluster leader holds what it wrote until a majority has it: the
     // commit index arrives on `commits`.
     let mut replicated = cfg.replication.as_ref().map(|r| {
@@ -1544,14 +1560,17 @@ async fn writer(
             env.clock.sleep(cfg.group_commit_window).await;
         }
         let alone = configuration(&first);
-        batch.push(first);
+        batch.bytes = first.bytes;
+        batch.appends.push(first);
         if !alone {
-            while let Ok(a) = rx.try_recv() {
-                if configuration(&a) {
+            while batch.appends.len() < MAX_BATCH_RECORDS && batch.bytes < MAX_BATCH_BYTES {
+                let Ok(a) = rx.try_recv() else { break };
+                if configuration(&a) || batch.bytes + a.bytes > MAX_BATCH_BYTES {
                     next = Some(a);
                     break;
                 }
-                batch.push(a);
+                batch.bytes += a.bytes;
+                batch.appends.push(a);
             }
         }
         let result = write_batch(
@@ -1571,7 +1590,7 @@ async fn writer(
         if let Err(msg) = result {
             rx.close_for(&msg);
             // Never retry a failed write or fsync: fail every waiter and stop.
-            for a in batch.drain(..).chain(next.take()) {
+            for a in batch.appends.drain(..).chain(next.take()) {
                 let _ = a.done.send(Err(LogError::Stopped(msg.clone())));
             }
             if let Some((_, pending)) = replicated.as_mut() {
@@ -1602,15 +1621,33 @@ struct Pending {
     commit: Lsn,
     /// Where others read `commit` ([`Log::committed_head`]).
     head: Arc<AtomicU64>,
-    queue: std::collections::VecDeque<PendingWrite>,
+    queue: VecDeque<PendingWrite>,
 }
 
 struct PendingWrite {
     lsn: Lsn,
-    record: Option<Committed>,
+    pos: Position,
     append: Append,
     /// The term record commits, but the configuration it replaced did not.
     replaced: bool,
+}
+
+impl PendingWrite {
+    fn deliver(self, committed: &mpsc::UnboundedSender<Committed>) {
+        if let Some(record) = self.append.record {
+            let _ = committed.send(Committed {
+                lsn: self.lsn,
+                pos: self.pos,
+                record,
+            });
+        }
+        let result = if self.replaced {
+            Err(LogError::PromotionTimeout)
+        } else {
+            Ok(self.lsn)
+        };
+        let _ = self.append.done.send(result);
+    }
 }
 
 impl Pending {
@@ -1618,17 +1655,8 @@ impl Pending {
         Pending {
             commit,
             head,
-            queue: std::collections::VecDeque::new(),
+            queue: VecDeque::new(),
         }
-    }
-
-    fn barrier(&mut self, lsn: Lsn, append: Append) {
-        self.queue.push_back(PendingWrite {
-            lsn,
-            record: None,
-            append,
-            replaced: false,
-        });
     }
 
     /// Applies and answers everything through `commit`.
@@ -1641,15 +1669,7 @@ impl Pending {
             let Some(w) = self.queue.pop_front() else {
                 break;
             };
-            if let Some(c) = w.record {
-                let _ = committed.send(c);
-            }
-            let result = if w.replaced {
-                Err(LogError::PromotionTimeout)
-            } else {
-                Ok(w.lsn)
-            };
-            let _ = w.append.done.send(result);
+            w.deliver(committed);
         }
     }
 
@@ -1681,23 +1701,12 @@ async fn write_batch(
     cfg: &LogConfig,
     seg: &mut Segment,
     next_lsn: &mut Lsn,
-    batch: &mut Vec<Append>,
+    batch: &mut Batch,
     committed: &mpsc::UnboundedSender<Committed>,
     mut replicated: Option<&mut (Option<replica::Commits>, Pending)>,
 ) -> Result<(), Stop> {
-    if !batch.iter().any(|a| a.record.is_some()) {
-        let head = next_lsn.saturating_sub(1);
-        for a in batch.drain(..) {
-            match replicated.as_mut() {
-                Some((_, p)) => p.barrier(head, a),
-                None => {
-                    let _ = a.done.send(Ok(head));
-                }
-            }
-        }
-        if let Some((_, p)) = replicated {
-            p.settle(p.commit, committed);
-        }
+    if batch.bytes == 0 {
+        batch.deliver(seg, *next_lsn, committed, replicated.map(|(_, p)| p), false);
         return Ok(());
     }
     let has_entries = *next_lsn > seg.start_lsn;
@@ -1713,33 +1722,15 @@ async fn write_batch(
     }
     let first_lsn = *next_lsn;
     let mut lsn = first_lsn;
-    let mut buf = Vec::new();
-    let mut offsets = Vec::with_capacity(batch.len());
-    let mut records = Vec::with_capacity(batch.len());
-    let mut barriers = Vec::new();
-    for a in batch.drain(..) {
-        let Append {
-            record,
-            done,
-            _admission,
-        } = a;
-        match record {
-            Some(record) => {
-                let at = seg.offset + buf.len() as u64;
-                offsets.push(at);
-                remember_turn(&mut seg.index, &record, at);
-                encode_entry(lsn, &record, &mut buf);
-                lsn += 1;
-                records.push(Append {
-                    record: Some(record),
-                    done,
-                    _admission,
-                });
-            }
-            None => barriers.push((done, lsn.saturating_sub(1))),
+    let mut buf = Vec::with_capacity(batch.bytes);
+    for a in &batch.appends {
+        if let Some(record) = &a.record {
+            remember_turn(&mut seg.index, record, seg.offset + buf.len() as u64);
+            encode_entry(lsn, record, &mut buf);
+            lsn += 1;
         }
     }
-    let written = records.len() as u64;
+    let written = lsn - first_lsn;
     let mut buf = Bytes::from(buf);
     let mut replaced = false;
     if let (Some(r), Some((commits, pending))) = (&cfg.replication, replicated.as_mut()) {
@@ -1757,7 +1748,7 @@ async fn write_batch(
         match reserved {
             Ok(Reservation::Append) => {}
             Ok(Reservation::ReplacePromotion(term)) => {
-                let [a] = records.as_mut_slice() else {
+                let [a] = batch.appends.as_mut_slice() else {
                     return Err("a promotion shared a batch".into());
                 };
                 if !matches!(a.record, Some(Record::ClusterConfig(_))) {
@@ -1774,27 +1765,14 @@ async fn write_batch(
             }
             Err(e) => {
                 // Not the leader any more: nothing was written and no LSN used.
-                let message = e.map(|e| format!("the log may not append: {e}"));
-                for a in records.drain(..) {
-                    let _ = a.done.send(Err(LogError::Stopped(message.clone())));
-                }
-                for (done, _) in barriers.drain(..) {
-                    let _ = done.send(Err(LogError::Stopped(message.clone())));
-                }
-                return Err(message);
+                return Err(e.map(|e| format!("the log may not append: {e}")));
             }
         }
     }
     let len = buf.len() as u64;
     let mut res = seg.file.write_at(seg.offset, buf).await;
     if cfg.mutation == Some(Mutation::AckBeforeFsync) && replicated.is_none() && res.is_ok() {
-        deliver(
-            seg.start_lsn,
-            first_lsn,
-            &offsets,
-            records.drain(..),
-            committed,
-        );
+        batch.deliver(seg, first_lsn, committed, None, false);
     }
     if res.is_ok() {
         let started = env.clock.monotonic();
@@ -1806,85 +1784,58 @@ async fn write_batch(
         );
     }
     if let Err(e) = res {
-        let message = Stop::Failed(format!("log write/fsync failed: {e}"));
-        for a in records.drain(..) {
-            let _ = a.done.send(Err(LogError::Stopped(message.clone())));
-        }
-        for (done, _) in barriers.drain(..) {
-            let _ = done.send(Err(LogError::Stopped(message.clone())));
-        }
-        return Err(message);
+        return Err(Stop::Failed(format!("log write/fsync failed: {e}")));
     }
+    batch.deliver(
+        seg,
+        first_lsn,
+        committed,
+        replicated.map(|(_, p)| p),
+        replaced,
+    );
     seg.offset += len;
     *next_lsn += written;
     kronik_metrics::add("kronik_log_records_appended_total", &[], written);
-    if let Some((_, p)) = replicated {
-        // Held until a majority has it (M16). Barriers wait for the records
-        // queued before them.
-        for (i, mut a) in records.into_iter().enumerate() {
-            let lsn = first_lsn + i as u64;
-            let c = a.record.take().map(|record| Committed {
-                lsn,
-                pos: Position {
-                    segment: seg.start_lsn,
-                    offset: offsets[i],
-                },
-                record,
-            });
-            p.queue.push_back(PendingWrite {
-                lsn,
-                record: c,
-                append: a,
-                replaced,
-            });
-        }
-        for (done, head) in barriers {
-            p.barrier(
-                head,
-                Append {
-                    record: None,
-                    done,
-                    _admission: AppendAdmission::System,
-                },
-            );
-        }
-        let commit = p.commit;
-        p.settle(commit, committed);
-        return Ok(());
-    }
-    deliver(
-        seg.start_lsn,
-        first_lsn,
-        &offsets,
-        records.into_iter(),
-        committed,
-    );
-    for (done, head) in barriers {
-        let _ = done.send(Ok(head));
-    }
     Ok(())
 }
 
-fn deliver(
-    segment: Lsn,
-    first_lsn: Lsn,
-    offsets: &[u64],
-    batch: impl Iterator<Item = Append>,
-    committed: &mpsc::UnboundedSender<Committed>,
-) {
-    for (i, a) in batch.enumerate() {
-        let lsn = first_lsn + i as u64;
-        if let Some(record) = a.record {
-            let _ = committed.send(Committed {
+impl Batch {
+    fn deliver(
+        &mut self,
+        seg: &Segment,
+        mut next_lsn: Lsn,
+        committed: &mpsc::UnboundedSender<Committed>,
+        mut pending: Option<&mut Pending>,
+        replaced: bool,
+    ) {
+        let mut pos = Position {
+            segment: seg.start_lsn,
+            offset: seg.offset,
+        };
+        for append in self.appends.drain(..) {
+            let lsn = if append.record.is_some() {
+                let lsn = next_lsn;
+                next_lsn += 1;
+                lsn
+            } else {
+                next_lsn.saturating_sub(1)
+            };
+            let write = PendingWrite {
                 lsn,
-                pos: Position {
-                    segment,
-                    offset: offsets[i],
-                },
-                record,
-            });
+                pos,
+                append,
+                replaced,
+            };
+            pos.offset += write.append.bytes as u64;
+            if let Some(p) = pending.as_mut() {
+                p.queue.push_back(write);
+            } else {
+                write.deliver(committed);
+            }
         }
-        let _ = a.done.send(Ok(lsn));
+        if let Some(p) = pending {
+            p.settle(p.commit, committed);
+        }
     }
 }
 
