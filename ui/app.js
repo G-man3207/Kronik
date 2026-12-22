@@ -11,7 +11,7 @@
   let controller = null;
   let navGen = 0;
   let navRunning = 0;
-  let pendingMutations = [];
+  const pendingMutations = [];
   let authVersion = 0;
   let oidcEnabled = false;
   let expiryTimer;
@@ -207,7 +207,7 @@
     parent.append(element("p", message, { class: "notice" }));
   }
 
-  function report(error, status = "Operation failed. See the error above.", focus = true) {
+  function report(error, status = error.view ? `Could not load ${error.view}.` : "Operation failed. See the error above.", focus = true) {
     if (error.name === "AbortError") return;
     const box = $("error");
     box.textContent = error.message || "The operation failed.";
@@ -218,6 +218,7 @@
 
   async function perform(action, status) {
     try { await action(); } catch (error) { report(error, status); }
+    revealMutations();
   }
 
   function clearAuth({ keepStatus = false } = {}) {
@@ -407,12 +408,22 @@
 
   function revealMutations() {
     if (!pendingMutations.length || navRunning !== 0) return;
-    const outcomes = pendingMutations.splice(0);
-    const current = $("status").textContent;
-    const note = outcomes.map((item) => item.status).join(" ");
-    const errors = outcomes.filter((item) => item.error);
-    if (errors.length) report(new Error(errors.map((item) => item.error.message).join("\n")));
-    $("status").textContent = current.endsWith("loaded.") ? `${current} ${note}` : note;
+    const box = $("error");
+    const line = $("status");
+    let status = !box.hidden || line.textContent.endsWith("loaded.") ? line.textContent : "";
+    let message = "";
+    for (const outcome of pendingMutations) {
+      status += (status ? " " : "") + outcome.status;
+      if (outcome.error) message += (message ? "\n" : "") + outcome.error.message;
+    }
+    pendingMutations.length = 0;
+    line.textContent = status;
+    if (!message) return;
+    if (box.hidden) {
+      box.textContent = message;
+      box.hidden = false;
+      box.focus();
+    } else box.append("\n", message);
   }
 
   function keepMutation(outcome) {
@@ -1295,10 +1306,12 @@
       else if (view === "deployments") await deploymentsView(signal);
       else if (view === "cluster") await clusterView(signal);
       if (!signal.aborted) $("status").textContent = announcement ?? `${titles[view]} loaded.`;
+    } catch (error) {
+      error.view = titles[view];
+      throw error;
     } finally {
       if (!signal.aborted) content.setAttribute("aria-busy", "false");
       if (navRunning === gen) navRunning = 0;
-      if (gen === navGen) revealMutations();
     }
   }
 
@@ -1341,6 +1354,7 @@
       target = $("error");
     } finally {
       finish(target);
+      revealMutations();
     }
   });
 
@@ -1420,6 +1434,7 @@
       target = $("error");
     } finally {
       finish?.(target);
+      revealMutations();
     }
   }
   $("session-retry-form").addEventListener("submit", (event) => {

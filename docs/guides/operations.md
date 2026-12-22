@@ -719,10 +719,13 @@ A dry-run promote replays the proposal
 on a copy of its own, so it can take a while. The busy mark ends when the
 answer is shown, when the request fails, or when Refresh or a view change
 cancels a dry run. A real approve, promote, or resend is not cancelled by
-Refresh or a view change. If the form is gone when it settles, the loaded
-page says the action completed, failed, or may have been sent, and a
-failure moves focus to the error. A background resend announcement names
-the original dead letter, even if you have since selected another one.
+Refresh or a view change. If the form is gone when it settles, the status
+line says the action completed, failed, or may have been sent. If the new
+view fails to load, the UI shows that error alongside the action's outcome.
+A failed load does not mean the action failed. Check the proposal or Dead
+letters before repeating an unconfirmed action. A failure moves focus to
+the error. A background resend announcement names the original dead letter,
+even if you have since selected another one.
 
 The UI checks that each receipt matches the requested dry-run mode.
 For a real change, it also checks:

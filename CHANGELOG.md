@@ -107,6 +107,12 @@ until the v1.0 compatibility promise takes effect.
   while the node starts, no longer logs `fatal storage failure; the daemon
   must restart` or `a start step failed after a storage failure` while it
   goes on as a follower. A node logs why it stopped once.
+
+- **A failed view load no longer hides a background action in the admin UI
+  (#2616).** If you refresh or switch views while an approval, promotion or
+  resend is pending, the UI reports both the load error and the outcome,
+  including what to check if the reply was lost.
+
 - **Open actor history by kind and key in the admin UI (#2458).** In
   History, enter `cart/u-4821` and press Enter to read that actor's turns
   without paging through the list. Enter just `cart` to filter as before.

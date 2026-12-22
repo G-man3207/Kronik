@@ -108,6 +108,11 @@ const invalidPromotion = {
 };
 const invalidApproval = { ...invalidPromotion, form: 'approve', label: 'Approve proposal' };
 const approval = { proposal_id: 'p-1', diff_hash: 'abc', verified_through_lsn: 1, lsn: 2 };
+const failedRefresh = {
+  recipe: 'refresh-mutation', hash: '#proposals/p-1', hold: true, settle: 'during', leave: 'failed-refresh',
+  session: okSession, proposal: (n) => n === 2 ? unavailable() : okProposal(),
+  promote: () => ({ status: 200, body: { dry_run: false, deployment: { epoch: 2, lsn: 3 } } }),
+};
 
 // reply(n, headers) -> HTTP reply. n is 1-based for that path.
 const cases = [
@@ -155,6 +160,10 @@ const cases = [
   { name: 'promote-refresh-invalid-receipt', recipe: 'refresh-mutation', hash: '#proposals/p-1', hold: true, settle: 'during', outcome: 'invalid', leave: 'refresh', session: okSession, proposal: okProposal, promote: () => ({ status: 200, body: { dry_run: false } }) },
   { name: 'promote-hash-failed', recipe: 'refresh-mutation', hash: '#proposals/p-1', hold: true, settle: 'after', outcome: 'failed', leave: 'hash', session: () => okSession(), proposal: () => okProposal(), actors: () => okActors(), promote: () => fail(500, 'UNAVAILABLE', 'Synthetic promote failure.') },
   { name: 'promote-refresh-lost', recipe: 'refresh-mutation', hash: '#proposals/p-1', hold: true, settle: 'during', outcome: 'lost', leave: 'refresh', session: () => okSession(), proposal: () => okProposal(), promote: () => ({ status: 200, body: { dry_run: false } }) },
+  { ...failedRefresh, name: 'promote-completed-refresh-fails', outcome: 'completed' },
+  { ...failedRefresh, name: 'promote-refused-refresh-fails', outcome: 'failed', promote: () => policy('POLICY_DENIED') },
+  { ...failedRefresh, name: 'promote-lost-refresh-fails', outcome: 'lost' },
+  { ...failedRefresh, name: 'promote-lost-after-refresh-fails', outcome: 'lost', settle: 'after' },
   { name: 'promote-dry-refresh', recipe: 'refresh-mutation', hash: '#proposals/p-1', hold: true, settle: 'after', outcome: 'dry', leave: 'refresh', session: () => okSession(), proposal: () => okProposal(), promote: () => ({ status: 200, body: { dry_run: true } }) },
   { name: 'promote-real-failed', recipe: 'real-failed', hash: '#proposals/p-1', code: 'UNAVAILABLE', session: () => okSession(), proposal: () => okProposal(), promote: () => fail(500, 'UNAVAILABLE', 'Synthetic real failure.') },
   { name: 'promote-real-stale', recipe: 'real-failed', hash: '#proposals/p-1', code: 'PROPOSAL_STALE', session: () => okSession(), proposal: (n) => n === 1 ? okProposal() : proposal('stale'), promote: () => fail(409, 'PROPOSAL_STALE', 'The deployed code changed.') },
@@ -560,9 +569,10 @@ async function run() {
     assertPending(result);
     if (detail.leave === 'hash') location.hash = '#history';
     else document.getElementById('refresh-button').click();
-    const loadedText = detail.leave === 'hash' ? 'History loaded.' : 'Proposals loaded.';
+    const viewFails = detail.leave === 'failed-refresh';
+    const viewStatus = viewFails ? 'Could not load Proposals.' : detail.leave === 'hash' ? 'History loaded.' : 'Proposals loaded.';
     if (detail.settle === 'during') await held('proposal');
-    else await waitFor(() => document.getElementById('status').textContent.includes(loadedText), 'loaded before release');
+    else await waitFor(() => document.getElementById('status').textContent.includes(viewStatus), 'view settled before release');
     await release();
     await waitFor(() => result.getAttribute('aria-busy') === 'false', 'replaced result still busy');
     if (detail.settle === 'during') {
@@ -579,9 +589,18 @@ async function run() {
       const phrase = detail.outcome === 'completed' ? 'Promote proposal completed.' : detail.outcome === 'failed' ? 'Promote proposal failed.' : 'Promote proposal may have been sent.';
       await waitFor(() => {
         const text = document.getElementById('status').textContent;
-        return text.includes(phrase) && text.includes(loadedText);
+        return text.includes(phrase) && text.includes(viewStatus);
       }, 'outcome');
-      if (detail.outcome === 'completed') assert(errorBox().hidden, 'success showed an error');
+      if (viewFails) {
+        assert(!errorBox().hidden && document.activeElement === errorBox(), 'load error not visible and focused');
+        assert(errorBox().textContent.includes('Synthetic load failure.'), 'lost the load failure');
+        if (detail.outcome === 'failed') assert(errorBox().textContent.includes('POLICY_DENIED'), 'lost the promotion refusal');
+        if (detail.outcome === 'lost') assertLost('Promote proposal', 'Refresh this proposal to see its status.');
+        await accessible();
+        refresh().click();
+        await waitFor(() => document.getElementById('status').textContent === 'Proposals loaded.', 'retry repeated the outcome');
+        assert(errorBox().hidden, 'retry left a stale error');
+      } else if (detail.outcome === 'completed') assert(errorBox().hidden, 'success showed an error');
       else {
         const needle = detail.outcome === 'failed' ? 'UNAVAILABLE' : 'may have been sent';
         await waitFor(() => document.activeElement === errorBox() && errorBox().textContent.includes(needle), 'focused error');
