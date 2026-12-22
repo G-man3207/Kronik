@@ -2,7 +2,7 @@ A secret handle refers to a secret by its name. The guest names the secret in a 
 
 `kronik secret set` reads the value from stdin and never shows it again:
 
-    kronik secret set <name>
+    kronik secret set <name> --reason "rotate the service credential"
     kronik secret list
 
 See also: `capability`, `effect`.
