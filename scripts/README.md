@@ -10,7 +10,7 @@ check below runs from the repository root; the tool requirements are in
 | Script | Purpose |
 | --- | --- |
 | `ci.sh` | Runs the CI steps locally, with the same commands as `ci.yml` |
-| `cargo-test-ran.sh` | `cargo-test-ran.sh [FILTER [ARGS...]]` runs `cargo test --locked ARGS FILTER` and requires a passing test matching `FILTER`. Without arguments it runs the whole project and requires at least one passing test (`ci.sh foreign`, `sdks` and `ts`). |
+| `cargo-test-ran.sh` | `cargo-test-ran.sh [FILTER [ARGS...]]` runs `cargo test --locked ARGS FILTER` and requires a passing test matching `FILTER`. Without arguments it runs the whole project and requires at least one passing test (`ci.sh examples`, `foreign`, `sdks` and `ts`). |
 | `go-test-ran.sh` | `go-test-ran.sh [-run NAME[\|NAME...]] [ARGS...]` runs `go test -v -count=1 ARGS` without reusing cached test results. With names it runs `-run '^(NAME\|...)$'` and requires every named test to pass; otherwise at least one test must pass. Any skip fails the check (`ci.sh sdks`). |
 | `unittest-ran.sh` | `unittest-ran.sh [ARGS...]` runs `python3 -m unittest discover ARGS` and fails unless it ran a test and skipped none: a skip exits 0, and before Python 3.12 so does a discovery that finds no test (`ci.sh sdks` and `action`) |
 | `lib.sh` | Shell helpers that the other scripts and the demos source |
