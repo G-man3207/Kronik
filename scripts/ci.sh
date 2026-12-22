@@ -386,6 +386,7 @@ step_sdks() {
 step_dst() {
     cargo test --locked --release -p kronik-sim --test dst -- --seeds 0..200 --twice
     cargo test --locked --release -p kronik-sim --test dst -- --seeds 0..200 --scenario rebuild --twice
+    cargo test --locked --release -p kronik-sim --test dst -- --seeds 0..200 --scenario sql --twice
     cargo test --locked --release -p kronik-sim --test dst -- --seeds 0..200 --scenario blobs --twice
     cargo test --locked --release -p kronik-sim --test dst -- --seeds 0..200 --scenario allocator --twice
     cargo test --locked --release -p kronik-sim --test dst -- --seeds 0..200 --scenario secret-outage --twice

@@ -29,7 +29,6 @@ use std::time::Duration;
 
 use kronik_core::authority::AuthLease;
 use kronik_core::ids::hex;
-use kronik_gateway::HttpRequest;
 use kronik_privacy::secret_backend::config::{Definition, Settings};
 use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
@@ -258,29 +257,6 @@ impl World {
     fn set_secret_phase(&self, phase: Phase) {
         self.st().secrets.phase = phase;
         self.event(format!("secret phase {phase:?}"));
-    }
-
-    /// One request through the gateway, once; the status and the body, or
-    /// `None` when there was no answer.
-    async fn ask(&self, path: String, idem: &str, body: Vec<u8>) -> Option<(u16, String)> {
-        let conn = self.st().conn.clone()?;
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let req = HttpRequest {
-            method: "POST".into(),
-            path,
-            query: String::new(),
-            headers: vec![("Idempotency-Key".into(), idem.to_owned())],
-            body,
-            peer: None,
-        };
-        conn.send((req, tx)).ok()?;
-        match self.clock_timeout(Duration::from_secs(60), rx).await {
-            Some(Ok(resp)) => Some((
-                resp.status,
-                String::from_utf8_lossy(&resp.body).into_owned(),
-            )),
-            _ => None,
-        }
     }
 
     pub(super) async fn secret_client(self: Arc<Self>, client: usize) {

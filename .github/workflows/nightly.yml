@@ -440,6 +440,8 @@ jobs:
       # start's recovered state against a rebuild from the log.
       - name: DST, rebuild workload
         run: TMPDIR="$RUNNER_TEMP" scripts/dst.sh 0..10000 "$(nproc)" --scenario rebuild --twice
+      - name: DST, independent SQL recovery
+        run: TMPDIR="$RUNNER_TEMP" scripts/dst.sh 0..10000 "$(nproc)" --scenario sql --twice
       # Blobs (M25, M26 §14): writers, streamed effects, the collector,
       # full-store windows and targeted crashes.
       - name: DST, blob workload
