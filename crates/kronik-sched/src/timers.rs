@@ -13,6 +13,8 @@ use std::time::Duration;
 
 use kronik_core::ids::ActorRef;
 
+pub(super) const TIMER_BATCH: usize = 64;
+
 /// The present on both clocks the wheel reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Now {
@@ -26,7 +28,8 @@ pub(crate) struct Now {
 #[derive(Default)]
 pub(crate) struct Wheel {
     due: BTreeSet<(u64, ActorRef, u64)>,
-    deadlines: BTreeSet<(Duration, ActorRef, u64)>,
+    deadlines: BTreeSet<(Duration, u64, ActorRef, u64)>,
+    elapsed: BTreeSet<(u64, ActorRef, u64)>,
     /// Each timer's due time and monotonic deadline.
     by_id: BTreeMap<(ActorRef, u64), (u64, Duration)>,
     firing: BTreeSet<(ActorRef, u64)>,
@@ -44,9 +47,15 @@ impl Wheel {
         self.remove(&actor, id);
         let left = Duration::from_millis(due.saturating_sub(now.logical_ms));
         let deadline = now.monotonic.saturating_add(left);
-        self.due.insert((due, actor.clone(), id));
-        self.deadlines.insert((deadline, actor.clone(), id));
+        if !self.firing.contains(&(actor.clone(), id)) {
+            self.index(actor.clone(), id, due, deadline);
+        }
         self.by_id.insert((actor, id), (due, deadline));
+    }
+
+    fn index(&mut self, actor: ActorRef, id: u64, due: u64, deadline: Duration) {
+        self.due.insert((due, actor.clone(), id));
+        self.deadlines.insert((deadline, due, actor, id));
     }
 
     /// The due time of a timer still on the wheel, not one only firing.
@@ -57,7 +66,9 @@ impl Wheel {
     pub fn remove(&mut self, actor: &ActorRef, id: u64) {
         if let Some((due, deadline)) = self.by_id.remove(&(actor.clone(), id)) {
             self.due.remove(&(due, actor.clone(), id));
-            self.deadlines.remove(&(deadline, actor.clone(), id));
+            if !self.deadlines.remove(&(deadline, due, actor.clone(), id)) {
+                self.elapsed.remove(&(due, actor.clone(), id));
+            }
         }
     }
 
@@ -65,43 +76,46 @@ impl Wheel {
     /// An id already firing is a later schedule of that id, not this wait:
     /// [`Wheel::done`] wakes the loop when the taken fire finishes.
     pub fn next_wait(&self, now: Now) -> Option<Duration> {
+        if !self.elapsed.is_empty() {
+            return Some(Duration::ZERO);
+        }
         let logical = self
             .due
-            .iter()
-            .find(|(_, actor, id)| !self.firing.contains(&(actor.clone(), *id)))
+            .first()
             .map(|(due, _, _)| Duration::from_millis(due.saturating_sub(now.logical_ms)));
         let monotonic = self
             .deadlines
-            .iter()
-            .find(|(_, actor, id)| !self.firing.contains(&(actor.clone(), *id)))
-            .map(|(deadline, _, _)| deadline.saturating_sub(now.monotonic));
+            .first()
+            .map(|(deadline, ..)| deadline.saturating_sub(now.monotonic));
         logical.into_iter().chain(monotonic).min()
     }
 
-    /// Timers due at `now` by either clock, in order of due time, moved to
-    /// the firing set. An id already firing stays on the wheel: that entry
-    /// is a later schedule, not this fire.
+    /// One batch of work in due order. After a clock step, elapsed deadlines
+    /// can be in a different order. Stage them by due time before taking any
+    /// of them; `next_wait` stays zero while there is more work.
     pub fn take_due(&mut self, now: Now) -> Vec<(ActorRef, u64, u64)> {
-        let mut ready: BTreeSet<(u64, ActorRef, u64)> = self
-            .due
-            .iter()
-            .take_while(|(due, _, _)| *due <= now.logical_ms)
-            .cloned()
-            .collect();
-        for (_, actor, id) in self
-            .deadlines
-            .iter()
-            .take_while(|(deadline, _, _)| *deadline <= now.monotonic)
-        {
-            if let Some((due, _)) = self.by_id.get(&(actor.clone(), *id)) {
-                ready.insert((*due, actor.clone(), *id));
-            }
-        }
         let mut out = Vec::new();
-        for (due, actor, id) in ready {
-            if self.take(&actor, id) {
-                out.push((actor, id, due));
-            }
+        for _ in 0..TIMER_BATCH {
+            let next =
+                if let Some(timer) = self.due.first().filter(|(due, ..)| *due <= now.logical_ms) {
+                    timer
+                } else if self
+                    .deadlines
+                    .first()
+                    .is_some_and(|(at, ..)| *at <= now.monotonic)
+                {
+                    if let Some((_, due, actor, id)) = self.deadlines.pop_first() {
+                        self.elapsed.insert((due, actor, id));
+                    }
+                    continue;
+                } else if let Some(timer) = self.elapsed.first() {
+                    timer
+                } else {
+                    break;
+                };
+            let (due, actor, id) = next.clone();
+            self.take(&actor, id);
+            out.push((actor, id, due));
         }
         out
     }
@@ -148,8 +162,14 @@ impl Wheel {
     /// The timer's turn finished (or was skipped). True when a later
     /// schedule of the same id is still on the wheel.
     pub fn done(&mut self, actor: &ActorRef, id: u64) -> bool {
-        self.firing.remove(&(actor.clone(), id));
-        self.by_id.contains_key(&(actor.clone(), id))
+        let key = (actor.clone(), id);
+        if self.firing.remove(&key)
+            && let Some(&(due, deadline)) = self.by_id.get(&key)
+        {
+            self.index(key.0, id, due, deadline);
+            return true;
+        }
+        false
     }
 }
 
@@ -233,6 +253,27 @@ mod tests {
             vec![(a.clone(), 1, 50), (b.clone(), 2, 60)]
         );
         assert!(w.take_due(at(1_000, 10_000)).is_empty());
+    }
+
+    #[test]
+    fn batches_order_elapsed_deadlines_even_when_the_earliest_due_expires_last() {
+        let a = ActorRef::parse("t/a").unwrap();
+        let mut w = Wheel::default();
+        let count = 2 * TIMER_BATCH as u64 + 1;
+        for id in 1..=count {
+            w.add(a.clone(), id, 2 * count + id, at(2 * id, 0));
+        }
+        let now = at(2 * count, 2 * count);
+        assert!(w.take_due(now).is_empty());
+        assert_eq!(w.elapsed.len(), TIMER_BATCH);
+        let mut fired = Vec::new();
+        while w.next_wait(now) == Some(Duration::ZERO) {
+            let batch = w.take_due(now);
+            assert!(batch.len() <= TIMER_BATCH);
+            fired.extend(batch.into_iter().map(|(_, id, _)| id));
+        }
+        assert_eq!(fired, (1..=count).collect::<Vec<_>>());
+        assert_eq!(w.next_wait(now), None);
     }
 
     /// #228: a schedule after take keeps its due until the taken fire is done.

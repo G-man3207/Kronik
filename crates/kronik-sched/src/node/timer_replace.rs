@@ -13,6 +13,7 @@ use kronik_core::error::ErrorCode;
 use kronik_core::ids::ActorRef;
 use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
+use prost::Message as _;
 
 use super::{Node, Queued};
 use crate::secrets::recovery::compensation;
@@ -175,7 +176,7 @@ fn count_reads(node: &Node) -> Arc<AtomicUsize> {
 }
 
 #[test]
-fn a_restart_loads_future_deadlines_without_reading_messages_or_causal_keys() {
+fn restart_and_rebase_load_future_deadlines_without_reading_messages_or_causal_keys() {
     const FAR: u64 = 1 << 62;
     const COUNT: u32 = 128;
     let dir = tempfile::tempdir().unwrap();
@@ -225,6 +226,9 @@ fn a_restart_loads_future_deadlines_without_reading_messages_or_causal_keys() {
             }
         }
         assert_eq!(reads.load(Ordering::Relaxed), 0);
+        node.reload_after_rebase().unwrap();
+        assert_eq!(reads.load(Ordering::Relaxed), 0);
+        assert_eq!(super::lock(&node.wheel).due(&actor, u64::MAX), Some(FAR));
         let db = node.store().db();
         assert!(
             db.timer_at("counter", "a", u64::MAX, FAR)
@@ -277,9 +281,13 @@ async fn firing_one_timer_reads_only_its_message() {
         assert_eq!(listed[0].timer_id, due.timer_id);
         assert_eq!(reads.swap(0, Ordering::Relaxed), listed.len());
 
-        node.fire_timer(actor.clone(), due.timer_id, due.due_ms + 1);
-        assert_eq!(reads.load(Ordering::Relaxed), 0);
-        node.fire_timer(actor.clone(), due.timer_id, due.due_ms);
+        let switch = node.gate.switch().await;
+        node.push_local(actor.clone(), Queued::Timer(due.timer_id, due.due_ms + 1));
+        node.push_local(actor.clone(), Queued::Timer(due.timer_id, due.due_ms));
+        until(&node, "the timer read", || {
+            reads.load(Ordering::Relaxed) != 0
+        })
+        .await;
         assert_eq!(
             reads.swap(0, Ordering::Relaxed),
             1,
@@ -290,6 +298,7 @@ async fn firing_one_timer_reads_only_its_message() {
             .conn()
             .execute_batch("DROP VIEW temp.timers")
             .unwrap();
+        drop(switch);
 
         until(&node, "the timer turn", || node.actors_idle()).await;
         let record = node.read_record(node.applied_lsn()).await.unwrap().unwrap();
@@ -307,6 +316,81 @@ async fn firing_one_timer_reads_only_its_message() {
         );
         assert_eq!(kv(&node, "a", "stored").as_deref(), Some(&b"ready"[..]));
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_stalled_actor_queues_no_timer_payload_bytes_across_batches_and_rebase() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = NodeConfig {
+        concurrency: 1,
+        ..NodeConfig::default()
+    };
+    let node = start_local(env(), dir.path(), config).await.unwrap();
+    node.deploy(
+        &std::fs::read(COUNTER).unwrap(),
+        audit(),
+        false,
+        node.local_operator_authority().unwrap(),
+    )
+    .await
+    .unwrap();
+    let a = ActorRef::parse("counter/a").unwrap();
+    let count = 2 * crate::timers::TIMER_BATCH + 1;
+    let body = "x".repeat(64 << 10);
+    let timers = (1..=count as u64)
+        .rev()
+        .map(|id| pb::TimerOp {
+            ordinal: id as u32,
+            ..schedule(id, id, "increment", &body)
+        })
+        .collect();
+    node.commit(turn("burst", "a", 1, timers)).await.unwrap();
+    let drain = node.drain(Duration::from_secs(5)).await.unwrap();
+    let reads = count_reads(&node);
+    node.store()
+        .db()
+        .conn()
+        .execute_batch(
+            "CREATE TEMP VIEW timers AS SELECT kind, key, timer_id, due_ms, \
+             count_read(msg) AS msg, count_read(causal) AS causal, lsn FROM main.timers",
+        )
+        .unwrap();
+    for id in (1..=count as u64).rev() {
+        arm(&node, &a, id, id);
+    }
+    until(&node, "the timer burst", || node.queued_jobs(&a) == count).await;
+    let check_queue = || {
+        let actors = super::lock(&node.actors);
+        let queue = &actors[&a].queue;
+        assert_eq!(queue.len(), count);
+        let bytes: usize = queue
+            .iter()
+            .filter_map(Queued::ready)
+            .map(|job| job.input.encoded_len())
+            .sum();
+        assert_eq!(bytes, 0, "queued timer payload bytes");
+        assert_eq!(reads.load(Ordering::Relaxed), 0);
+    };
+    check_queue();
+    node.reload_after_rebase().unwrap();
+    check_queue();
+    let permit = node.permits.acquire().await.unwrap();
+    drop(drain);
+    until(&node, "the worker waiting for a permit", || {
+        node.queued_jobs(&a) == count - 1
+    })
+    .await;
+    assert_eq!(reads.load(Ordering::Relaxed), 0);
+    node.store()
+        .db()
+        .conn()
+        .execute_batch("DROP VIEW temp.timers")
+        .unwrap();
+    drop(permit);
+    until(&node, "all timer turns", || node.actors_idle()).await;
+    assert_eq!(kv(&node, "a", "n").unwrap(), count.to_string().as_bytes());
+    let fired = timer_fires(&node).await;
+    assert!(fired.iter().map(|(_, _, due)| *due).eq(1..=count as u64));
 }
 
 /// Rescheduling timer 7 after it has been taken, but before its turn runs,
@@ -387,7 +471,7 @@ async fn a_queued_fire_does_not_delete_a_later_schedule() {
 /// (the window after recovered turns are queued) reschedules
 /// timer 7 and cancels timer 8, the way a recovered turn does. The wheel
 /// must keep the new due. Filling it from the rows read at the top of start
-/// puts 7 back at the old due, and `fire_timer` drops the mismatch.
+/// puts 7 back at the old due, and the worker drops the mismatch.
 #[test]
 fn a_recovered_reschedule_is_not_replaced_by_the_startup_snapshot() {
     const FAR: u64 = 1 << 62;
@@ -676,6 +760,7 @@ fn queued(node: &Node, actor: &ActorRef) -> Vec<String> {
                     let loaded;
                     let job = match queued {
                         Queued::Ready(job) => job.as_ref(),
+                        Queued::Timer(_, due) => return format!("timer@{due}"),
                         Queued::Mailbox(id) => {
                             loaded = node.load_mailbox(id).unwrap();
                             &loaded
