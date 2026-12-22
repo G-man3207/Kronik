@@ -127,7 +127,7 @@ impl Node {
         request.idempotency_key.clear();
         request.idempotency_header = None;
         request.request_hash.clear();
-        let root = random_id(&self.env);
+        let root = random_id(&self.env)?;
         let id = kronik_proto::connection::id_for_root(&root);
         let route = request.route.clone();
         self.hub.register(
@@ -207,7 +207,7 @@ impl Node {
         } else {
             self.check_running()?;
         }
-        let root = random_id(&self.env);
+        let root = random_id(&self.env)?;
         let input = pb::Input {
             kind: Some(pb::input::Kind::Connection(input)),
         };

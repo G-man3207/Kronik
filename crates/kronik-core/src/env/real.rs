@@ -20,8 +20,8 @@ use bytes::Bytes;
 use tokio::runtime::Handle;
 
 use crate::env::{
-    BoxFuture, Clock, EntropySource, File, Fs, HttpRequest, HttpResponse, Net, NetError, OpenMode,
-    Process, ProcessRunner, ProcessSpec, Spawner,
+    BoxFuture, Clock, EntropyError, EntropySource, File, Fs, HttpRequest, HttpResponse, Net,
+    NetError, OpenMode, Process, ProcessRunner, ProcessSpec, Spawner,
 };
 
 #[cfg(target_os = "linux")]
@@ -75,11 +75,8 @@ impl Spawner for RealSpawner {
 pub struct RealEntropy;
 
 impl EntropySource for RealEntropy {
-    fn fill(&self, buf: &mut [u8]) {
-        // The OS CSPRNG failing is unrecoverable for seeds and ids.
-        if let Err(e) = getrandom::fill(buf) {
-            panic!("OS entropy unavailable: {e}");
-        }
+    fn fill(&self, buf: &mut [u8]) -> Result<(), EntropyError> {
+        getrandom::fill(buf).map_err(|_| EntropyError)
     }
     fn sign_rs256(&self, pkcs8: &[u8], message: &[u8]) -> Result<Vec<u8>, String> {
         let key =

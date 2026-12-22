@@ -559,9 +559,11 @@ async fn pending_messages_are_masked_and_an_intervening_erasure_tombstones_the_i
     m.sent_logical_time_ms = 1;
     let mut sent = Record::TurnRecord(sender);
     let mut received = Record::TurnRecord(receiver);
-    sealer.seal_record(&mut sent, &|b| b.fill(3), 1).unwrap();
     sealer
-        .seal_record(&mut received, &|b| b.fill(4), 3)
+        .seal_record(&mut sent, &crate::privacy::fill(3), 1)
+        .unwrap();
+    sealer
+        .seal_record(&mut received, &crate::privacy::fill(4), 3)
         .unwrap();
     let mut erasure = None;
     for erased in [false, true] {

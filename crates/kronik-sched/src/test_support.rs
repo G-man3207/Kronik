@@ -1,8 +1,10 @@
 //! Helpers the unit-test modules of this crate share.
 
 use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use kronik_core::env::Env;
+use kronik_core::env::{EntropyError, EntropySource, Env};
 use kronik_proto::log::v1 as pb;
 
 #[path = "../tests/common/revocable.rs"]
@@ -42,6 +44,36 @@ where
 /// The real environment on the current runtime.
 pub(crate) fn env() -> Env {
     Env::real(tokio::runtime::Handle::current())
+}
+
+pub(crate) struct FailOnce {
+    source: Arc<dyn EntropySource>,
+    pub size: AtomicUsize,
+}
+
+impl EntropySource for FailOnce {
+    fn fill(&self, buf: &mut [u8]) -> Result<(), EntropyError> {
+        if !buf.is_empty()
+            && self
+                .size
+                .compare_exchange(buf.len(), 0, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            buf.fill(1);
+            return Err(EntropyError);
+        }
+        self.source.fill(buf)
+    }
+}
+
+pub(crate) fn entropy_fault() -> (Env, Arc<FailOnce>) {
+    let mut env = env();
+    let fault = Arc::new(FailOnce {
+        source: env.entropy.clone(),
+        size: AtomicUsize::new(0),
+    });
+    env.entropy = fault.clone();
+    (env, fault)
 }
 
 /// Runs `future` on a runtime of its own, then drops the runtime with

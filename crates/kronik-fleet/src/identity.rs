@@ -7,6 +7,8 @@ use zeroize::Zeroizing;
 
 use kronik_core::env::EntropySource;
 
+use crate::enrollment::FleetError;
+
 /// An Ed25519 key from a 32-byte seed (PKCS#8 v1).
 pub fn ed25519_key(seed: &[u8; 32]) -> Result<KeyPair, rcgen::Error> {
     const PKCS8_PREFIX: [u8; 16] = [
@@ -31,11 +33,11 @@ impl std::fmt::Debug for LeafKeys {
 }
 
 impl LeafKeys {
-    pub fn generate(entropy: &dyn EntropySource) -> Result<LeafKeys, rcgen::Error> {
+    pub fn generate(entropy: &dyn EntropySource) -> Result<LeafKeys, FleetError> {
         let mut seed = Zeroizing::new([0; 32]);
-        entropy.fill(&mut *seed);
+        entropy.fill(&mut *seed)?;
         Ok(LeafKeys {
-            key: ed25519_key(&seed)?,
+            key: ed25519_key(&seed).map_err(|_| FleetError::Invalid("local leaf generation"))?,
         })
     }
 

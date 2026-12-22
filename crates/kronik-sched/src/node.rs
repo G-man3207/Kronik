@@ -2028,8 +2028,8 @@ impl Node {
                 continue;
             };
             let mut admitted_timer = None;
-            let job = match job {
-                Queued::Ready(job) => *job,
+            let (job, pending) = match job {
+                Queued::Ready(job) => (*job, None),
                 Queued::Timer(id, due_ms) => {
                     let Ok(permit) = self.permits.acquire().await else {
                         self.hold_actor(&actor);
@@ -2041,10 +2041,10 @@ impl Node {
                         continue;
                     };
                     admitted_timer = Some(permit);
-                    job
+                    (job, Some(Queued::Timer(id, due_ms)))
                 }
                 Queued::Mailbox(id) => match self.load_mailbox(&id) {
-                    Ok(job) => job,
+                    Ok(job) => (job, Some(Queued::Mailbox(id))),
                     Err(e) => {
                         self.stop(format!("reading a queued mailbox message: {e}"));
                         let _dropped = lock(&self.actors).remove(&actor);
@@ -2226,6 +2226,22 @@ impl Node {
                     &mut progress,
                 ))
                 .await;
+            }
+            if let Some(pending) = pending
+                && !progress.may_have_run
+                && !progress.begun
+                && let Err(error) = &result
+                && error.code == ErrorCode::Unavailable
+                && self.fatal().is_none()
+            {
+                tracing::warn!(%actor, %error, "retrying setup of a pending message or timer");
+                drop(progress);
+                if let Some(slot) = lock(&self.actors).get_mut(&actor) {
+                    slot.queue.push_front(pending);
+                }
+                self.gate.turn_ended();
+                self.env.clock.sleep(Duration::from_secs(1)).await;
+                continue;
             }
             // A terminal record, including a failed turn, returns Ok. Any
             // error after TurnBegin leaves this input first at the next
@@ -3379,8 +3395,8 @@ impl Node {
                     )
                 }
                 None => (
-                    random_id(&self.env),
-                    self.env.random_bytes::<32>(),
+                    random_id(&self.env)?,
+                    self.env.random_bytes::<32>()?,
                     self.logical_time(parent_time),
                     epoch,
                     kind.program.clone(),
@@ -4374,7 +4390,7 @@ impl Node {
             output: None,
         };
         let record = pb::TurnRecord {
-            execution_id: random_id(&self.env),
+            execution_id: random_id(&self.env)?,
             actor: Some(actor.to_pb()),
             code_hash: kind.map(|k| k.hash.0.to_vec()).unwrap_or_default(),
             engine_version: kronik_runtime::ENGINE_VERSION.into(),
@@ -5016,7 +5032,7 @@ impl Node {
         if dry_run {
             return Ok(None);
         }
-        let root = random_id(&self.env);
+        let root = random_id(&self.env)?;
         let subject = body_subject(Some(&msg));
         let input = pb::Input {
             kind: Some(pb::input::Kind::Message(pb::MessageInput {
@@ -5084,6 +5100,7 @@ impl Node {
                 return Ok(None);
             }
             self.hold_resend().await;
+            let root = random_id(&self.env)?;
             if !lock(&self.resending).insert(lsn) {
                 return Err(ApiError::new(
                     ErrorCode::DeadLetterAlreadyResent,
@@ -5094,7 +5111,6 @@ impl Node {
             input.resend_of = id.to_string();
             input.audit = Some(audit);
             let subject = kronik_proto::connection::input_subject(&input);
-            let root = random_id(&self.env);
             let rx = self.start_root(
                 dl.actor,
                 root.clone(),
@@ -5123,13 +5139,13 @@ impl Node {
             return Ok(None);
         }
         self.hold_resend().await;
+        let root = random_id(&self.env)?;
         if !lock(&self.resending).insert(lsn) {
             return Err(ApiError::new(
                 ErrorCode::DeadLetterAlreadyResent,
                 format!("dead letter {id} is being resent"),
             ));
         }
-        let root = random_id(&self.env);
         let subject = body_subject(Some(&msg));
         let input = pb::Input {
             kind: Some(pb::input::Kind::Message(pb::MessageInput {

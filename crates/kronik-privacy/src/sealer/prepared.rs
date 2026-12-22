@@ -22,8 +22,8 @@ impl Sealer {
         })?;
         let mut fresh = Zeroizing::new([0u8; 32]);
         let mut nonce = [0u8; 24];
-        fill(&mut fresh[..]);
-        fill(&mut nonce);
+        fill(&mut fresh[..])?;
+        fill(&mut nonce)?;
         let (revision, key) = match ks.plain_source_key_at_revision(
             subject,
             expected_erasure_floor,
@@ -69,7 +69,7 @@ impl Sealer {
         })?;
         ks.with_current_prepared(prepared, || {
             let mut nonce = [0_u8; 24];
-            fill(&mut nonce);
+            fill(&mut nonce)?;
             let sealed = prepared.seal(nonce, &plain)?;
             value.value = Some(pb::sealable::Value::Sealed(pb::Sealed {
                 key_version: sealed.key_version,

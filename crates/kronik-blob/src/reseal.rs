@@ -9,7 +9,6 @@ use std::io;
 
 use bytes::Bytes;
 use kronik_core::env::{BoxFuture, OpenMode};
-use kronik_core::ids::hex;
 
 use crate::format::{
     FrameKey, HEADER_LEN, Header, PLAIN_OVERHEAD, frame_count, open_plain_frame, seal_frame,
@@ -104,11 +103,8 @@ impl BlobStore {
         if len != plain.file_len() {
             return Err(corrupt(format!("{len} bytes, not {}", plain.file_len())));
         }
-        let nonce_prefix = self.env.random_bytes::<16>();
-        let part = self
-            .root(space)
-            .join("tmp")
-            .join(format!("{}.part", hex(&self.env.random_bytes::<8>())));
+        let nonce_prefix = self.env.random_bytes::<16>()?;
+        let part = self.part_path_in(space)?;
         let target = fs
             .open(part.clone(), OpenMode::ReadWriteCreate)
             .await

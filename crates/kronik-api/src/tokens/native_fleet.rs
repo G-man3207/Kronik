@@ -9,7 +9,7 @@ impl TokenStore {
         name: &str,
         scopes: BTreeSet<Scope>,
         mut audit: kronik_proto::log::v1::Audit,
-        dry_run: bool,
+        random: Zeroizing<[u8; 32]>,
         fleet: Option<FleetToken>,
         authority: kronik_core::authority::AuthLease,
     ) -> Result<(TokenMeta, Option<String>), ApiError> {
@@ -26,10 +26,7 @@ impl TokenStore {
             },
             fleet,
         )?;
-        if dry_run {
-            return Ok((meta, None));
-        }
-        let secret = new_secret(node.env().random_bytes::<32>());
+        let secret = new_secret(*random);
         let digest = hash(&secret);
         node.record_audit_event_authorized(
             "token.create",

@@ -433,7 +433,7 @@ impl Stream {
         original.check()?;
         let current = self.cursors.get(self.name.as_ref()).unwrap_or_default();
         let generation = loop {
-            let generation = node.env().random_bytes();
+            let generation = node.env().random_bytes()?;
             if generation != [0; 16]
                 && generation != current.generation()
                 && current

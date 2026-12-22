@@ -1319,6 +1319,32 @@ async fn preview_plan_does_not_network_or_prepare_durable_enrollment() {
 }
 
 #[tokio::test]
+async fn entropy_failure_during_enrollment_leaves_no_client_key() {
+    use kronik_core::env::{EntropyError, EntropySource};
+
+    struct FailSecond(AtomicBool);
+    impl EntropySource for FailSecond {
+        fn fill(&self, bytes: &mut [u8]) -> Result<(), EntropyError> {
+            bytes.fill(1);
+            if self.0.swap(true, Ordering::SeqCst) {
+                return Err(EntropyError);
+            }
+            Ok(())
+        }
+    }
+
+    let (mut env, client, _, record, directory) = setup().await;
+    let key = directory.path().join("identity/client.key");
+    std::fs::remove_file(&key).unwrap();
+    env.entropy = Arc::new(FailSecond(AtomicBool::new(false)));
+    assert!(matches!(
+        EnrollmentRecord::prepare(&env, &client, record.plan, 2).await,
+        Err(FleetError::Entropy(_))
+    ));
+    assert!(!key.exists());
+}
+
+#[tokio::test]
 async fn revoke_during_dispatch_stops_reply_without_claiming_rollback() {
     let (env, client, network, record, _dir) = setup().await;
     network.socket.pending_recv.store(true, Ordering::SeqCst);

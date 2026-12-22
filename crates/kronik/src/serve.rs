@@ -1395,7 +1395,7 @@ async fn record_restore(
         let missing = saved.is_none();
         let old = saved.unwrap_or_default();
         let generation = loop {
-            let generation = node.env().random_bytes();
+            let generation = node.env().random_bytes()?;
             if generation != [0; 16]
                 && generation != old.generation()
                 && old

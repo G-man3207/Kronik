@@ -476,13 +476,10 @@ impl BlobStore {
             ));
         }
         self.prepare(&space).await?;
-        let planned = self
-            .root(&space)
-            .join("tmp")
-            .join(format!("{}.part", hex(&self.env.random_bytes::<8>())));
+        let planned = self.part_path_in(&space)?;
         let sealed = keys.as_ref().is_some_and(|k| k.seal.is_some());
         let nonce_prefix = if sealed {
-            self.env.random_bytes::<16>()
+            self.env.random_bytes::<16>()?
         } else {
             [0u8; 16]
         };
@@ -656,10 +653,7 @@ impl BlobStore {
         {
             return Err(corrupt("the file is not the blob its name says".into()));
         }
-        let part = self
-            .root(to)
-            .join("tmp")
-            .join(format!("{}.part", hex(&self.env.random_bytes::<8>())));
+        let part = self.part_path_in(to)?;
         let target = fs
             .open(part.clone(), OpenMode::ReadWriteCreate)
             .await
@@ -699,10 +693,13 @@ impl BlobStore {
     }
 
     /// A new part file's path in main's `tmp`, for [`BlobStore::adopt`].
-    pub fn part_path(&self) -> PathBuf {
-        self.root(&Space::Main)
-            .join("tmp")
-            .join(format!("{}.part", hex(&self.env.random_bytes::<8>())))
+    pub fn part_path(&self) -> Result<PathBuf, BlobError> {
+        self.part_path_in(&Space::Main)
+    }
+
+    pub(crate) fn part_path_in(&self, space: &Space) -> Result<PathBuf, BlobError> {
+        let suffix = hex(&self.env.random_bytes::<8>()?);
+        Ok(self.root(space).join("tmp").join(format!("{suffix}.part")))
     }
 
     /// Makes blob `meta` present in main's store and joins it to `lease`:

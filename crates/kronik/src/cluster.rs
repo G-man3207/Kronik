@@ -2625,7 +2625,7 @@ impl kronik_sched::ClusterLink for Link {
     ) -> BoxFuture<'static, Result<kronik_sched::GatewayAnswer, kronik_core::error::ApiError>> {
         use prost::Message as _;
         if let Some(node) = self.running.node(0) {
-            return Box::pin(async move { Ok(node.hub().answer(call).await) });
+            return Box::pin(async move { node.hub().answer(call).await });
         }
         let (member, tls) = (self.member.clone(), self.links.client_config());
         let wait = Some(REQUEST_TIMEOUT + call.wait());
@@ -3024,7 +3024,7 @@ impl Router {
                     .prepare(&kronik_blob::Space::Main)
                     .await
                     .map_err(|e| e.to_string())?;
-                let part = store.part_path();
+                let part = store.part_path().map_err(|e| e.to_string())?;
                 blobs::fetch_open(&*here.env().fs, |at| get(&meta, at), &meta, part).await
             };
             let file = fetched.await.map_err(|e| {
@@ -4399,7 +4399,7 @@ async fn answer_connections(running: &Running, body: Bytes) -> anyhow::Result<(u
         return Ok((503, Bytes::from_static(b"not the leader of shard 0")));
     };
     let call = kronik_sched::GatewayCall::decode(body).context("gateway call")?;
-    let answer = node.hub().answer(call).await;
+    let answer = node.hub().answer(call).await?;
     Ok((200, Bytes::from(answer.encode_to_vec())))
 }
 

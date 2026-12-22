@@ -49,7 +49,10 @@ async fn a_copied_value_of_a_come_back_subject_is_the_tombstone() {
     node.set_privacy_mode(pb::PrivacyState::On, audit(), false, authority)
         .await
         .unwrap();
-    let fill = |b: &mut [u8]| b.fill(7);
+    let fill = |b: &mut [u8]| {
+        b.fill(7);
+        Ok(())
+    };
 
     let copied = |needle: &[u8]| {
         Record::TurnRecord(pb::TurnRecord {
@@ -1798,7 +1801,10 @@ async fn a_catch_up_after_an_erasure_began_sends_its_tombstones() {
     node.set_privacy_mode(pb::PrivacyState::On, audit(), false, authority)
         .await
         .unwrap();
-    let fill = |b: &mut [u8]| b.fill(7);
+    let fill = |b: &mut [u8]| {
+        b.fill(7);
+        Ok(())
+    };
     let send = |subject: &str, text: &[u8]| {
         let mut data = pb::Sealable::new_plain(Some(subject.into()), text.to_vec());
         node.sealer().seal_value(&mut data, &fill, 1).unwrap();

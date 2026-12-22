@@ -870,7 +870,7 @@ async fn a_send_now_does_not_overtake_backwards() {
                 session: String::new(),
                 ask: Some(send),
             };
-            hub.answer(call).await.sent
+            hub.answer(call).await.unwrap().sent
         }
     };
     assert_eq!(send(1, 900 << 10).await, 0);

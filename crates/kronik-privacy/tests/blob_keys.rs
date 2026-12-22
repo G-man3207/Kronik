@@ -6,10 +6,15 @@
 use std::sync::Arc;
 
 use kronik_blob::{BlobError, BlobStore, KeyAccess as _, KeyAnswer, Space, StoreConfig};
-use kronik_core::env::Env;
+use kronik_core::env::{EntropyError, Env};
 use kronik_privacy::MasterKey;
 use kronik_privacy::keystore::Keystore;
 use kronik_privacy::sealer::{KeystoreSlot, Sealer};
+
+fn fill(bytes: &mut [u8]) -> Result<(), EntropyError> {
+    bytes.fill(3);
+    Ok(())
+}
 
 #[tokio::test]
 async fn sealed_blobs_open_with_the_sealers_keys_until_erased() {
@@ -26,9 +31,7 @@ async fn sealed_blobs_open_with_the_sealers_keys_until_erased() {
     .await
     .unwrap();
     let document = b"a document of user:1 ".repeat(5000);
-    let keys = sealer
-        .blob_keys("user:1", &|b: &mut [u8]| b.fill(3), 1)
-        .unwrap();
+    let keys = sealer.blob_keys("user:1", &fill, 1).unwrap();
     let mut w = store
         .writer(Space::Main, Some(keys), u64::MAX, store.leases().take("t"))
         .await
@@ -76,9 +79,7 @@ async fn an_empty_keystore_copy_does_not_open_a_plaintext_subject_blob() {
     .await
     .unwrap();
     let document = b"plain text of user:1".to_vec();
-    let keys = own
-        .blob_keys("user:1", &|b: &mut [u8]| b.fill(3), 1)
-        .unwrap();
+    let keys = own.blob_keys("user:1", &fill, 1).unwrap();
     assert!(keys.seal.is_none(), "mode off writes plaintext");
     let mut w = store
         .writer(Space::Main, Some(keys), u64::MAX, store.leases().take("t"))

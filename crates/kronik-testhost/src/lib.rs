@@ -25,7 +25,8 @@ use std::time::Duration;
 
 use kronik_api::{Api, ApiRequest, ApiResponse};
 use kronik_core::env::{
-    BoxFuture, Clock, EntropySource, Env, Process, ProcessRunner, ProcessSpec, Spawner,
+    BoxFuture, Clock, EntropyError, EntropySource, Env, Process, ProcessRunner, ProcessSpec,
+    Spawner,
 };
 use kronik_core::sync::lock;
 use kronik_gateway::{
@@ -307,7 +308,7 @@ struct SeededEntropy {
 }
 
 impl EntropySource for SeededEntropy {
-    fn fill(&self, buf: &mut [u8]) {
+    fn fill(&self, buf: &mut [u8]) -> Result<(), EntropyError> {
         let n = {
             let mut c = lock(&self.counter);
             *c += 1;
@@ -316,6 +317,7 @@ impl EntropySource for SeededEntropy {
         let mut hasher = blake3::Hasher::new_keyed(&self.key);
         hasher.update(&n.to_le_bytes());
         hasher.finalize_xof().fill(buf);
+        Ok(())
     }
 }
 

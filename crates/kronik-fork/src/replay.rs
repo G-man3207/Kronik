@@ -2001,7 +2001,7 @@ fn a_sealed_value_of_an_erased_subject_is_subject_erased_not_a_missing_key() {
     sealer.set_on(true);
     let mut value = pb::Sealable::new_plain(Some("user:1".into()), b"x");
     sealer
-        .seal_value(&mut value, &|b: &mut [u8]| b.fill(3), 1)
+        .seal_value(&mut value, &crate::privacy::fill(3), 1)
         .unwrap();
     sealer.erase("user:1", 2).unwrap();
     let missing = |subject: &str| kronik_runtime::RunError::KeyMissing(subject.into());

@@ -1,5 +1,6 @@
 use super::*;
-use crate::sealer::Sealer;
+use crate::sealer::{Sealer, fill};
+use kronik_core::env::EntropyError;
 use kronik_proto::log::v1 as pb;
 
 const SUBJECT: &str = "oidc:1111111111111111111111111111111111111111111111111111111111111111";
@@ -19,7 +20,7 @@ fn plain() -> pb::Sealable {
 }
 fn prepare(sealer: &Sealer, floor: Option<u32>) -> PreparedSubjectKey {
     sealer
-        .prepare_plain_source_holder(SUBJECT, floor, &|bytes| bytes.fill(7), 10)
+        .prepare_plain_source_holder(SUBJECT, floor, &fill(7), 10)
         .unwrap()
 }
 fn found(key: KeyLookup) -> SubjectKey {
@@ -76,7 +77,7 @@ fn fixed_holder_seals_the_prepared_key_off_and_on_after_rotation() {
         assert_eq!(ks.rotate(SUBJECT, [9; 32], [9; 24], 20).unwrap(), 2);
         let before = ks.revision().unwrap();
         let value = sealer
-            .seal_value_with_prepared(plain(), &prepared, &|bytes| bytes.fill(5), |value| value)
+            .seal_value_with_prepared(plain(), &prepared, &fill(5), |value| value)
             .unwrap();
         let Some(pb::sealable::Value::Sealed(sealed)) = &value.value else {
             panic!("verified identity was not encrypted");
@@ -89,6 +90,24 @@ fn fixed_holder_seals_the_prepared_key_off_and_on_after_rotation() {
         assert_eq!(ks.revision().unwrap(), before);
         assert_eq!(found(ks.key(SUBJECT, 2).unwrap()).version, 2);
     }
+}
+
+#[test]
+fn a_failed_nonce_never_publishes_and_releases_the_prepared_key_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ks, sealer) = fixture(dir.path());
+    let prepared = prepare(&sealer, None);
+    let result = sealer.seal_value_with_prepared(
+        plain(),
+        &prepared,
+        &|bytes| {
+            bytes[0] = 1;
+            Err(EntropyError)
+        },
+        |_| panic!("published after nonce generation failed"),
+    );
+    assert!(matches!(result, Err(PrivacyError::Entropy(EntropyError))));
+    assert_eq!(ks.rotate(SUBJECT, [9; 32], [9; 24], 20).unwrap(), 2);
 }
 
 #[test]
@@ -111,6 +130,7 @@ fn another_sqlite_handle_cannot_write_during_crypto_or_publication() {
                         .unwrap_err(),
                 );
                 bytes.fill(5);
+                Ok(())
             },
             |value| {
                 sqlite_busy(
@@ -168,7 +188,7 @@ fn valid_same_version_replacement_cannot_retarget_the_actual_prepared_key() {
     // is used, and the SQLite guard excludes another swap through publication.
     replace(&other, &actual);
     let value = sealer
-        .seal_value_with_prepared(plain(), &prepared, &|bytes| bytes.fill(5), |value| value)
+        .seal_value_with_prepared(plain(), &prepared, &fill(5), |value| value)
         .unwrap();
     let Some(pb::sealable::Value::Sealed(value)) = value.value else {
         panic!("not sealed");
@@ -211,7 +231,7 @@ fn actual_erasure_and_the_real_zero_floor_invalidate_the_original_holder() {
     assert!(ks.with_current_prepared(&before_floor, || ()).is_err());
     assert!(
         sealer
-            .prepare_plain_source_holder(SUBJECT, None, &|bytes| bytes.fill(8), 21)
+            .prepare_plain_source_holder(SUBJECT, None, &fill(8), 21)
             .is_err()
     );
     let zero_floor = prepare(&sealer, Some(0));
@@ -232,7 +252,7 @@ fn actual_erasure_and_the_real_zero_floor_invalidate_the_original_holder() {
     let fresh = prepare(&sealer, Some(1));
     assert_eq!(fresh.version(), 2);
     let protected = sealer
-        .seal_value_with_prepared(plain(), &fresh, &|bytes| bytes.fill(6), |value| value)
+        .seal_value_with_prepared(plain(), &fresh, &fill(6), |value| value)
         .unwrap();
     assert!(matches!(
         protected.value,

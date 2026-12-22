@@ -27,6 +27,8 @@ pub enum FleetError {
     Invalid(&'static str),
     #[error("cannot {0} the local fleet client key ({1})")]
     ClientKey(&'static str, std::io::ErrorKind),
+    #[error(transparent)]
+    Entropy(#[from] kronik_core::env::EntropyError),
     #[error("fleet controller unavailable; enrollment outcome may be unknown")]
     Unavailable,
     #[error("fleet controller rejected the request")]
@@ -163,6 +165,7 @@ impl EnrollmentRecord {
             return Err(FleetError::Invalid("zero enrollment epoch"));
         }
         client.validate_plan(&plan)?;
+        let request_id = hex(&env.random_bytes::<32>()?);
         let keys = client.local_key(env, true).await?;
         let csr_der = keys
             .csr_der()
@@ -170,7 +173,7 @@ impl EnrollmentRecord {
         let client_key_sha256 = csr_fingerprint(&csr_der)?;
         Ok(Self {
             plan,
-            request_id: hex(&env.random_bytes::<32>()),
+            request_id,
             epoch,
             phase: EnrollmentPhase::Pending,
             controller_id: None,
@@ -222,8 +225,7 @@ impl ControllerClient {
         {
             Ok(bytes) => Zeroizing::new(bytes),
             Err(error) if create && error.kind() == std::io::ErrorKind::NotFound => {
-                let key = LeafKeys::generate(env.entropy.as_ref())
-                    .map_err(|_| FleetError::Invalid("local leaf generation"))?;
+                let key = LeafKeys::generate(env.entropy.as_ref())?;
                 let pem = Zeroizing::new(key.key_pem().into_bytes());
                 env.fs
                     .write_secure_new(self.key_path.clone(), Bytes::from_owner(pem))

@@ -604,7 +604,8 @@ mod another_users_tree {
         let (env, _, _) = setup(&rt, false, false);
         let t = tree();
         let path = t.data.join("keys/master.wrapped");
-        write_envelope_as(&env, &t.data, &path, b"one", false, t.stranger).unwrap();
+        let temp = || envelope_temp(&env).unwrap();
+        write_envelope_as(temp(), &t.data, &path, b"one", false, t.stranger).unwrap();
         let meta = std::fs::metadata(&path).unwrap();
         assert_eq!(meta.mode() & 0o777, 0o600);
         assert_eq!(meta.uid(), std::fs::metadata(&t.data).unwrap().uid());
@@ -613,8 +614,8 @@ mod another_users_tree {
             b"one"
         );
         // Creation never replaces what is there; replacement does.
-        assert!(write_envelope_as(&env, &t.data, &path, b"two", false, t.stranger).is_err());
-        write_envelope_as(&env, &t.data, &path, b"two", true, t.stranger).unwrap();
+        assert!(write_envelope_as(temp(), &t.data, &path, b"two", false, t.stranger).is_err());
+        write_envelope_as(temp(), &t.data, &path, b"two", true, t.stranger).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"two");
         assert!(exists_as(&t.data, &path, t.stranger).unwrap());
         let names: Vec<_> = std::fs::read_dir(t.data.join("keys"))
@@ -636,7 +637,8 @@ mod another_users_tree {
         std::fs::write(t.victim.join("secrets.db"), b"not the service's").unwrap();
         let before = (ctime(&t.victim), ctime(&t.victim.join("secret.conf")));
         tick();
-        let error = write_envelope_as(&env, &t.data, &path, b"x", false, t.stranger).unwrap_err();
+        let temp = envelope_temp(&env).unwrap();
+        let error = write_envelope_as(temp, &t.data, &path, b"x", false, t.stranger).unwrap_err();
         assert!(error.to_string().contains("symbolic link"), "{error}");
         assert!(read_envelope_as(&t.data, &path, t.stranger).is_err());
         assert!(exists_as(&t.data, &path, t.stranger).is_err());
@@ -758,6 +760,47 @@ mod another_users_tree {
             wrapped_file: "master.wrapped".into(),
             ..base.clone()
         }
+    }
+
+    #[test]
+    fn wrap_entropy_failure_leaves_the_original_key_and_no_marker_or_envelope() {
+        struct OneDraw(AtomicUsize);
+        impl kronik_core::env::EntropySource for OneDraw {
+            fn fill(&self, bytes: &mut [u8]) -> Result<(), EntropyError> {
+                if self.0.fetch_add(1, Ordering::Relaxed) != 0 {
+                    return Err(EntropyError);
+                }
+                bytes.fill(1);
+                Ok(())
+            }
+        }
+
+        let rt = runtime();
+        let (mut env, _, cfg) = setup(&rt, false, false);
+        env.entropy = Arc::new(OneDraw(AtomicUsize::new(0)));
+        let t = tree();
+        let old = t.data.join("keys/master.key");
+        let key = "ab".repeat(32);
+        std::fs::write(&old, &key).unwrap();
+        let error = rt
+            .block_on(wrap_existing_as(
+                t.stranger,
+                &env,
+                &wrap_config(&cfg),
+                &t.data,
+                &old,
+                true,
+                |_, _| "test".to_owned(),
+                false,
+            ))
+            .unwrap_err();
+        assert_eq!(
+            error.api_error().code,
+            kronik_core::error::ErrorCode::Unavailable
+        );
+        assert_eq!(std::fs::read_to_string(old).unwrap(), key);
+        assert!(!t.data.join("keys").join(SOURCE_MARKER).exists());
+        assert!(!t.data.join("master.wrapped").exists());
     }
 
     #[test]

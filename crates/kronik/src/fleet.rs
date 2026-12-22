@@ -36,7 +36,7 @@ pub async fn installation(node: &Arc<Node>, configured: Option<&str>) -> Result<
     }
     let id = match configured {
         Some(value) => value.to_owned(),
-        None => kronik_core::ids::hex(&node.env().random_bytes::<32>()),
+        None => kronik_core::ids::hex(&node.env().random_bytes::<32>()?),
     };
     node.record_installation_identity(pb::InstallationIdentity {
         installation: id.clone(),

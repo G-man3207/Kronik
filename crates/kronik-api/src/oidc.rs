@@ -650,8 +650,11 @@ fn session_credential(value: &str) -> bool {
         .is_ok_and(|length| length == 32)
 }
 
-fn random(env: &Env) -> String {
-    URL_SAFE_NO_PAD.encode(env.random_bytes::<32>())
+fn random(env: &Env) -> Result<String, ApiError> {
+    let bytes = env
+        .random_bytes::<32>()
+        .map_err(|error| noted(SignInClass::Unavailable, error.into()))?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
 async fn pem_ca(env: &Env, path: &std::path::Path) -> Result<Vec<Vec<u8>>, ApiError> {
@@ -1412,10 +1415,10 @@ impl BrowserAuth {
             .clone()
             .ok_or_else(|| noted(SignInClass::Unavailable, inactive()))?;
         let now = self.env.clock.wall_ms();
-        let state = random(&self.env);
-        let browser = random(&self.env);
-        let nonce = Zeroizing::new(random(&self.env));
-        let verifier = Zeroizing::new(random(&self.env));
+        let state = random(&self.env)?;
+        let browser = random(&self.env)?;
+        let nonce = Zeroizing::new(random(&self.env)?);
+        let verifier = Zeroizing::new(random(&self.env)?);
         let challenge = URL_SAFE_NO_PAD.encode(ring::digest::digest(
             &ring::digest::SHA256,
             verifier.as_bytes(),
@@ -1692,7 +1695,7 @@ impl BrowserAuth {
             .capture_context(prepared, None)
             .map_err(completion_refusal)?;
         let token_authority = binding.authority;
-        let credential = Zeroizing::new(format!("{SESSION_PREFIX}{}", random(&self.env)));
+        let credential = Zeroizing::new(format!("{SESSION_PREFIX}{}", random(&self.env)?));
         let now = self.env.clock.wall_ms();
         let expires = claims
             .exp
@@ -1703,7 +1706,7 @@ impl BrowserAuth {
             principal_hash,
             verified_identity: None,
             token_name: token_name.to_owned(),
-            csrf: random(&self.env),
+            csrf: random(&self.env)?,
             token: token_authority,
             expires,
             revision: pending.revision,
@@ -2534,7 +2537,7 @@ mod tests {
                 false,
             )
             .unwrap();
-        let credential = format!("{SESSION_PREFIX}{}", random(&env));
+        let credential = format!("{SESSION_PREFIX}{}", random(&env).unwrap());
         let config = Config {
             issuer: "https://issuer".into(),
             client_id: "ui".into(),
@@ -2721,6 +2724,26 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_entropy_starts_no_login_and_preserves_existing_sessions() {
+        use kronik_core::env::{EntropyError, EntropySource};
+
+        struct FailedEntropy;
+        impl EntropySource for FailedEntropy {
+            fn fill(&self, bytes: &mut [u8]) -> Result<(), EntropyError> {
+                bytes.fill(1);
+                Err(EntropyError)
+            }
+        }
+
+        let (mut auth, credential, _, _fixture) = fixture().await;
+        Arc::get_mut(&mut auth).unwrap().env.entropy = Arc::new(FailedEntropy);
+        let error = auth.login("", PEER).err().unwrap();
+        assert_eq!(error.code, ErrorCode::Unavailable);
+        assert!(auth.state().pending.is_empty());
+        assert!(auth.capture(&request(credential), Scope::Read).is_ok());
     }
 
     /// A client that starts more logins than the table holds replaces its
@@ -3589,7 +3612,7 @@ mod tests {
             node.sealer().clone(),
         )
         .await;
-        let other_credential = format!("{SESSION_PREFIX}{}", random(&auth.env));
+        let other_credential = format!("{SESSION_PREFIX}{}", random(&auth.env).unwrap());
         let other_session = auth.session(&credential).unwrap();
         auth.state()
             .sessions
@@ -3778,7 +3801,7 @@ mod tests {
     ) {
         let mut draft = auth.session(credential).unwrap();
         draft.verified_identity = None;
-        let credential = format!("{SESSION_PREFIX}{}", random(&auth.env));
+        let credential = format!("{SESSION_PREFIX}{}", random(&auth.env).unwrap());
         let key = digest(&credential);
         let unpublished = Arc::new(AtomicBool::new(true));
         let original = auth
@@ -4068,7 +4091,7 @@ mod tests {
             .unwrap();
         let (auth, existing, bearer) = committed_browser_fixture(&node).await;
         let api = browser_api(&node, &auth);
-        let credential = format!("{SESSION_PREFIX}{}", random(&auth.env));
+        let credential = format!("{SESSION_PREFIX}{}", random(&auth.env).unwrap());
         let mut draft = auth.session(&existing).unwrap();
         draft.verified_identity = None;
         let (original, cleanup) = auth
@@ -4127,7 +4150,7 @@ mod tests {
             )
             .await
             .unwrap();
-            let credential = format!("{SESSION_PREFIX}{}", random(&auth.env));
+            let credential = format!("{SESSION_PREFIX}{}", random(&auth.env).unwrap());
             let mut draft = auth.session(&existing).unwrap();
             draft.verified_identity = None;
             let before = node.applied_lsn();
@@ -4263,8 +4286,8 @@ mod tests {
             .unwrap()
             .rotate(
                 &owner,
-                node.env().random_bytes(),
-                node.env().random_bytes(),
+                node.env().random_bytes().unwrap(),
+                node.env().random_bytes().unwrap(),
                 node.env().clock.wall_ms(),
             )
             .unwrap();
@@ -4777,7 +4800,7 @@ mod tests {
                 ..kronik_sched::NodeConfig::default() };
             let node = kronik_sched::start_local(env, dir.path(), config).await.unwrap();
             let (auth, credential, bearer) = committed_browser_fixture(&node).await;
-            let other_credential = format!("{SESSION_PREFIX}{}", random(&auth.env));
+            let other_credential = format!("{SESSION_PREFIX}{}", random(&auth.env).unwrap());
             let other_session = auth.session(&credential).unwrap();
             auth.state().sessions.insert(digest(&other_credential), other_session);
             let cookies = format!("{SESSION_COOKIE}={credential}");

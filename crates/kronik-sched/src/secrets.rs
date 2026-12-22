@@ -1563,16 +1563,19 @@ impl SecretRuntime {
         if lock(&self.copies).contains(&key) {
             return;
         }
-        let file = self.file.clone();
-        let value = Zeroizing::new(value.to_vec());
-        let nonce = self.env.random_bytes::<24>();
-        let wall_ms = self.env.clock.wall_ms();
-        let written = self
-            .env
-            .blocking("secret-scrub-copy-write", move || {
-                file.put_scrub_copy(&copy, &value, nonce, wall_ms)
-            })
-            .await;
+        let written = match self.env.random_bytes::<24>() {
+            Ok(nonce) => {
+                let file = self.file.clone();
+                let value = Zeroizing::new(value.to_vec());
+                let wall_ms = self.env.clock.wall_ms();
+                self.env
+                    .blocking("secret-scrub-copy-write", move || {
+                        file.put_scrub_copy(&copy, &value, nonce, wall_ms)
+                    })
+                    .await
+            }
+            Err(error) => Some(Err(error.into())),
+        };
         match written {
             Some(Ok(_)) => {
                 lock(&self.copies).insert(key);
@@ -2570,10 +2573,10 @@ impl Node {
                 audit.clone(),
             );
             let wait_auth = auth.clone();
+            let nonce = node.env.random_bytes::<24>()?;
             let admitted = node.admit_secret(row, auth).await?;
             let file = runtime.file.clone();
             let write_name = name.clone();
-            let nonce = node.env.random_bytes::<24>();
             let wall = audit.wall_time_ms;
             let written = node
                 .env
@@ -3096,7 +3099,7 @@ impl Node {
                 // serve the version to an effect.
                 let file = runtime.file.clone();
                 let written = value.clone();
-                let nonce = node.env.random_bytes::<24>();
+                let nonce = node.env.random_bytes::<24>()?;
                 let wall = node.env.clock.wall_ms();
                 node.env
                     .blocking("secret-scrub-copy-restore", move || {
@@ -3120,7 +3123,7 @@ impl Node {
                 let file = runtime.file.clone();
                 let write_name = name.clone();
                 let written = value.clone();
-                let nonce = node.env.random_bytes::<24>();
+                let nonce = node.env.random_bytes::<24>()?;
                 let worker_env = node.env.clone();
                 let (token, wall) = (audit.token_id.clone(), audit.wall_time_ms);
                 node.env
@@ -4691,11 +4694,14 @@ impl Node {
                                 .coverage
                                 .as_ref()
                                 .map_or_else(|| env.clock.monotonic(), |c| c.captured_at);
-                            deadline = next_pass_at(
-                                captured_at,
-                                runtime.settings.refresh,
-                                u64::from_le_bytes(env.random_bytes::<8>()),
-                            );
+                            let refresh = runtime.settings.refresh;
+                            deadline = match env.random_bytes() {
+                                Ok(bytes) => next_pass_at(captured_at, refresh, u64::from_le_bytes(bytes)),
+                                Err(error) => {
+                                    tracing::warn!(%error, "scheduling secret refresh without jitter");
+                                    captured_at.saturating_add(refresh.saturating_mul(70) / 100)
+                                }
+                            };
                         }
                         Err(_) if node.epoch() != epoch => {
                             tracing::info!(

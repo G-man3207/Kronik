@@ -193,7 +193,7 @@ mod tests {
         let mut value = pb::Sealable::new_plain(Some("user:1".into()), b"private");
         privacy
             .sealer
-            .seal_value(&mut value, &|b| b.fill(3), 1)
+            .seal_value(&mut value, &crate::privacy::fill(3), 1)
             .unwrap();
         let turn = pb::TurnRecord {
             writes: vec![pb::StateWrite {
@@ -225,7 +225,7 @@ mod tests {
         let privacy = privacy();
         let keys = privacy
             .sealer
-            .blob_keys("user:1", &|b| b.fill(5), 1)
+            .blob_keys("user:1", &crate::privacy::fill(5), 1)
             .unwrap();
         let store = BlobStore::open(env.clone(), dir.path(), StoreConfig::default())
             .await

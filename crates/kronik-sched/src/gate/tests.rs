@@ -1,6 +1,6 @@
 use std::sync::atomic::Ordering;
 
-use kronik_core::env::Env;
+use kronik_core::env::{EntropyError, Env};
 use kronik_core::ids::ActorRef;
 use kronik_proto::log::v1 as pb;
 
@@ -10,8 +10,11 @@ use crate::{NodeConfig, SwitchHold, start_local};
 
 /// A node with counter deployed; `hold.arrived` counts the turns that start.
 async fn node(dir: &std::path::Path) -> (Arc<Node>, Arc<SwitchHold>) {
+    node_with_env(dir, Env::real(tokio::runtime::Handle::current())).await
+}
+
+async fn node_with_env(dir: &std::path::Path, env: Env) -> (Arc<Node>, Arc<SwitchHold>) {
     let hold = Arc::new(SwitchHold::default());
-    let env = Env::real(tokio::runtime::Handle::current());
     let config = NodeConfig {
         concurrency: 8,
         test_hold_switch: Some(hold.clone()),
@@ -49,6 +52,48 @@ fn call(
         0,
         node.born_now(),
     )
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn entropy_failure_releases_the_worker_and_drain() {
+    let dir = tempfile::tempdir().unwrap();
+    let (env, fault) = crate::test_support::entropy_fault();
+    let (node, _) = node_with_env(dir.path(), env).await;
+    increment(&node, "c").await;
+    let limit = Duration::from_secs(5);
+    for size in [16, 32] {
+        let before = node.applied_lsn();
+        fault.size.store(size, Ordering::SeqCst);
+        let failed = call(&node, size as u32);
+        let queued = call(&node, size as u32 + 1);
+        let error = tokio::time::timeout(limit, failed)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Unavailable);
+        assert_eq!(error.message, EntropyError.to_string());
+        let turn = tokio::time::timeout(limit, queued)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(turn.committed());
+        assert_eq!(turn.turn_id.lsn, before + 1);
+        let drain = node.drain(limit).await.unwrap();
+        assert!(node.actors_idle());
+        drop(drain);
+    }
+    let actor = ActorRef::parse("counter/c").unwrap();
+    fault.size.store(16, Ordering::SeqCst);
+    let request = pb::HttpInput {
+        idempotency_key: "retry".into(),
+        ..Default::default()
+    };
+    assert!(
+        matches!(node.ingress(actor.clone(), request, None), Err(e) if e.code == ErrorCode::Unavailable)
+    );
+    assert!(!node.ingress_peek(&actor, "retry").unwrap());
 }
 
 async fn settle() {

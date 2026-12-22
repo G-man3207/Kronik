@@ -240,7 +240,7 @@ impl ClusterLink for Link {
             if down {
                 return Err(ApiError::new(ErrorCode::NotLeader, "no leader"));
             }
-            let answer = node?.hub().answer(call).await;
+            let answer = node?.hub().answer(call).await?;
             if answer_lost { Err(lost()) } else { Ok(answer) }
         })
     }

@@ -265,11 +265,11 @@ fn a_fork_replays_blob_turns_without_divergence() {
 /// A subject's blob written into the node's store, as the gateway writes
 /// a subject's upload: keyed with the subject's key.
 fn subject_upload(p: &Proc, dir: &std::path::Path, subject: &str, bytes: &[u8]) -> pb::BlobRef {
-    let keys = p
-        .node
-        .sealer()
-        .blob_keys(subject, &|b: &mut [u8]| b.fill(9), 1)
-        .unwrap();
+    let fill = |buf: &mut [u8]| {
+        buf.fill(9);
+        Ok(())
+    };
+    let keys = p.node.sealer().blob_keys(subject, &fill, 1).unwrap();
     p.rt.block_on(async {
         let store = kronik_blob::BlobStore::open(
             kronik_core::env::Env::real(tokio::runtime::Handle::current()),

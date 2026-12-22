@@ -549,7 +549,14 @@ fn check_subject_action(child: &str, schema: &[&str], inserts: &[&str]) {
         turn(2, &[], sealable_changes(turns[1].changesets.clone())),
     ];
     sealer
-        .seal_record(&mut log[1].record, &|b| b.fill(9), 2)
+        .seal_record(
+            &mut log[1].record,
+            &|b| {
+                b.fill(9);
+                Ok(())
+            },
+            2,
+        )
         .unwrap();
     let dir = tempfile::tempdir().unwrap();
     let live = file_store(dir.path());
@@ -717,7 +724,14 @@ fn seal_changes(
         .map(|(subject, cs)| {
             let mut value = pb::Sealable::new_plain(subject.clone(), cs.clone());
             sealer
-                .seal_value(&mut value, &|b: &mut [u8]| b.fill(9), lsn)
+                .seal_value(
+                    &mut value,
+                    &|b| {
+                        b.fill(9);
+                        Ok(())
+                    },
+                    lsn,
+                )
                 .unwrap();
             assert!(
                 matches!(value.value, Some(pb::sealable::Value::Sealed(_))),

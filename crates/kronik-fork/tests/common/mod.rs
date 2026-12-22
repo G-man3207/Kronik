@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use kronik_core::authority::AuthLease;
-use kronik_core::env::{BoxFuture, Clock, EntropySource, Env};
+use kronik_core::env::{BoxFuture, Clock, EntropyError, EntropySource, Env};
 use kronik_core::error::ErrorCode;
 use kronik_core::ids::{ActorRef, CodeHash, Lsn};
 use kronik_fork::diff::{DiffOptions, Mode};
@@ -253,8 +253,8 @@ impl ProposalSaveFault {
 }
 
 impl EntropySource for ProposalSaveFault {
-    fn fill(&self, buf: &mut [u8]) {
-        self.source.fill(buf);
+    fn fill(&self, buf: &mut [u8]) -> Result<(), EntropyError> {
+        self.source.fill(buf)?;
         // random_id uses 16 bytes; proposal/preview IDs keep their first 12 hex digits.
         if buf.len() == 16
             && let Some((data, prefix)) = self.target.lock().unwrap().take()
@@ -262,6 +262,7 @@ impl EntropySource for ProposalSaveFault {
             let id = format!("{prefix}{}", &kronik_core::ids::hex(buf)[..12]);
             std::fs::create_dir_all(data.join("branches").join(id).join("proposal.json")).unwrap();
         }
+        Ok(())
     }
 
     fn sign_rs256(&self, pkcs8: &[u8], message: &[u8]) -> Result<Vec<u8>, String> {

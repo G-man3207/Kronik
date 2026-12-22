@@ -4264,7 +4264,14 @@ mod secret_tests {
         sealer.set_on(true);
         let mut value = pb::Sealable::new_plain(Some("user:1".into()), b"x");
         sealer
-            .seal_value(&mut value, &|bytes: &mut [u8]| bytes.fill(3), 1)
+            .seal_value(
+                &mut value,
+                &|bytes| {
+                    bytes.fill(3);
+                    Ok(())
+                },
+                1,
+            )
             .unwrap();
         let version = match &value.value {
             Some(pb::sealable::Value::Sealed(sealed)) => sealed.key_version,
@@ -4294,7 +4301,14 @@ mod secret_tests {
             kronik_privacy::keystore::Keystore::open_memory(&master).unwrap(),
         ));
         let version = own
-            .blob_keys("user:1", &|bytes: &mut [u8]| bytes.fill(3), 1)
+            .blob_keys(
+                "user:1",
+                &|bytes| {
+                    bytes.fill(3);
+                    Ok(())
+                },
+                1,
+            )
             .unwrap()
             .key_version;
         own.erase("user:1", 2).unwrap();
