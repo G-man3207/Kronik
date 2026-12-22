@@ -1596,12 +1596,52 @@ impl tracing::Subscriber for Lines {
                 self.0 += &format!("{}={value:?} ", field.name());
             }
         }
-        let mut line = Line(String::new());
+        let mut line = Line(format!("{} ", event.metadata().level()));
         event.record(&mut line);
         self.0.lock().unwrap().push(line.0);
     }
     fn enter(&self, _: &tracing::span::Id) {}
     fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[tokio::test]
+async fn a_handover_logs_the_group_stop_at_info() {
+    let lines = Lines::default();
+    let _guard = tracing::subscriber::set_default(lines.clone());
+    within(handed_over(false)).await.expect("in time");
+    let lines = lines.0.lock().unwrap();
+    let mut stops = lines.iter().filter(|l| l.contains("raft group stopped"));
+    let line = stops.next().expect("the old leader logged its stop");
+    assert!(line.starts_with("INFO ") && line.contains(LOST), "{line}");
+    assert!(stops.next().is_none(), "{lines:#?}");
+}
+
+#[tokio::test]
+async fn a_failed_write_logs_the_group_stop_at_error() {
+    let lines = Lines::default();
+    let _guard = tracing::subscriber::set_default(lines.clone());
+    let mut env = Env::real(tokio::runtime::Handle::current());
+    let full = Arc::new(AtomicBool::new(false));
+    let fail = full.clone();
+    env.fs = hooked(env.fs, move |call| {
+        if matches!(call, FsCall::WriteAt { .. }) && fail.load(Ordering::SeqCst) {
+            Then::Fail(std::io::Error::other("disk full"))
+        } else {
+            Then::Forward
+        }
+    });
+    let c = Cluster::start_in(env, 1, CACHE_BYTES, |_| None).await;
+    let group = c.group(c.leader().await);
+    full.store(true, Ordering::SeqCst);
+    let error = within(group.propose(policy(1))).await.unwrap().unwrap_err();
+    assert!(error.contains("disk full"), "{error}");
+    let lines = lines.0.lock().unwrap();
+    assert!(
+        lines.iter().any(|l| l.starts_with("ERROR ")
+            && l.contains("raft group stopped")
+            && l.contains("disk full")),
+        "{lines:#?}"
+    );
 }
 
 /// An append whose entries are neither in memory nor in the log is dropped,

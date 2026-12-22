@@ -12,7 +12,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use kronik_core::env::{BoxFuture, Env, OpenMode};
 use kronik_core::ids::{ActorRef, Lsn};
-use kronik_log::LogConfig;
+use kronik_log::{LogConfig, Stop};
 use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
 use prost::Message as _;
@@ -621,11 +621,13 @@ impl Member {
     /// Why a group stopped so that the member must restart: shard 0's
     /// group stopped, or another's for a reason other than a lost
     /// leadership.
-    pub fn fatal(&self) -> Option<String> {
+    pub fn fatal(&self) -> Option<Stop> {
         self.groups.iter().enumerate().find_map(|(s, g)| {
             let status = lock(g).status();
-            let why = status.fatal.as_ref()?;
-            (s == 0 || !status.restartable()).then(|| format!("shard {s}: {why}"))
+            if s != 0 && status.restartable() {
+                return None;
+            }
+            Some(status.fatal?.map(|m| format!("shard {s}: {m}")))
         })
     }
 
@@ -2460,7 +2462,8 @@ mod tests {
         shard_0.stop();
         assert!(shard_0.wait_for(|s| s.fatal.is_some()).await.restartable());
         let why = member.fatal().expect("shard 0's stop ends the member");
-        assert!(why.starts_with("shard 0: "), "{why}");
+        assert!(why.is_lost_leadership(), "{why}");
+        assert!(why.to_string().starts_with("shard 0: "), "{why}");
         assert!(member.restart(SHARD_0, false).await.is_err());
     }
 

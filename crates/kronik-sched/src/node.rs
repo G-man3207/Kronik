@@ -185,12 +185,13 @@ pub enum StartError {
     /// ([`Node::recover_erasures`]).
     #[error("erasure recovery: {0}")]
     Erasure(String),
-    /// A storage failure stopped the node while it started (the log writer
-    /// or the applier failed, or the blob store's disk): a step that then
-    /// failed failed because of it. The daemon exits and is started again,
-    /// as for any I/O error of a start.
-    #[error("UNAVAILABLE: a storage failure stopped the node while it started: {0}")]
-    Fatal(String),
+    /// The node stopped while it started. The failed step reports that stop.
+    #[error("UNAVAILABLE: {cause} stopped the node while it started: {0}", cause = match .0 {
+        Stop::LostLeadership(_) => "a leadership change",
+        Stop::Shutdown(_) => "a shutdown",
+        Stop::Failed(_) => "a storage failure",
+    })]
+    Fatal(Stop),
 }
 
 /// A route served by a deployed kind.
@@ -578,11 +579,6 @@ impl Fatal {
         self.stop().map(|stop| stop.to_string())
     }
 
-    /// The node stopped because its log's leadership went.
-    fn lost_leadership(&self) -> bool {
-        self.stop().is_some_and(|stop| stop.is_lost_leadership())
-    }
-
     async fn wait(&self) -> String {
         loop {
             let notified = self.notify.notified();
@@ -965,7 +961,11 @@ impl Drop for NativeStartupGuard {
         if let Some(node) = &self.0
             && let Err(error) = node.stop_native_execution()
         {
-            tracing::error!(error = %error.message, "stopping unfinished native startup failed");
+            if node.lost_leadership() {
+                tracing::debug!(error = %error.message, "native startup ended with leadership");
+            } else {
+                tracing::error!(error = %error.message, "stopping unfinished native startup failed");
+            }
         }
     }
 }
@@ -1829,7 +1829,12 @@ impl Node {
         stop.is_some_and(|stop| stop.is_lost_leadership() || self.is_cluster_member())
     }
 
-    /// Resolves when a fatal storage failure happens.
+    /// The node stopped because its log's leadership went.
+    pub fn lost_leadership(&self) -> bool {
+        self.fatal.stop().is_some_and(|s| s.is_lost_leadership())
+    }
+
+    /// Resolves when the node stops.
     pub async fn wait_fatal(&self) -> String {
         self.fatal.wait().await
     }
@@ -1840,7 +1845,7 @@ impl Node {
     pub fn held_error(&self, e: ApiError) -> ApiError {
         // An append that the lost leadership failed stopped the node with
         // it before it answered.
-        if e.code == ErrorCode::Unavailable && self.fatal.lost_leadership() {
+        if e.code == ErrorCode::Unavailable && self.lost_leadership() {
             ApiError::new(
                 ErrorCode::NotLeader,
                 "this member stopped leading the actor's shard while it held the request, \
@@ -1879,7 +1884,7 @@ impl Node {
         } else {
             tracing::info!(%error, reason = %stop, "a start step failed: the node stopped");
         }
-        StartError::Fatal(stop.to_string())
+        StartError::Fatal(stop)
     }
 
     pub fn kind_exists(&self, kind: &str) -> bool {

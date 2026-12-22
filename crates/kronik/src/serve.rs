@@ -948,7 +948,11 @@ async fn serve(args: ServeArgs, config: Config, mut early: Early) -> anyhow::Res
             if let Some(node) = &self.0
                 && let Err(error) = node.stop_native_execution()
             {
-                tracing::error!(error = %error.message, "stopping native execution failed");
+                if node.lost_leadership() {
+                    tracing::debug!(error = %error.message, "native execution ended with leadership");
+                } else {
+                    tracing::error!(error = %error.message, "stopping native execution failed");
+                }
             }
         }
     }
@@ -1259,7 +1263,10 @@ async fn serve(args: ServeArgs, config: Config, mut early: Early) -> anyhow::Res
     let served = tokio::select! {
         biased;
         msg = node.wait_fatal() => Err(match cluster.as_ref().and_then(|c| c.fatal()) {
-            Some(why) => anyhow::anyhow!("cluster: {why}"),
+            Some(why) => anyhow::Error::new(why).context("cluster"),
+            None if node.lost_leadership() => {
+                anyhow::Error::new(kronik_log::Stop::LostLeadership(msg)).context("cluster: shard 0")
+            }
             None => anyhow::anyhow!("storage failure: {msg}"),
         }),
         why = async {
@@ -1267,7 +1274,7 @@ async fn serve(args: ServeArgs, config: Config, mut early: Early) -> anyhow::Res
                 Some(c) => c.wait_fatal().await,
                 None => std::future::pending().await,
             }
-        } => Err(anyhow::anyhow!("cluster: {why}")),
+        } => Err(anyhow::Error::new(why).context("cluster")),
         r = kronik_gateway::server::serve(tcp, gateway, tls, gateway_connections) => r.context("gateway listener failed"),
         r = unix_api => r.context("API listener failed"),
         r = api_tcp => r.context("TCP API listener failed"),

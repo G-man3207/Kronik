@@ -5044,7 +5044,7 @@ impl Cluster {
             });
             let status = tokio::select! {
                 biased;
-                why = self.wait_fatal() => bail!("cluster member: {why}"),
+                why = self.wait_fatal() => return Err(why).context("cluster member"),
                 s = ready => s,
                 r = &mut front => {
                     r?;
@@ -5052,7 +5052,7 @@ impl Cluster {
                 }
             };
             if let Some(e) = status.fatal {
-                bail!("cluster member: {e}");
+                return Err(e).context("cluster member");
             }
             let node = self.node.clone();
             let append: kronik_cluster::group::AppendFn = Arc::new(move |record| {
@@ -5088,12 +5088,12 @@ impl Cluster {
     }
 
     /// Why the member stopped, if it did: a lost leadership ends the node.
-    pub fn fatal(&self) -> Option<String> {
+    pub fn fatal(&self) -> Option<kronik_log::Stop> {
         self.member.fatal()
     }
 
     /// Resolves when a group stopped so that the member must restart.
-    pub async fn wait_fatal(&self) -> String {
+    pub async fn wait_fatal(&self) -> kronik_log::Stop {
         loop {
             if let Some(why) = self.member.fatal() {
                 return why;

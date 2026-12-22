@@ -26,6 +26,12 @@ until the v1.0 compatibility promise takes effect.
   on an idle node. Set a positive duration or omit the key for the `"60m"`
   default. `[blobs] gc_interval = "0s"` still disables the collector's timer.
 
+- **A shard handover no longer logs errors on the old leader (#2489).**
+  The member logs `raft group stopped` at INFO when it loses leadership.
+  If the handover interrupts startup, cleanup logs at DEBUG. Losing
+  shard 0 still makes the daemon exit non-zero for a restart, now logged
+  at INFO. Failures still log at ERROR.
+
 - **Stopping a node is no longer logged as a storage failure (#2448).**
   When `kronik serve` exits on an error after the node started, such as a
   gateway port that is already in use, that error is the only one it logs.

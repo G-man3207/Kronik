@@ -694,7 +694,11 @@ impl Driver {
                 Err(e) => Err(e),
             };
             if let Err(e) = result {
-                tracing::error!(group = self.id, error = %e, "raft group stopped");
+                if e.is_lost_leadership() {
+                    tracing::info!(group = self.id, error = %e, "raft group stopped");
+                } else {
+                    tracing::error!(group = self.id, error = %e, "raft group stopped");
+                }
                 if let Some((commits, _)) = &self.writer {
                     let _ = commits.send(Err(e.clone()));
                 }

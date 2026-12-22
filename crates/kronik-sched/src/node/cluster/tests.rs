@@ -414,7 +414,29 @@ async fn stopping_the_node_logs_no_storage_failure() {
         let why = shard.node.fatal().unwrap();
         let want = if halted { WENT } else { ended };
         assert!(why.contains(want), "{ended}, halted {halted}: {why}");
-        assert!(matches!(&step, StartError::Fatal(s) if *s == why), "{step}");
+        let StartError::Fatal(stop) = &step else {
+            panic!("{step}");
+        };
+        assert_eq!(stop.to_string(), why);
+        assert_eq!(stop.is_lost_leadership(), halted);
+        assert!(!step.to_string().contains("storage failure"), "{step}");
+    }
+}
+
+#[tokio::test]
+async fn unfinished_startup_logs_by_the_writers_stop_class() {
+    for (stop, level) in [
+        (Stop::LostLeadership(WENT.into()), "DEBUG"),
+        (Stop::Failed(WENT.into()), "ERROR"),
+    ] {
+        let shard = Shard::start().await;
+        let startup = NativeStartupGuard(Some(shard.node.clone()));
+        shard.stop_log(stop).await;
+        let lines = Lines::default();
+        tracing::subscriber::with_default(lines.clone(), || drop(startup));
+        let lines = lock(&lines.0);
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert!(lines[0].starts_with(level), "{lines:#?}");
     }
 }
 
