@@ -67,6 +67,10 @@ until the v1.0 compatibility promise takes effect.
   to load, you can read the full key and reach **Retry loading turns**
   without scrolling sideways at 320 CSS pixels.
 
+- **Check uncertain effects before resending (#2551).** For
+  `EFFECT_OUTCOME_UNKNOWN`, the CLI and admin UI now tell you to check
+  the target system. Resend only if the effect did not happen.
+
 - **The admin UI checks approval and resend receipts (#2548).** A missing
   or mismatched receipt no longer counts as success. The form clears the
   previous dry-run result when you submit and asks you to refresh if it

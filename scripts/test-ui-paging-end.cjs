@@ -50,7 +50,7 @@ function answer(url) {
     const start = from ? Math.max(0, Number(from.split(':')[1]) - 1) : after ? Number(after.split(':')[1]) : 0;
     const p = vanish && after ? { rows: [], next: null } : page(counts.dead, start, limit, (i) => ({
       id: deadId(i), actor: `counter/a${pad(i)}`, input: { type: 'message', summary: `n${i}` },
-      error_code: 'TURN_FAILED', message: 'failed', resent_as: null,
+      error_code: i === PAGE ? 'EFFECT_OUTCOME_UNKNOWN' : 'TURN_FAILED', message: 'failed', resent_as: null,
     }), deadId);
     return { dead_letters: p.rows, next: p.next };
   }
@@ -171,8 +171,12 @@ async function main() {
     assert.equal(await evaluate('document.title'), 'Kronik · Dead letters');
     await evaluate(`document.querySelector('[data-testid="deadletter-open"]').click()`);
     await selected('main:51');
+    const resendDescription = () => evaluate(`document.getElementById('resend-button').ariaDescribedByElements.map((node) => node.innerText).join(' ')`);
+    assert.match(await resendDescription(), /Check the target system before resending.*Resend only if you confirm it did not happen/);
     await evaluate(`document.querySelectorAll('[data-testid="deadletter-open"]')[1].click()`);
     await selected('main:52');
+    assert.match(await resendDescription(), /A real resend may perform production effects/);
+    assert.doesNotMatch(await resendDescription(), /Check the target system/);
     await evaluate('history.back()');
     await selected('main:51');
     await evaluate('history.forward()');

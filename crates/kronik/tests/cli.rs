@@ -840,6 +840,8 @@ fn every_command_against_a_daemon() {
         o.stdout,
         format!(
             "Dry run: the dead letter can be resent; nothing was sent\n\
+             If the original error was EFFECT_OUTCOME_UNKNOWN: Check the target system; \
+             resend the dead letter only if the effect did not happen.\n\
              Next     kronik dead-letters resend {failed} --reason retry\n{reminder}"
         )
     );

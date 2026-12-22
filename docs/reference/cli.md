@@ -1631,6 +1631,13 @@ A cluster of several shards lists shard 0's dead letters, then shard 1's
 the id it names (M16, ADR 0176). When another dead letter follows the page,
 `Next` ends with the `kronik dead-letters list --after <ID>` that lists it.
 
+For `EFFECT_OUTCOME_UNKNOWN`, check the target system before resending.
+For example, look up the charge at the payment provider. Resend only if
+you confirm the effect did not happen. `send`, `dead-letters resend` and
+`dead-letters list` suggest `kronik explain EFFECT_OUTCOME_UNKNOWN`
+instead of a resend command for that failure. A resend dry run checks
+whether Kronik can accept the input, not whether the effect happened.
+
 ```text
 $ kronik dead-letters list
 ID      ACTOR      INPUT                               ERROR                            RESENT AS

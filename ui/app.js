@@ -1133,7 +1133,10 @@
       } else if (resends.has(letter.id)) {
         notice(selected, resends.get(letter.id).note);
       } else {
-        retireDryRun = mutation(selected, "resend", "Resend dead letter", "operate", `/v1/dead-letters/${encodeURIComponent(letter.id)}/resend`, "Resend the original input as a new root input. A real resend may perform production effects.", async (data, away) => {
+        const description = letter.error_code === "EFFECT_OUTCOME_UNKNOWN"
+          ? "Check the target system before resending. The external effect may already have happened. Resend only if you confirm it did not happen."
+          : "Resend the original input as a new root input. A real resend may perform production effects.";
+        retireDryRun = mutation(selected, "resend", "Resend dead letter", "operate", `/v1/dead-letters/${encodeURIComponent(letter.id)}/resend`, description, async (data, away) => {
           letter.resent_as = data.turn_id;
           await updateResend(letter, { replaceForm: away, reload: true });
         }, `Resend ${letter.id}: production effects may run`, {
@@ -1173,7 +1176,7 @@
       }
       if (reload) return load(undefined, true);
     };
-    if (!requestedId) selected.append(element("p", "Select a dead letter to review and resend it."));
+    if (!requestedId) selected.append(element("p", "Select a dead letter to review it."));
     await load();
   }
 
