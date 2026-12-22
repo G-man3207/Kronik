@@ -334,6 +334,46 @@ fn a_restore_as_root_into_the_service_users_directory_leaves_nothing_of_roots() 
 }
 
 #[test]
+fn the_recovery_guides_configuration_restores_into_an_empty_service_directory() {
+    let Some(world) = World::new() else { return };
+    let (_, recovery) = include_str!("../../../docs/guides/operations.md")
+        .split_once("#### Restoring onto a new machine")
+        .unwrap();
+    let (_, example) = recovery.split_once("```toml\n").unwrap();
+    let (config, _) = example.split_once("```").unwrap();
+    let etc = world.etc.join("kronik");
+    mkdir(&etc, 0o755);
+    std::fs::rename(&world.key, etc.join("master.key")).unwrap();
+    std::fs::write(etc.join("kronik.toml"), config).unwrap();
+    std::fs::remove_dir(world.data.join("keys")).unwrap();
+
+    let restore = || {
+        run(world.restore(
+            &[
+                "--from",
+                &world.file_url(),
+                "--config",
+                "/etc/kronik/kronik.toml",
+            ],
+            &[],
+        ))
+    };
+    let output = restore();
+    assert!(output.status.success(), "{}", text(&output));
+    assert_eq!(json(&output)["keystore"], "installed");
+    let installed = world.listing();
+    assert!(installed.contains_key("branches/main/state.db"));
+    for (path, &(uid, gid, _)) in &installed {
+        assert_eq!((uid, gid), (OWNER, OWNER), "{path}");
+    }
+
+    let refused = restore();
+    assert!(!refused.status.success(), "{}", text(&refused));
+    assert!(text(&refused).contains("already holds state"));
+    assert_eq!(world.listing(), installed);
+}
+
+#[test]
 fn the_credentials_of_a_token_file_only_root_reads_are_read_once_before_the_drop() {
     let Some(world) = World::new() else { return };
     let stub = world.stub(Some("session-token-1"));

@@ -3606,13 +3606,10 @@ shard, all three describe shard 0 only.
 
 ### Restoring from the bucket
 
-Restoring onto a new machine (the daemon must not be running on the
-directory):
-
-```sh
-kronik restore --from s3://my-bucket/kronik/prod --data-dir /var/lib/kronik
-kronik serve --data-dir /var/lib/kronik
-```
+For a replacement server, follow [Restoring onto a new
+machine](#restoring-onto-a-new-machine). For an isolated check without a
+service, use the [Restore runbook](https://github.com/G-man3207/Kronik/wiki/Restore).
+In either case the daemon must not be running on the destination.
 
 `restore` reads the bucket's log first and reports its first and last LSN.
 It installs the newest snapshot the log reaches. Under `main/snapshots/`,
@@ -3629,6 +3626,142 @@ Each `manifest.json` that restore reads may be at most 256 MiB. Each deployed
 component may be at most 64 MiB after decompression. If either exceeds
 its limit, `restore` names the object and the limit in bytes and stops
 before replacing any files, even with `--force`.
+
+#### Restoring onto a new machine
+
+This recovers a **single node** under systemd. Install the same binary as
+on the lost host, for example in `/usr/local/bin`. Keep the old host
+offline, traffic blocked and the source prefix read-only. If you ran the
+isolated check, stop that daemon and leave its directory alone. Restore
+again from the verified backup, not from the drill's working files.
+
+**1. Put the original key in place before `--init`.** Otherwise it can
+generate a different key. These commands assume the default file key and
+ordinary directories, not mounts or links. For a [KMS source](#outages-backup-and-restore)
+use its service procedure instead. For an environment source, configure
+`[keys] source = "env"` instead of `master_key_file` and supply the
+original `KRONIK_MASTER_KEY` to the installer, restore and systemd service.
+
+Run the blocks in one clean root shell without `KRONIK_*` overrides. Stop
+on any failure. Substitute your separate key backup and the read-only S3
+source. Give the shell [credentials](#shipping-to-object-storage) that
+last through the restore.
+
+```sh
+set -eu
+conf=/etc/kronik/kronik.toml
+data=/var/lib/kronik
+backup=s3://my-bucket/kronik/prod
+test ! -e /etc/kronik
+test ! -e "$data"
+install -d -m 0755 /etc/kronik
+install -m 0600 /mnt/recovery/master.key /etc/kronik/master.key
+```
+
+Create `/etc/kronik/kronik.toml` (root-owned, mode 0644). Keep the
+gateway on loopback and **shipping off before the first start**. Restore
+the site's other required settings, including retention, before serving
+the recovered data. Do not copy back a configuration that ships to the
+original prefix.
+
+```toml
+[server]
+http_listen = "127.0.0.1:8080"
+
+[keys]
+master_key_file = "/etc/kronik/master.key"
+
+[ship]
+enabled = false
+```
+
+**2. Choose one service.**
+
+- **[Nonroot service](#the-nonroot-service) (default since v0.7.0):**
+  use `mode=--rootless` and `owner=kronik`. The explicit flag is necessary
+  for this service on v0.6.5.
+- **Root service instead (default on v0.6.5):** use `mode=--root` and
+  `owner=root` in place of the first two lines below. The daemon then
+  runs as root, not as the `kronik` user.
+
+`--init` enables and starts the service. Disable it again so a reboot
+cannot start it during recovery. Set aside the **whole** directory it
+created: it already holds `state.db`. Restoring as root *before* installing
+would leave a root installation that the nonroot service refuses to adopt
+(`ROOTLESS_UNAVAILABLE`). Neither `--force` nor a recursive `chown` is
+needed.
+
+```sh
+mode=--rootless
+owner=kronik
+if ! kronik serve --init "$mode" --config "$conf"; then
+    systemctl disable --now kronik.service
+    exit 1
+fi
+systemctl disable --now kronik.service
+save=$(mktemp -d /var/lib/kronik-restore.XXXXXXXX)
+mv "$data" "$save/bootstrap"
+install -d -o "$owner" -g kronik -m 0700 "$data"
+```
+
+**3. Restore with the installed configuration.** Add `--endpoint` for
+an S3-compatible server. For the nonroot service, restore reads the key
+and S3 credentials as root, then finishes as `kronik`. A `file://` copy
+must be readable by that user.
+
+```sh
+kronik restore --from "$backup" --config "$conf" --data-dir "$data"
+```
+
+Check `Log last LSN` against the [backup record](https://github.com/G-man3207/Kronik/wiki/Backup).
+Stop on a mismatch or a [skipped snapshot](#missing-or-overlapping-log-segments).
+Set `lsn` to that verified decimal LSN, **not** the snapshot LSN. Use the
+unit, not the foreground `serve` command printed by restore:
+
+```sh
+systemctl start kronik.service
+```
+
+**4. Check the service while shipping is still off.** Wait for the local
+socket to answer. Compare before sending even a test request to the gateway.
+
+```sh
+local_api() { kronik --socket /run/kronik/api.sock --json "$@"; }
+local_api integrity --through "${lsn:?set lsn to the verified Log last LSN}"
+local_api audit show --from "$((lsn + 1))"
+```
+
+Require the recorded `log_first_lsn`, `log_hash` and `state_hash`, the
+requested `through_lsn` and no missing keys. On a quiet node the only
+additional record is the `restore` audit event at `lsn + 1`. Check known
+actor data too. On any discrepancy, stop the unit and investigate with
+the backup intact. `--through` limits the log hash, not the current state:
+timers and queued work can run even with traffic blocked.
+
+**5. Resume shipping to a new, empty prefix.** Only after the checks
+pass, give the unit [shipping credentials](#shipping-to-object-storage)
+for the new path, not write access to the old one. Set `[ship] url` to
+that path (for example `s3://my-bucket/kronik/recovered`), set `endpoint`
+if needed, then set `enabled = true`. Restore the intended gateway and
+TLS settings while traffic is still blocked.
+
+```sh
+systemctl restart kronik.service
+systemctl enable kronik.service
+systemctl is-enabled kronik.service
+systemctl is-active kronik.service
+```
+
+Once the socket answers again:
+
+```sh
+local_api snapshot create --reason "first backup after recovery"
+local_api snapshot list
+```
+
+Wait for that snapshot to show `shipped: true` and check its manifest
+at the new path before reopening traffic. Protect the old backup and
+`$save` under your retention and erasure policy.
 
 #### Missing or overlapping log segments
 
@@ -3718,8 +3851,10 @@ do not copy them back into `branches/`. Propose again against the restored
 history. To keep the old installation intact, stop it and restore into a
 new, empty `--data-dir` without `--force`. Supply the original master key
 for file/env sources before restore; KMS sources install the shipped
-wrapped key and unwrap it using the supplied configuration. Start `kronik
-serve` with the same new `--data-dir`.
+wrapped key and unwrap it using the supplied configuration. For a service,
+follow [Restoring onto a new machine](#restoring-onto-a-new-machine) from
+the start. For a foreground check, run `kronik serve` as the directory's
+owner with the same configuration and `--data-dir`.
 
 A built-in secret's value is in the bucket only inside a snapshot: the log
 records each version's name, number and keyed hash, never the value. So a
