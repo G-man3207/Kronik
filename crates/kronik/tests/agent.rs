@@ -368,9 +368,12 @@ fn an_agent_runs_the_golden_path_with_only_the_guide() {
             )
             .await
             .unwrap();
+        let hash = p["diff_hash"].as_str().unwrap();
+        assert_eq!(asked["request"]["diff_hash"], hash);
+        assert_eq!(asked["request"]["command"], proposed["next"][1]);
         assert_eq!(
             asked["request"]["command"],
-            format!("kronik approve {id} --reason '...'"),
+            format!("kronik approve {id} --diff-hash {hash} --reason '...'"),
             "{asked}"
         );
         assert_eq!(
@@ -401,7 +404,15 @@ fn an_agent_runs_the_golden_path_with_only_the_guide() {
         "{}",
         text(&blocked)
     );
-    let approved = human(&["approve", &proposal, "--reason", "checked the payment diff"]);
+    let review = api_get(&d.socket(), &format!("/v1/proposals/{proposal}"));
+    let approved = human(&[
+        "approve",
+        &proposal,
+        "--diff-hash",
+        review["diff_hash"].as_str().unwrap(),
+        "--reason",
+        "checked the payment diff",
+    ]);
     assert!(approved.status.success(), "{}", text(&approved));
     let promoted = human(&["promote", &proposal, "--reason", "ship it"]);
     assert!(promoted.status.success(), "{}", text(&promoted));

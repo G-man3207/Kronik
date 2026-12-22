@@ -2600,7 +2600,7 @@ Proposal p-d8e829aa6c7a   counter   b3:d440473283f4 -> b3:9ae922b13c24   (evalua
 
 Policy   any-change -> APPROVAL REQUIRED
 Next     kronik diff show p-d8e829aa6c7a --md
-         kronik approve p-d8e829aa6c7a --reason "..."
+         kronik approve p-d8e829aa6c7a --diff-hash b3:... --reason "..."
          kronik promote p-d8e829aa6c7a --reason "..."   (catches up to HEAD first)
 ```
 
@@ -2771,20 +2771,21 @@ If the daemon stops after recording that new approval, you do not need
 to approve the same diff again on restart. A request for approval alone
 does not count.
 
-The approval is for the proposal's current diff, and the command prints that
-diff's hash in full, in a dry run too. To approve the diff you read rather
-than whichever one is current by then, pass its hash with `--diff-hash`:
-`kronik diff show` prints it as **Diff hash**. When the proposal's diff is
-another one by then, as after a real promote caught it up and was refused,
-the approval is refused with `APPROVAL_DIFF_MISMATCH` and nothing is
-recorded, a dry run alike.
+Keep `--diff-hash` in the suggested command for every proposal. Use the
+full **Diff hash** from `kronik diff show` (abbreviated as `b3:...` in
+some examples). Without it, you approve whichever diff is current when
+the command runs. If the hash no longer matches, the command returns
+`APPROVAL_DIFF_MISMATCH` and records nothing, even in a dry run. Review
+the updated diff before approving it with its new hash.
+
+The command prints the approved hash in full, including in a dry run.
 For a multi-shard proposal, `approval.cluster.windows` gives the windows
-of the approved hash. The suggested command includes `--diff-hash`.
+of the approved hash.
 
 ```text
 $ kronik promote p-246d24b5ec78 --reason "ship it"
-error: APPROVAL_REQUIRED: proposal p-246d24b5ec78 needs an approval for this diff (fired: any-change); run: kronik approve p-246d24b5ec78 --reason '...'
-hint:  Read the diff, then run `kronik approve <proposal> --reason '...'`.
+error: APPROVAL_REQUIRED: proposal p-246d24b5ec78 needs an approval for this diff (fired: any-change)
+hint:  Review kronik diff show p-246d24b5ec78, then run kronik approve p-246d24b5ec78 --diff-hash b3:a6f0d829bc1d548e8ba7bd9a815be5d5cfe2411d4357820e00da80e3acd3e9d5 --reason '...'
 docs:  kronik explain APPROVAL_REQUIRED
 
 $ kronik diff show p-246d24b5ec78
@@ -2801,7 +2802,11 @@ error: APPROVAL_DIFF_MISMATCH: the diff of proposal p-246d24b5ec78 changed: the 
 hint:  Read the diff again with `kronik diff show <proposal>`, then `kronik approve <proposal> --diff-hash <hash> --reason '...'`.
 docs:  kronik explain APPROVAL_DIFF_MISMATCH
 
-$ kronik approve p-246d24b5ec78 --reason "reviewed the diff" --dry-run
+$ kronik diff show p-246d24b5ec78
+...
+  Diff hash     b3:24b5785c8b5d369724750fbeebc054b4f4317a0111318c7f278968fe85008210   (kronik approve --diff-hash <hash>)
+...
+$ kronik approve p-246d24b5ec78 --reason "reviewed the diff" --diff-hash b3:24b5785c8b5d369724750fbeebc054b4f4317a0111318c7f278968fe85008210 --dry-run
 Dry run: proposal p-246d24b5ec78 can be approved, for its diff b3:24b5785c8b5d369724750fbeebc054b4f4317a0111318c7f278968fe85008210; nothing was written
 Next     kronik approve p-246d24b5ec78 --diff-hash b3:24b5785c8b5d369724750fbeebc054b4f4317a0111318c7f278968fe85008210 --reason 'reviewed the diff'
 
@@ -2932,10 +2937,10 @@ Rebase proposal r-470545e1b8f2 rolls back epoch 4: replayed main since lsn 8 thr
 
 Policy   ALLOW
 Next     kronik diff show r-470545e1b8f2 --md
-         kronik approve r-470545e1b8f2 --reason "..."
+         kronik approve r-470545e1b8f2 --diff-hash b3:... --reason "..."
          kronik promote r-470545e1b8f2 --reason "..."   (switches main's state and code)
 
-$ kronik approve r-470545e1b8f2 --reason "read the diff"
+$ kronik approve r-470545e1b8f2 --diff-hash b3:... --reason "read the diff"
 ...
 $ kronik promote r-470545e1b8f2 --reason "undo the schema change"
 Rebased main at lsn 20, epoch 5: the state is the old code's from lsn 8 on, and the old code runs

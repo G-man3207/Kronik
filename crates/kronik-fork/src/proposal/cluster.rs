@@ -644,15 +644,14 @@ impl Proposals {
                 meta.status = "approved".into();
                 Ok(())
             }
-            Some("require_approval") => Err(ApiError::new(ErrorCode::ApprovalRequired,
-                format!("proposal {id} needs an approval for this diff ({})", fired_names(&meta.policy)))
-                .with_hint(if dry_run {
-                    "Run promote without --dry-run to save the updated diff for review.".to_owned()
-                } else {
-                    format!("Review kronik diff show {id}, then run kronik approve {id} --diff-hash {} --reason '...'", meta.diff_hash)
-                })),
-            _ => Err(ApiError::new(ErrorCode::PolicyDenied,
-                format!("the policy denies proposal {id}: {}", fired_names(&meta.policy)))),
+            Some("require_approval") => Err(meta.approval_required(dry_run)),
+            _ => Err(ApiError::new(
+                ErrorCode::PolicyDenied,
+                format!(
+                    "the policy denies proposal {id}: {}",
+                    fired_names(&meta.policy)
+                ),
+            )),
         };
         if !dry_run {
             self.save_cluster(&meta, &evidence).await?;

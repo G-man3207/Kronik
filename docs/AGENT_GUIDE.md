@@ -278,24 +278,26 @@ If the outcome is `require_approval`, call `request_approval` with
 `{"proposal": "<id>", "reason": "..."}`. Put your evidence in `reason`: what
 changed, why, and what you checked in the diff. Kronik records a pending
 request with your token's name; a human sees it with
-`kronik proposals show <id>`. The result's `request.command` is the exact
-command a human runs to approve. After the approval, promote puts the
-change live:
+`kronik proposals show <id>`. Compare `request.diff_hash` with the
+`proposal.diff_hash` you reviewed, even on one shard. If `request.cluster`
+is present, compare its windows too. If either changed, review the new
+diff and update your evidence before handing it over.
+
+Give the human `request.command` with `--diff-hash` intact, the proposal
+id and your summary. The human checks the full hash against `kronik diff
+show <id>` before approving. Here `b3:...` stands for that full hash:
 
 ```text
-kronik approve p-7h3k2a9c1d0e --reason '...'
+kronik approve p-7h3k2a9c1d0e --diff-hash b3:... --reason 'reviewed the checkout diff'
 kronik promote p-7h3k2a9c1d0e --reason '...'
 ```
 
-Give both commands to the human, with the proposal id and a summary of the
-diff. Promote first replays the traffic that arrived since your proposal
-(catch-up) and evaluates the policy again; an approval applies to the diff
-it was given for.
+On `APPROVAL_DIFF_MISMATCH`, nothing was approved. Review the new diff
+before requesting approval again. Never drop the hash or substitute a new
+one without review.
 
-For a multi-shard proposal, compare `request.diff_hash` and
-`request.cluster` with the hash and windows you reviewed. If they differ,
-read the new diff before asking for approval. Pass on the command with
-`--diff-hash` intact. After catch-up, `deployment.diff_hash` and
+Promote replays traffic that arrived since the proposal (catch-up) and
+evaluates policy again. On a multi-shard proposal, `deployment.diff_hash` and
 `deployment.cluster.windows` identify what passed policy.
 `deployment.unverified_inputs` counts shard 0 only, not the cluster.
 
@@ -405,6 +407,7 @@ never “fix” missing key material by making a new seed over existing data.
 | `SCOPE_MISSING` | Your token cannot do this. Hand it to a human with `request_approval` or the command from `next`. |
 | `REASON_REQUIRED` | Add a `reason`. |
 | `APPROVAL_REQUIRED` | The policy wants a human's approval first: `request_approval`. |
+| `APPROVAL_DIFF_MISMATCH` | The diff changed. Review it again before asking for approval with the new hash. |
 | `POLICY_DENIED` | The policy denies the change. Read `policy.fired`, fix the code and propose again. |
 | `PROPOSAL_STALE` | Production changed since the proposal. Propose again. |
 | `NOTHING_TO_PROPOSE` | Main already runs every component you passed. Nothing changed: stop proposing, or change the code and build it again. |

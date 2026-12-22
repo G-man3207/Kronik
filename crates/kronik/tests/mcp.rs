@@ -476,13 +476,15 @@ async fn over_streamable_http(daemon: &Daemon) {
     )
     .await
     .unwrap();
+    let hash = proposed["proposal"]["diff_hash"].as_str().unwrap();
     assert_eq!(
         asked["request"]["command"],
-        format!("kronik approve {id} --reason '...'"),
+        format!("kronik approve {id} --diff-hash {hash} --reason '...'"),
         "{asked}"
     );
     let shown = api_get(&daemon.socket(), &format!("/v1/proposals/{id}"));
     let request = &shown["approval_requests"][0];
+    assert_eq!(request["command"], asked["request"]["command"]);
     assert_eq!(request["reason"], evidence, "{shown}");
     assert_eq!(request["pending"], true, "{shown}");
     let out = daemon.cli(&["proposals", "show", &id]);
@@ -637,11 +639,12 @@ fn a_dry_run_proposal_lists_no_approve_or_promote() {
         let saved = propose(false).await;
         assert_eq!(saved["dry_run"], false, "{saved}");
         let id = saved["proposal"]["id"].as_str().unwrap();
+        let hash = saved["proposal"]["diff_hash"].as_str().unwrap();
         assert_eq!(
             saved["next"],
             json!([
                 format!("kronik diff show {id} --md"),
-                format!("kronik approve {id} --reason '...'"),
+                format!("kronik approve {id} --diff-hash {hash} --reason '...'"),
                 format!("kronik promote {id} --reason '...'"),
             ]),
             "{saved}"

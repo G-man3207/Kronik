@@ -158,7 +158,7 @@ To fix it, read the current diff again, and approve it by the hash it prints:
     kronik diff show p-7h3k
     kronik approve p-7h3k --diff-hash b3:... --reason "reviewed the VAT change"
 
-Without `--diff-hash`, `kronik approve` approves the proposal's current diff and prints the hash it approved, in a dry run too. Compare it with the one you read.
+Do not retry without `--diff-hash`: that approves whichever diff is current when the command runs, even if it changed again after review.
 
 See also: [`proposal`](concepts/glossary.md#proposal), [`behavior-diff`](concepts/glossary.md#behavior-diff), [`APPROVAL_REQUIRED`](#approval_required).
 
@@ -166,7 +166,7 @@ See also: [`proposal`](concepts/glossary.md#proposal), [`behavior-diff`](concept
 
 HTTP status 403, milestone M3. The proposal needs approval before promotion.
 
-Default hint: Read the diff, then run `kronik approve <proposal> --reason '...'`.
+Default hint: Review `kronik diff show <proposal>`, then run `kronik approve <proposal> --diff-hash <hash> --reason '...'`.
 
 No approval covers the proposal's current diff. Approval is required when the policy outcome is `require_approval` or the proposal rolls back a deployment by replay.
 
@@ -176,11 +176,13 @@ Typical causes:
 - `kronik rollback --by-replay` created the proposal. Promotion switches both state and code, so it needs approval even when the policy says `allow`.
 - The proposal was approved, but catch-up at promote made the outcome stricter, changed new targets, or stopped replaying a root input the approved diff sampled. An approval applies only to the diff it was given for, so a new approval is required.
 
-To fix it, a human reads the diff and approves the proposal (from M5 this needs the `approve` scope), and then it is promoted:
+A human with the `approve` scope must review the diff. Use the full **Diff hash** printed by `kronik diff show` in place of `b3:...`, even on one shard:
 
-    kronik diff show p-7h3k --md
-    kronik approve p-7h3k --reason "reviewed the VAT change"
+    kronik diff show p-7h3k
+    kronik approve p-7h3k --diff-hash b3:... --reason "reviewed the VAT change"
     kronik promote p-7h3k --reason "Apply EU VAT"
+
+If approval returns `APPROVAL_DIFF_MISMATCH`, nothing was recorded. Review the updated diff before approving it with its new hash. Never drop `--diff-hash` to retry.
 
 See also: [`proposal`](concepts/glossary.md#proposal), [`behavior-diff`](concepts/glossary.md#behavior-diff), [`grounding`](concepts/glossary.md#grounding).
 
@@ -1199,7 +1201,7 @@ See also: [`turn`](concepts/glossary.md#turn), [`behavior-diff`](concepts/glossa
 
 HTTP status 409, milestone M3. The schema version changed since that deployment.
 
-Default hint: For the newest deployment, run `kronik rollback <epoch> --by-replay --reason '...'` (scopes `propose` and `pii:read`). Review the diff (`read`), then run `kronik approve` (`approve`) and `kronik promote` (`promote`). With more than one shard, `--by-replay` is refused; propose a fix instead.
+Default hint: For the newest deployment, run `kronik rollback <epoch> --by-replay --reason '...'` (scopes `propose` and `pii:read`). Review `kronik diff show <proposal>` (`read`), then run `kronik approve <proposal> --diff-hash <hash> --reason '...'` (`approve`) and `kronik promote <proposal> --reason '...'` (`promote`). With more than one shard, `--by-replay` is refused; propose a fix instead.
 
 `kronik rollback <epoch> --reason '...'` would lower the schema version of at least one actor type. This can happen if a promotion raised the version while the rollback waited. No actor type is rolled back, even if no actor has run `migrate` yet.
 
@@ -1209,9 +1211,11 @@ On a single node or a one-shard cluster, you can undo the newest deployment by r
 
 Use the returned proposal ID below. Review the diff, especially the external effects that cannot be undone. Approval (scope `approve`) is always required, even if policy says `allow`. Only promotion (scope `promote`) switches main to the old code and the state it would have produced.
 
-    kronik diff show r-470545e1b8f2 --md
-    kronik approve r-470545e1b8f2 --reason "reviewed the rollback diff"
+    kronik diff show r-470545e1b8f2
+    kronik approve r-470545e1b8f2 --diff-hash b3:... --reason "reviewed the rollback diff"
     kronik promote r-470545e1b8f2 --reason "undo the schema change"
+
+Replace `b3:...` with the full hash of the diff you reviewed. If it changed, review the new diff before approving.
 
 With more than one shard, Kronik refuses `--by-replay` with `NOT_IMPLEMENTED`. If replay is unavailable, propose a corrected version that keeps or raises the current schema version and promote it after review:
 

@@ -11,6 +11,6 @@ To fix it, read the current diff again, and approve it by the hash it prints:
     kronik diff show p-7h3k
     kronik approve p-7h3k --diff-hash b3:... --reason "reviewed the VAT change"
 
-Without `--diff-hash`, `kronik approve` approves the proposal's current diff and prints the hash it approved, in a dry run too. Compare it with the one you read.
+Do not retry without `--diff-hash`: that approves whichever diff is current when the command runs, even if it changed again after review.
 
 See also: `proposal`, `behavior-diff`, `APPROVAL_REQUIRED`.

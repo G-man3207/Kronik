@@ -803,8 +803,9 @@ Proposal `status`: `evaluated`, `approved`, `promoted`, `rejected`
 - **Request approval** (MCP `request_approval`): an `Approval` record
   with `request: true` and `command` (additive fields) in main's log
   (history, I5): nothing is approved; `command` is the exact command for the
-  human (`kronik approve <id> --reason '...'`). A request is pending until
-  an `Approval` without `request` for the same proposal follows it.
+  human (`kronik approve <id> --diff-hash <hash> --reason '...'`). A
+  request is pending until an `Approval` without `request` for the same
+  proposal follows it.
   `GET /v1/proposals/{id}` lists `approval_requests` with `pending`.
 - **Caller identity and scopes** (for M5 tokens and the MCP server):
   `Api::handle` resolves every request to a `Caller {token_id, scopes}`
