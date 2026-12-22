@@ -506,7 +506,8 @@ const RESEAL_FIX_AT_START: Duration = Duration::from_secs(60);
 
 /// Set once when the log writer or the applier fails; the daemon must exit
 /// and recover on restart. A [`Stop::LostLeadership`] is the end of the
-/// leadership of the node's replicated log (M16), not a storage failure.
+/// leadership of the node's replicated log (M16), and a [`Stop::Shutdown`]
+/// the end of its writer's task, neither a storage failure.
 struct Fatal {
     msg: Mutex<Option<Stop>>,
     notify: Notify,
@@ -531,20 +532,34 @@ impl Fatal {
     }
 
     /// Stores the reason before it ends the node's lifetime, so that whoever
-    /// finds the lifetime over can tell why (#2029).
+    /// finds the lifetime over can tell why (#2029): its lock is released
+    /// first, as their wakers read it. Only the first reason is logged, by
+    /// its class; what fails once the node stopped follows from it (#2448).
     fn set(&self, msg: impl Into<Stop>) {
         let msg = msg.into();
-        {
+        let first = {
             let _publication = lock(&self.publication);
-            lock(&self.msg).get_or_insert_with(|| self.writer.stop().unwrap_or(&msg).clone());
+            let first = {
+                let mut set = lock(&self.msg);
+                let stop = self.writer.stop().unwrap_or(&msg).clone();
+                set.is_none().then(|| set.insert(stop).clone())
+            };
             self.lifecycle.stop_under_publication();
-        }
-        if msg.is_lost_leadership() {
+            first
+        };
+        match first {
             // A replicated log's leadership went (M16): the member stops
             // this node and follows; not a storage failure.
-            tracing::info!(reason = %msg, "the node stops: its log's leadership went");
-        } else {
-            tracing::error!(error = %msg, "fatal storage failure; the daemon must restart");
+            Some(Stop::LostLeadership(reason)) => {
+                tracing::info!(%reason, "the node stops: its log's leadership went");
+            }
+            Some(Stop::Shutdown(reason)) => {
+                tracing::info!(%reason, "the node stops: its log writer was shut down");
+            }
+            Some(Stop::Failed(error)) => {
+                tracing::error!(%error, "fatal storage failure; the daemon must restart");
+            }
+            None => tracing::debug!(error = %msg, "the node had stopped already"),
         }
         self.notify.notify_waiters();
     }
@@ -1822,23 +1837,20 @@ impl Node {
         }
     }
 
-    /// The error of a start step, or the storage failure that stopped the
-    /// node meanwhile: the step then failed because of it (the node's
-    /// native lifecycle ends with a fatal failure), and its own error would
-    /// hide the cause from an operator and from a supervisor.
+    /// The error of a start step, or why the node stopped meanwhile: the
+    /// step then failed because of it (the node's native lifecycle ends
+    /// with the stop), and its own error would hide the cause from an
+    /// operator and from a supervisor.
     fn start_failure(&self, error: StartError) -> StartError {
-        match self.fatal.stop() {
-            Some(stop) if stop.is_lost_leadership() => {
-                tracing::info!(%error, reason = %stop, "a start step stopped: its log's leadership went");
-                StartError::Fatal(stop.to_string())
-            }
-            Some(stop) => {
-                let fatal = stop.to_string();
-                tracing::error!(%error, %fatal, "a start step failed after a storage failure");
-                StartError::Fatal(fatal)
-            }
-            None => error,
+        let Some(stop) = self.fatal.stop() else {
+            return error;
+        };
+        if let Stop::Failed(fatal) = &stop {
+            tracing::error!(%error, %fatal, "a start step failed after a storage failure");
+        } else {
+            tracing::info!(%error, reason = %stop, "a start step failed: the node stopped");
         }
+        StartError::Fatal(stop.to_string())
     }
 
     pub fn kind_exists(&self, kind: &str) -> bool {

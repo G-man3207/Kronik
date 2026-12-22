@@ -56,8 +56,8 @@ use kronik_proto::Record;
 use tokio::sync::{mpsc, oneshot};
 
 mod native_lifecycle;
-use native_lifecycle::NativeInbox;
 pub use native_lifecycle::NativeWriterState;
+use native_lifecycle::{NativeInbox, WriterTask};
 
 mod readset;
 pub use readset::CapturedLogReadset;
@@ -205,11 +205,11 @@ impl LogError {
         matches!(self, LogError::TooLarge { .. } | LogError::PlainIngressKey)
     }
 
-    /// What this error stops, with its text: a writer stopped by a lost
-    /// leadership keeps that class, anything else is a failure.
+    /// What this error stops, with its text: a stopped writer keeps the
+    /// class of its stop, anything else is a failure.
     pub fn stop(&self) -> Stop {
         match self {
-            LogError::Stopped(Stop::LostLeadership(_)) => Stop::LostLeadership(self.to_string()),
+            LogError::Stopped(stop) => stop.clone().map(|_| self.to_string()),
             _ => Stop::Failed(self.to_string()),
         }
     }
@@ -1319,16 +1319,19 @@ impl Log {
         let max_record = cfg.record_limit();
         env.spawn(
             "log-writer",
-            writer(
-                env.clone(),
-                cfg,
-                segment,
-                rx,
-                next_lsn,
-                Arc::clone(&committed_head),
-                committed,
-                fatal,
-            ),
+            WriterTask {
+                life: native_writer.clone(),
+                writer: Box::pin(writer(
+                    env.clone(),
+                    cfg,
+                    segment,
+                    rx,
+                    next_lsn,
+                    Arc::clone(&committed_head),
+                    committed,
+                    fatal,
+                )),
+            },
         );
         Ok((
             Log {
@@ -1342,8 +1345,9 @@ impl Log {
         ))
     }
 
-    /// What an append gets once the writer takes none: why it stopped, so a
-    /// lost leadership does not read as a storage failure (#2029).
+    /// What an append gets once the writer takes none: why it stopped, so
+    /// neither a lost leadership (#2029) nor a dropped writer task (#2448)
+    /// reads as a storage failure. Only a writer that panicked has no stop.
     fn ended(&self) -> LogError {
         let stop = self.native_writer.stop().cloned();
         LogError::Stopped(stop.unwrap_or_else(|| "writer task ended".into()))

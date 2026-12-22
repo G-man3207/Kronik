@@ -2258,7 +2258,7 @@ async fn canceling_an_unpolled_real_writer_publishes_native_closure_synchronousl
     assert!(log.bind_native_execution(publication, None).is_err());
     assert!(matches!(
         log.append(begin("canceled-writer")).await,
-        Err(LogError::Stopped(_))
+        Err(LogError::Stopped(Stop::Shutdown(_)))
     ));
     assert!(h.read_all().await.unwrap().is_empty());
 }
