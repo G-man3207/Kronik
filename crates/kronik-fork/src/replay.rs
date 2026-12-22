@@ -2099,9 +2099,7 @@ impl PartialEq for SnapshotIdentity {
     }
 }
 
-/// The inline bytes of a fork turn's request body. Blob request bodies
-/// reach forks with M25 slice B10; before it no fork turn has a blob host
-/// that could send one.
+/// The request body for a call the fork sends over an inline-only transport.
 fn inline_request_body(body: &FetchBody) -> Result<&[u8], GateError> {
     match body {
         FetchBody::Inline(bytes) => Ok(bytes),
@@ -2995,6 +2993,7 @@ impl ReplayGate {
             // A blob body is recorded as its reference, as production does
             // (M25 §7.2), so the fingerprints agree.
             body_blob: match &req.body {
+                FetchBody::Blob(_) if foreign => return Err(GateError::ForeignBlobBody),
                 FetchBody::Blob(blob) => Some(blob.clone()),
                 _ => None,
             },

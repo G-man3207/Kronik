@@ -10,6 +10,7 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use common::*;
 use kronik_core::env::{BoxFuture, HttpRequest, HttpResponse, NetError};
@@ -17,6 +18,7 @@ use kronik_core::error::ErrorCode;
 use kronik_effects::foreign::{Checkpoint, CopySpec, ForeignCopy, ForeignHost, ForeignSlot};
 use kronik_fork::diff::{DiffOptions, ForeignFork};
 use kronik_fork::proposal::{CACHED_REPLAYS, Proposals, ProposeRequest};
+use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
 use kronik_sched::NodeConfig;
 
@@ -623,16 +625,9 @@ fn both_mode_takes_copied_answers_from_the_continuous_view() {
     assert!(items.iter().all(|i| i["grounding"] == "forked"), "{d}");
 }
 
-/// Issue #1609: a request body the turn does not hold, sent to a sandbox
-/// copy, is never sent. Replaying production's denial in `both` mode serves
-/// it `exact`. A new turn in the fork records `BLOB_NOT_HELD` and commits.
-/// The copy gets no request.
-#[test]
-fn a_not_held_body_to_a_copy_is_a_denial_and_never_sent() {
-    let dir = tempdir();
-    let host = Arc::new(Host::default());
+fn media_node(dir: &std::path::Path, host: &Arc<Host>) -> Proc {
     let p = Proc::start_with(
-        dir.path(),
+        dir,
         NodeConfig {
             concurrency: 8,
             foreign: ForeignSlot(Some(host.clone())),
@@ -667,6 +662,18 @@ fn a_not_held_body_to_a_copy_is_a_denial_and_never_sent() {
         (),
     ))
     .unwrap();
+    p
+}
+
+/// Issue #1609: a request body the turn does not hold, sent to a sandbox
+/// copy, is never sent. Replaying production's denial in `both` mode serves
+/// it `exact`. A new turn in the fork records `BLOB_NOT_HELD` and commits.
+/// The copy gets no request.
+#[test]
+fn a_not_held_body_to_a_copy_is_a_denial_and_never_sent() {
+    let dir = tempdir();
+    let host = Arc::new(Host::default());
+    let p = media_node(dir.path(), &host);
     // A hash learned as text: no turn holds a blob by it.
     let stored = format!("b3:{} 10", "ab".repeat(32));
     p.send("media/a", "remember-text", &stored);
@@ -724,16 +731,9 @@ fn a_not_held_body_to_a_copy_is_a_denial_and_never_sent() {
     // A held blob body to a foreign actor still fails the turn, in
     // production and in the fork alike.
     let held = "write-post?size=10&url=foreign://pg/sql";
-    let prod =
-        p.rt.block_on(p.node.send(
-            kronik_core::ids::ActorRef::parse("media/a").unwrap(),
-            msg(held, ""),
-            audit(),
-            false,
-            p.owner(),
-        ))
-        .unwrap_err();
-    assert!(prod.message.contains("NOT_IMPLEMENTED"), "{prod}");
+    let prod = p.send("media/a", held, "");
+    assert_eq!(prod.outcome.kind, pb::OutcomeKind::Trap as i32);
+    assert_eq!(prod.outcome.error_code, "NOT_IMPLEMENTED");
     let fork =
         p.rt.block_on(props.fork_send(
             "f",
@@ -741,10 +741,84 @@ fn a_not_held_body_to_a_copy_is_a_denial_and_never_sent() {
             msg(held, ""),
             p.owner(),
         ))
-        .unwrap_err();
-    assert!(fork.message.contains("NOT_IMPLEMENTED"), "{fork}");
+        .unwrap();
+    assert_eq!(fork.record.outcome.as_ref(), Some(&prod.outcome));
+    assert!(fork.record.effects.is_empty());
     assert!(host.prod.0.lock().unwrap().is_empty());
     assert!(copy.service.0.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_foreign_blob_refusal_closes_a_begun_turn_and_releases_the_queue() {
+    let dir = tempdir();
+    let host = Arc::new(Host::default());
+    let p = media_node(dir.path(), &host);
+    let actor = kronik_core::ids::ActorRef::parse("media/a").unwrap();
+    let at = p.node.applied_lsn();
+    let queue = |op: &str, query: &str| {
+        let input = pb::HttpInput {
+            method: "POST".into(),
+            path: format!("/media/a/{op}"),
+            route: "/media/{key}/{op}".into(),
+            query: query.into(),
+            ..Default::default()
+        };
+        let kronik_sched::Ingress::Started(waiter) =
+            p.node.ingress(actor.clone(), input, None).unwrap()
+        else {
+            panic!("expected a new input")
+        };
+        waiter
+    };
+    let limit = Duration::from_secs(10);
+    let pause = p.rt.block_on(p.node.drain(limit)).unwrap();
+    let first = queue(
+        "write-post",
+        "get=foreign://pg/read&size=10&url=foreign://pg/sql",
+    );
+    let next = queue("info", "");
+    assert_eq!(p.node.queued_jobs(&actor), 2);
+    drop(pause);
+    let failed = p.rt.block_on(first.wait()).unwrap();
+    assert_eq!(failed.outcome.kind, pb::OutcomeKind::Trap as i32);
+    assert_eq!(failed.outcome.error_code, "NOT_IMPLEMENTED");
+    let next =
+        p.rt.block_on(async { tokio::time::timeout(limit, next.wait()).await })
+            .expect("the next input stayed queued")
+            .unwrap();
+    assert!(next.committed() && next.turn_id.lsn > failed.turn_id.lsn);
+    assert_eq!(http_body(&next), "inline 0");
+    assert!(p.node.store().db().open_turns().unwrap().is_empty());
+
+    let mut records = Vec::new();
+    p.rt.block_on(p.node.reader().read(at + 1, failed.turn_id.lsn, |c| {
+        records.push(c.record);
+        Ok(())
+    }))
+    .unwrap();
+    let [
+        Record::TurnBegin(begin),
+        Record::EffectResult(result),
+        Record::TurnRecord(turn),
+    ] = records.as_slice()
+    else {
+        panic!("unexpected turn history: {records:?}")
+    };
+    assert_eq!(begin.execution_id, turn.execution_id);
+    assert_eq!(result.execution_id, turn.execution_id);
+    assert_eq!(turn.outcome.as_ref(), Some(&failed.outcome));
+    assert_eq!(turn.effects, result.effect.as_slice());
+    assert_eq!(turn.effects[0].kind, "foreign.http");
+    assert_eq!(turn.effects[0].status, pb::EffectStatus::Ok as i32);
+
+    let props = Arc::new(Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap());
+    new_fork(&p, &props, "f", at, false, None);
+    let diff: serde_json::Value =
+        serde_json::from_slice(&replay_fork(&p, &props, "f", DiffOptions::default(), None))
+            .unwrap();
+    assert_eq!(diff["summary"]["changed"], false, "{diff}");
+    assert_eq!(diff["summary"]["exact"], 1, "{diff}");
+    assert_eq!(*host.prod.0.lock().unwrap(), [""]);
 }
 
 /// Review H13: a fork without personal data gets no copies.

@@ -1528,21 +1528,17 @@ impl TurnFx {
             )
             .await?;
         let mut blob_body = None;
-        let wire_body = match &req.body {
-            FetchBody::Inline(bytes) => bytes.clone(),
+        let wire_body = match req.body {
+            FetchBody::Inline(bytes) => bytes,
             FetchBody::NotHeld { hash, size } => {
-                failure = Some((pb::EffectStatus::Denied, not_held_error(hash, *size)));
+                failure = Some((pb::EffectStatus::Denied, not_held_error(&hash, size)));
                 Vec::new()
             }
+            FetchBody::Blob(_) if foreign => return Err(GateError::ForeignBlobBody),
             // M25 §7.2: recorded as the reference, streamed from the store.
-            FetchBody::Blob(blob) if !foreign && self.blobs.get().is_some() => {
-                blob_body = Some(blob.clone());
+            FetchBody::Blob(blob) => {
+                blob_body = Some(blob);
                 Vec::new()
-            }
-            FetchBody::Blob(_) => {
-                return Err(GateError::Host(
-                    "NOT_IMPLEMENTED: blob request bodies to foreign actors".into(),
-                ));
             }
         };
         let mut request = pb::HttpEffectRequest {

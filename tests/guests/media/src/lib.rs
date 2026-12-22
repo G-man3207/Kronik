@@ -25,8 +25,9 @@
 //! - `reply-forged` (`kind=resized`): replies with a message naming a
 //!   blob the turn does not hold: a made-up `b3s:` reference, or the body's
 //!   blob with its size plus one.
-//! - `write-post` (`size=`, `url=`): writes a blob as `write` does and
-//!   POSTs it, in the same turn; answers the status or the fetch error.
+//! - `write-post` (`size=`, `url=`, optional `get=`): optionally GETs `get`
+//!   first, then writes a blob as `write` does and POSTs it to `url` in the
+//!   same turn; answers the status or the fetch error.
 //! - `post` (`url=`): POSTs the body (a blob stays a blob) and answers the
 //!   status, or the fetch error.
 //! - `remember`: stores the body's reference in state (`ref` = `<hash>
@@ -378,6 +379,11 @@ fn run(op: &str, query: &str, body: HttpBody) -> Result<Output, HandlerError> {
             })
         }
         "write-post" => {
+            if let Some(get) = query_value(query, "get")
+                && let Err(e) = fetch("GET", get, HttpBody::Inline(Vec::new()))
+            {
+                return Ok(text(fetch_error(&e)));
+            }
             let url = query_value(query, "url").unwrap_or("").to_string();
             let blob = write_pattern(query_u64(query, "size", 0), MIB)
                 .map_err(|e| failed("write", &e))?;

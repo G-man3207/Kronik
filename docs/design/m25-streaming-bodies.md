@@ -574,6 +574,9 @@ In `TurnFx::fetch` (`kronik-sched/src/effects.rs`), for `FetchBody::Blob(m)`:
 - `m` not in `T`: a `DENIED` effect with error `BLOB_NOT_HELD`, noted
   without fsync like a missing capability; the guest gets
   `fetch-error::denied("BLOB_NOT_HELD")`.
+- A held blob sent to `foreign://` traps the turn with `NOT_IMPLEMENTED`
+  before dispatch, in production and in both replay modes. Foreign actors
+  accept only inline bodies. The turn record keeps any earlier effects.
 - The recorded `HttpEffectRequest` has an empty `body` and `body_blob = m`;
   `EffectRecord.blobs` lists `m`. The fingerprint's body component is the
   identity digest where an inline body's is BLAKE3 of the bytes: for `b3:`
