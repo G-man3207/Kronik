@@ -409,6 +409,7 @@
   // form has left the page meanwhile (`away`), so the page can still show what
   // the change made stale (#1722).
   function mutation(parent, name, label, scope, path, description, onSuccess, realLabel, options = {}) {
+    const detachedLabel = options.detachedLabel || label;
     const area = section(parent, label, `${name}-section`);
     area.className = "mutation";
     const title = area.firstElementChild;
@@ -440,6 +441,7 @@
     area.append(result);
     form.addEventListener("submit", (event) => {
       event.preventDefault();
+      if (submit.disabled || !form.isConnected) return;
       perform(async () => {
         if (!has(scope)) throw new Error(`Missing ${scope} scope.`);
         const body = { reason: reasonValue(reason), dry_run: dry.checked, ...options.fields };
@@ -448,6 +450,8 @@
         $("error").hidden = true;
         $("status").textContent = "Working…";
         if (body.dry_run) dryRunStatus = $("status").firstChild;
+        else options.onStart?.();
+        let lost;
         result.setAttribute("aria-busy", "true");
         try {
           // The view signal aborts on Refresh. A real POST must finish: the server may already have accepted it.
@@ -456,9 +460,10 @@
           result.replaceChildren();
           options.checkReceipt?.(data, body.dry_run);
           if (!body.dry_run && !form.isConnected) {
-            keepMutation({ status: `${label} completed.` });
+            const status = `${detachedLabel} completed.`;
+            keepMutation({ status });
             // A failure to update the view is reported as its own, not as this request's.
-            if (onSuccess) await perform(() => onSuccess(data, true));
+            if (onSuccess) await perform(() => onSuccess(data, true), status);
             return;
           }
           result.append(element("h3", body.dry_run ? "Dry run result — nothing changed" : `${label} result`, { tabindex: "-1" }));
@@ -472,9 +477,10 @@
           }
         } catch (error) {
           if (body.dry_run && retired) return;
+          const action = form.isConnected ? label : detachedLabel;
           if (!body.dry_run && error.turnId && options.onReplyError) {
             completed = true;
-            const status = `${label} completed as ${error.turnId}. Reply unavailable.`;
+            const status = `${action} completed as ${error.turnId}. Reply unavailable.`;
             if (form.isConnected) report(error, status);
             else keepMutation({ status, error });
             options.onReplyError(error.turnId);
@@ -486,7 +492,7 @@
           // and keeps its retry (#1909).
           if (!body.dry_run && error.unanswered) {
             completed = true;
-            const lost = lostAnswer(label, options.refresh, error.unanswered);
+            lost = lostAnswer(action, options.refresh, error.unanswered);
             if (form.isConnected) {
               report(lost.error);
               $("status").textContent = lost.status;
@@ -495,12 +501,13 @@
             return;
           }
           if (!body.dry_run && !form.isConnected) {
-            keepMutation({ status: `${label} failed. See the error above.`, error });
+            keepMutation({ status: `${action} failed. See the error above.`, error });
             return;
           }
           if (!body.dry_run && options.onError) await options.onError(error);
           throw error;
         } finally {
+          if (!body.dry_run) options.onFinish?.(lost?.note, !form.isConnected);
           dryRunStatus = null;
           submit.disabled = completed || !has(scope);
           result.setAttribute("aria-busy", "false");
@@ -1009,12 +1016,11 @@
     for (const [field, value] of typed) if (value && $(field)) $(field).value = value;
   }
 
-  // Marks a resent letter in the dead-letter view built last, which after
-  // Refresh, or after leaving the view and returning, is not the one that
-  // built the resend form (#1722).
-  let markResent = null;
+  const resends = new Map();
+  let updateResend = null;
 
   async function deadlettersView(requestedId, signal) {
+    const view = navGen;
     const listing = section(content, "Dead letters", "deadletter-list");
     const selected = section(content, "Resend", "deadletter-detail");
     selected.setAttribute("tabindex", "-1");
@@ -1062,6 +1068,12 @@
       const end = after && !data.dead_letters.length;
       if (!quiet) $("status").textContent = end ? "No further dead letters." : `Loaded ${data.dead_letters.length} dead letters.`;
       if (end) return noFurther(listing, "deadletters-next", "Failed inputs and uncertain outcomes");
+      if (resends.size) {
+        for (const { id, resent_as } of data.dead_letters) {
+          const attempt = resends.get(id);
+          if (attempt?.uncertainAt && attempt.uncertainAt < view && (resent_as === null || resent_as)) resends.delete(id);
+        }
+      }
       const restore = keepSectionFocus(listing);
       listing.replaceChildren(heading(listing, "Dead letters"));
       table(listing, "Failed inputs and uncertain outcomes", [["ID", (letter) => button(letter.id, () => choose(letter), { "data-testid": "deadletter-open" })], ["Actor", (letter) => letter.actor], ["Input", (letter) => `${letter.input.type}: ${letter.input.summary}`], ["Error", (letter) => `${letter.error_code}: ${letter.message}`], ["Resent as", resentLink]], data.dead_letters);
@@ -1095,34 +1107,42 @@
       selected.replaceChildren(heading(selected, `Dead letter ${letter.id}`), fields(letter));
       if (letter.resent_as) {
         selected.append(element("p", "Already resent as "), turnLink(letter.resent_as));
+      } else if (resends.has(letter.id)) {
+        notice(selected, resends.get(letter.id).note);
       } else {
         retireDryRun = mutation(selected, "resend", "Resend dead letter", "operate", `/v1/dead-letters/${encodeURIComponent(letter.id)}/resend`, "Resend the original input as a new root input. A real resend may perform production effects.", async (data, away) => {
           if (data?.turn_id) letter.resent_as = data.turn_id;
-          await markResent(letter, { replaceForm: away, reload: true });
+          await updateResend(letter, { replaceForm: away, reload: true });
         }, `Resend ${letter.id}: production effects may run`, {
+          detachedLabel: `Resend dead letter ${letter.id}`,
           done: "This input has been resent. Select its new turn to inspect the outcome.",
           refresh: "Refresh the Dead letters view to see whether the letter is marked resent.",
+          onStart() {
+            resends.set(letter.id, { note: "Resend in progress. Wait for the result." });
+          },
+          onFinish(note, away) {
+            if (note) resends.set(letter.id, { note, uncertainAt: navGen });
+            else resends.delete(letter.id);
+            if (away && !letter.resent_as) updateResend(letter, { replaceForm: true });
+          },
           onReplyError(turn) {
             letter.resent_as = turn;
-            markResent(letter, { replaceForm: true, reload: false });
+            updateResend(letter, { replaceForm: true });
           },
         });
       }
       if (focus) selected.focus();
     }
-    // A resend whose form was replaced shows its letter, open again here, as
-    // resent instead of offering Resend. Focus inside the letter moves to its
-    // section; focus elsewhere stays. A view since left is not updated.
-    markResent = (letter, { replaceForm, reload }) => {
+    updateResend = (letter, { replaceForm, reload }) => {
       if (signal.aborted) return;
       if (letter.resent_as) {
         recorded.set(letter.id, letter.resent_as);
         $(`resent-${letter.id}`)?.replaceWith(resentLink(letter));
-        if (replaceForm && selectedLetter?.id === letter.id) {
-          const restore = keepSectionFocus(selected);
-          select(selectedLetter, false);
-          restore();
-        }
+      }
+      if (replaceForm && selectedLetter?.id === letter.id) {
+        const restore = keepSectionFocus(selected);
+        select(selectedLetter, false);
+        restore();
       }
       if (reload) return load(undefined, true);
     };

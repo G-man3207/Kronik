@@ -58,6 +58,11 @@ until the v1.0 compatibility promise takes effect.
   to load, you can read the full key and reach **Retry loading turns**
   without scrolling sideways at 320 CSS pixels.
 
+- **The admin UI remembers pending dead-letter resends (#2547).** Opening
+  the letter again no longer offers a second resend. After a lost answer,
+  refresh the view to check whether the resend was recorded. Background
+  results name the original letter.
+
 - **Keyboard focus follows the result in the admin UI (#2490).** After
   you approve, promote or resend, focus moves to the result heading
   instead of getting lost on the disabled button. A dry run returns
