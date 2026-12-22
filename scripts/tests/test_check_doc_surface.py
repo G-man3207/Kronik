@@ -1,7 +1,10 @@
 """Parser boundary tests; actual CLI/API/WIT inventories use the built binary."""
+import getopt
 import json
 import re
 import runpy
+import shlex
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -88,6 +91,42 @@ class DocumentationSurfaceTest(unittest.TestCase):
             (root / "crates/kronik/src/config.rs").read_text(),
             (root / "docs/guides/operations.md").read_text(),
         ))
+
+    def test_gateway_credentials_are_private_and_readable_by_the_service(self):
+        root = Path(__file__).resolve().parents[2]
+        unit = (root / "deploy/systemd/kronik.service").read_text()
+        user, = re.findall(r"^User=(\S+)$", unit, re.MULTILINE)
+        guide = (root / "docs/guides/operations.md").read_text()
+        examples = SURFACE["fences"](SURFACE["sections"](guide)["TLS"])
+        files = {}
+        shell = "\n".join(body for lang, body in examples if lang == "sh")
+        for line in shell.replace("\\\n", "").splitlines():
+            if not line.startswith("install "):
+                continue
+            options, paths = getopt.getopt(shlex.split(line)[1:], "o:g:m:")
+            flags = dict(options)
+            for src in paths[:-1]:
+                files[Path(paths[-1]) / Path(src).name] = flags["-o"], int(flags["-m"], 8)
+        tls = next(tomllib.loads(body)["tls"] for lang, body in examples
+                   if lang == "toml" and 'mode = "files"' in body)
+        env, = re.findall(r"^\. (\S+)$", shell, re.MULTILINE)
+        for name in (tls["cert_file"], tls["key_file"], env):
+            with self.subTest(name=name):
+                owner, mode = files[Path(name)]
+                self.assertEqual(owner, user)
+                self.assertIn(mode, (0o400, 0o600))
+
+    def test_openbao_service_and_offline_commands_use_the_same_token(self):
+        guide = (Path(__file__).resolve().parents[2] / "docs/guides/operations.md").read_text()
+        keys = SURFACE["sections"](guide)["The master key"]
+        kms = SURFACE["sections"](keys, 3)["KMS sources"]
+        examples = SURFACE["fences"](kms)
+        provider = next(tomllib.loads(body)["keys"]["openbao"] for lang, body in examples
+                        if lang == "toml" and "[keys.openbao]" in body)
+        (name, source), = re.findall(r"^LoadCredential=([^:]+):(\S+)$", kms, re.MULTILINE)
+        directory, = re.findall(r"export CREDENTIALS_DIRECTORY=([^`]+)`", kms)
+        self.assertEqual(provider["token_file"], name)
+        self.assertEqual(Path(directory) / provider["token_file"], Path(source))
 
     def test_struct_inventory_reads_only_the_named_struct(self):
         source = '''

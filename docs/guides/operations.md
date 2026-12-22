@@ -1650,7 +1650,37 @@ for, so write the chain with the server's certificate first and replace the
 two files together. It reloads them every 12 hours, so a renewal by another
 tool (certbot, say) is picked up without a restart; a pair that cannot be
 read or does not match leaves the certificate in use in place, and the log
-says why. `kronik doctor` reports the same pair as a failed `tls` check.
+says why. An unreadable or mismatched pair fails `kronik doctor`'s `tls`
+check.
+
+The default service reads both files as `kronik`. Give that user search
+permission on every parent directory. For example, use the installer's
+`/etc/kronik` (`root:root`, mode 0755) rather than opening up certbot's
+private directories:
+
+```toml
+[tls]
+mode = "files"
+cert_file = "/etc/kronik/fullchain.pem"
+key_file = "/etc/kronik/privkey.pem"
+```
+
+Once `serve --init` has created the `kronik` user, run this as root before
+enabling `files`, with `RENEWED_LINEAGE` set to the certificate's directory
+(for example `/etc/letsencrypt/live/api.example.com`). Use it as that
+certificate's certbot deploy hook too: certbot sets `RENEWED_LINEAGE` on
+renewal and may replace the key with a new root-only file.
+
+```sh
+#!/bin/sh
+set -eu
+install -o kronik -g kronik -m 0600 \
+    "$RENEWED_LINEAGE/fullchain.pem" "$RENEWED_LINEAGE/privkey.pem" /etc/kronik/
+```
+
+For the root service (`--init --root`), use `-o root -g root` instead,
+still mode 0600. Never give the whole `kronik` group access to the key:
+it can include API clients.
 
 **`mode = "acme"`** gets and renews a certificate by itself, with the
 TLS-ALPN-01 challenge on the gateway's own port (no port 80 needed; see
@@ -1768,9 +1798,21 @@ started dies with it. It inherits the daemon's environment except
 that waits for propagation itself can set `"0s"`. These are the arguments
 of lego's `exec` provider, so a lego script works with little or no change.
 
-A hook for Cloudflare's API, for example (it needs `curl` and `jq`), with a
-token allowed to edit the zone's DNS in `/etc/kronik/cloudflare.env`
-(`CF_API_TOKEN=...` and `CF_ZONE_ID=...`, mode 0600):
+For Cloudflare, put `CF_API_TOKEN=...` (allowed to edit the zone's DNS)
+and `CF_ZONE_ID=...` in a private `cloudflare.env`. The hook runs as the
+daemon, not as the installer. As root, install the file for the default
+service and check that `kronik` can read it:
+
+```sh
+install -o kronik -g kronik -m 0600 ./cloudflare.env /etc/kronik/
+sudo -u kronik test -r /etc/kronik/cloudflare.env
+```
+
+For the root service use `-o root -g root` with mode 0600 and check as
+root. The hook sources this file as shell code: never run it as root with
+a file another user controls. Install the hook itself as
+`/usr/local/bin/kronik-dns01` (`root:root`, mode 0755). It needs `curl`
+and `jq`:
 
 ```sh
 #!/bin/sh
@@ -1798,8 +1840,9 @@ The wildcard certificate is cached as `wildcard.<preview_domain>.pem` next
 to the main one and renewed the same way. The gateway serves it for every
 name exactly one label below `preview_domain`, and the main certificate for
 everything else. `kronik doctor`'s `dns01_hook` check fails with
-`BAD_REQUEST` when the hook is missing or not executable, and checks the
-cached wildcard certificate's expiry like `tls` does for the main one
+`BAD_REQUEST` when the hook is missing or not executable. It does not run
+the hook or check its token. It checks the cached wildcard certificate's
+expiry like `tls` does for the main one
 (`CERTIFICATE_INVALID` when it has expired).
 
 ## A cluster
@@ -2505,15 +2548,23 @@ pinned Kronik user namespace, and `sudo kronik doctor --rootless` becomes the
 `kronik` user first (`service_identity`), with the groups the service manager
 gives the unit (the user's memberships in `/etc/group` and the unit's
 `SupplementaryGroups=`, such as the group of `/dev/kvm` that the managed KVM
-drop-in grants), instead of counting a root smoke as proof for the service. When that identity cannot be established the `netns` and
-`sandbox` checks warn that they are not proven. The key source is checked
-before that change, as root, the way systemd reads the key file for the unit's
-credential; over a data directory that the service user owns only the key is
-read, and the service checks its stores against it when it starts. Without
-`--rootless` the nonroot boundary checks and `service_identity` are left out
-and the sandbox checks run as the caller, as in v0.4.0. Every other check
+drop-in grants), instead of counting a root smoke as proof for the service.
+When that identity cannot be established the `netns` and `sandbox` checks
+warn that they are not proven. Without `--rootless` the nonroot boundary
+checks and `service_identity` are left out and the sandbox checks run as
+the caller, as in v0.4.0. Every other check
 runs either way, among them `export`, `key_source`, `secrets`, `retention`,
 `ship_lag` and `connections`.
+
+`sudo kronik doctor --rootless` checks `key_source` **before** it gives
+up root. If the daemon answers `GET /v1/keys`, the check reports the key
+already loaded. Otherwise it loads the key as root, leaving the service's
+own stores for the service to check at startup. This matches how systemd
+reads the file source's master key, but **neither result proves that the
+service can read KMS credentials at the next start**. Check the
+[provider files and unit](#kms-sources), then verify the source with
+`kronik keys status` after the service starts.
+
 Foreign actors are optional, so the checks of what only they need warn
 rather than fail, unless `kronik.toml` asks for what is missing
 (`platform = "kvm"`).
@@ -3011,11 +3062,35 @@ configuration. An envelope cannot choose an endpoint or a credential.
 
 Configure exactly the table matching `source`. Credentials are file paths
 or the supported environment/instance identity, never inline TOML values.
-Relative credential and CA paths resolve under systemd's
-`$CREDENTIALS_DIRECTORY`; otherwise use absolute paths. A provider's
+Relative credential and CA paths require `$CREDENTIALS_DIRECTORY`; they
+are not relative to `kronik.toml`. A provider's
 `ca_file` adds a private PEM CA to its own TLS client, not to guest HTTP
 effects. OpenBao certificate authentication uses that provider's client
 certificate and key. Plain HTTP is accepted only on loopback.
+
+For the **default service**, keep each cloud KMS or OpenBao credential
+file outside the data directory, owned by `root:root` with mode 0600.
+Give `kronik` a read-only copy through systemd. For `/etc/kronik/bao-token`, add this
+drop-in with `systemctl edit kronik.service` (add `--force` before the
+first install):
+
+```ini
+[Service]
+LoadCredential=bao-token:/etc/kronik/bao-token
+```
+
+Use the name `bao-token` in the configuration below. The unit gets its
+own credentials directory at start; restart it after replacing a secret.
+Outside the unit, `export CREDENTIALS_DIRECTORY=/etc/kronik` in the root
+shell that runs `keys wrap`, `serve --init`, `restore` or offline `doctor`.
+This lets the same configuration find the original file. Add one
+`LoadCredential=` per secret file, using its name in the same way.
+Keep public CA certificates like `/etc/kronik/bao-ca.pem` readable at
+their absolute paths (`root:root`, mode 0644).
+
+For the **root service**, keep the same owners and modes and use absolute
+paths such as `token_file = "/etc/kronik/bao-token"` instead. Neither the
+drop-in nor the export is then needed.
 
 **OpenBao transit** (Vault-compatible API):
 
@@ -3030,7 +3105,7 @@ address = "https://bao.internal:8200"
 mount = "transit"
 key = "kronik"
 auth = "token"
-token_file = "/etc/kronik/bao-token"
+token_file = "bao-token"
 ca_file = "/etc/kronik/bao-ca.pem"
 ```
 
@@ -3074,7 +3149,7 @@ source = "gcp"
 
 [keys.gcp]
 key = "projects/my-project/locations/global/keyRings/kronik/cryptoKeys/master"
-# service_account_file = "/etc/kronik/service-account.json"
+# service_account_file = "service-account.json"
 ```
 
 `key` is the full unversioned `cryptoKeys` resource. A
@@ -3093,7 +3168,7 @@ source = "azure"
 key = "https://my-vault.vault.azure.net/keys/kronik"
 # tenant_id = "00000000-0000-0000-0000-000000000000"
 # client_id = "11111111-1111-1111-1111-111111111111"
-# client_secret_file = "/etc/kronik/azure-client-secret"
+# client_secret_file = "azure-client-secret"
 ```
 
 `key` is an unversioned Key Vault key URL. Set all three client-credential
@@ -3160,20 +3235,9 @@ OpenBao, the default paths and a root shell for an installed service.
    with the [KMS settings](#kms-sources), **without** `master_key_file`.
    Keep the original configuration for recovery.
 
-   Both the offline commands and the service need the provider credentials.
-   The nonroot service must also be able to read the new configuration.
-   For example, to keep `/etc/kronik/bao-token` root-only, use
-   `token_file = "bao-token"` and add this drop-in with `systemctl edit
-   kronik.service` (add `--force` if the unit is not installed yet):
-
-   ```ini
-   [Service]
-   LoadCredential=bao-token:/etc/kronik/bao-token
-   ```
-
-   For that example, `export CREDENTIALS_DIRECTORY=/etc/kronik` in the
-   root shell for `keys wrap`, `serve --init` and `restore`. Use an
-   absolute path for the CA file readable by the service.
+   Make the new configuration readable by the service. Set up the provider
+   files as in [KMS sources](#kms-sources), including the drop-in and the
+   root shell's `CREDENTIALS_DIRECTORY` for relative paths.
 
 2. Stop the daemon. For an installed service, run `systemctl disable --now
    kronik.service` so it cannot start on the old configuration at boot.

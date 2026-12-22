@@ -361,7 +361,7 @@
 3 8e918ec8d6f6556eb80c crates/kronik/src/cluster/blobs/follower/tests.rs
 21 302bd82831ef471ab26d crates/kronik/src/cluster/snapshots.rs
 27 b6948e7f2f81afe838c6 crates/kronik/src/config.rs
-40 d7a61501df6b1fb25b6c crates/kronik/src/doctor.rs
+36 a879dcd78571864def49 crates/kronik/src/doctor.rs
 7 b448ecbe46cd5005f5fc crates/kronik/src/events.rs
 108 0f1366b9a2a61525d340 crates/kronik/src/init.rs
 15 d00ec26e2deca785c287 crates/kronik/src/init/setup.rs
