@@ -43,6 +43,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "shards/calls.rs"]
+mod calls;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -168,6 +171,7 @@ struct Seat {
 
 struct World {
     seed: u64,
+    calls: Option<calls::Scenario>,
     handle: Handle,
     rng: SimRng,
     code: Arc<CodeStore>,
@@ -296,6 +300,9 @@ impl ClusterLink for Link {
                         .duration(Duration::from_millis(1), Duration::from_millis(20)),
                 )
                 .await;
+            if let Some(calls) = &w.calls {
+                return calls.run(&w, shard, jobs).await;
+            }
             if w.rng.chance(LOSS) {
                 return Err(lost());
             }
@@ -305,11 +312,7 @@ impl ClusterLink for Link {
                 let jobs = jobs.clone();
                 // No answer timeout, as `/run/<s>` has none (ADR 0173): the
                 // shard's crash (a leader change, here) ends the wait.
-                let ran = w
-                    .on_shard(shard, None, move |node| {
-                        Box::pin(async move { node.run_remote(jobs).await })
-                    })
-                    .await;
+                let ran = w.deliver(shard, jobs).await;
                 answer = answer.or(ran);
             }
             let dones = answer.ok_or_else(lost)?;
@@ -445,6 +448,17 @@ impl World {
         }
     }
 
+    async fn deliver(
+        self: &Arc<Self>,
+        shard: u32,
+        jobs: Vec<RemoteJob>,
+    ) -> Option<Vec<RemoteDone>> {
+        self.on_shard(shard, None, move |node| {
+            Box::pin(async move { node.run_remote(jobs).await })
+        })
+        .await
+    }
+
     fn env(&self, s: u32, pid: Pid) -> Env {
         let seats = self.seats.lock().unwrap();
         let seat = &seats[&s];
@@ -469,7 +483,11 @@ impl World {
                 SimRng::new(self.seed ^ u64::from(pid), b"fs"),
                 DiskFaults {
                     crash_model: CrashModel::PrefixTorn,
-                    fsync_error: FSYNC_ERROR,
+                    fsync_error: if self.calls.is_some() {
+                        0.0
+                    } else {
+                        FSYNC_ERROR
+                    },
                 },
             )),
             net: Arc::new(SimNet {
@@ -502,6 +520,7 @@ impl World {
                     Store::open(conn, SqlPool::new(Arc::new(MemOpener), usize::MAX)).unwrap();
                 let mut log = LogConfig::new(log_dir(), "main");
                 log.segment_max_bytes = 256 * 1024;
+                log.mutation = w.calls.as_ref().and_then(|calls| calls.mutation(s));
                 // The secret store and the keystore are shard 0's, and
                 // survive its crashes.
                 let (secrets, ownership, sealer, keystore) = if s == 0 {
@@ -1621,9 +1640,7 @@ fn planted_lost_and_repeated_deliveries_with_unchanged_counters() {
     assert!(breaches.iter().any(|b| b.contains("delivery b missing")));
 }
 
-/// Returns how many HMACs the shards above 0 made with the first secret, and
-/// how many scrubbed messages the run had.
-fn run_seed(seed: u64) -> (usize, usize) {
+fn start_world(seed: u64, calls: Option<calls::Scenario>) -> (Executor, Arc<World>) {
     let exec = Executor::new(seed);
     let handle = exec.handle();
     let clock = Arc::new(SimClock {
@@ -1633,6 +1650,7 @@ fn run_seed(seed: u64) -> (usize, usize) {
     });
     let w = Arc::new(World {
         seed,
+        calls,
         handle: handle.clone(),
         rng: SimRng::new(seed, b"shards"),
         code: code(),
@@ -1679,6 +1697,14 @@ fn run_seed(seed: u64) -> (usize, usize) {
     for s in 0..SHARDS {
         w.start(s);
     }
+    (exec, w)
+}
+
+/// Returns how many HMACs the shards above 0 made with the first secret, and
+/// how many scrubbed messages the run had.
+fn run_seed(seed: u64) -> (usize, usize) {
+    let (exec, w) = start_world(seed, None);
+    let handle = exec.handle();
     for c in 0..CLIENTS {
         handle.spawn(OUTSIDE, "client", Box::pin(client(w.clone(), c)));
     }

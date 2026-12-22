@@ -1150,7 +1150,11 @@ acceptance scripts at the end of the list with the commands below. It does not r
   unless each of the three simulations reports every seed of it, so a
   simulation that a filter or a rename leaves out fails the run (#1960). A
   replica that answers an append before its fsync, a planted bug, must fail
-  `tests/cluster.rs` in its first 16 seeds.
+  `tests/cluster.rs` in its first 16 seeds. Each `tests/shards.rs` seed
+  also checks compensated calls across power loss, both when the callee
+  committed but its answer was lost and when the request arrived after a
+  “not run” receipt. With the callee answering before fsync, a planted-bug
+  test must catch a delayed call running despite that receipt.
 - **DST long run:** the `dst-long` job runs
   `cargo test --release -p kronik-sim --test dst -- --long 1000000 --twice`.
   This runs the counter workload as one run of at least 1 000 000 executor
