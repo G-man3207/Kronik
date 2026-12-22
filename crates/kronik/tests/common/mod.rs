@@ -11,6 +11,7 @@ use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -559,12 +560,20 @@ impl Daemon {
         panic!("timed out waiting for {what}: {}", self.log());
     }
 
-    /// SIGKILL and wait; errors ignored; no-op when already stopped.
+    /// Requires a live daemon and verifies that SIGKILL ended it.
     pub fn kill9(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        let child = self.child.as_mut().expect("no daemon to kill with SIGKILL");
+        if let Some(status) = child.try_wait().expect("poll kronik serve before SIGKILL") {
+            panic!("kronik serve exited before SIGKILL: {status}");
         }
+        child.kill().expect("send SIGKILL to kronik serve");
+        let status = child.wait().expect("wait for kronik serve after SIGKILL");
+        self.child = None;
+        assert_eq!(
+            status.signal(),
+            Some(libc::SIGKILL),
+            "expected SIGKILL, got {status}"
+        );
     }
 
     /// SIGTERM, then waits up to 10 s for the exit; panics with the log
@@ -591,6 +600,9 @@ impl Daemon {
 
 impl Drop for Daemon {
     fn drop(&mut self) {
-        self.kill9();
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }

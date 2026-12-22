@@ -1053,6 +1053,11 @@ acceptance scripts at the end of the list with the commands below. It does not r
 
 ### Method
 
+The crash, retention and runbook drills check that the daemon is still
+running before sending `SIGKILL` and that the operating system reports
+`SIGKILL` as the cause of death. An early exit or a different termination
+status fails the drill before restart, even if the state would recover.
+
 - **Crash test:** the `chaos` job runs `python3 scripts/chaos.py [--cycles N] [--dir DIR]`.
   The defaults are 1 000 cycles in `/var/tmp/kronik-chaos`, on a real disk.
   - Each cycle, 12 clients send 40 to 200 HTTP requests with an

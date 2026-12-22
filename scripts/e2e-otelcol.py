@@ -33,7 +33,7 @@ import urllib.error
 import urllib.request
 
 sys.dont_write_bytecode = True
-from kronikd import Daemon, ROOT, artifact, command, docker_image, free_port, wait_for, write  # noqa: E402
+from kronikd import Daemon, ROOT, artifact, command, docker_image, free_port, stop_process, wait_for, write  # noqa: E402
 
 # otel/opentelemetry-collector-contrib 0.166.0: the core distribution has no
 # webhook_event receiver.
@@ -381,8 +381,7 @@ interval = "200ms"
         print(f"--- serve log ---\n{log.read_text()[-4000:]}", file=sys.stderr)
         raise
     finally:
-        if daemon.proc and daemon.proc.poll() is None:
-            daemon.kill9()
+        stop_process(daemon.proc)
     check_collector(collector)
 
 

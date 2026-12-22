@@ -572,7 +572,7 @@ def main():
                 effects.append((k, f"POST http://localhost:{target.port}/keyed/{k}\n\n{k}"))
             kill_after = args.min_kill + rng.random() * (args.max_kill - args.min_kill)
             deadline = time.time() + 180
-            threads = [threading.Thread(target=clients.worker, args=(jobs[i::args.clients], deadline))
+            threads = [threading.Thread(target=clients.worker, args=(jobs[i::args.clients], deadline), daemon=True)
                        for i in range(args.clients)]
             threads += [threading.Thread(target=effect_worker, args=(daemon, actor, spec, rng.random() * kill_after))
                         for actor, spec in effects]

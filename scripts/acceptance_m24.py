@@ -81,11 +81,9 @@ class Node:
         self.daemon.start()
 
     def stop(self, sig=signal.SIGTERM):
-        if self.daemon.proc is None or self.daemon.proc.poll() is not None:
-            return
         if sig == signal.SIGKILL:
             self.daemon.kill9()
-        else:
+        elif self.daemon.proc is not None and self.daemon.proc.poll() is None:
             self.daemon.stop()
 
     def ok(self, method, path, body=None, timeout=60):
