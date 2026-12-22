@@ -746,6 +746,8 @@ fn marked() -> Record {
     })
 }
 
+/// Once the fetches go on, time stands still until the proposal commits, as
+/// in [`a_replica_away_past_retention_catches_up_from_a_snapshot`].
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_slow_fetch_holds_its_append_but_not_the_group() {
     within(slow_fetch()).await.expect("in time");
@@ -767,8 +769,10 @@ async fn slow_fetch() {
     for id in (1..=3).filter(|id| *id != leader) {
         assert_eq!(c.group(id).status().live_leader, Some(leader), "{id}");
     }
+    c.net.still.store(true, Ordering::Relaxed);
     f.open.close();
     let lsn = proposal.await.unwrap().unwrap();
+    c.net.still.store(false, Ordering::Relaxed);
     for id in 1..=3 {
         committed_until(&c.group(id), lsn).await;
     }
@@ -897,6 +901,7 @@ async fn past_retention() {
     let g = c.group(leader);
     c.net.cut.lock().unwrap().insert(away);
     c.net.still.store(true, Ordering::Relaxed);
+    let term = g.status().term;
     for n in 1..=60 {
         g.propose(policy(n)).await.unwrap();
     }
@@ -909,7 +914,10 @@ async fn past_retention() {
     // and never past the commit index.
     let base = g.trim(40).await.unwrap();
     assert!((had + 5..40).contains(&base.index), "{base:?}");
-    assert_eq!((base.term, &base.membership.voters), (1, &[1, 2, 3].into()));
+    assert_eq!(
+        (base.term, &base.membership.voters),
+        (term, &[1, 2, 3].into())
+    );
     assert_eq!(c.group(near).trim(40).await.unwrap(), base);
     assert!(c.group(near).trim(10_000).await.unwrap().index < commit);
     assert_eq!(c.group(away).trim(40).await.unwrap().index, 0);
