@@ -385,6 +385,10 @@ becomes the `kronik` user, with the unit's supplementary groups (the
 user's memberships and the unit's `SupplementaryGroups=`, for example the
 group of `/dev/kvm`), and when it cannot, those two checks say that they
 are not proven instead of counting a root smoke as proof for the service.
+`sudo kronik doctor --rootless` checks `key_source` before that change of
+user. A key loaded as root or reported by the running daemon does not
+prove that `kronik` can read the [KMS credentials](../guides/operations.md#kms-sources)
+on startup.
 The exit code is 1 when a check fails, so a provisioning script can stop on
 it; `--json` gives the report as data.
 

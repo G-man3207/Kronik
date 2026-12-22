@@ -169,10 +169,6 @@ pub fn run(args: DoctorArgs, json: bool) -> ExitCode {
     // plain `kronik doctor` reports what it always did.
     let rootless_mode = args.rootless;
     let mut service_identity = !kronik_foreign::sys::is_root();
-    // The nonroot unit's key reaches the daemon as a systemd credential, which
-    // the service manager reads as root: the service user cannot read the
-    // root-only key file itself. So root checks the key source here, before
-    // it becomes that user below, the way the unit gets it.
     let key_before_drop = (args.rootless && !service_identity).then(|| key_source_as_root(&config));
     if args.rootless && !service_identity {
         match crate::cli::userns::kronik_user(crate::cli::userns::USER, None) {
@@ -1713,9 +1709,9 @@ fn key_source(config: &Config, scope: KeyCheck) -> Check {
                         .await
                         .map(|_| {
                             format!(
-                                "{source}: the master key loads as root, as the unit's \
-                                     credential does; the service checks its stores against it \
-                                     when it starts"
+                                "{source}: the master key loads as root; service access to \
+                                 credentials is not checked. The service checks its stores \
+                                 when it starts"
                             )
                         }),
                 }
@@ -2302,7 +2298,11 @@ mod tests {
         let only = key_source(&config, KeyCheck::MasterOnly);
         assert_eq!(only.status, Status::Pass, "{}", only.message);
         assert!(
-            only.message.contains("checks its stores"),
+            only.message.contains("loads as root")
+                && only
+                    .message
+                    .contains("service access to credentials is not checked")
+                && only.message.contains("checks its stores"),
             "{}",
             only.message
         );
