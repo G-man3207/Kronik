@@ -11,6 +11,11 @@ until the v1.0 compatibility promise takes effect.
   protection. `kronik serve` now stops with `BAD_REQUEST`. Use the header
   name alone, such as `"X-Idem"`, or omit the setting for `"Idempotency-Key"`.
 
+- **A blob request to a foreign actor no longer blocks the caller (#2540).**
+  Only inline request bodies are supported. A held blob now traps the turn
+  with `NOT_IMPLEMENTED` in production and replay. Even after an earlier
+  effect, the turn is recorded and the next input runs without a restart.
+
 - **A missed heartbeat no longer ends cluster replay immediately (#2491).**
   If a member cannot confirm shard 0's leader but the coordinator still
   leads in the same term, `replay` and `propose` retry the refused work

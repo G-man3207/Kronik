@@ -299,6 +299,8 @@ pub enum GateError {
     /// A re-run's request differs from the recorded one: the turn traps
     /// with `REPLAY_DIVERGED`.
     Diverged(String),
+    /// An authorized foreign call requires an inline request body.
+    ForeignBlobBody,
     /// The turn's record has no room left for this effect (one log record
     /// holds everything a turn records): the effect does not happen and the
     /// turn traps with `TURN_TOO_LARGE`.
@@ -794,6 +796,10 @@ impl TurnHost {
             GateError::Diverged(msg) => {
                 wasmtime::Error::new(CodedTrap::new(ErrorCode::ReplayDiverged, msg))
             }
+            GateError::ForeignBlobBody => wasmtime::Error::new(CodedTrap::new(
+                ErrorCode::NotImplemented,
+                "blob request bodies to foreign actors",
+            )),
             GateError::TurnTooLarge(msg) => wasmtime::Error::new(TurnTooLarge(msg)),
             GateError::BlobStoreFull(msg) => {
                 self.fatal = Some(RunError::BlobStoreFull(msg.clone()));
