@@ -14,8 +14,9 @@
 //! for every seed. `--scenario rebuild` (not part of `all`)
 //! runs the effects workload with tiny startup-replay thresholds and
 //! segments, and checks every start's recovered state against a rebuild
-//! from the log. `--scenario allocator` and `--scenario secret-outage` (not
-//! part of `all`) are M23's secret workloads against a simulated OpenBao:
+//! from the log. `--scenario sql` crashes with `state.db` ahead of two SQL
+//! actors and then behind both. `--scenario allocator` and `--scenario
+//! secret-outage` (not part of `all`) are M23's workloads against a simulated OpenBao:
 //! one allocator of version numbers under concurrent first uses, refreshes
 //! and crashes, and turns while the backend hangs. `--scenario blobs` (not part
 //! of `all`) is the blob workload (M25, M26 §14): the `media` guest writes,
@@ -184,6 +185,7 @@ fn config(seed: u64, scenario: &str) -> ScenarioConfig {
         "wasi-http" => ScenarioConfig::wasi_http_for_seed(seed),
         "webhook" => ScenarioConfig::webhook_for_seed(seed),
         "rebuild" => ScenarioConfig::rebuild_for_seed(seed),
+        "sql" => ScenarioConfig::sql_for_seed(seed),
         "allocator" => ScenarioConfig::allocator_for_seed(seed),
         "secret-outage" => ScenarioConfig::outage_for_seed(seed),
         "connections" => ScenarioConfig::connections_for_seed(seed),
@@ -302,7 +304,7 @@ fn main() -> ExitCode {
             },
             "--scenario" => match args.get(i + 1).map(String::as_str) {
                 Some(
-                    name @ ("counter" | "effects" | "wasi-http" | "webhook" | "rebuild"
+                    name @ ("counter" | "effects" | "wasi-http" | "webhook" | "rebuild" | "sql"
                     | "allocator" | "secret-outage" | "connections" | "blobs"),
                 ) => {
                     scenarios = vec![name];
@@ -312,7 +314,7 @@ fn main() -> ExitCode {
                 _ => {
                     eprintln!(
                         "--scenario needs counter, effects, wasi-http, webhook, connections, \
-                         rebuild, allocator, secret-outage, blobs or all"
+                         rebuild, sql, allocator, secret-outage, blobs or all"
                     );
                     return ExitCode::FAILURE;
                 }

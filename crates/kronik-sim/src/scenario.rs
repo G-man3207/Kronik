@@ -60,6 +60,7 @@ use crate::service::{ServiceFaults, SimService};
 mod blobs;
 mod connections;
 mod secrets;
+mod sql;
 use crate::{SimClock, SimEntropy, SimProcs, SimRng, SimSpawner, Trace};
 pub use blobs::{BlobMutation, BlobWorkload};
 pub use connections::{ConnWorkload, ROOM};
@@ -151,6 +152,8 @@ pub struct ScenarioConfig {
     pub connections: Option<ConnWorkload>,
     /// The blob workload instead of the counter workload.
     pub blobs: Option<BlobWorkload>,
+    /// Two SQL actors and `state.db` lose different suffixes of their commits.
+    pub sql: bool,
 }
 
 /// The effects workload's knobs.
@@ -198,6 +201,7 @@ impl ScenarioConfig {
             secrets: None,
             connections: None,
             blobs: None,
+            sql: false,
         }
     }
 
@@ -341,6 +345,18 @@ impl ScenarioConfig {
         cfg.check_recovery = true;
         cfg.blobs = Some(BlobWorkload::for_seed(seed));
         cfg
+    }
+
+    /// The supervisor drives the SQL writes and both crashes at commit boundaries.
+    pub fn sql_for_seed(seed: u64) -> ScenarioConfig {
+        ScenarioConfig {
+            sql: true,
+            clients: 0,
+            fsync_error: 0.0,
+            keep_store_p: 0.0,
+            check_recovery: true,
+            ..Self::for_seed(seed)
+        }
     }
 
     /// The bulk-replay workload for `seed` (`--scenario rebuild`): the
@@ -808,7 +824,7 @@ impl World {
             // The start deleted what an erasure left (M26 §9.3).
             self.check_erased_files(&node, &when).await;
         }
-        let counter = self.cfg.connections.is_none_or(|w| w.first_client > 0);
+        let counter = !self.cfg.sql && self.cfg.connections.is_none_or(|w| w.first_client > 0);
         let wasi_http = self.cfg.effects.is_some_and(|fx| fx.wasi_http);
         let guests = [
             (
@@ -821,6 +837,7 @@ impl World {
                 counter,
             ),
             ("room", connections::ROOM, self.cfg.connections.is_some()),
+            ("notes", sql::NOTES, self.cfg.sql),
         ];
         for (kind, guest, wanted) in guests {
             if !wanted || node.kind_exists(kind) {
@@ -1053,6 +1070,29 @@ impl World {
         ));
     }
 
+    /// One request through the gateway, once; the status and the body, or
+    /// `None` when there was no answer.
+    async fn ask(&self, path: String, idem: &str, body: Vec<u8>) -> Option<(u16, String)> {
+        let conn = self.st().conn.clone()?;
+        let (tx, rx) = oneshot::channel();
+        let req = HttpRequest {
+            method: "POST".into(),
+            path,
+            query: String::new(),
+            headers: vec![("Idempotency-Key".into(), idem.to_owned())],
+            body,
+            peer: None,
+        };
+        conn.send((req, tx)).ok()?;
+        match self.clock_timeout(Duration::from_secs(60), rx).await {
+            Some(Ok(resp)) => Some((
+                resp.status,
+                String::from_utf8_lossy(&resp.body).into_owned(),
+            )),
+            _ => None,
+        }
+    }
+
     async fn client(self: Arc<Self>, client: usize) {
         if self.cfg.secrets.is_some() {
             return self.secret_client(client).await;
@@ -1214,6 +1254,13 @@ impl World {
 
     async fn supervisor(self: Arc<Self>, mut fatal_rx: mpsc::UnboundedReceiver<NodeId>) {
         self.start_node();
+        if self.cfg.sql
+            && let Err(e) = self.sql_crashes().await
+        {
+            self.violation(format!("SQL recovery: {e}"));
+            self.st().finished = true;
+            return;
+        }
         let mut tick = 0u32;
         loop {
             {

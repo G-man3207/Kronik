@@ -1111,6 +1111,12 @@ acceptance scripts at the end of the list with the commands below. It does not r
   - `--twice` runs every seed twice and compares the traces.
   - `--scenario wasi-http`, part of the default, is the effects workload
     through `wasi:http` (ADR 0070). It replays every run's log.
+  - `--scenario sql` writes to two `notes` actors. Each seed crashes twice:
+    first `state.db` is ahead of both actors' applied LSNs, then behind both.
+    Each database survives at a different commit at or after the
+    simulated checkpoint. On each restart the rows must contain every
+    acknowledged note exactly once and the state must match a clean rebuild
+    from the surviving log. This tests recovery, not SQLite's WAL durability.
   - With `--scenario webhook` and
     `KRONIK_DST_RELAY=examples/dist/webhook-relay-ts.wasm`, the webhook
     workload uses the TypeScript relay.
