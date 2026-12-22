@@ -2492,7 +2492,7 @@ impl Proposals {
         Ok(None)
     }
 
-    /// One catch-up round: replay the root inputs in `(to_lsn, head]`,
+    /// One catch-up round: replay new roots and isolated trees that grew,
     /// reading only main's records after `to_lsn`.
     async fn catch_up(
         &self,
@@ -2525,25 +2525,31 @@ impl Proposals {
             // that stay are the ones a replay of `(fork_lsn, head]` takes
             // (m3-fork §11), so a later promote after a restart compares the
             // same inputs the policy and the approval saw.
-            let roots = sample::sample(&index.roots, id, options.sample);
-            let wanted: BTreeSet<Lsn> = roots.iter().map(|r| r.lsn).collect();
-            let have: BTreeSet<Lsn> = live
-                .trees
-                .iter()
-                .map(|t| t.root_lsn)
-                .filter(|lsn| wanted.contains(lsn))
-                .collect();
-            let missing: Vec<_> = roots
-                .into_iter()
-                .filter(|r| !have.contains(&r.lsn))
-                .collect();
+            let mut keep = BTreeSet::new();
+            let mut missing = Vec::new();
+            for root in sample::sample(&index.roots, id, options.sample) {
+                let cached = live
+                    .trees
+                    .binary_search_by_key(&root.lsn, |t| t.root_lsn)
+                    .is_ok();
+                if cached
+                    && index
+                        .tree_lsns(&root.causal_key.root)
+                        .and_then(|lsns| lsns.last())
+                        .is_some_and(|&last| last <= live.index.to_lsn)
+                {
+                    keep.insert(root.lsn);
+                } else {
+                    missing.push(root);
+                }
+            }
             let mut trees = Vec::new();
             if !missing.is_empty() {
                 trees = replay::isolated(self.node.env(), setup.clone(), missing, self.workers)
                     .await
                     .map_err(replay_error)?;
             }
-            live.trees.retain(|t| wanted.contains(&t.root_lsn));
+            live.trees.retain(|t| keep.contains(&t.root_lsn));
             live.trees.append(&mut trees);
             live.trees.sort_by_key(|t| t.root_lsn);
         }
