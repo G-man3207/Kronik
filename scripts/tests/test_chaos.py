@@ -1,5 +1,7 @@
+import base64
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -10,6 +12,7 @@ from chaos import (
     Daemon,
     Violation,
     effect_coverage,
+    privacy_phase,
     verify_dead_letters,
     verify_identity_replay,
 )
@@ -99,6 +102,94 @@ class CrashEffectCoverage(unittest.TestCase):
         for kind in ("unsafe", "keyed"):
             with self.subTest(kind=kind), self.assertRaisesRegex(Violation, f"no {kind} effect reached"):
                 effect_coverage(self.report | {f"{kind}_reached_target": 0, "keyed_resent": 0})
+
+
+class CrashPrivacy(unittest.TestCase):
+    def setUp(self):
+        self.data = Path(self.enterContext(tempfile.TemporaryDirectory())) / "data"
+        self.state = self.data / "branches/main/state.db"
+        self.state.parent.mkdir(parents=True)
+        self.state.touch()
+        self.daemon = mock.Mock(spec=Daemon)
+        self.daemon.start.return_value = (0.1, 10)
+        self.daemon.api.side_effect = self.api
+        self.target = mock.Mock(port=12345)
+        self.turns = {}
+        self.erased = None
+        self.fetch_result = {}
+        self.rebuilt_fault = None
+
+    def api(self, method, path, body: dict | None = None):
+        if body is not None:
+            if path == "/v1/privacy/mode":
+                return 200, {}
+            if path == "/v1/privacy/erase":
+                self.erased = body["subject"]
+                return 200, {}
+            self.assertTrue(path.endswith("/messages"))
+            turn_id = f"main:{len(self.turns) + 1}"
+            canary = body["text"].split("\n\n")[1]
+            self.target.receipts.return_value = [(None, canary.encode())]
+            reply = f"200 {canary}"
+            self.turns[turn_id] = (body["subject"], body["text"], reply)
+            result = {"turn_id": turn_id, "outcome": {"kind": "committed"}, "reply": {"text": reply}}
+            return 200, result | self.fetch_result
+        summary = {"outcome": {"kind": "committed"}, "effects": [{"kind": "http.fetch", "status": "ok"}]}
+        if path.endswith("/history"):
+            return 200, {"turns": [summary | {"turn_id": key} for key in self.turns]}
+        turn_id = path.removeprefix("/v1/turns/")
+        subject, spec, reply = self.turns[turn_id]
+
+        def message(text):
+            if subject == self.erased:
+                text = "[erased]"
+            value = {"text": text, "base64": base64.b64encode(text.encode()).decode()}
+            return {"body": {"subject": subject, "value": value}}
+
+        turn = summary | {"turn_id": turn_id, "actor": "counter/privacy1",
+                          "input": {"msg": message(spec)}, "output": {"reply": message(reply)}}
+        if not self.state.exists() and self.rebuilt_fault:
+            self.rebuilt_fault(turn, subject == self.erased, spec)
+        return 200, turn
+
+    def test_http_success_does_not_prove_a_committed_fetch_with_a_turn_id(self):
+        for result in ({"reply": {"text": "error Timeout"}}, {"outcome": {"kind": "failed"}}, {"turn_id": None}):
+            with self.subTest(result=result), self.assertRaisesRegex(Violation, "fetch"):
+                self.fetch_result = result
+                privacy_phase(self.daemon, self.data, self.target, 1)
+
+    def test_successful_reply_requires_a_matching_target_receipt(self):
+        for receipts in ([], [(None, b"wrong body")]):
+            with self.subTest(receipts=receipts), self.assertRaisesRegex(Violation, "receipt"):
+                self.target.receipts.side_effect = [receipts]
+                privacy_phase(self.daemon, self.data, self.target, 1)
+
+    def test_retained_reply_lost_only_on_the_rebuilt_daemon(self):
+        def lose_reply(turn, erased, spec):
+            if not erased:
+                turn["output"]["reply"]["body"]["value"] = {"text": "[erased]"}
+
+        self.rebuilt_fault = lose_reply
+        with self.assertRaisesRegex(Violation, "rebuilt from the log.*retained"):
+            privacy_phase(self.daemon, self.data, self.target, 1)
+
+    def test_erased_request_survives_only_on_the_rebuilt_daemon(self):
+        def leak(turn, erased, spec):
+            if erased:
+                turn["input"]["msg"]["body"]["value"]["text"] = spec
+
+        self.rebuilt_fault = leak
+        with self.assertRaisesRegex(Violation, "rebuilt from the log.*erased"):
+            privacy_phase(self.daemon, self.data, self.target, 1)
+
+    def test_erased_text_cannot_hide_a_surviving_base64_copy(self):
+        def leak(turn, erased, spec):
+            if erased:
+                turn["input"]["msg"]["body"]["value"]["base64"] = base64.b64encode(spec.encode()).decode()
+
+        self.rebuilt_fault = leak
+        with self.assertRaisesRegex(Violation, "rebuilt from the log.*erased"):
+            privacy_phase(self.daemon, self.data, self.target, 1)
 
 
 class CrashDeadLetters(unittest.TestCase):
