@@ -548,8 +548,43 @@ async fn chaos(w: Arc<World>) {
     w.done.store(true, Ordering::Relaxed);
 }
 
+#[derive(Debug, PartialEq)]
+enum AckFailure {
+    TooFew(usize),
+    Lost {
+        lsn: Lsn,
+        expected: String,
+        recovered: Option<Box<Record>>,
+    },
+}
+
+fn check_acknowledgements(
+    acked: &BTreeMap<Lsn, String>,
+    log: &[(Lsn, Record)],
+    retains: bool,
+) -> Result<(), AckFailure> {
+    let minimum = if retains { 6 } else { 21 };
+    if acked.len() < minimum {
+        return Err(AckFailure::TooFew(acked.len()));
+    }
+    for (&lsn, expected) in acked {
+        let recovered = log
+            .binary_search_by_key(&lsn, |(l, _)| *l)
+            .ok()
+            .map(|i| &log[i].1);
+        if !matches!(recovered, Some(Record::Policy(p)) if &p.rules_toml == expected) {
+            return Err(AckFailure::Lost {
+                lsn,
+                expected: expected.clone(),
+                recovered: recovered.cloned().map(Box::new),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Runs one seed; returns its installs and failed fetches.
-fn run_seed(seed: u64, mutation: Option<Mutation>) -> (usize, u64) {
+fn run_seed(seed: u64, mutation: Option<Mutation>) -> Result<(usize, u64), AckFailure> {
     let exec = Executor::new(seed);
     let handle = exec.handle();
     let world = Arc::new(World {
@@ -666,22 +701,12 @@ fn run_seed(seed: u64, mutation: Option<Mutation>) -> (usize, u64) {
             );
         }
     }
-    let acked = world.acked.lock().unwrap().clone();
-    assert!(
-        acked.len() > if world.retains() { 5 } else { 20 },
-        "seed {seed}: only {} entries acknowledged",
-        acked.len()
-    );
-    let by_lsn: BTreeMap<Lsn, &Record> = first.iter().map(|(l, r)| (*l, r)).collect();
-    for (lsn, text) in &acked {
-        match by_lsn.get(lsn) {
-            Some(Record::Policy(p)) if &p.rules_toml == text => {}
-            other => panic!(
-                "seed {seed}: acknowledged {text} at lsn {lsn}, the log has {other:?}\n{}",
-                story()
-            ),
+    let acked = world.acked.lock().unwrap();
+    check_acknowledgements(&acked, first, world.retains()).inspect_err(|_| {
+        if mutation.is_none() {
+            eprintln!("{}", story());
         }
-    }
+    })?;
     let crashes = story().matches("dies").count();
     let installs = story().matches("installed the base").count();
     let failed = world.failed_fetches.load(Ordering::Relaxed);
@@ -692,7 +717,7 @@ fn run_seed(seed: u64, mutation: Option<Mutation>) -> (usize, u64) {
         first.len(),
         world.leaders.lock().unwrap().len(),
     );
-    (installs, failed)
+    Ok((installs, failed))
 }
 
 #[test]
@@ -700,10 +725,54 @@ fn replicas_agree_and_keep_what_they_acknowledged_under_faults() {
     let seeds = sim_seeds(SEEDS);
     let some = seeds.end - seeds.start > 1;
     let (installs, failed) = seeds
-        .map(|seed| run_seed(seed, None))
+        .map(|seed| run_seed(seed, None).unwrap_or_else(|e| panic!("seed {seed}: {e:?}")))
         .fold((0, 0), |(i, f), (si, sf)| (i + si, f + sf));
     assert!(installs > 0 || !some, "no member installed a snapshot");
     assert!(failed > 0 || !some, "no fetch failed");
+}
+
+#[test]
+fn too_few_acknowledgements_do_not_prove_loss() {
+    for (retains, count) in [(true, 5), (false, 20)] {
+        let acked = (1..=count).map(|n| (n, format!("w{n}"))).collect();
+        assert_eq!(
+            check_acknowledgements(&acked, &[], retains),
+            Err(AckFailure::TooFew(acked.len()))
+        );
+    }
+}
+
+#[test]
+fn lost_acknowledgement_identifies_the_recovered_entry() {
+    let acked = (10..=15).map(|n| (n, format!("w{n}"))).collect();
+    let mut log: Vec<_> = (10..=15)
+        .map(|n| {
+            let record = Record::Policy(pb::Policy {
+                rules_toml: format!("w{n}"),
+                ..Default::default()
+            });
+            (n, record)
+        })
+        .collect();
+    assert_eq!(check_acknowledgements(&acked, &log, true), Ok(()));
+    log[2].1 = log[3].1.clone();
+    assert_eq!(
+        check_acknowledgements(&acked, &log, true),
+        Err(AckFailure::Lost {
+            lsn: 12,
+            expected: "w12".into(),
+            recovered: Some(Box::new(log[2].1.clone())),
+        })
+    );
+    log.remove(2);
+    assert_eq!(
+        check_acknowledgements(&acked, &log, true),
+        Err(AckFailure::Lost {
+            lsn: 12,
+            expected: "w12".into(),
+            recovered: None,
+        })
+    );
 }
 
 /// The planted bug: every replica answers an append before its fsync, so a
@@ -711,18 +780,21 @@ fn replicas_agree_and_keep_what_they_acknowledged_under_faults() {
 /// acknowledged entries must report it for some seed.
 #[test]
 fn planted_a_replica_that_answers_before_its_fsync_loses_an_acknowledged_entry() {
-    let caught = (0..SEEDS).find(|seed| {
-        let run = std::panic::catch_unwind(|| run_seed(*seed, Some(Mutation::AckBeforeFsync)));
-        let why = match run {
-            Ok(_) => return false,
-            Err(e) => e.downcast_ref::<String>().cloned().unwrap_or_default(),
-        };
-        let why = why.lines().next().unwrap_or_default();
-        println!("seed {seed} with the planted bug: {why}");
-        why.contains("acknowledged")
-    });
-    assert!(
-        caught.is_some(),
-        "no seed of 0..{SEEDS} caught the planted bug"
-    );
+    for seed in 0..SEEDS {
+        match run_seed(seed, Some(Mutation::AckBeforeFsync)) {
+            Ok(_) => continue,
+            Err(AckFailure::TooFew(n)) => panic!("seed {seed}: only {n} entries acknowledged"),
+            Err(AckFailure::Lost {
+                lsn,
+                expected,
+                recovered,
+            }) => {
+                println!(
+                    "seed {seed}: acknowledged {expected} at lsn {lsn}, recovered {recovered:?}"
+                );
+                return;
+            }
+        }
+    }
+    panic!("no seed of 0..{SEEDS} caught the planted bug");
 }
