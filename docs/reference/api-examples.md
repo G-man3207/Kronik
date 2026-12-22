@@ -546,6 +546,11 @@ this browser), or `provider_error` (the provider denied the login, or its
 token could not be verified). A caller that has not been redirected by the
 actual provider has no code or state a callback would accept.
 
+The callback reads `code`, `state`, `error` and `iss`. If present, `iss` must
+match the configured issuer exactly. Kronik ignores other parameters such as
+`session_state` and `client_info`, but rejects any repeated parameter name,
+including names that match after percent decoding.
+
 ```http
 GET /v1/auth/callback HTTP/1.1
 Host: kronik

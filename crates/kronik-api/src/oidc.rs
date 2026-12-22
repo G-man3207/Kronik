@@ -1550,14 +1550,10 @@ impl BrowserAuth {
             .execution()
             .map_err(|error| noted(SignInClass::Unavailable, error))?
             .clone();
-        let query =
+        let mut query =
             Query::parse(&req.query).map_err(|error| noted(SignInClass::ExpiredOrReused, error))?;
-        if query.0.len() > 4
-            || query
-                .0
-                .iter()
-                .any(|(key, _)| query.0.iter().filter(|(other, _)| other == key).count() != 1)
-        {
+        query.0.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        if query.0.windows(2).any(|pair| pair[0].0 == pair[1].0) {
             return Err(refusal(SignInClass::ExpiredOrReused));
         }
         let state = query

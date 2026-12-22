@@ -30,6 +30,10 @@ until the v1.0 compatibility promise takes effect.
   changes under names like `target/` or `src/dist/`, or to files embedded
   by a local Go package.
 
+- **OIDC sign-in accepts extra callback parameters (#2619).** Providers
+  that return more than four parameters no longer cause a valid sign-in
+  to fail. Repeated parameter names are still refused.
+
 - **Breaking: the gateway checks WebSocket origins by default (#2543).**
   A browser page on another host or port now gets `403
   WEBSOCKET_ORIGIN_REFUSED` before the actor runs. List trusted page
