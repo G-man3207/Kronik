@@ -3689,9 +3689,10 @@ snapshot interval (#1662). Sealed values whose subject key the keystore
 lacks fail the check with `KEYSTORE_INCOMPLETE` and exit 1:
 `keys_missing_count` says how many subjects for every caller, and
 `keys_missing` names them only for a token with `pii:read` (#1518).
-A log record that fails its check is `STORAGE_CORRUPT`, as in
-`kronik history`; a segment the daemon cannot read is `INTERNAL`, with the
-I/O error (#1715).
+If a log record fails its check or the log ends before the LSN being
+checked, the command reports `STORAGE_CORRUPT` instead of returning a hash
+of a shorter log. A segment the daemon cannot read is `INTERNAL`, with
+the I/O error (#1715).
 
 ```text
 $ kronik integrity
@@ -3968,8 +3969,10 @@ and the sink, `--sink` or `[audit] sink`: a `file://` directory or an
 `s3://` bucket (with `[audit] endpoint` and the `AWS_*` variables). A
 webhook cannot be read back. `--from` defaults to the record before the
 first retained one, `--to` to the audit cursor in `export.json`. It prints
-the report, and exits 1 unless the sink is complete. Run as root against a
-data directory that the nonroot service owns, it reads the master key and
+the report, and exits 1 unless the sink is complete. If the log ends before
+the requested upper LSN, verification stops with `STORAGE_CORRUPT` rather
+than checking a shorter range. Run as root against a data directory that
+the nonroot service owns, it reads the master key and
 the credentials of an `s3://` sink as root, then gives up root and reads the
 log, `export.json`, the stores and the sink as that user. The command refuses
 any segment, `export.json`, `file://` sink file or `s3://` sink object larger

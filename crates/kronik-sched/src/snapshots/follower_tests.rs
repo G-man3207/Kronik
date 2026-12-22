@@ -145,7 +145,7 @@ fn a_follower_starts_from_its_leaders_snapshot_in_its_own_segments() {
         adopt(&env(), follower, "main", snapshot - 1).await.unwrap();
         assert!(list(follower, "main").is_empty());
         let short = adopt(&env(), follower, "main", snapshot).await;
-        assert!(short.unwrap_err().contains("the log ends at"));
+        assert!(short.unwrap_err().contains("STORAGE_CORRUPT"));
         assert!(
             prepare_state(follower, "main").is_err(),
             "no usable snapshot"

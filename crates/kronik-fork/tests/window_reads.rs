@@ -81,7 +81,7 @@ fn the_index_is_not_reserved_for_the_lsn_span() {
             p.node.reader(),
             None,
             0,
-            1_000_000,
+            Lsn::MAX,
         ))
         .unwrap();
     assert!(index.records.len() < 100, "len {}", index.records.len());
