@@ -61,7 +61,7 @@ pub fn run(global: &crate::cli::Global) -> ExitCode {
     }
     let socket = match crate::config::client_api_socket(global.socket.clone()) {
         Ok(socket) => socket,
-        Err(e) => return crate::cli::report_error(global.json, &socket_config_error(&e)),
+        Err(e) => return crate::cli::report_error(global.json, &socket_config_error(e)),
     };
     let token = match crate::cli::client_token_from(global.token.as_deref()) {
         Ok(token) => token,

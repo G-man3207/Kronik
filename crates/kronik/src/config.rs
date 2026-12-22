@@ -22,6 +22,7 @@
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -1514,24 +1515,23 @@ impl Config {
 }
 
 /// The API socket a client command uses: `given` (`--socket`), else
-/// `$KRONIK_API_SOCKET`, else `server.api_socket` from [`DEFAULT_PATH`] if it
-/// exists, else `/run/kronik/api.sock`.
-pub fn client_api_socket(given: Option<PathBuf>) -> Result<PathBuf, ConfigError> {
+/// `$KRONIK_API_SOCKET`, else `server.api_socket` from [`CLIENT_CONFIG`].
+pub fn client_api_socket(given: Option<PathBuf>) -> Result<PathBuf, &'static ConfigError> {
     if let Some(socket) = given.or_else(|| std::env::var_os("KRONIK_API_SOCKET").map(PathBuf::from))
     {
         return Ok(socket);
     }
-    Config::find(None).map(|(config, _)| config.server.api_socket)
+    CLIENT_CONFIG
+        .as_ref()
+        .map(|config| config.server.api_socket.clone())
 }
 
-/// The file a client command shares with `kronik serve`: `$KRONIK_CONFIG`
-/// when set, else [`DEFAULT_PATH`] if it exists, else the defaults.
-pub fn client_config() -> Result<Config, ConfigError> {
-    if let Some(path) = std::env::var_os("KRONIK_CONFIG") {
-        return Config::load(Path::new(&path));
-    }
-    Config::find(None).map(|(config, _)| config)
-}
+/// One snapshot for the command's socket and replay defaults, even if the
+/// file is replaced while `propose` reads the components.
+pub static CLIENT_CONFIG: LazyLock<Result<Config, ConfigError>> = LazyLock::new(|| {
+    let path = std::env::var_os("KRONIK_CONFIG");
+    Config::find(path.as_deref().map(Path::new)).map(|(config, _)| config)
+});
 
 fn line_of(text: &str, offset: usize) -> usize {
     text.get(..offset).unwrap_or(text).matches('\n').count() + 1

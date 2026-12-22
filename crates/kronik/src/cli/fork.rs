@@ -172,13 +172,13 @@ fn read_stubs(path: &Path) -> Result<Vec<StubRule>, Error> {
 
 impl ReplayOptionArgs {
     fn api(&self) -> Result<ReplayOptions, Error> {
-        let config = crate::config::client_config().map_err(|e| {
+        let config = crate::config::CLIENT_CONFIG.as_ref().map_err(|e| {
             Error::from(ApiError::new(
                 ErrorCode::BadRequest,
                 format!("the configuration file is invalid: {e}"),
             ))
         })?;
-        self.options_from(&config)
+        self.options_from(config)
     }
 
     /// Replay options for a request. An omitted `--mode` or `--sample`

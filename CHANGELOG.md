@@ -14,6 +14,12 @@ until the v1.0 compatibility promise takes effect.
   must restart` or `a start step failed after a storage failure` while it
   goes on as a follower. A node logs why it stopped once.
 
+- **The CLI and `kronik mcp` use the socket in `KRONIK_CONFIG` (#2453).**
+  Without an endpoint override, `propose` could read replay defaults from
+  one installation and submit the proposal to another. The client now
+  takes both from the same file and reports a missing or invalid selected
+  file instead of falling back to the installed daemon.
+
 ## v0.7.0 — 2026-12-22
 
 "Controllable from outside", v0.7 of the build brief. The maintainers
