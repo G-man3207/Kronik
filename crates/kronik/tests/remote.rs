@@ -944,6 +944,43 @@ fn a_proxy_error_page_is_reported_as_error_json() {
 }
 
 #[test]
+fn partial_event_stream_matches_the_cli_reference() {
+    use kronik_fleet::events::{Event, Identity, ResumeCursor, sse_event};
+
+    let example = include_str!("../../../docs/reference/cli.md")
+        .split_once("```ndjson\n")
+        .unwrap()
+        .1
+        .split_once("\n```")
+        .unwrap()
+        .0;
+    let event: Event = serde_json::from_str(example.lines().next().unwrap()).unwrap();
+    let cursor = ResumeCursor::new(Identity {
+        installation: event.installation.clone(),
+        branch: "main".into(),
+    });
+    let body = sse_event(&event, &cursor).unwrap();
+    let url = fake_api_raw(move |_, _| {
+        Some(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ))
+    });
+    let out: common::Out = remote(
+        &[("KRONIK_URL", &url)],
+        &["events", "tail", "--json", "--limit", "2"],
+    )
+    .into();
+    assert_eq!(out.code, 1, "{out:?}");
+    let lines = |text: &str| {
+        text.lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(lines(&out.stdout), lines(example));
+}
+
+#[test]
 fn json_validates_the_response_before_printing_any_bytes() {
     let wasm = guest("counter");
     let deploy = &["--json", "deploy", &wasm, "--reason", "test"][..];

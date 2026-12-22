@@ -22,7 +22,7 @@ except where a sample names another address.
 | `--socket <PATH>` | The daemon's Unix API socket. Overrides `$KRONIK_URL` and `$KRONIK_API_SOCKET`. Not with `--url`. |
 | `--url <URL>` | A remote API (M10): `https://host:port`, the daemon's `server.api_listen` with TLS on. The port is required: 443 or 80 is usually the gateway, which would record the token with the request. Default: `$KRONIK_URL`. Plain `http://` is accepted only to `localhost` or a loopback address; anything else is refused before a connection is made, so a token never crosses a network in the clear. `localhost` is never looked up: the CLI dials `[::1]`, then `127.0.0.1` (RFC 6761), and over plain HTTP it dials only loopback addresses. The scheme is lower case. An error about the URL names only its scheme, host and port, never user info, a path or a query. |
 | `--token <TOKEN>` | The ordinary API bearer. Default: `$KRONIK_TOKEN`, preferred because flags appear in shell history and process listings. A blank explicit bearer is refused. Within `fleet`, use `--api-token` for this bearer; `fleet enroll --token` is the distinct one-time enrollment credential. `kronik mcp` also accepts the ordinary bearer. |
-| `--json` | Print the unchanged API response or local result, and stable error JSON on failure. `events tail` instead writes NDJSON event envelopes and a final typed resume checkpoint. Other commands print one object; non-API error responses become `UNAVAILABLE`. [JSON output](json.md) gives the schemas and [openapi.json](openapi.json) the API. A command that reports an outcome that is not an error with exit 1, such as `upgrade check`, `doctor`, `send` or `integrity`, prints its own object, not the error JSON; [JSON output](json.md) lists them. |
+| `--json` | Print the API response or local result on stdout, usually one object. [`events tail`](#kronik-events-tail) writes one object per line (NDJSON). Exit 1 can still return a command result, even one containing `error`. See [JSON output](json.md) for the schemas and exit conditions, and [openapi.json](openapi.json) for the API. |
 
 They can go before or after the command: `kronik --json actors list` and
 `kronik actors list --json` are the same. `kronik serve` takes none of
@@ -118,12 +118,17 @@ reason, or a token id other than `unix:uid=<n>`, and records nothing for it
 | Exit code | Meaning |
 | --- | --- |
 | 0 | Success. |
-| 1 | An error, a turn that did not commit (`send`, `dead-letters resend`), or `upgrade check` finding a behavior change (`ENGINE_UPGRADE_DIVERGED`). |
+| 1 | An error or an unsuccessful [command result](json.md), such as a turn that did not commit or an upgrade that rolled back. |
 | 2 | Invalid arguments (printed by the argument parser). |
 
-An error prints its code, message, hint and documentation command on
-stderr; with `--json` it prints the standard error JSON on stdout instead
-(see `docs/errors.md`):
+With `--json`, check the command's result schema before treating a complete
+object as a standalone [`Error`](json.md#error). For example, a failed
+[`upgrade roll`](#failed-rollout) has both `outcome` and `error`. Keep the
+result: it tells you whether rollback succeeded and which members are drained.
+For [`events tail`](#partial-event-stream), check each line separately.
+
+A standalone error prints its code, message, hint and documentation command
+on stderr, or with `--json` on stdout as one object (see `docs/errors.md`):
 
 ```text
 $ kronik actors inspect counter/zzz
@@ -150,9 +155,9 @@ hint:  Start the daemon with `kronik serve --api-socket /run/kronik/api.sock`, o
 docs:  kronik explain UNAVAILABLE
 ```
 
-The CLI checks a successful HTTP response before printing it. With `--json`
-it prints the API's original object unchanged. If a proxy sends HTML with
-status 200, the JSON is incomplete, or a required receipt is missing, the CLI
+The CLI validates ordinary JSON responses before printing the API's
+original object unchanged with `--json`. If a proxy sends HTML with status
+200, the JSON is incomplete, or a required receipt is missing, the CLI
 exits nonzero and prints one `UNAVAILABLE` error instead, without quoting the
 response. A missing receipt does not mean the operation failed. For `send`
 and `dead-letters resend` the turn outcome is unknown: check `kronik history
@@ -818,12 +823,54 @@ For each: `kronik node drain`, `kronik upgrade check` with /opt/kronik-0.8.0, th
 Nothing was written.
 ```
 
-With `--json`, the command prints one [`RollOutput`](json.md#rolloutput): the
-engines, the members in their order, every step with `rollback` and `ok`,
-and `outcome`: `planned` for a dry run, `completed`, `rolled_back`, or
-`stopped` when the rollback failed too. A roll that did not complete prints
-it too, with `error` and, when the rollback failed, `rollback_error`, and
-exits 1.
+With `--json`, a refusal before the roll starts prints a standalone
+[`Error`](json.md#error) with `error.code`. Once the roll starts, read
+[`RollOutput`](json.md#rolloutput) by `outcome`: `planned` for a dry run,
+`completed` on success, `rolled_back` if a step failed but rollback succeeded,
+or `stopped` if rollback failed too. Both failure outcomes exit 1. Each
+failure embeds a complete `Error`: read `error.error.code` for the step and
+`rollback_error.error.code` for the failed rollback. Use `steps` to see what
+ran and `members` to see where each member was left.
+
+### Failed rollout
+
+Here member 2 failed its check before switching binaries. The rollback
+could not end its drain. The command exited 1 with this result (formatted
+for readability):
+
+```json
+{
+  "dry_run": false,
+  "cluster_id": "5a1c0e7d93b2f4a8",
+  "from_engine": "kronik-0.7.0+wasmtime-50.0.5",
+  "to_engine": "kronik-0.8.0+wasmtime-51.0.0",
+  "binary": "/opt/kronik-0.8.0",
+  "installed": "/usr/local/bin/kronik",
+  "outcome": "stopped",
+  "members": [
+    {"member_id":2,"host":"192.0.2.2","engine_before":"kronik-0.7.0+wasmtime-50.0.5","engine":"kronik-0.7.0+wasmtime-50.0.5","drained":true,"led_shards":[1]},
+    {"member_id":3,"host":"192.0.2.3","engine_before":"kronik-0.7.0+wasmtime-50.0.5","engine":"kronik-0.7.0+wasmtime-50.0.5","drained":false,"led_shards":[2]},
+    {"member_id":1,"host":"local","engine_before":"kronik-0.7.0+wasmtime-50.0.5","engine":"kronik-0.7.0+wasmtime-50.0.5","drained":false,"led_shards":[0]}
+  ],
+  "steps": [
+    {"member_id":2,"action":"drain","rollback":false,"ok":true,"detail":"drained; it handed over shard 1"},
+    {"member_id":2,"action":"check","rollback":false,"ok":false,"detail":"ENGINE_UPGRADE_DIVERGED: `kronik upgrade check` with kronik-0.8.0+wasmtime-51.0.0 found a behavior change on shard 1"},
+    {"member_id":2,"action":"undrain","rollback":true,"ok":false,"detail":"UNAVAILABLE: shard 0, which records drains, has no leader"}
+  ],
+  "error": {"error": {
+    "code": "ENGINE_UPGRADE_DIVERGED",
+    "message": "`kronik upgrade check` with kronik-0.8.0+wasmtime-51.0.0 found a behavior change on shard 1",
+    "hint": "The diff is on the member's host, next to the report. Keep the old binary, and report the diff.",
+    "docs": "kronik explain ENGINE_UPGRADE_DIVERGED"
+  }},
+  "rollback_error": {"error": {
+    "code": "UNAVAILABLE",
+    "message": "shard 0, which records drains, has no leader",
+    "hint": "It needs a majority of its voters: start the members that are away. Then run the command again. Nothing was written.",
+    "docs": "kronik explain UNAVAILABLE"
+  }}
+}
+```
 
 ## kronik cluster init
 
@@ -4140,9 +4187,9 @@ kronik events list --source actor-native --limit 100
 
 Opens the actual long-lived `GET /v1/events/stream` SSE response over the same
 Unix socket or verified TLS transport as every other API command. It does not
-poll JSON pages. With no limit it follows until Ctrl-C, which exits normally;
-a positive `--limit` exits successfully only after that many complete operational
-events. Heartbeats and cursor-only frames do not count. An SSE `error` frame is
+poll JSON pages. Ctrl-C ends the stream normally. A positive `--limit` also
+stops it after that many complete operational events. Heartbeats and
+cursor-only frames do not count. An SSE `error` frame is
 the daemon reporting a failure: it exits non-zero with that stable code and
 message rather than pretending the catch-up completed. EOF before completion,
 malformed or oversized frames, disconnects and explicit gaps likewise fail
@@ -4164,9 +4211,11 @@ data. Finite completion, Ctrl-C and disconnects publish the last acknowledged
 checkpoint when available; a failed write still exits with an error. No reconnect
 is automatic, and gaps are reported rather than silently skipped.
 
-`--json` writes one published `kronik.event/v1` envelope per line (NDJSON),
-then a final published `kronik.events-cursor/v1` checkpoint. Its per-line schema
-is `Event | ResumeCursor`; failures may additionally print the stable error JSON.
+`--json` writes newline-delimited JSON (NDJSON) to stdout. Read each line
+by its `schema`: `kronik.event/v1` for an event, `kronik.events-cursor/v1`
+for the checkpoint, if available. On failure the command exits 1 and can
+print a final [`Error`](json.md#error) after the checkpoint, or just the
+error if it has no checkpoint. The resume hint goes to stderr.
 Save the cursor footer bytes unchanged and resume through stdin, not a potentially
 oversized shell argument. A line filter preserves the cursor's full integer
 coordinates without reserializing them:
@@ -4199,6 +4248,18 @@ individual lines permit one cursor plus a 1 MiB page and 4096 bytes of overhead.
 Oversized or invalid header values fail instead of truncating or dropping streams.
 The consumer writes each event before reading more, so slow stdout applies
 backpressure.
+
+### Partial event stream
+
+Here `kronik events tail --json --limit 2` received one event before the
+stream ended. It exited 1. The second line, not the last, is the checkpoint
+to save after processing that event:
+
+```ndjson
+{"schema":"kronik.event/v1","id":"ke1.64656d6f.6d61696e.actor.native.7.0.49ef8bd708997b076b58ea953797acf1188a02b904a8c7461236e0d9e6351c32","installation":"demo","branch":"main","source":{"kind":"actor","shard":null,"lsn":7},"subindex":0,"record_kind":40,"data":{"schema":"kronik.audit/v3","kind":"audit_event","action":"proposal.create","at_wall_ms":123,"record_hash":"b3k:v3:49ef8bd708997b076b58ea953797acf1188a02b904a8c7461236e0d9e6351c32"}}
+{"schema":"kronik.events-cursor/v1","identity":{"installation":"demo","branch":"main"},"streams":{"actor-native":{"source":{"kind":"actor","shard":null,"lsn":7},"subindex":1}}}
+{"error":{"code":"UNAVAILABLE","message":"the event stream ended; resume explicitly with --cursor","hint":"Save the cursor JSON footer; resume with --cursor - < checkpoint.json and the same --source selection shown in the checkpoint hint.","docs":"kronik explain UNAVAILABLE"}}
+```
 
 ## kronik events schemas
 

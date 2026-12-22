@@ -4,20 +4,33 @@
 `KRONIK_UPDATE_DOCS=1 cargo test -p kronik --bin kronik json_output`.
 Edit those, not this file; the test fails when it is out of date. -->
 
-With `--json`, every command prints one JSON object on stdout, so a script
-never parses the human output. A client command prints the JSON API's
-response body unchanged, so its schema is that of the operation it calls,
-as in [openapi.json](openapi.json), the OpenAPI 3.1 description that
-`GET /v1/openapi.json` serves. `explain`, `doctor`, `init`, `build`,
-`restore`, `upgrade check`, `upgrade roll`, `node drain` and `audit verify`
-answer themselves. A command that fails prints the [`Error`](#error) object
-instead and exits 1. These commands also exit 1 for an outcome that is
-not an error, and then print their own object, not `Error`:
+Most commands with `--json` print one object on stdout: the API response
+unchanged or a result from the CLI itself. The table below lists the
+schemas and commands without JSON output. API responses use the schemas
+in [openapi.json](openapi.json), served at `GET /v1/openapi.json`.
+
+**`events tail` is a stream.** Read newline-delimited JSON (NDJSON),
+one object per line. Expect zero or more [`Event`](#event) lines
+(`schema: kronik.event/v1`), then a [`ResumeCursor`](#resumecursor)
+checkpoint (`schema: kronik.events-cursor/v1`) if available. The
+[line schema](#events-tail-output) covers both, but only events count
+toward `--limit`. On failure a final [`Error`](#error) can follow the
+checkpoint or appear alone. Save the cursor by `schema`, not by line
+number, and check the exit code. See the [partial event stream](cli.md#partial-event-stream).
+
+**Exit 1 does not identify the schema.** A standalone [`Error`](#error)
+has `error.code` and `error.message`. Do not test just for `error`:
+some results contain an `Error` themselves. Check the command's result
+fields. These commands can exit 1 with their own results:
 
 - `upgrade check`: its report, when a verified difference remains (`code`
   is `ENGINE_UPGRADE_DIVERGED`);
-- `upgrade roll`: its result, when a step failed (`outcome` is
-  `rolled_back` or `stopped`, and `error` says why);
+- `upgrade roll`: [`RollOutput`](#rolloutput) when a step failed. Keep
+  `members` and `steps`. With `outcome: rolled_back`, rollback succeeded;
+  with `outcome: stopped`, rollback also failed. Read `error.error.code`
+  for the original failure and `rollback_error.error.code` for a failed
+  rollback. A refusal before the roll starts is a standalone `Error`.
+  See the [failed rollout](cli.md#failed-rollout);
 - `audit verify`: its report, when it is not `complete`;
 - `doctor`: its report, when a check failed;
 - `proposal status` and `proposals show`: the proposal, when its `status`
@@ -25,6 +38,9 @@ not an error, and then print their own object, not `Error`:
 - `watch` (when it ends) and `watches show`: the watch, when it is
   `rolled_back` or `failed`, or a guard's rollback was refused or failed;
 - `integrity`: its answer, when `keys_missing_count` is above 0;
+- `blobs inspect --verify`: its report, when `verified` is false;
+- `blobs gc --dry-run --verify` without `--reason`: its plan, when
+  `drift` is not empty;
 - `foreign cleanup`: its counts, when `failed` is above 0;
 - `send` (also with `--fork`) and `dead-letters resend`: the turn, when it
   ran and did not commit.
@@ -33,10 +49,9 @@ If a client command cannot write or flush stdout, it exits 1 and reports
 the failure on stderr. Discard any partial JSON and check whether the
 daemon applied the change before repeating a mutation.
 
-With a complete response on exit 1, look for the `error` member before
-reading the command's own schema. A usage error, such as an unknown flag,
-exits 2 with a message on standard error and prints no JSON. The schemas
-are JSON Schema 2020-12; `$ref`s name the definitions below.
+A usage error, such as an unknown flag, exits 2 with a message on
+standard error and prints no JSON. The schemas are JSON Schema 2020-12;
+`$ref`s name the definitions below.
 
 Two bodies are not generated from types but written by hand, and also
 stand alone for validators: the behavior diff,

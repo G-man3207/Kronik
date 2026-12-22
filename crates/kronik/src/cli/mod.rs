@@ -1,9 +1,9 @@
 //! The client commands of the `kronik` binary. They talk to the daemon's
 //! JSON API over its Unix socket (docs/design/m1-core.md §4 and
 //! docs/design/m2-effects.md §8); `explain` works without a daemon. Human
-//! output is short and ends with the exact next commands; `--json` prints
-//! the API's response body unchanged. With `$KRONIK_TOKEN` set, every
-//! request carries that token and acts as it, with its scopes.
+//! output is short and ends with the exact next commands. With
+//! `$KRONIK_TOKEN` set, every request carries that token and acts as it,
+//! with its scopes.
 
 pub(crate) mod audit;
 mod blobs;
@@ -72,12 +72,11 @@ pub struct Global {
     /// shows in the shell history and the process list].
     #[arg(long, global = true, value_name = "TOKEN")]
     pub token: Option<String>,
-    /// Print JSON: the API's response unchanged for a client command, the
-    /// result of init, build, doctor, restore, upgrade check, node drain
-    /// and explain, and the error JSON on failure (docs/reference/json.md
-    /// has every schema). Not for daemon `serve` (accepted by `serve
-    /// --init`), nor for `cluster init`, `token`, `join` and `leave`, which
-    /// refuse it.
+    /// Print JSON on stdout (newline-delimited for `events tail`). Exit 1
+    /// can return a command result, not just an error; see
+    /// docs/reference/json.md for the schemas. Not for daemon `serve`
+    /// (accepted by `serve --init`), nor for `cluster init`, `token`,
+    /// `join` and `leave`, which refuse it.
     #[arg(long, global = true)]
     pub json: bool,
 }
