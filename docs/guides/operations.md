@@ -683,6 +683,11 @@ If a real promotion marks the proposal stale or rejected, the UI reloads it
 and removes both forms. A dry-run promote that policy denies still returns
 `POLICY_DENIED` and leaves the proposal and its fork as they were.
 
+When someone requests approval, the proposal shows the requester, the
+request LSN and the full reason above **Completed approvals**, subject to
+the API's redactions. **Pending** means no approval has followed that
+request. **Answered** means one has, not necessarily for the current diff.
+
 For an evaluated or approved proposal, the UI offers Promote. It also offers
 Approve if the policy requires approval and no recorded approval matches
 the current diff hash. An approval of an earlier diff does not hide Approve

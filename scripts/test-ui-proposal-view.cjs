@@ -37,6 +37,9 @@ const allowed = { ...proposal, status: 'evaluated', policy: { outcome: 'allow', 
 const review = { ...proposal, status: 'evaluated', policy: { outcome: 'require_approval', fired: [], errors: [] } };
 const approval = { diff_hash: review.diff_hash, token_id: 'reviewer', reason: 'Reviewed', verified_through_lsn: 300, lsn: 301, wall_time_ms: 1000 };
 const previous = { ...approval, diff_hash: 'b3:02', verified_through_lsn: 290, lsn: 291 };
+const answered = { lsn: 290, token_id: '[redacted]', reason: 'Review the original totals', pending: false, command: "kronik approve p-6 --reason '...'" };
+const pending = { ...answered, lsn: 301, token_id: `oidc:${'a'.repeat(64)}`, pending: true,
+  reason: `Fixes <b>INC-481</b>; the 12 changed totals are expected.\nReceipt: ${'f'.repeat(256)}` };
 const cluster = {
   start_shortened: false, end_shortened: true,
   windows: [
@@ -60,7 +63,7 @@ const proposals = [
   { ...allowed, id: 'p-3' },
   { ...review, id: 'p-4' },
   { ...review, id: 'p-5', status: 'approved', approvals: [previous, approval] },
-  { ...review, id: 'p-6', status: 'approved', approvals: [previous] },
+  { ...review, id: 'p-6', status: 'approved', approvals: [previous], approval_requests: [answered, pending] },
   { ...review, id: 'p-7', status: 'promoted' },
   { ...review, id: 'p-8', status: 'stale' },
   { ...allowed, id: 'r-1', rebase: { rolled_back_epoch: 2, base_lsn: 9, irreversible_effects: 0 } },
@@ -338,8 +341,21 @@ async function main() {
     assert.deepEqual(await openProposal('p-4'), ['approve-form', 'promote-form'], 'the current diff needs approval');
     assert.match(await evaluate(`document.getElementById('approve-effect').innerText`), /and the verified-through LSN to/);
     assert.ok(await evaluate(`!document.querySelector('.replay-windows')`));
+    assert.doesNotMatch(await evaluate(`document.getElementById('proposal-detail').innerText`), /approval request/i);
     assert.deepEqual(await openProposal('p-5'), ['promote-form'], 'the current diff already has approval');
+    await width(320);
     assert.deepEqual(await openProposal('p-6'), ['approve-form', 'promote-form'], 'only the old diff has approval');
+    const requests = await evaluate(`[...document.querySelectorAll('#proposal-detail article')]
+      .filter((card) => card.checkVisibility()).map((card) => card.innerText)`);
+    assert.equal(requests.length, 2);
+    assert.match(requests[0], /Answered approval request/);
+    assert.ok(requests[0].includes(answered.token_id) && requests[0].includes(answered.reason));
+    assert.match(requests[1], /Pending approval request/);
+    assert.ok(requests[1].includes(pending.token_id) && requests[1].includes(pending.reason));
+    const wraps = await evaluate(`[...document.querySelectorAll('#proposal-detail article pre')]
+      .every((reason) => reason.scrollWidth <= reason.clientWidth) && document.documentElement.scrollWidth <= innerWidth`);
+    assert.ok(wraps, 'approval requests must wrap at 320 CSS px');
+    await width(1280);
     await readOnly('p-7', 'promoted');
     await readOnly('p-8', 'stale');
     assert.deepEqual(await openProposal('r-1'), ['promote-form']);

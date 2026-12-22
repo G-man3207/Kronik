@@ -924,7 +924,16 @@
     if (proposal.progress) detail.append(fields({ progress: proposal.progress }));
     if (proposal.error) detail.append(fields({ error: proposal.error }));
     if (proposal.rebase) raw(detail, "Rollback via replay", proposal.rebase);
-    raw(detail, "Approval requests", proposal.approval_requests);
+    if (proposal.approval_requests?.length) {
+      for (const item of proposal.approval_requests) {
+        const article = element("article");
+        article.append(element("h3", item.pending ? "Pending approval request" : "Answered approval request"), fields({
+          requested_by: item.token_id, request_lsn: coverageLsn(item.lsn, proposal.cluster), reason: element("pre", item.reason),
+        }));
+        detail.append(article);
+      }
+      raw(detail, "Approval requests (JSON)", proposal.approval_requests);
+    }
     const approvals = proposal.approvals || [];
     function approvedThrough(approval) {
       if (proposal.cluster && !approval.cluster) return `Shard 0: ${approval.verified_through_lsn}. Per-shard coverage unavailable.`;
