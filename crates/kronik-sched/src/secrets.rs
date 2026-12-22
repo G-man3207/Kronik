@@ -1792,7 +1792,7 @@ impl Node {
     }
     /// [`Node::certified_scrubber`] as a [`LogScrubber`]. A matcher that
     /// cannot be built withholds every field, as one built per item does.
-    pub(crate) fn log_scrubber(&self, snapshot: &CertifiedSecretSnapshot) -> LogScrubber<'static> {
+    pub fn log_scrubber(&self, snapshot: &CertifiedSecretSnapshot) -> LogScrubber<'static> {
         LogScrubber::compiled(self.certified_scrubber(snapshot).ok())
     }
     /// [`Node::secret_values`] as a scrubber over the matcher the node keeps

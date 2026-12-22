@@ -19,7 +19,6 @@ use kronik_otel::{
 use kronik_proto::log::v1 as pb;
 use kronik_sched::{
     Node, ShardReader,
-    scrub::LogScrubber,
     secrets::{CertifiedSecretSnapshot, SecretSnapshotPublication},
 };
 use serde::{Deserialize, Serialize};
@@ -771,7 +770,7 @@ impl Sink for Webhook {
         };
         // The node's kept matcher: a delivery is one record, and each built
         // the whole inventory's again (#1914).
-        let scrubber = LogScrubber::compiled(self.host.node.certified_scrubber(snapshot).ok());
+        let scrubber = self.host.node.log_scrubber(snapshot);
         let projected = events::project_with_scrubber(
             &self.mapper,
             &self.state.identity,

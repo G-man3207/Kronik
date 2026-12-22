@@ -67,7 +67,7 @@
 1 f6ef12c164a120ac94a3 crates/kronik-core/tests/real_env.rs
 2 692a37e792ec61dcf1ea crates/kronik-core/tests/secure_fs.rs
 4 a37b1b672c53083e2dd3 crates/kronik-fleet/src/enrollment.rs
-4 62cfee6d80ebfd41c2de crates/kronik-fleet/src/events.rs
+3 274625671c49ad171c2f crates/kronik-fleet/src/events.rs
 6 2e41c56fc63a3fc1d9b1 crates/kronik-fleet/src/transport.rs
 21 033865342d1bee3dfc61 crates/kronik-fleet/src/webhook.rs
 66 4194519f6142984d7cd1 crates/kronik-fleet/tests/events.rs

@@ -158,12 +158,7 @@ pub(crate) struct PreparedEventPage {
 impl PreparedEventPage {
     pub(crate) async fn read(self, cursor: &ResumeCursor, limit: usize) -> Result<Page> {
         self.disclosure.check()?;
-        let patterns = self
-            .snapshot
-            .values
-            .iter()
-            .map(|(name, value)| (name.as_str(), value.as_slice()))
-            .collect::<Vec<_>>();
+        let scrubber = self.feed.node.log_scrubber(&self.snapshot);
         let page = async {
             let Some(shard) = self.shard else {
                 return events::page(
@@ -171,7 +166,7 @@ impl PreparedEventPage {
                     &self.mapper,
                     &self.feed.identity,
                     cursor,
-                    &patterns,
+                    &scrubber,
                     limit,
                 )
                 .await;
@@ -183,7 +178,7 @@ impl PreparedEventPage {
                 &self.mapper,
                 &self.feed.identity,
                 cursor,
-                &patterns,
+                &scrubber,
                 limit,
             )
             .await

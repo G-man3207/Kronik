@@ -13,9 +13,11 @@ use std::time::Duration;
 
 use common::call;
 use kronik_api::Api;
+use kronik_api::events::Events;
 use kronik_core::env::Env;
 use kronik_core::env::test_fs::{FsCall, Then, hooked};
 use kronik_effects::http::output_compiles_on_thread;
+use kronik_fleet::events::Identity;
 use kronik_log::{encode_entry, segment_header, segment_name};
 use kronik_proto::{Record, log::v1 as pb};
 use kronik_sched::{Node, NodeConfig, start_local};
@@ -241,7 +243,7 @@ async fn events(node: &Node, action: &str) -> Vec<pb::AuditEvent> {
 }
 
 #[tokio::test]
-async fn an_audit_page_compiles_one_matcher_however_many_records_it_holds() {
+async fn audit_and_event_pages_share_one_matcher_across_records_and_pages() {
     const RECORDS: u64 = 100;
     let data = tempfile::tempdir().unwrap();
     let log = data.path().join("branches/main/log");
@@ -266,7 +268,12 @@ async fn an_audit_page_compiles_one_matcher_however_many_records_it_holds() {
     .await
     .unwrap();
     set_needle(&node).await;
-    let api = Api::new(node);
+    let identity = Identity {
+        installation: "11".repeat(32),
+        branch: node.branch().to_owned(),
+    };
+    let feed = Events::native(identity, node.clone()).unwrap();
+    let api = Api::new(node).with_event_feed(Arc::new(feed));
 
     let before = output_compiles_on_thread();
     let (status, page) = call(&api, "GET", "/v1/audit", Value::Null).await;
@@ -278,6 +285,21 @@ async fn an_audit_page_compiles_one_matcher_however_many_records_it_holds() {
         assert_eq!(line["lsn"], lsn);
         assert_eq!(line["details"]["state"], "ready [secret:needle]", "{line}");
         assert_eq!(line["details"]["target"], format!("t-{lsn}"));
+    }
+    let mut path = "/v1/events?limit=10".to_owned();
+    for batch in lines.chunks(10) {
+        let (status, page) = call(&api, "GET", &path, Value::Null).await;
+        assert_eq!(status, 200, "{page}");
+        let events = page["events"].as_array().unwrap();
+        assert_eq!(events.len(), batch.len());
+        for (event, line) in events.iter().zip(batch) {
+            assert_eq!(event["data"]["record_hash"], line["record_hash"]);
+        }
+        assert!(!page.to_string().contains("VALUE-NEEDLE"));
+        path = format!(
+            "/v1/events?limit=10&cursor={}",
+            kronik_core::http::percent_encode(&page["cursor"].to_string())
+        );
     }
     let (status, again) = call(&api, "GET", "/v1/audit", Value::Null).await;
     assert_eq!(status, 200, "{again}");
