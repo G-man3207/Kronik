@@ -11,7 +11,7 @@ mod common;
 mod shards;
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use common::*;
@@ -21,6 +21,8 @@ use kronik_fork::proposal::Proposals;
 use kronik_fork::watch::{EVAL_ERROR, MAX_FOR_MS, Triggered, Watch, Watches};
 use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
+use kronik_sched::NodeConfig;
+use kronik_sched::snapshots::StorageConfig;
 
 /// Promotes `wasm` after `before` increments; returns the new epoch.
 fn promote(p: &Proc, props: &Arc<Proposals>, wasm: &str, before: usize) -> u64 {
@@ -208,6 +210,148 @@ async fn a_watch_never_judges_a_cluster_by_shard_zero_alone() {
         assert_eq!(watches.list(), [failed]);
         assert_eq!(zero.applied_lsn(), head);
         assert_eq!(zero.epoch(), epoch);
+    }
+}
+
+const HOUR_MS: u64 = 3_600_000;
+
+fn watch_with_old_traffic(dir: &std::path::Path) -> (Proc, Arc<Proposals>, u64, u64) {
+    let mut storage = StorageConfig::new(dir.to_owned());
+    storage.history = Duration::from_millis(HOUR_MS);
+    let offset = Arc::new(AtomicU64::new(0));
+    let p = Proc::start_env(
+        dir,
+        NodeConfig {
+            storage: Some(storage),
+            segment_max_bytes: Some(1),
+            ..NodeConfig::default()
+        },
+        |env| {
+            env.clock = Arc::new(ShiftedClock {
+                inner: env.clock.clone(),
+                offset_ms: offset.clone(),
+            });
+        },
+    );
+    p.deploy("notes");
+    for i in 0..20 {
+        let op = if i < 4 { "fail" } else { "increment" };
+        assert_eq!(p.http("a", op, "").committed(), i >= 4);
+    }
+    let baseline_end = p.node.applied_lsn();
+    offset.store(60_000, Ordering::SeqCst);
+    p.send("notes/a", "count", "");
+    p.rt.block_on(p.node.snapshot("manual", p.owner())).unwrap();
+    offset.store(23 * HOUR_MS, Ordering::SeqCst);
+    p.send("notes/a", "count", "");
+    let props = Arc::new(Proposals::open(p.node.clone(), dir.to_owned()).unwrap());
+    let mut request = propose_request(vec![std::fs::read(guest("counter-fail-get")).unwrap()]);
+    request.at = Some(p.node.applied_lsn());
+    let (prop, _) = p.rt.block_on(props.propose(request, p.owner())).unwrap();
+    let epoch =
+        p.rt.block_on(props.promote(&prop.id, audit(), false, p.owner()))
+            .unwrap()
+            .epoch;
+    (p, props, epoch, baseline_end)
+}
+
+#[test]
+fn a_compacted_baseline_is_not_an_idle_baseline() {
+    let dir = tempdir();
+    let (p, props, epoch, baseline_end) = watch_with_old_traffic(dir.path());
+    get_n(&p, 3);
+    for _ in 0..16 {
+        p.http("a", "increment", "");
+    }
+    let live = watches(&p, &props, dir.path());
+    let w =
+        p.rt.block_on(live.watch(epoch, MAX_FOR_MS, audit(), false, false, p.owner()))
+            .unwrap();
+    let measured = wait_for(&live, &w.id, |w| w.metrics.is_some());
+    let metrics = measured.metrics.unwrap();
+    assert_eq!(metrics["before"]["turns"], 20);
+    assert_eq!(metrics["before"]["failed"], 4);
+    let first = p.node.compact(p.node.storage_config().unwrap()).unwrap();
+    assert!(baseline_end < first && first <= w.deployment_lsn);
+
+    p.http("a", "increment", "");
+    let measured = wait_for(&live, &w.id, |w| {
+        w.metrics
+            .as_ref()
+            .is_some_and(|m| m["after"]["turns"] == 20)
+    });
+    let metrics = measured.metrics.unwrap();
+    assert_eq!(metrics["before"]["error_rate"], 0.20);
+    assert_eq!(metrics["after"]["error_rate"], 0.15);
+    assert_eq!(measured.status, "watching");
+    let head = p.node.applied_lsn();
+    for dry_run in [true, false] {
+        let err =
+            p.rt.block_on(live.watch(epoch, MAX_FOR_MS, audit(), dry_run, false, p.owner()))
+                .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadRequest);
+        assert!(err.message.contains("retained history"), "{err}");
+        assert!(err.hint.unwrap().contains("--for"));
+    }
+    assert_eq!(p.node.applied_lsn(), head);
+    assert_eq!(live.list().len(), 1);
+    drop((live, props, p));
+
+    let p = Proc::reopen(dir.path());
+    let props = Arc::new(Proposals::open(p.node.clone(), dir.path().to_owned()).unwrap());
+    let resumed = watches(&p, &props, dir.path());
+    let failed = wait_for(&resumed, &w.id, |w| w.status != "watching");
+    assert_eq!(failed.status, "failed");
+    assert!(failed.metrics.is_none());
+    assert!(failed.error.unwrap().message.contains("retained history"));
+    assert!(guards_in_log(&p).is_empty());
+    assert!(rollbacks(&p).is_empty());
+
+    let idle =
+        p.rt.block_on(resumed.watch(epoch, HOUR_MS, audit(), true, false, p.owner()))
+            .unwrap();
+    assert_eq!(idle.metrics.unwrap()["before"]["turns"], 0);
+    assert_eq!(error_rate_up(&idle.triggered)[0].outcome, "rolled_back");
+    let rolled =
+        p.rt.block_on(resumed.watch(epoch, HOUR_MS, audit(), false, false, p.owner()))
+            .unwrap();
+    let rolled = wait_for(&resumed, &rolled.id, |w| w.status != "watching");
+    assert_eq!(rolled.status, "rolled_back");
+    assert_eq!(rollbacks(&p).len(), 1);
+}
+
+#[test]
+fn resume_recovers_a_rollback_without_reconstructing_missing_metrics() {
+    let dir = tempdir();
+    let (p, props, epoch, baseline_end) = watch_with_old_traffic(dir.path());
+    let live = watches(&p, &props, dir.path());
+    let w =
+        p.rt.block_on(live.watch(epoch, MAX_FOR_MS, audit(), false, false, p.owner()))
+            .unwrap();
+    wait_for(&live, &w.id, |w| w.metrics.is_some());
+    drop(live);
+    let path = dir.path().join(format!("watches/{}.json", w.id));
+    let pending = std::fs::read(&path).unwrap();
+    get_n(&p, 25);
+    let audit = pb::Audit {
+        token_id: "kronik".into(),
+        reason: format!("watch {}: guard `error-rate-up` fired", w.id),
+        wall_time_ms: p.node.env().clock.wall_ms(),
+    };
+    let (rollback, _, _) = p.rt.block_on(props.rollback_watched(epoch, audit)).unwrap();
+    assert!(p.node.compact(p.node.storage_config().unwrap()).unwrap() > baseline_end);
+    for _ in 0..2 {
+        std::fs::write(&path, &pending).unwrap();
+        let resumed = watches(&p, &props, dir.path());
+        let recovered = wait_for(&resumed, &w.id, |w| w.status != "watching");
+        assert_eq!(recovered.status, "rolled_back");
+        assert!(recovered.metrics.is_none());
+        assert_eq!(recovered.triggered.len(), 1);
+        assert_eq!(recovered.triggered[0].rollback_epoch, rollback);
+        let [record] = guards_in_log(&p).try_into().unwrap();
+        assert_eq!(record.rollback_epoch, rollback);
+        assert!(record.before.is_none() && record.after.is_none());
+        assert_eq!(rollbacks(&p).len(), 1);
     }
 }
 
