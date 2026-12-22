@@ -2486,9 +2486,11 @@ kind with no code as `(undeployed kind)`. It never shows a URL path or an effect
 a body, a header, a state key or value, an SQL row, an effect's fields, an
 error message or an actor's key, whatever the privacy mode, and every
 interpolated name is inline code ([ADR 0023](../adr/0023-diff-summary.md)).
-`--md` and `--summary` exclude each other and `--json`. A token without
-`pii:read` gets the diff with credential headers, plain body values, JSON
-body keys and effect URLs' user info and queries as `[redacted]`
+`--md` and `--summary` exclude each other and `--json`. Credential header
+values read `[redacted]` even on the local socket. With `pii:read`, an
+effect's secret name and version hash remain visible. Without `pii:read`,
+plain body values, JSON body keys and effect URLs' user info, queries and
+fragments also read `[redacted]`
 ([security guide](../guides/security.md#the-log-is-sensitive)).
 
 - **Shard**: for a whole-cluster replay, each shard's local interval

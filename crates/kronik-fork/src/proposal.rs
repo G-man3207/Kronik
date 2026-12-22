@@ -1975,25 +1975,19 @@ impl Proposals {
             })
     }
 
-    /// The diff of a fork or proposal as JSON bytes, or rendered as
-    /// Markdown; with `hide_credentials` (a caller without `pii:read`),
-    /// through [`diff::Diff::redact_credentials`].
+    /// A fork or proposal diff for an API reader. Credential header
+    /// values are never disclosed, even with `pii:read`.
     pub async fn diff(
         &self,
         id: &str,
         markdown_format: bool,
-        hide_credentials: bool,
+        hide_pii: bool,
     ) -> Result<Vec<u8>, ApiError> {
         let (meta, bytes) = self.diff_bytes(id, markdown_format).await?;
-        if !markdown_format && !hide_credentials {
-            return Ok(bytes);
-        }
         let mut d: diff::Diff = serde_json::from_slice(&bytes).map_err(internal)?;
-        if hide_credentials {
-            d.redact_credentials();
-        }
+        let redacted = d.redact_for_read(hide_pii);
         if !markdown_format {
-            return Ok(d.to_bytes());
+            return Ok(if redacted { d.to_bytes() } else { bytes });
         }
         let policy = (!meta.policy.is_null()).then_some(&meta.policy);
         Ok(cluster::markdown(markdown::render(&d, policy), &d, &bytes))

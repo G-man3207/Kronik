@@ -12,13 +12,13 @@
 14 fb50d2e7aab2837fd94f crates/kronik-api/src/events.rs
 43 289bbd8999a5ff3aad61 crates/kronik-api/src/fleet.rs
 3 9e94dfdf5b0f9d2b4d5f crates/kronik-api/src/fleet/tests/control.rs
-57 c79941fb96a890982703 crates/kronik-api/src/lib.rs
+51 e244189d0eaa962e989a crates/kronik-api/src/lib.rs
 21 9b3e39205418f105ce56 crates/kronik-api/src/m3.rs
 8 d9d5a1abad2cdafbb274 crates/kronik-api/src/m6.rs
 4 f59852ff7ed09441b6f7 crates/kronik-api/src/m7.rs
 25 42baf95af0a27bf02ad9 crates/kronik-api/src/oidc.rs
 1 1fd12de57b6f7065c783 crates/kronik-api/src/oidc_crypto.rs
-17 45e7e58ec56b1fe948e5 crates/kronik-api/src/output_scrub.rs
+16 e59f1e47721ba8c0b6cf crates/kronik-api/src/output_scrub.rs
 3 2e99b4b865d832748be2 crates/kronik-api/src/preview.rs
 2 fdb6d724ce607ef6645c crates/kronik-api/src/privacy.rs
 3 fdc199c858a58ecab2e0 crates/kronik-api/src/redact.rs
@@ -30,7 +30,7 @@
 3 215cab1535b7ea68b054 crates/kronik-api/tests/blob_content.rs
 1 1bac5c47755c271a71df crates/kronik-api/tests/common/mod.rs
 2 aa49392d08d2161d91c3 crates/kronik-api/tests/common/oidc_provider.rs
-5 6eaf5b8f662964fc7b7e crates/kronik-api/tests/connection_tokens.rs
+4 47307df054bd4e7b90de crates/kronik-api/tests/connection_tokens.rs
 18 178c7713eb11ba32cda6 crates/kronik-api/tests/connections.rs
 18 4ba684ee74a140f4a2a7 crates/kronik-api/tests/erased_subjects.rs
 15 e8a4ad602067e6dc3ff9 crates/kronik-api/tests/free_output_scrubbing.rs

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Turn",
-  "description": "A turn record as JSON (`GET /v1/turns/{id}`): what one actor did with one input, as the log holds it. A caller without the `pii:read` scope sees a sealed value as `[sealed]`, every `subject` as null, and gets SCOPE_MISSING for a turn of a fork made without `--no-pii`; an erased value reads `[erased]`; secret values never appear.",
+  "description": "A turn record as JSON (`GET /v1/turns/{id}`): what one actor did with one input. Credential header values read `[redacted]` for every caller. For other values, a caller without `pii:read` sees sealed values as `[sealed]`, every `subject` as null, and gets SCOPE_MISSING for a turn of a fork made without `--no-pii`; an erased value reads `[erased]`; secret values never appear.",
   "type": "object",
   "required": [
     "turn_id",
@@ -1249,7 +1249,7 @@
           ]
         },
         "subprotocol": {
-          "description": "The selected subprotocol's value, resolved from the open's request, for a caller with `pii:read`; null otherwise, because clients offer subprotocols in a credential header.",
+          "description": "Always null. The selected subprotocol is a credential header value; see `subprotocol_index` for its position.",
           "type": [
             "string",
             "null"

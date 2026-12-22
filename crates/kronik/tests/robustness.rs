@@ -139,6 +139,15 @@ impl Serve {
         created["secret"].as_str().unwrap().to_owned()
     }
 
+    fn readers(&self) -> [(Option<String>, bool); 4] {
+        [
+            (Some(self.token("reader", "read")), false),
+            (Some(self.token("auditor", "read,pii:read")), true),
+            (Some(self.token("admin", "admin")), true),
+            (None, true),
+        ]
+    }
+
     fn alive(&mut self) -> bool {
         self.child.try_wait().unwrap().is_none()
     }
@@ -485,10 +494,15 @@ fn a_client_over_its_share_gets_503_unless_it_is_a_trusted_proxy() {
     );
 }
 
-/// The API shows an end user's credentials only with `pii:read`.
+/// No caller can recover a credential from a turn, including through an
+/// ingress key or the selected WebSocket subprotocol.
 #[test]
-fn credentials_in_a_turn_need_pii_read() {
-    let s = Serve::start();
+fn credential_headers_stay_hidden_in_main_and_fork_turns() {
+    let s = Serve::start_with(
+        &[],
+        Socket::Beside,
+        "[gateway]\nidempotency_header = 'X-Api-Key'\n",
+    );
     s.deploy("counter");
     let (status, headers, _) = request(
         &s.http,
@@ -499,25 +513,76 @@ fn credentials_in_a_turn_need_pii_read() {
     );
     assert_eq!(status, 200);
     let turn = header(&headers, "kronik-turn-id")[0].to_owned();
-    let get = |token: &str| {
-        let (status, _, body) = request(
-            &s.api,
-            "GET",
-            &format!("/v1/turns/{turn}"),
-            &format!("authorization: Bearer {token}\r\n"),
-            "",
+    let out = s.cli(&[
+        "--json",
+        "propose",
+        &guest("counter-step2"),
+        "--reason",
+        "test",
+    ]);
+    assert!(out.status.success(), "{out:?}");
+    let proposal: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let id = proposal["proposal"]["id"].as_str().unwrap();
+    let out = s.cli(&["--json", "diff", "show", id]);
+    assert!(out.status.success(), "{out:?}");
+    let diff: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let fork = diff["responses"]["items"][0]["turn_fork"].as_str().unwrap();
+
+    s.deploy("room");
+    let (status, headers, _) = request(
+        &s.http,
+        "GET",
+        "/room/lobby/ws?user=ada&pick=last",
+        "upgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-version: 13\r\n\
+         sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         sec-websocket-protocol: room.v1, bearer.t0ken\r\n",
+        "",
+    );
+    assert_eq!(status, 101);
+    assert_eq!(header(&headers, "sec-websocket-protocol"), ["bearer.t0ken"]);
+    let open = header(&headers, "kronik-turn-id")[0];
+
+    for (token, pii) in s.readers() {
+        let get = |id: &str| {
+            let path = format!("/v1/turns/{id}");
+            let (status, view) = common::try_api(
+                &s.socket,
+                "GET",
+                &path,
+                &serde_json::Value::Null,
+                token.as_deref(),
+            )
+            .unwrap();
+            assert_eq!(status, 200, "{view}");
+            let text = view.to_string();
+            for value in ["user-s3cret", "c00kie", "k3y-value", "bearer.t0ken"] {
+                assert!(!text.contains(value), "{id}: {view}");
+            }
+            view
+        };
+        let main = get(&turn);
+        assert_eq!(main["input"]["idempotency_key"], "[redacted]");
+        assert_eq!(
+            main["input"]["headers"]
+                .to_string()
+                .matches("[redacted]")
+                .count(),
+            3
         );
-        assert_eq!(status, 200);
-        String::from_utf8(body).unwrap()
-    };
-    let read = get(&s.token("reader", "read"));
-    for secret in ["user-s3cret", "c00kie", "k3y-value"] {
-        assert!(!read.contains(secret), "{secret}: {read}");
-    }
-    assert_eq!(read.matches("[redacted]").count(), 3, "{read}");
-    let pii = get(&s.token("auditor", "read,pii:read"));
-    for secret in ["user-s3cret", "c00kie", "k3y-value"] {
-        assert!(pii.contains(secret), "{secret}: {pii}");
+        if pii {
+            assert_eq!(get(fork)["input"]["headers"], main["input"]["headers"]);
+        }
+        let ws = get(open);
+        assert_eq!(ws["output"]["accept"]["subprotocol_index"], 1);
+        assert_eq!(
+            ws["output"]["accept"]["subprotocol"],
+            serde_json::Value::Null
+        );
+        assert!(
+            ws["input"]["request"]["headers"]
+                .to_string()
+                .contains("[redacted]")
+        );
     }
 }
 
@@ -540,13 +605,19 @@ fn propose_over_credentials(s: &Serve) -> String {
     proposed["proposal"]["id"].as_str().unwrap().to_owned()
 }
 
-/// A fork's diff shows the credentials and bodies of responses only with
-/// `pii:read`, as JSON and as Markdown.
+/// A reader can see which headers changed, but only `pii:read` reveals
+/// the body. The proposal still names the stored diff.
 #[test]
-fn credentials_in_a_diff_need_pii_read() {
+fn credential_headers_stay_hidden_in_diffs() {
     let s = Serve::start();
     let id = propose_over_credentials(&s);
-    let get = |token: &str, format: &str| {
+    let get = |token: Option<&str>, format: &str| {
+        let Some(token) = token else {
+            let flag = if format == "md" { "--md" } else { "--json" };
+            let out = s.cli(&["diff", "show", &id, flag]);
+            assert!(out.status.success(), "{out:?}");
+            return String::from_utf8(out.stdout).unwrap();
+        };
         let (status, _, body) = request(
             &s.api,
             "GET",
@@ -557,26 +628,28 @@ fn credentials_in_a_diff_need_pii_read() {
         assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
         String::from_utf8(body).unwrap()
     };
-    let (reader, auditor) = (
-        s.token("reader", "read"),
-        s.token("auditor", "read,pii:read"),
-    );
-    for format in ["json", "md"] {
-        let read = get(&reader, format);
-        for secret in ["c00kie-v4lue", "r3fresh-v4lue", "b0dy-t0ken"] {
-            assert!(!read.contains(secret), "{format} {secret}: {read}");
-        }
-        assert!(read.contains("[redacted]"), "{format}: {read}");
-        let pii = get(&auditor, format);
-        for secret in ["c00kie-v4lue", "r3fresh-v4lue", "b0dy-t0ken"] {
-            assert!(pii.contains(secret), "{format} {secret}: {pii}");
+    for (token, pii) in s.readers() {
+        for format in ["json", "md"] {
+            let shown = get(token.as_deref(), format);
+            assert!(
+                shown.contains("set-cookie") && shown.contains("[redacted]"),
+                "{shown}"
+            );
+            for secret in ["c00kie-v4lue", "r3fresh-v4lue"] {
+                assert!(!shown.contains(secret), "{format} {secret}: {shown}");
+            }
+            assert_eq!(shown.contains("b0dy-t0ken"), pii, "{format}: {shown}");
         }
     }
+    let stored = std::fs::read(s.data.join("branches").join(&id).join("diff.json")).unwrap();
+    assert!(String::from_utf8_lossy(&stored).contains("c00kie-v4lue"));
+    let out = s.cli(&["--json", "proposals", "show", &id]);
+    assert!(out.status.success(), "{out:?}");
+    let proposal: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(proposal["diff_hash"], kronik_fork::diff::diff_hash(&stored));
 }
 
-/// `policy test` runs the caller's own rules: without `pii:read` on the
-/// redacted diff, so a rule that guesses a hidden cookie or body gets the
-/// same outcome right or wrong. With `pii:read` the rule sees the values.
+/// Caller-supplied policy rules see exactly the caller's diff.
 #[test]
 fn policy_test_cannot_guess_hidden_credentials() {
     let s = Serve::start();
@@ -593,35 +666,24 @@ fn policy_test_cannot_guess_hidden_credentials() {
              string(b.prod).startsWith('{guess}')))"
         )
     };
-    let outcome = |token: &str, when: String| {
+    let outcome = |token: Option<&str>, when: String| {
         let rules = format!("[[rule]]\nname = \"guess\"\nwhen = \"{when}\"\naction = \"deny\"\n");
-        let body = serde_json::json!({"proposal": id, "rules_toml": rules}).to_string();
-        let (status, _, body) = request(
-            &s.api,
-            "POST",
-            "/v1/policy/test",
-            &format!("authorization: Bearer {token}\r\ncontent-type: application/json\r\n"),
-            &body,
-        );
-        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
-        let evaluation: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let body = serde_json::json!({"proposal": id, "rules_toml": rules});
+        let (status, evaluation) =
+            common::try_api(&s.socket, "POST", "/v1/policy/test", &body, token).unwrap();
+        assert_eq!(status, 200, "{evaluation}");
         evaluation["outcome"].as_str().unwrap().to_owned()
     };
-    let (reader, auditor) = (
-        s.token("reader", "read"),
-        s.token("auditor", "read,pii:read"),
-    );
-    let guesses = [
-        (cookie_rule("session=c00k"), cookie_rule("session=zzzz")),
-        (body_rule("b0dy"), body_rule("zzzz")),
-    ];
-    for (right, wrong) in guesses {
+    for (token, pii) in s.readers() {
+        let token = token.as_deref();
+        assert_eq!(outcome(token, cookie_rule("session=c00k")), "allow");
+        assert_eq!(outcome(token, cookie_rule("session=zzzz")), "allow");
+        assert_eq!(outcome(token, cookie_rule("[redacted]")), "deny");
         assert_eq!(
-            outcome(&reader, right.clone()),
-            outcome(&reader, wrong.clone())
+            outcome(token, body_rule("b0dy")),
+            if pii { "deny" } else { "allow" }
         );
-        assert_eq!(outcome(&auditor, right), "deny");
-        assert_eq!(outcome(&auditor, wrong), "allow");
+        assert_eq!(outcome(token, body_rule("zzzz")), "allow");
     }
 }
 

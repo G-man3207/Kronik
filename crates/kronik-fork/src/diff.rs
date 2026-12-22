@@ -820,44 +820,44 @@ impl Diff {
         v
     }
 
-    /// For a caller without `pii:read`: the values of credential headers
-    /// (`kronik_core::http::credential_header`) in the responses' and the
-    /// effects' differences read `[redacted]`, as in a turn's JSON. A list of
-    /// values keeps its shape, so that policy rules see the same types. So do
-    /// the body values and JSON keys of responses, frames and effects, other
-    /// than what the diff shows of a blob, a sealed value or a subject's
-    /// value, and the user info, query and fragment of an effect's URL
-    /// (#2057).
-    pub fn redact_credentials(&mut self) {
-        let hide = |v: &mut Value| match v {
-            Value::Null => {}
-            Value::Array(values) => values
-                .iter_mut()
-                .for_each(|value| *value = json!("[redacted]")),
-            _ => *v = json!("[redacted]"),
+    /// Redact a reader's copy, keeping header lists the same length for
+    /// policy rules. Returns whether to serialize the redacted view.
+    pub(crate) fn redact_for_read(&mut self, hide_pii: bool) -> bool {
+        let mut redacted = hide_pii;
+        let mut hide = |v: &mut Value| {
+            redacted = true;
+            match v {
+                Value::Null => {}
+                Value::Array(values) => values
+                    .iter_mut()
+                    .for_each(|value| *value = json!("[redacted]")),
+                _ => *v = json!("[redacted]"),
+            }
         };
         let headers = self.responses.items.iter_mut().flat_map(|r| &mut r.headers);
         for h in headers.filter(|h| kronik_core::http::credential_header(&h.name)) {
             hide(&mut h.prod);
             hide(&mut h.fork);
         }
-        let bodies = self.responses.items.iter_mut().map(|r| &mut r.body);
-        let frames = self.frames.iter_mut().flat_map(|f| &mut f.items);
-        let data = frames.flat_map(|i| &mut i.frames).map(|c| &mut c.data);
-        for op in bodies.chain(data).flatten() {
-            if !op.path.is_empty() {
-                op.path = op.path.split('/').skip(1).map(|_| "/[redacted]").collect();
+        if hide_pii {
+            let bodies = self.responses.items.iter_mut().map(|r| &mut r.body);
+            let frames = self.frames.iter_mut().flat_map(|f| &mut f.items);
+            let data = frames.flat_map(|i| &mut i.frames).map(|c| &mut c.data);
+            for op in bodies.chain(data).flatten() {
+                if !op.path.is_empty() {
+                    op.path = op.path.split('/').skip(1).map(|_| "/[redacted]").collect();
+                }
+                hide_plain(&mut op.prod);
+                hide_plain(&mut op.fork);
             }
-            hide_plain(&mut op.prod);
-            hide_plain(&mut op.fork);
         }
         for f in self.effects.items.iter_mut().flat_map(|e| &mut e.fields) {
             match f.field.as_str() {
-                "url" => {
+                "url" if hide_pii => {
                     hide_url(&mut f.prod);
                     hide_url(&mut f.fork);
                 }
-                "body" => {
+                "body" if hide_pii => {
                     hide_plain(&mut f.prod);
                     hide_plain(&mut f.fork);
                 }
@@ -866,13 +866,23 @@ impl Diff {
                         .strip_prefix("header:")
                         .is_some_and(kronik_core::http::credential_header) =>
                 {
-                    hide(&mut f.prod);
-                    hide(&mut f.fork);
+                    for value in [&mut f.prod, &mut f.fork] {
+                        if hide_pii || !is_secret_handle(value) {
+                            hide(value);
+                        }
+                    }
                 }
                 _ => {}
             }
         }
+        redacted
     }
+}
+
+fn is_secret_handle(v: &Value) -> bool {
+    matches!(v, Value::Object(o) if o.len() == 2
+        && o.get("secret").is_some_and(Value::is_string)
+        && o.get("version_hash").is_some_and(Value::is_string))
 }
 
 /// Whether a diff value shows nothing a caller without `pii:read` may not
@@ -904,7 +914,7 @@ fn shows_no_value(v: &Value) -> bool {
     }
 }
 
-/// A body value without a subject reads `[redacted]` ([`Diff::redact_credentials`]).
+/// A body value without a subject reads `[redacted]` ([`Diff::redact_for_read`]).
 fn hide_plain(v: &mut Value) {
     if !shows_no_value(v) {
         *v = json!("[redacted]");
@@ -4825,7 +4835,8 @@ action = "deny"
                 {"field": "url",
                  "prod": "https://bob:hunter2@api.example.com/v1/me?access_token=q-t0ken&email=alice%40example.com",
                  "fork": "https://api.example.com/v1/me#frag-t0ken"},
-                {"field": "header:authorization", "prod": "Bearer hdr-t0ken", "fork": null},
+                {"field": "header:authorization", "prod": "Bearer hdr-t0ken",
+                 "fork": {"secret": "payments", "version_hash": "YWJj"}},
                 {"field": "header:accept", "prod": "text/plain", "fork": "application/json"},
                 {"field": "body", "prod": "{\"email\":\"alice@example.com\"}", "fork": blob}
             ]
@@ -4867,7 +4878,20 @@ action = "deny"
         };
         assert_eq!(fired(&diff), ["url-query", "json-key", "response-body"]);
 
-        diff.redact_credentials();
+        let mut reviewer = diff.clone();
+        assert!(reviewer.redact_for_read(false));
+        let auth = &reviewer.effects.items[0].fields[1];
+        assert_eq!(auth.prod, "[redacted]");
+        assert_eq!(
+            auth.fork,
+            json!({"secret": "payments", "version_hash": "YWJj"})
+        );
+        assert_eq!(fired(&reviewer), fired(&diff));
+        let markdown = crate::markdown::render(&reviewer, None);
+        assert!(!markdown.contains("hdr-t0ken"));
+        assert!(markdown.contains("payments") && markdown.contains("YWJj"));
+
+        assert!(diff.redact_for_read(true));
         assert!(fired(&diff).is_empty());
         let shown = String::from_utf8(diff.to_bytes()).unwrap();
         for marker in ["t0ken", "alice", "Alice", "bob", "hunter2", "YmFzZS10"] {
@@ -4902,7 +4926,7 @@ action = "deny"
                     &json!("https://[redacted]@api.example.com/v1/me?[redacted]"),
                     &json!("https://api.example.com/v1/me#[redacted]")
                 ),
-                ("header:authorization", &hidden, &Value::Null),
+                ("header:authorization", &hidden, &hidden),
                 (
                     "header:accept",
                     &json!("text/plain"),

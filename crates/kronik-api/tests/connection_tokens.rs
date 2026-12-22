@@ -4,10 +4,9 @@
 //! that sealable header of the open's request, and the accept records only
 //! the selected value's position. With privacy mode on and a request with a
 //! subject, a token there, even the one the actor selects, appears in
-//! plaintext nowhere in the data directory, and a caller without `pii:read`
-//! sees it neither in the turn JSON nor in history nor in a trace (the
-//! endpoints behind MCP's `trace_turn` and `query_history`). The operator,
-//! who has `pii:read`, sees it, which shows the checks would catch it.
+//! plaintext nowhere in the data directory. Neither a reader nor the local
+//! operator sees it in turn JSON, history or a trace (the endpoints behind
+//! MCP's `trace_turn` and `query_history`).
 
 // Test helpers outside #[test] functions may unwrap too.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -140,35 +139,26 @@ async fn a_token_in_the_subprotocols_stays_sealed_and_redacted() {
     let found = files_containing(dir.path(), TOKEN.as_bytes());
     assert!(found.is_empty(), "the token is in plaintext in {found:?}");
 
-    let reads = [
-        format!("/v1/turns/{turn}"),
-        "/v1/actors/room/lobby/history".to_owned(),
-        format!("/v1/turns/{turn}/trace"),
-    ];
-    for path in &reads {
-        let v = call(&reader, "GET", path, Value::Null, true).await;
-        assert!(!v.to_string().contains(TOKEN), "GET {path}: {v}");
+    let path = format!("/v1/turns/{turn}");
+    let trace = format!("{path}/trace");
+    for (client, limited) in [(&reader, true), (&api, false)] {
+        let get = |path| call(client, "GET", path, Value::Null, limited);
+        let view = get(&path).await;
+        let header = &view["input"]["request"]["headers"][0]["value"];
+        assert_eq!(header["value"]["text"], "[redacted]", "{view}");
+        assert_eq!(header["subject"].as_str(), (!limited).then_some("user:ada"));
+        assert_eq!(view["output"]["accept"]["subprotocol_index"], 1, "{view}");
+        assert_eq!(
+            view["output"]["accept"]["subprotocol"],
+            Value::Null,
+            "{view}"
+        );
+        for v in [
+            view,
+            get("/v1/actors/room/lobby/history").await,
+            get(&trace).await,
+        ] {
+            assert!(!v.to_string().contains(TOKEN), "{v}");
+        }
     }
-    let t = call(
-        &reader,
-        "GET",
-        &format!("/v1/turns/{turn}"),
-        Value::Null,
-        true,
-    )
-    .await;
-    assert_eq!(t["output"]["accept"]["subprotocol_index"], 1, "{t}");
-    assert_eq!(t["output"]["accept"]["subprotocol"], Value::Null, "{t}");
-
-    // The operator has pii:read: the header and the selected value show.
-    let t = call(
-        &api,
-        "GET",
-        &format!("/v1/turns/{turn}"),
-        Value::Null,
-        false,
-    )
-    .await;
-    assert_eq!(t["output"]["accept"]["subprotocol"], TOKEN, "{t}");
-    assert!(t["input"]["request"].to_string().contains(TOKEN), "{t}");
 }

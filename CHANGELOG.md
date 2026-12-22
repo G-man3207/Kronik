@@ -169,6 +169,12 @@ until the v1.0 compatibility promise takes effect.
   a member received a new subject's key while replaying its part of the
   window. Erasures still invalidate the result.
 
+- **The API hides recorded credential headers from every caller (#2545).**
+  `pii:read`, `admin` and the local socket no longer reveal them in turns,
+  diffs or `policy test`. WebSocket accepts show the selected position,
+  not the value. Use the proposal's `diff_hash` for approval, not a hash
+  of the redacted response. The log and stored diff are unchanged.
+
 - **MCP rejects unknown tool arguments (#2546).** `dryRun` on `promote`
   and `byReplay` on `rollback` could switch production code instead of
   requesting a dry run or a replay. Both now return `BAD_REQUEST` naming

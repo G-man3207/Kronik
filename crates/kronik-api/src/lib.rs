@@ -769,41 +769,6 @@ fn actor_json(a: Option<&pb::ActorRef>) -> serde_json::Value {
     })
 }
 
-/// Without `pii:read`, the credentials of a turn's HTTP input and output
-/// read `[redacted]`. The log keeps them as they came (security guide).
-pub(crate) fn redact_credentials(t: &mut pb::TurnRecord, pii: bool) {
-    if pii {
-        return;
-    }
-    let redact = |headers: &mut Vec<pb::Header>| {
-        for h in headers
-            .iter_mut()
-            .filter(|h| kronik_core::http::credential_header(&h.name))
-        {
-            if let Some(v) = h.value.as_mut() {
-                v.value = Some(pb::sealable::Value::Plain(b"[redacted]".to_vec()));
-            }
-        }
-    };
-    match t.input.as_mut().and_then(|i| i.kind.as_mut()) {
-        Some(pb::input::Kind::Http(h)) => redact(&mut h.headers),
-        Some(pb::input::Kind::Connection(pb::ConnectionInput {
-            event: Some(pb::connection_input::Event::Open(o)),
-            ..
-        })) => {
-            if let Some(h) = o.request.as_mut() {
-                redact(&mut h.headers);
-            }
-        }
-        _ => {}
-    }
-    match t.outcome.as_mut().and_then(|o| o.output.as_mut()) {
-        Some(pb::outcome::Output::Http(h)) => redact(&mut h.headers),
-        Some(pb::outcome::Output::Accept(a)) => redact(&mut a.headers),
-        _ => {}
-    }
-}
-
 /// A frame as JSON (M24): its kind, its data as a sealable, and an SSE
 /// event's `event` and `id`.
 fn frame_json(f: Option<&pb::Frame>) -> serde_json::Value {
@@ -894,48 +859,6 @@ fn connection_input_json(c: &pb::ConnectionInput) -> serde_json::Value {
     })
 }
 
-/// Fills in `output.accept.subprotocol` of an open turn's JSON for a caller
-/// with `pii:read` (M24 §8): the value at the recorded position among the
-/// subprotocols the open's request offered in `Sec-WebSocket-Protocol`, a
-/// credential header, split by [`kronik_proto::connection::offered_subprotocols`].
-/// Without `pii:read` it stays null.
-pub(crate) fn accept_subprotocol(v: &mut serde_json::Value, t: &pb::TurnRecord, pii: bool) {
-    let Some(pb::outcome::Output::Accept(a)) = t.outcome.as_ref().and_then(|o| o.output.as_ref())
-    else {
-        return;
-    };
-    let (Some(index), true) = (a.subprotocol_index, pii) else {
-        return;
-    };
-    let Some(pb::input::Kind::Connection(pb::ConnectionInput {
-        event: Some(pb::connection_input::Event::Open(open)),
-        ..
-    })) = t.input.as_ref().and_then(|i| i.kind.as_ref())
-    else {
-        return;
-    };
-    let Some(request) = &open.request else {
-        return;
-    };
-    // Sealable bytes first; the split is the one the guest and the 101 use.
-    let decoded: Vec<String> = request
-        .headers
-        .iter()
-        .filter(|h| h.name.eq_ignore_ascii_case("sec-websocket-protocol"))
-        .filter_map(|h| {
-            h.value
-                .as_ref()
-                .and_then(pb::Sealable::plain)
-                .map(|b| String::from_utf8_lossy(b).into_owned())
-        })
-        .collect();
-    let offered =
-        kronik_proto::connection::offered_subprotocols(decoded.iter().map(String::as_str));
-    if let Some(p) = usize::try_from(index).ok().and_then(|i| offered.get(i)) {
-        v["output"]["accept"]["subprotocol"] = serde_json::Value::String(p.clone());
-    }
-}
-
 /// A turn's buffered connection operations as JSON (M24).
 fn connection_ops_json(t: &pb::TurnRecord) -> Vec<serde_json::Value> {
     t.connection_ops
@@ -1007,8 +930,6 @@ fn turn_json_at(id: &TurnId, t: &pb::TurnRecord) -> TurnJson {
             "headers": headers_json(&h.headers),
             "body": body_json(h.body.as_ref()),
         }}),
-        // The selected subprotocol's value is filled in for callers with
-        // pii:read only ([`accept_subprotocol`]).
         Some(pb::outcome::Output::Accept(a)) => serde_json::json!({"accept": {
             "subprotocol_index": a.subprotocol_index,
             "subprotocol": null,
@@ -3068,9 +2989,7 @@ impl Api {
                 let hide = !pii && input_has_sealed(t.input.as_ref());
                 let mut t = t.clone();
                 redact::redact_turn(&mut t, self.node.sealer(), pii);
-                redact_credentials(&mut t, pii);
                 let mut v = turn_json_at(&self.node.turn_id(c.lsn), &t);
-                accept_subprotocol(&mut v.0, &t, pii);
                 if hide {
                     hide_http_identity(&mut v);
                 }
@@ -3406,7 +3325,7 @@ mod tests {
     }
 
     #[test]
-    fn credentials_read_redacted_without_pii_read() {
+    fn credential_headers_are_redacted_for_every_caller() {
         let header = |name: &str| pb::Header {
             name: name.into(),
             value: Some(pb::Sealable::new_plain(None, b"s3cret")),
@@ -3434,19 +3353,17 @@ mod tests {
             }),
             ..Default::default()
         };
-        let shown = |pii| {
+        for pii in [false, true] {
             let mut t = turn.clone();
-            redact_credentials(&mut t, pii);
-            turn_json("main", 1, &t).to_string()
-        };
-        let without = shown(false);
-        assert_eq!(without.matches("[redacted]").count(), 5, "{without}");
-        assert_eq!(
-            without.matches("s3cret").count(),
-            2,
-            "accept, content-type: {without}"
-        );
-        assert_eq!(shown(true).matches("s3cret").count(), 7);
+            redact::redact_turn(&mut t, &kronik_privacy::sealer::Sealer::plain(), pii);
+            let shown = turn_json("main", 1, &t).to_string();
+            assert_eq!(shown.matches("[redacted]").count(), 5, "{shown}");
+            assert_eq!(
+                shown.matches("s3cret").count(),
+                2,
+                "accept, content-type: {shown}"
+            );
+        }
     }
 }
 
@@ -3575,15 +3492,11 @@ mod connection_turn_json_tests {
         let original = open.clone();
         let sealer = kronik_privacy::sealer::Sealer::plain();
         redact::redact_turn(&mut open, &sealer, false);
-        redact_credentials(&mut open, false);
         let v = turn_json("main", 7, &open).0;
         validate(&v);
         assert_eq!(v["input"]["type"], "connection");
         assert_eq!(v["input"]["event"], "open");
         assert_eq!(v["input"]["request"]["route"], "/room/{key}/ws");
-        // Without pii:read, credential headers (Sec-WebSocket-Protocol too)
-        // are redacted, and the accept shows only the selected
-        // subprotocol's position (M24 §8).
         for h in 0..2 {
             assert_eq!(
                 v["input"]["request"]["headers"][h]["value"]["value"]["text"],
@@ -3596,18 +3509,15 @@ mod connection_turn_json_tests {
             v["output"]["accept"]["subprotocol"],
             serde_json::Value::Null
         );
-        let mut with_pii = v.clone();
-        accept_subprotocol(&mut with_pii, &open, false);
+        let mut reviewer = original;
+        redact::redact_turn(&mut reviewer, &sealer, true);
+        let with_pii = turn_json("main", 7, &reviewer).0;
+        assert_eq!(with_pii["output"]["accept"]["subprotocol_index"], 0);
         assert_eq!(
             with_pii["output"]["accept"]["subprotocol"],
             serde_json::Value::Null
         );
-        let mut unredacted = original;
-        redact::redact_turn(&mut unredacted, &sealer, true);
-        redact_credentials(&mut unredacted, true);
-        let mut with_pii = turn_json("main", 7, &unredacted).0;
-        accept_subprotocol(&mut with_pii, &unredacted, true);
-        assert_eq!(with_pii["output"]["accept"]["subprotocol"], "room.v1");
+        assert!(!with_pii.to_string().contains("room.v1"), "{with_pii}");
         validate(&with_pii);
         // The accept's subject, like every subject id, needs pii:read, as
         // on the connections API (#1517).

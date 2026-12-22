@@ -187,8 +187,7 @@ Secrets arrive with M2.
   history, turns, timers and dead letters replace the values of all live
   secrets. A turn view also replaces them in a connection open's request,
   an inbound frame, a close reason, buffered connection operations, and an
-  accept's headers and selected subprotocol. Ids, routes, codes and
-  positions stay.
+  accept's headers. Ids, routes, codes and positions stay.
 
 Scrubbing matches exact bytes, and only values of at least 4 bytes other
 than `true`, `false` and `null` (which would break JSON). An
@@ -271,19 +270,24 @@ that a turn generated from `random-bytes`.
 - Put the data directory on an encrypted disk.
 - HTTP inputs are kept as they came, credentials included: an end user's
   `Authorization`, `Cookie` and API-key or token headers, and the
-  `Set-Cookie` an actor answers with. The API shows those headers as
-  `[redacted]` to a caller without `pii:read`, in turns and in fork and
-  proposal diffs (JSON, Markdown and MCP `get_diff`), and `policy test`
-  evaluates such a caller's rules on that redacted diff: any header whose
-  name contains `authorization`, `x-auth`, `cookie`, `api-key`, `apikey`,
-  `api_key`, `access-key`, `session`, `jwt` or `password`, or ends in
-  `token` or `secret`. Bodies and URLs carry tokens and personal data too,
-  so such a caller's diff also shows `[redacted]` for every body value of a
+  `Set-Cookie` an actor answers with. The API replaces credential header
+  values with `[redacted]` for **every** caller, including `pii:read`,
+  `admin` and the local Unix socket. This covers main and fork turns,
+  JSON and Markdown diffs, MCP `get_diff` and the diff evaluated by
+  `policy test`. It also covers a credential header used as the ingress
+  key. Header names are matched case-insensitively: any name containing
+  `authorization`, `sec-websocket-protocol`, `x-auth`, `cookie`, `api-key`,
+  `apikey`, `api_key`, `access-key`, `session`, `jwt` or `password`, or
+  ending in `token` or `secret`. A reviewer with `pii:read` can still see
+  which stored secret an HTTP effect uses (name and version hash, not the
+  value) in a diff.
+- Bodies and URLs can carry tokens too. Without `pii:read`, the diff
+  also shows `[redacted]` for every body value of a
   response, a connection frame or an HTTP effect, other than a blob's
   reference and a subject's redacted value, for each key of a JSON body's
   path, and for the user info, query and fragment of an effect's URL
-  (#2057). So a redacted diff does not hash to the proposal's `diff_hash`,
-  which is that of the stored diff.
+  (#2057). Use the proposal's `diff_hash` for approval. It identifies the
+  stored diff, which proposal policy evaluates, not the redacted view.
 - At every start `kronik serve` gives the data directory mode 0700 (0710
   when the API socket is inside it, so that the socket's group can reach
   it), `keys/` mode 0700, and the key stores in it (`master.key`,
@@ -627,14 +631,13 @@ Long-lived connections ([Connections](https://github.com/G-man3207/Kronik/wiki/C
 - **Tokens in `Sec-WebSocket-Protocol`.** Browsers cannot set
   `Authorization` on a WebSocket, so apps pass bearer tokens in this
   header. Kronik records it like `Authorization`: as a header of the open's
-  request, sealed when the request has a subject (`privacy.subject_from`),
-  and shown by the API only to callers with `pii:read`, then scrubbed if
-  that value is a stored secret. An open without a subject, the usual
-  browser case, is recorded in plain text, so the log, snapshots, backups
-  and forks hold the token: prefer short-lived tokens, or set a subject
-  for the request. The accept records only the selected subprotocol's
-  position, never its value. Callers with `pii:read` also see that value,
-  resolved from the request, and a stored secret in it is scrubbed.
+  request, sealed when privacy mode is on and the request has a subject
+  (`privacy.subject_from`). An open without a subject, the usual browser
+  case, is recorded in plain text, so the log, snapshots, backups and
+  forks hold the token: prefer short-lived tokens, or set a subject for
+  the request. The API redacts the header and shows only the selected
+  subprotocol's position, never its value. This does not change the live
+  WebSocket handshake.
 - **Subjects.** As for HTTP, only `[gateway] trusted_proxies` may set the
   subject of an open, and an empty list trusts nobody. `privacy.subject_from`
   is refused at start unless that list is non-empty, so a client cannot forge
