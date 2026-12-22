@@ -4288,8 +4288,10 @@ describe shard 0 only. Pass on the reviewed `diff_hash` and the command
 in `request.command`. `rollback` with `by_replay` needs a single shard.
 
 Tools that change something require `reason`. All of them but
-`send_to_fork` also accept `dry_run`. A failed call returns the API's error
-JSON, `SCOPE_MISSING` included. The resources, which need `read`, are
+`send_to_fork` also accept `dry_run`. An argument not listed in the tool's
+`inputSchema` in `tools/list` gives `BAD_REQUEST` before the tool runs.
+A failed call returns the API's error JSON, `SCOPE_MISSING` included.
+The resources, which need `read`, are
 `kronik://agent-guide` (`AGENT_GUIDE.md`), `kronik://concepts`,
 `kronik://errors`, `kronik://wit/kronik-actor.wit` and `kronik://config`.
 Stdout carries only JSON-RPC; when no daemon answers, the command exits

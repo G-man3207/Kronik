@@ -103,6 +103,11 @@ until the v1.0 compatibility promise takes effect.
   a member received a new subject's key while replaying its part of the
   window. Erasures still invalidate the result.
 
+- **MCP rejects unknown tool arguments (#2546).** `dryRun` on `promote`
+  and `byReplay` on `rollback` could switch production code instead of
+  requesting a dry run or a replay. Both now return `BAD_REQUEST` naming
+  the argument. Use `dry_run` and `by_replay`.
+
 - **The CLI and `kronik mcp` use the socket in `KRONIK_CONFIG` (#2453).**
   Without an endpoint override, `propose` could read replay defaults from
   one installation and submit the proposal to another. The client now
