@@ -4248,16 +4248,44 @@ by its `schema`: `kronik.event/v1` for an event, `kronik.events-cursor/v1`
 for the checkpoint, if available. On failure the command exits 1 and can
 print a final [`Error`](json.md#error) after the checkpoint, or just the
 error if it has no checkpoint. The resume hint goes to stderr.
-Save the cursor footer bytes unchanged and resume through stdin, not a potentially
-oversized shell argument. A line filter preserves the cursor's full integer
-coordinates without reserializing them:
+
+Save stdout before extracting the checkpoint. In a plain `sh` pipeline,
+`grep` can find a checkpoint and exit 0 even when `kronik` exited 1.
+This example saves a batch of two events. Run it in a private directory,
+one reader at a time. The first run starts without a cursor; later runs
+resume from `checkpoint.json` through stdin.
 
 ```sh
-kronik events tail --json --limit 100 |
-  grep '^{"schema":"kronik.events-cursor/v1",' > checkpoint.json
-kronik events tail --cursor - --json --limit 100 < checkpoint.json |
-  grep '^{"schema":"kronik.events-cursor/v1",' > next-checkpoint.json
+(
+  batch=$(mktemp -d ./events.XXXXXX) || exit 1
+  stream=$batch/stream.ndjson
+  printf '%s\n' "$stream"
+  if [ -f checkpoint.json ]; then
+    kronik events tail --cursor - --json --limit 2 < checkpoint.json
+  else
+    kronik events tail --json --limit 2
+  fi > "$stream" || {
+    status=$?
+    grep '^{"error":' "$stream" >&2 || :
+    exit "$status"
+  }
+
+  awk '
+    /^\{"schema":"kronik\.event\/v1",/ { events++ }
+    /^\{"schema":"kronik\.events-cursor\/v1",/ { print; cursors++ }
+    END { if (events != 2 || cursors != 1) exit 1 }
+  ' "$stream" > "$batch/cursor.json" &&
+    mv "$batch/cursor.json" checkpoint.json
+)
 ```
+
+The script prints the path of each batch's NDJSON file. On failure it
+keeps the events, any checkpoint and the error together and returns
+`kronik`'s failing status. Even on exit 0 it checks the event count, since
+Ctrl-C can stop a read early. Only a full batch with one checkpoint replaces
+`checkpoint.json`, by a rename on the same filesystem. Copying the line
+unchanged preserves full-width integer positions. If you need to process
+the events before advancing, do so before `mv` and stop on failure.
 
 Human output labels the complete JSON checkpoint and gives the same feasible
 `--cursor - < checkpoint.json` hint. Event lines show stable event identity,
@@ -4284,8 +4312,11 @@ backpressure.
 ### Partial event stream
 
 Here `kronik events tail --json --limit 2` received one event before the
-stream ended. It exited 1. The second line, not the last, is the checkpoint
-to save after processing that event:
+stream ended. It exited 1. The script above leaves `checkpoint.json`
+alone. To recover after processing the first event, copy the complete
+`kronik.events-cursor/v1` line (here the second line, not the last) to
+a separate file and pass it to `--cursor -` on stdin. Otherwise retry
+from the previous checkpoint and be prepared to see the event again:
 
 ```ndjson
 {"schema":"kronik.event/v1","id":"ke1.64656d6f.6d61696e.actor.native.7.0.49ef8bd708997b076b58ea953797acf1188a02b904a8c7461236e0d9e6351c32","installation":"demo","branch":"main","source":{"kind":"actor","shard":null,"lsn":7},"subindex":0,"record_kind":40,"data":{"schema":"kronik.audit/v3","kind":"audit_event","action":"proposal.create","at_wall_ms":123,"record_hash":"b3k:v3:49ef8bd708997b076b58ea953797acf1188a02b904a8c7461236e0d9e6351c32"}}
