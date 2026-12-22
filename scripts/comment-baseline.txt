@@ -93,7 +93,7 @@
 16 9f6f10f3e0fde319122f crates/kronik-fork/src/lib.rs
 17 be946d8dfe87005c3bf3 crates/kronik-fork/src/markdown.rs
 3 82e455a8b41286a7a2bc crates/kronik-fork/src/privacy.rs
-126 03faf4991f49310ca5f4 crates/kronik-fork/src/proposal.rs
+125 5df4793d0164364132a5 crates/kronik-fork/src/proposal.rs
 24 9678eab56348cf8e5fed crates/kronik-fork/src/proposal/copies.rs
 18 d84284869b7463339c7b crates/kronik-fork/src/proposal/preview.rs
 41 8293a47c32eccffe2f20 crates/kronik-fork/src/proposal/rebase.rs

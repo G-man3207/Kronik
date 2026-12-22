@@ -226,3 +226,4 @@
 - [ADR 0225: Reconcile cross-shard calls at the caller](adr/0225-cross-shard-call-receipts.md)
 - [ADR 0226: Bound unfinished HTTP turns, not client waits](adr/0226-http-turn-admission.md)
 - [ADR 0227: Keep pre-merge approval separate from the Action](adr/0227-pre-merge-approval.md)
+- [ADR 0228: Bound the cache of completed proposal replays](adr/0228-bounded-proposal-replays.md)

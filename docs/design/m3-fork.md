@@ -859,11 +859,11 @@ differs from it:
   scans the log otherwise. Isolated turns
   (`<fork>:r<root>.<n>`) exist only in the diff's samples and in memory.
   Isolated trees the diff names are kept in `isolated.jsonl` (see Trace,
-  §9). **Promote after a restart**: the catch-up state (every isolated
-  tree and the continuous fork) is in memory only, so the first promote
-  after a restart replays `(fork_lsn, verified_through_lsn]` again before
-  catching up. Replay is deterministic, so this gives the same trees and
-  diff as before the restart; it costs one replay of the window. Each
+  §9). **Promote after eviction or a restart**: up to four completed
+  local proposals keep their catch-up state (the isolated trees and the
+  continuous fork) in memory ([ADR 0228](../adr/0228-bounded-proposal-replays.md)).
+  On a miss, promote replays `(fork_lsn, verified_through_lsn]` again
+  before catching up. This costs one replay of the window. Each
   catch-up round re-samples the whole window, `(fork_lsn, head]`, and
   reconciles the isolated trees with that sample: the trees are the one
   take §6 defines, not the union of each round's fresh roots.

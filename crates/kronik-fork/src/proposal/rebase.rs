@@ -193,7 +193,7 @@ impl Proposals {
             let head = this.node.applied_lsn();
             let id = format!("r-{}", &random_id(this.node.env())[..12]);
             let workers = this.replay_workers(req.workers);
-            let mut live = this
+            let live = this
                 .replay(
                     &id,
                     base_lsn,
@@ -241,16 +241,7 @@ impl Proposals {
             if req.dry_run {
                 return Ok((meta, true));
             }
-            this.write_log(&id, &mut live).await?;
-            this.save(&meta, Some(&bytes))?;
-            this.save_samples(&id, &live, &d).await?;
-            this.entries.lock().await.insert(
-                id,
-                Entry {
-                    meta: meta.clone(),
-                    live: Some(live),
-                },
-            );
+            this.save_evaluation(&meta, live, &bytes, &d).await?;
             Ok((meta, false))
         }).await
     }
@@ -356,6 +347,7 @@ impl Proposals {
         if let Err(e) = self.check_newest(epoch) {
             if !dry_run {
                 entry.meta.status = "stale".into();
+                entry.live = None;
                 self.save(&entry.meta, None)?;
             }
             return Err(e);
@@ -434,7 +426,7 @@ impl Proposals {
             )
             .await;
         let switched = result.as_ref().is_ok_and(|r| r.lsn != 0);
-        if consistent && !switched {
+        if consistent && !switched && !matches!(entry.meta.status.as_str(), "rejected" | "stale") {
             entry.live = Some(live);
         }
         result

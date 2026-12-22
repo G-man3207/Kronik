@@ -480,7 +480,7 @@ impl Proposals {
                 let mut entries = self.entries.lock().await;
                 self.preview_room()?;
                 self.save(&meta, None)?;
-                entries.insert(
+                entries.by_id.insert(
                     id.clone(),
                     Entry {
                         meta: meta.clone(),
@@ -502,7 +502,7 @@ impl Proposals {
             }
             let meta = meta.clone();
             drop(state);
-            if let Some(e) = self.entries.lock().await.get_mut(&id) {
+            if let Some(e) = self.entries.lock().await.by_id.get_mut(&id) {
                 e.meta = meta.clone();
             }
             Ok((meta, false))
@@ -559,7 +559,7 @@ impl Proposals {
         self.save_preview_diff(meta, live)?;
         let meta = meta.clone();
         drop(state);
-        if let Some(e) = self.entries.lock().await.get_mut(id) {
+        if let Some(e) = self.entries.lock().await.by_id.get_mut(id) {
             e.meta = meta;
         }
         Ok(())
@@ -571,6 +571,7 @@ impl Proposals {
         self.entries
             .lock()
             .await
+            .by_id
             .values()
             .filter(|e| e.meta.preview.as_ref().is_some_and(|p| p.expires_ms > now))
             .map(|e| e.meta.clone())
@@ -610,7 +611,7 @@ impl Proposals {
         lock(&self.previews).remove(id);
         lock(&self.preview_budgets).remove(id);
         drop(state);
-        self.entries.lock().await.remove(id);
+        self.entries.lock().await.by_id.remove(id);
         if let Err(e) = std::fs::remove_dir_all(self.dir(id)).map_err(internal) {
             if let Err(audit_error) = super::audit_failed(
                 &self.node,
@@ -643,7 +644,7 @@ impl Proposals {
             state.live = None;
             drop(state);
             lock(&self.preview_budgets).remove(id);
-            self.entries.lock().await.remove(id);
+            self.entries.lock().await.by_id.remove(id);
             match std::fs::remove_dir_all(self.dir(id)) {
                 Ok(()) => tracing::info!(preview = %id, "expired preview deleted"),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
