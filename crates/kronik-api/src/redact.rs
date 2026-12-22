@@ -81,6 +81,9 @@ fn redact_headers(headers: &mut [pb::Header], mut copied_key: Option<&mut String
             {
                 *key = "[redacted]".into();
             }
+            if s.subject.as_deref() == Some(kronik_proto::http::CREDENTIAL_OWNER) {
+                s.subject = None;
+            }
             s.value = Some(pb::sealable::Value::Plain(b"[redacted]".to_vec()));
         }
     }

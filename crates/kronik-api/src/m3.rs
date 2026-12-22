@@ -577,7 +577,7 @@ impl Api {
             ));
         }
         let body = r.body.to_bytes().map_err(bad)?;
-        let msg = crate::send_message(r.name, r.content_type, r.subject, body);
+        let msg = crate::send_message(r.name, r.content_type, r.subject, body)?;
         // The actor is plain here; the audit export hashes it (M28 §3.5).
         let details = [
             ("actor", format!("{}/{}", actor.kind, actor.key)),

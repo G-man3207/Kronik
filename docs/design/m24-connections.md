@@ -908,12 +908,10 @@ close when the preview expires.
   stripped from upgrade requests as from HTTP (`strip_admin_cookies`).
 - **Tokens in subprotocols.** Browsers cannot set `Authorization` on a
   WebSocket, so apps pass bearer tokens in `Sec-WebSocket-Protocol`. The
-  header is recorded only as a sealable header of the open request, sealed
-  like `Authorization` when the request has a subject, and the accept
-  records only the selected value's position in it. The API redacts the
-  header like `Authorization` (§8). Like `Authorization`, an open without a
-  subject (the usual browser case) records it in plain text in the log,
-  snapshots and forks; the security guide says so (review L7).
+  header is sealed like `Authorization` when privacy mode is on, using
+  Kronik's credential key if the open has no subject (ADR 0231). The
+  accept records only the selected value's position. The API redacts
+  the header like `Authorization` (§8). In `off` mode it stays plain.
 - **Subjects.** Only trusted proxies may set them (§4.10).
 - **Caps.** Per client, per actor and in total (§5.11).
 - Memory per idle connection is bounded (§5.3 buffers). Incoming memory is
@@ -1442,11 +1440,11 @@ diffs with 1, 4 and 16 workers.
 | Value | Subject | Sealed in `on` mode |
 | --- | --- | --- |
 | The open's request (path, query, params, headers) | the request's subject | yes, as HTTP |
-| The offered subprotocols (`Sec-WebSocket-Protocol`) | the request's subject | yes, as a header of the request; no other copy is recorded, and the accept keeps only the selected value's position |
+| The offered subprotocols (`Sec-WebSocket-Protocol`) | the request's subject or Kronik's credential key | yes, as a header of the request; no other copy is recorded, and the accept keeps only the selected value's position |
 | Incoming frame data, a client's close reason | the connection's subject (§4.10) | yes |
 | Outgoing frame data, an actor's close reason | the turn's default subject at the call | yes |
 | A `send-now` request | the turn's default subject | yes (`EffectRecord.request`) |
-| The accept's header values | the turn's default subject | yes |
+| The accept's header values | the turn's default subject | yes; credential headers also without a subject (ADR 0231) |
 | Connection ids, routes, codes, causes, counts, SSE `event`/`id` | none | never (not personal data; the docs tell authors to keep personal data out of event names and ids) |
 
 - **Erasure** makes a subject's frames unreadable everywhere (they are

@@ -401,17 +401,7 @@ impl ProductionIndex {
                     .and_then(|b| b.subject.clone()),
                 // The gateway's `subject_from` tags the body and every
                 // header with the request's subject (M8 §11).
-                Some(pb::input::Kind::Http(h)) => {
-                    match h.body.as_ref().and_then(|b| b.value.as_ref()) {
-                        Some(pb::body::Value::Inline(s)) if s.subject.is_some() => {
-                            s.subject.clone()
-                        }
-                        _ => h
-                            .headers
-                            .iter()
-                            .find_map(|h| h.value.as_ref().and_then(|v| v.subject.clone())),
-                    }
-                }
+                Some(pb::input::Kind::Http(h)) => h.subject().map(str::to_owned),
                 // M24 §4.10: the connection's subject, from the recorded
                 // input, as the node derives the turn's default subject.
                 Some(pb::input::Kind::Connection(c)) => kronik_proto::connection::input_subject(c),

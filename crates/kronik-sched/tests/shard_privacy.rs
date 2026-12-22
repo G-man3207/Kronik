@@ -123,6 +123,42 @@ fn state(node: &Node, key: &str, name: &str) -> Option<Vec<u8>> {
     node.sealer().open(&value).bytes().map(<[u8]>::to_vec)
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shard_zero_grants_the_credential_key_without_creating_a_subject() {
+    let dir = tempfile::tempdir().unwrap();
+    let two = start(dir.path(), pb::PrivacyState::On).await;
+    let http = pb::HttpInput {
+        method: "POST".into(),
+        path: "/counter/one/increment".into(),
+        headers: vec![pb::Header {
+            name: "Authorization".into(),
+            value: Some(pb::Sealable::new_plain(None, b"Bearer test".to_vec())),
+        }],
+        ..Default::default()
+    };
+    let kronik_sched::Ingress::Started(waiter) =
+        two.one.ingress(counter("one"), http, None).unwrap()
+    else {
+        panic!()
+    };
+    waiter.wait().await.unwrap();
+    let record = Record::TurnRecord(turns(&two.one, "one").await.pop().unwrap());
+    let h = record.http_input().unwrap();
+    assert_eq!(h.subject(), None);
+    let value = h.headers[0].value.as_ref().unwrap();
+    assert!(value.plain().is_none());
+    assert_eq!(
+        two.zero.sealer().open(value).bytes(),
+        Some(&b"Bearer test"[..])
+    );
+    assert!(
+        erase(&two, kronik_proto::http::CREDENTIAL_OWNER)
+            .await
+            .is_err()
+    );
+    stop(two).await;
+}
+
 /// Shard 1 seals its values with keys of shard 0's keystore, and an erasure
 /// takes them on both shards; a value written since has a new key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

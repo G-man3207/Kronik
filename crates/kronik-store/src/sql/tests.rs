@@ -1153,6 +1153,7 @@ fn a_subject_must_be_utf8_text_or_null() {
             "CAST('user:1' AS BLOB)",
             "x'757365723a31'",
             "CAST(x'FF' AS TEXT)",
+            "'kronik:credential headers'",
         ];
         if affinity != "TEXT" {
             bad.extend(["123", "1.5"]);

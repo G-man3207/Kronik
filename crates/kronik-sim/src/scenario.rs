@@ -1903,11 +1903,7 @@ impl World {
                             Some(pb::body::Value::Inline(s)) => s.subject.clone(),
                             _ => None,
                         }
-                        .or_else(|| {
-                            headers
-                                .iter()
-                                .find_map(|h| h.value.as_ref()?.subject.clone())
-                        })
+                        .or_else(|| kronik_proto::http::header_subject(headers).map(str::to_owned))
                     };
                     let subject = match t.outcome.as_ref().and_then(|o| o.output.as_ref()) {
                         Some(pb::outcome::Output::Http(r)) => tagged(r.body.as_ref(), &r.headers),

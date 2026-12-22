@@ -194,16 +194,7 @@ pub fn frame_bytes(frame: &pb::Frame) -> usize {
 pub fn input_subject(c: &pb::ConnectionInput) -> Option<String> {
     use pb::connection_input::Event;
     match &c.event {
-        Some(Event::Open(o)) => {
-            let h = o.request.as_ref()?;
-            match h.body.as_ref().and_then(|b| b.value.as_ref()) {
-                Some(pb::body::Value::Inline(s)) if s.subject.is_some() => s.subject.clone(),
-                _ => h
-                    .headers
-                    .iter()
-                    .find_map(|h| h.value.as_ref().and_then(|v| v.subject.clone())),
-            }
-        }
+        Some(Event::Open(o)) => o.request.as_ref()?.subject().map(str::to_owned),
         Some(Event::Frame(f)) => f.frame.as_ref()?.data.as_ref()?.subject.clone(),
         Some(Event::Close(close)) => close.reason.as_ref()?.subject.clone(),
         None => None,

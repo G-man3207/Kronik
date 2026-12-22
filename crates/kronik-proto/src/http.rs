@@ -10,6 +10,21 @@
 use crate::Record;
 use crate::log::v1 as pb;
 
+/// Keystore owner for credentials without an application subject (ADR 0231).
+/// The space is outside the subject alphabet.
+pub const CREDENTIAL_OWNER: &str = "kronik:credential headers";
+
+/// An application subject, never the installation's credential key.
+pub fn header_subject(headers: &[pb::Header]) -> Option<&str> {
+    headers.iter().find_map(|h| {
+        h.value
+            .as_ref()?
+            .subject
+            .as_deref()
+            .filter(|s| *s != CREDENTIAL_OWNER)
+    })
+}
+
 impl Record {
     /// A gateway request, including an open turn or a staged rebase.
     pub fn http_input(&self) -> Option<&pb::HttpInput> {
@@ -65,18 +80,14 @@ impl pb::HttpInput {
             Some(pb::body::Value::Blob(b)) => b.subject.as_deref(),
             None => None,
         };
-        body.or_else(|| {
-            self.headers
-                .iter()
-                .find_map(|h| h.value.as_ref()?.subject.as_deref())
-        })
-        .or_else(|| self.sealed_path.as_ref()?.subject.as_deref())
-        .or_else(|| self.sealed_query.as_ref()?.subject.as_deref())
-        .or_else(|| {
-            self.params
-                .iter()
-                .find_map(|p| p.sealed_value.as_ref()?.subject.as_deref())
-        })
+        body.or_else(|| header_subject(&self.headers))
+            .or_else(|| self.sealed_path.as_ref()?.subject.as_deref())
+            .or_else(|| self.sealed_query.as_ref()?.subject.as_deref())
+            .or_else(|| {
+                self.params
+                    .iter()
+                    .find_map(|p| p.sealed_value.as_ref()?.subject.as_deref())
+            })
     }
 
     /// The selected header, not a header of the same name on a connection

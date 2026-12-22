@@ -374,6 +374,13 @@ fn i(v: u64) -> i64 {
     v as i64
 }
 
+/// Outside the HTTP header alphabet so a literal key cannot alias the digest.
+fn credential_index(sealer: &Sealer, key: &str) -> Option<String> {
+    sealer
+        .keyed_hash("kronik credential ingress key v1", &[key.as_bytes()])
+        .map(|hash| format!("\x1f{}", kronik_proto::hex(&hash)))
+}
+
 /// The `meta` key behind [`StateDb::rerun_unavailable_starts`].
 fn rerun_unavailable_key(branch: &str, execution_id: &str) -> String {
     format!("rerun-unavailable:{branch}:{execution_id}")
@@ -1778,16 +1785,24 @@ impl StateDb {
             .conn
             .prepare_cached(
                 "SELECT request_hash, lsn, logical_time_ms, outcome FROM ingress_keys \
-                 WHERE kind = ?1 AND key = ?2 AND idem_key = ?3",
+                 WHERE kind = ?1 AND key = ?2 AND idem_key IN (?3, ?4) ORDER BY lsn DESC LIMIT 1",
             )?
-            .query_row([kind, key, idem_key], |r| {
-                Ok((
-                    r.get::<_, Vec<u8>>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, Vec<u8>>(3)?,
-                ))
-            })
+            .query_row(
+                params![
+                    kind,
+                    key,
+                    idem_key,
+                    credential_index(&self.sealer, idem_key)
+                ],
+                |r| {
+                    Ok((
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, Vec<u8>>(3)?,
+                    ))
+                },
+            )
             .optional()?;
         row.map(|(request_hash, lsn, t, outcome)| {
             Ok(IngressRow {
@@ -2291,8 +2306,15 @@ impl StateDb {
                     };
                     tx.execute(
                         "UPDATE ingress_keys SET outcome = ?1 \
-                         WHERE kind = ?2 AND key = ?3 AND idem_key = ?4 AND lsn = ?5",
-                        params![outcome.encode_to_vec(), actor.kind, actor.key, key, lsn],
+                         WHERE kind = ?2 AND key = ?3 AND idem_key IN (?4, ?6) AND lsn = ?5",
+                        params![
+                            outcome.encode_to_vec(),
+                            actor.kind,
+                            actor.key,
+                            key,
+                            lsn,
+                            credential_index(&self.sealer, &key)
+                        ],
                     )?;
                 }
                 _ => {}
@@ -3266,9 +3288,20 @@ fn apply_turn_input(
             }
         }
         Some(pb::input::Kind::Http(h)) => {
-            let Some(idem) = sealer.ingress_key(h).map_err(|e| corrupt(e.to_string()))? else {
+            let Some(mut idem) = sealer.ingress_key(h).map_err(|e| corrupt(e.to_string()))? else {
                 return Ok(());
             };
+            if let Some(index) = h.idempotency_header
+                && let Some(header) = h.headers.get(index as usize)
+                && kronik_core::http::credential_header(&header.name)
+                && matches!(
+                    header.value.as_ref().and_then(|s| s.value.as_ref()),
+                    Some(pb::sealable::Value::Sealed(_))
+                )
+            {
+                idem = credential_index(sealer, &idem)
+                    .ok_or_else(|| corrupt("missing key for credential ingress index"))?;
+            }
             blobs::pin_ingress(tx, lsn as Lsn, actor, &idem, outcome)?;
             tx.prepare_cached(
                 "INSERT OR REPLACE INTO ingress_keys \
@@ -3629,11 +3662,7 @@ fn http_subject<'a>(headers: &'a [pb::Header], body: Option<&'a pb::Body>) -> Op
         }) => s.subject.as_deref(),
         _ => None,
     };
-    body.or_else(|| {
-        headers
-            .iter()
-            .find_map(|h| h.value.as_ref()?.subject.as_deref())
-    })
+    body.or_else(|| kronik_proto::http::header_subject(headers))
 }
 
 /// The subject of an outcome's reply or HTTP response (the runtime tags
@@ -3644,10 +3673,7 @@ fn outcome_subject(o: &pb::Outcome) -> Option<&str> {
         Some(pb::outcome::Output::Http(h)) => http_subject(&h.headers, h.body.as_ref()),
         // M24: an open turn's accept; its header values carry the turn's
         // default subject.
-        Some(pb::outcome::Output::Accept(a)) => a
-            .headers
-            .iter()
-            .find_map(|h| h.value.as_ref()?.subject.as_deref()),
+        Some(pb::outcome::Output::Accept(a)) => kronik_proto::http::header_subject(&a.headers),
         None => None,
     }
 }

@@ -260,17 +260,20 @@ configuration, migration, outages and restore.
 ## The log is sensitive
 
 The log holds the whole history of the system: every input, state value, SQL
-change, message, and effect request and response. Until privacy mode (M8)
-seals values under their subject's key, all of it is plaintext. It also
+change, message, and effect request and response. With privacy mode off,
+the log is plaintext. Even with privacy mode on, it
 holds every turn's random seed, so anyone with the log can recreate a token
 that a turn generated from `random-bytes`.
 
 - Treat the data directory as a secret, and from M6 also its snapshots and
   the copies shipped to object storage.
 - Put the data directory on an encrypted disk.
-- HTTP inputs are kept as they came, credentials included: an end user's
-  `Authorization`, `Cookie` and API-key or token headers, and the
-  `Set-Cookie` an actor answers with. The API replaces credential header
+- With privacy mode **on**, Kronik seals credential headers on HTTP
+  requests and responses, WebSocket and SSE opens, accepts and refusals.
+  It uses the subject's key when there is one, otherwise a key in Kronik's
+  keystore that no application can name or erase. Back up the keystore.
+  A credential alone does not hide a public path or query. Use a subject
+  for other personal data. The API replaces credential header
   values with `[redacted]` for **every** caller, including `pii:read`,
   `admin` and the local Unix socket. This covers main and fork turns,
   JSON and Markdown diffs, MCP `get_diff` and the diff evaluated by
@@ -281,6 +284,12 @@ that a turn generated from `random-bytes`.
   ending in `token` or `secret`. A reviewer with `pii:read` can still see
   which stored secret an HTTP effect uses (name and version hash, not the
   value) in a diff.
+- Enabling privacy mode does not protect earlier untagged headers.
+  `kronik privacy reseal` cannot identify them. Rotate long-lived tokens;
+  treat old logs, snapshots, backups and forks as sensitive until retention
+  removes them. Prefer short-lived tokens. A replay with personal data
+  gets the original values, as does crash recovery. A `--no-pii` fork
+  gets pseudonyms instead, so more proposals may require approval.
 - Bodies and URLs can carry tokens too. Without `pii:read`, the diff
   also shows `[redacted]` for every body value of a
   response, a connection frame or an HTTP effect, other than a blob's
@@ -630,12 +639,9 @@ Long-lived connections ([Connections](https://github.com/G-man3207/Kronik/wiki/C
   This check does not apply to SSE.
 - **Tokens in `Sec-WebSocket-Protocol`.** Browsers cannot set
   `Authorization` on a WebSocket, so apps pass bearer tokens in this
-  header. Kronik records it like `Authorization`: as a header of the open's
-  request, sealed when privacy mode is on and the request has a subject
-  (`privacy.subject_from`). An open without a subject, the usual browser
-  case, is recorded in plain text, so the log, snapshots, backups and
-  forks hold the token: prefer short-lived tokens, or set a subject for
-  the request. The API redacts the header and shows only the selected
+  header. With privacy mode on Kronik seals it like `Authorization`,
+  even before the actor knows the user. With privacy mode off the token
+  stays in plain text. The API redacts the header and shows only the selected
   subprotocol's position, never its value. This does not change the live
   WebSocket handshake.
 - **Subjects.** As for HTTP, only `[gateway] trusted_proxies` may set the

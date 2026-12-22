@@ -20,6 +20,7 @@ use zeroize::{Zeroize, Zeroizing};
 use kronik_core::env::{Clock, EntropyError};
 use kronik_core::sync::lock;
 use kronik_proto::Record;
+use kronik_proto::http::CREDENTIAL_OWNER;
 use kronik_proto::log::v1 as pb;
 
 use kronik_blob::{BlobKeys, KeyAnswer};
@@ -334,6 +335,60 @@ impl kronik_blob::KeyAccess for BlobKeyAccess<'_> {
     }
 }
 
+fn tag_credentials(headers: &mut [pb::Header]) {
+    for h in headers {
+        if let Some(value) = &mut h.value
+            && value.subject.is_none()
+            && kronik_core::http::credential_header(&h.name)
+        {
+            value.subject = Some(CREDENTIAL_OWNER.into());
+        }
+    }
+}
+
+fn tag_credential_headers(record: &mut Record) {
+    use pb::connection_input::Event;
+    use pb::input::Kind;
+    use pb::outcome::Output;
+
+    let input = match record {
+        Record::TurnBegin(b) => b.input.as_mut(),
+        _ => {
+            let Some(t) = record.turn_mut() else { return };
+            match t.outcome.as_mut().and_then(|o| o.output.as_mut()) {
+                Some(Output::Http(h)) => tag_credentials(&mut h.headers),
+                Some(Output::Accept(a)) => tag_credentials(&mut a.headers),
+                _ => {}
+            }
+            t.input.as_mut()
+        }
+    };
+    match input.and_then(|i| i.kind.as_mut()) {
+        Some(Kind::Http(h)) => {
+            tag_credentials(&mut h.headers);
+            if !h.idempotency_key.is_empty()
+                && let Some(i) = h.headers.iter().position(|header| {
+                    header.value.as_ref().is_some_and(|v| {
+                        v.subject.as_deref() == Some(CREDENTIAL_OWNER)
+                            && v.plain() == Some(h.idempotency_key.as_bytes())
+                    })
+                })
+            {
+                h.idempotency_header = Some(i as u32);
+                h.idempotency_key.zeroize();
+            }
+        }
+        Some(Kind::Connection(c)) => {
+            if let Some(Event::Open(o)) = &mut c.event
+                && let Some(h) = &mut o.request
+            {
+                tag_credentials(&mut h.headers);
+            }
+        }
+        _ => {}
+    }
+}
+
 impl Sealer {
     /// A sealer with a keystore, starting `off` (the node sets the mode
     /// from the latest `PrivacyMode` record).
@@ -496,7 +551,7 @@ impl Sealer {
         let Keys::Shared { grants, .. } = &self.keys else {
             return Ok(None);
         };
-        if !crate::keystore::valid_subject(subject) {
+        if !crate::keystore::valid_key_owner(subject) {
             return Err(PrivacyError::InvalidSubject(subject.to_owned()));
         }
         let grant = lock(grants).get(subject).copied();
@@ -846,6 +901,9 @@ impl Sealer {
     /// zero floor is `Some(0)`; `None` is not a SourcePos or complete-history
     /// proof. An active newer key never proves old plaintext was post-erasure.
     pub fn erasure_floor(&self, subject: &str) -> Result<Option<u32>, PrivacyError> {
+        if subject == CREDENTIAL_OWNER {
+            return Ok(None);
+        }
         if !crate::keystore::valid_subject(subject) {
             return Err(PrivacyError::InvalidSubject(subject.to_owned()));
         }
@@ -940,6 +998,7 @@ impl Sealer {
         if !self.is_on() {
             return Ok(());
         }
+        tag_credential_headers(r);
         let mut err = None;
         kronik_proto::sealables::record_mut(r, &mut |s| {
             if err.is_none()
@@ -1418,6 +1477,94 @@ mod tests {
 
     fn val(subject: Option<&str>, v: &[u8]) -> pb::Sealable {
         pb::Sealable::new_plain(subject.map(str::to_owned), v)
+    }
+
+    #[test]
+    fn credentials_use_their_subject_or_the_installations_key_only_in_on_mode() {
+        use pb::outcome::Output;
+
+        let dir = tempfile::tempdir().unwrap();
+        let s = sealer(dir.path());
+        let fill = counter_fill();
+        let header = |name: &str, subject| pb::Header {
+            name: name.into(),
+            value: Some(val(subject, b"header value")),
+        };
+        let mut begin = Record::TurnBegin(pb::TurnBegin {
+            input: Some(pb::Input {
+                kind: Some(pb::input::Kind::Http(pb::HttpInput {
+                    headers: vec![header("Cookie", None), header("Accept", None)],
+                    ..Default::default()
+                })),
+            }),
+            ..Default::default()
+        });
+        let before = begin.clone();
+        s.seal_record(&mut begin, &fill, 1).unwrap();
+        assert_eq!(begin, before);
+        s.set_on(true);
+        s.seal_record(&mut begin, &fill, 2).unwrap();
+        let Record::TurnBegin(b) = &mut begin else {
+            panic!()
+        };
+        let input = b.input.as_mut().unwrap();
+        assert!(kronik_proto::sealables::input_sealed(input));
+        assert!(!kronik_proto::sealables::input_has_sealed_subject(input));
+        s.unseal_input(input).unwrap();
+        let h = begin.http_input().unwrap();
+        assert_eq!(h.subject(), None);
+        assert_eq!(
+            h.headers[0].value.as_ref().unwrap().plain(),
+            Some(&b"header value"[..])
+        );
+        assert_eq!(h.headers[1], header("Accept", None));
+        assert_eq!(s.keystore().unwrap().stats().unwrap().subjects, 0);
+
+        for output in [
+            Output::Http(pb::HttpResponse {
+                headers: vec![
+                    header("Set-Cookie", None),
+                    header("X-Token", Some("user:1")),
+                ],
+                ..Default::default()
+            }),
+            Output::Accept(pb::ConnectionAccept {
+                headers: vec![
+                    header("Set-Cookie", None),
+                    header("X-Token", Some("user:1")),
+                ],
+                ..Default::default()
+            }),
+        ] {
+            let mut r = Record::TurnRecord(pb::TurnRecord {
+                outcome: Some(pb::Outcome {
+                    output: Some(output),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            s.seal_record(&mut r, &fill, 3).unwrap();
+            let headers = match r
+                .turn()
+                .unwrap()
+                .outcome
+                .as_ref()
+                .unwrap()
+                .output
+                .as_ref()
+                .unwrap()
+            {
+                Output::Http(h) => &h.headers,
+                Output::Accept(a) => &a.headers,
+                _ => panic!(),
+            };
+            for (h, owner) in headers.iter().zip([CREDENTIAL_OWNER, "user:1"]) {
+                let v = h.value.as_ref().unwrap();
+                assert_eq!(v.subject.as_deref(), Some(owner));
+                assert!(v.plain().is_none());
+                assert_eq!(s.open(v).bytes(), Some(&b"header value"[..]));
+            }
+        }
     }
 
     #[test]
