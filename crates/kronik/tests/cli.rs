@@ -2698,6 +2698,23 @@ fn rollback_by_replay_against_a_daemon() {
     assert_eq!(reply(&o), "3", "{o:?}");
     fetch(1);
 
+    let refused = d.run(&["rollback", &epoch, "--reason", "undo the schema change"]);
+    assert_error(&refused, "ROLLBACK_SCHEMA_CHANGED");
+    let explanation = d.run(&["explain", "ROLLBACK_SCHEMA_CHANGED"]);
+    for advice in [&refused.stderr, &explanation.stdout] {
+        for want in [
+            "--by-replay",
+            "`propose`",
+            "`pii:read`",
+            "`read`",
+            "kronik approve",
+            "kronik promote",
+            "more than one shard",
+        ] {
+            assert!(advice.contains(want), "missing {want}: {advice}");
+        }
+    }
+
     // A dry run writes nothing; the rebase proposal shows the irreversible
     // effect and the next commands.
     let cmd = [
