@@ -765,10 +765,31 @@ class PromoteTest(ActionTest):
             pin = step["uses"].split("@")[1]
             script = self.tmp / "kronik_action.py"
             script.write_bytes(subprocess.check_output(["git", "-C", str(ROOT), "show", f"{pin}:action/kronik_action.py"]))
-            diff_hash = DIFF_HASH if "diff-hash" in step["with"] else ""
             legacy = workflow.get("env", {}).get("KRONIK_VERSION") == "0.6.5"
 
             self.gh.main_head = MERGE_SHA
+            scen = scenario("require_approval")
+            p, _ = self.run_action("propose", scen, event={}, event_name="push", script=script)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            verified = self.outputs()
+            self.assertEqual(verified.get("diff-hash"), None if legacy else DIFF_HASH)
+            diff_hash = verified["diff-hash"] if "diff-hash" in step["with"] else ""
+            with self.subTest(workflow=path.name, review="diff changed"):
+                self.gh.approvals = [self.approval("bob")]
+                changed = "b3:" + "cd" * 32
+                scen["wait"]["stdout"]["diff_hash"] = changed
+                scen["approve"]["stdout"]["approval"]["diff_hash"] = changed
+                p, calls = self.promote(scen, verified["proposal-id"], diff_hash, script=script)
+                if legacy:
+                    self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                    self.assertEqual(self.subcommands(calls)[-2:], ["approve", "promote"])
+                    self.assertNotIn("--diff-hash", calls[-2]["argv"])
+                else:
+                    self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                    self.assertIn("APPROVAL_DIFF_MISMATCH", p.stdout)
+                    self.assertNotIn("approve", self.subcommands(calls))
+                    self.assertNotIn("promote", self.subcommands(calls))
+
             for reply in (
                 {},
                 {"dry_run": False, "deployment": {"epoch": 3}},

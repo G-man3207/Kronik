@@ -62,6 +62,13 @@ refuses the check or comment, the step still reports the failure locally.
 approvals. Requiring a Kronik approval before merge takes a separate
 GitHub App check ([ADR 0227](../adr/0227-pre-merge-approval.md)).
 
+The v0.7.0 Action is the first release to bind approval to the reviewed
+diff. The [source workflow](../examples/kronik-ci-source.yml) shows how
+to pass the hash between jobs.
+An Action pinned to v0.6.5 approves by proposal ID alone, does not check
+the deployment receipt and counts even a failed or cancelled newer push
+run for a different commit on the branch as a successor.
+
 After the merge, a `verify` job (no environment, the `read,propose` token)
 proposes main's components and outputs `proposal-id` and `diff-hash`.
 The `kronik-production` reviewers see the full diff hash in the summary.
@@ -81,8 +88,10 @@ It promotes nothing when the branch's head is no longer the run's commit
 (`contents: read`): with a notice (status `skipped`) when a newer push run of
 the workflow for the head is queued, running or finished with success
 (`actions: read`), else it fails: a newer run that failed or was cancelled
-promotes nothing. `allow` is promoted without an
-approval.
+promotes nothing. `allow` is promoted without an approval. A successful
+`kronik promote` must return a non-dry-run deployment with an epoch and
+LSN; without that receipt the outcome is unknown and the Action fails
+without retrying.
 
 A failed `promote` step sets `status` to `failed` and `outcome` to `error`,
 including when the policy denies promotion, a reviewer is missing or a
