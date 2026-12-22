@@ -430,7 +430,7 @@ impl ClusterReplay {
             for r in &index.roots {
                 shard.runner.push(vec![r.lsn], root_pending(r));
             }
-            shard.runner.queue_pending(index.fork_lsn)?;
+            shard.runner.queue_pending()?;
         }
         let mut sends = self.prepare(stores)?;
         sends.retain(|s| shards[s.order.1 as usize].assigned);
@@ -490,7 +490,7 @@ impl ClusterReplay {
                 true,
                 index.fork_lsn,
             );
-            runner.queue_pending(index.fork_lsn)?;
+            runner.queue_pending()?;
             for (order, queued) in std::mem::take(&mut *lock(&runner.queue)) {
                 if let Queued::Turn(p) = queued {
                     trees

@@ -4127,6 +4127,10 @@ configuration, add the matching `--data-dir` or `--master-key-file` to the
 check (for `LoadCredential=`, use the source file). Supply any environment
 key or KMS credentials to the check as well. Choose a window that covers
 real traffic. Do not use `--dry-run`: the start needs the report.
+The report covers completed work. Messages still queued are not run
+early. If a caller is still running after its callee committed, the
+checked prefix ends before that call. Run the check again after the
+caller finishes to include the rest.
 
 ```sh
 "$stage/kronik" upgrade check --window 6h --config "$conf" &&

@@ -575,11 +575,11 @@ impl Runner {
         let Some(row) = self.store.db().released_compensation(&m.message_id, lsn)? else {
             return Ok(());
         };
-        if self.deferred(&row.causal_key) {
-            return Ok(());
-        }
         let (time, subject) = match &row.input.kind {
             Some(pb::input::Kind::Message(sent)) => {
+                if self.deferred(&row.causal_key, &row.to, sent.msg.as_ref()) {
+                    return Ok(());
+                }
                 (sent.sent_logical_time_ms, body_subject(sent.msg.as_ref()))
             }
             _ => (0, None),
@@ -619,12 +619,41 @@ impl Runner {
         }
     }
 
-    /// A rebase leaves a consequence production has not run (not in the
-    /// index: in flight at the pause, or new under the old code) pending in
-    /// the fork's store, so main runs it, with real effects, after the
-    /// switch (m13-rebase §4). A later round queues it once production ran it.
-    fn deferred(&self, key: &pb::CausalKey) -> bool {
-        self.setup.rebase && self.setup.index.turn(key).is_none()
+    fn deferred(&self, key: &pb::CausalKey, to: &ActorRef, msg: Option<&pb::Message>) -> bool {
+        let index = &self.setup.index;
+        if self.setup.cluster.is_some() || index.turn(key).is_some() {
+            return false;
+        }
+        if self.setup.rebase {
+            return true;
+        }
+        let mut parent = key.clone();
+        let compensation = parent
+            .path
+            .last()
+            .is_some_and(|step| step.ordinal == causal::COMPENSATION_ORDINAL);
+        if compensation {
+            parent.path.pop();
+        }
+        let Some(step) = parent.path.pop() else {
+            return false;
+        };
+        let Some((_, turn)) = index.turn(&parent) else {
+            return false;
+        };
+        let sent = if compensation {
+            &turn.compensations
+        } else {
+            &turn.messages
+        };
+        sent.binary_search_by_key(&step.ordinal, |m| m.ordinal)
+            .is_ok_and(|i| {
+                sent[i].msg.as_ref() == msg
+                    && sent[i]
+                        .to
+                        .as_ref()
+                        .is_some_and(|actor| actor.kind == to.kind && actor.key == to.key)
+            })
     }
 
     fn matched(&self, key: &pb::CausalKey, actor: &ActorRef) -> Option<(Lsn, &pb::TurnRecord)> {
@@ -949,9 +978,8 @@ impl Runner {
 
     /// Queues what the store holds pending (continuous replay): its timers
     /// not queued yet, and its mailbox in production delivery order (M7).
-    /// A message production delivered runs at that turn's place; one it did
-    /// not runs first, after `after` (a rebase leaves it for main).
-    fn queue_pending(&self, after: Lsn) -> Result<(), ReplayError> {
+    /// Mailbox entries wait for a recorded delivery, including across rounds.
+    fn queue_pending(&self) -> Result<(), ReplayError> {
         for mut t in self.store.db().timers(None)? {
             if lock(&self.timers).contains_key(&(t.actor.clone(), t.timer_id)) {
                 continue;
@@ -991,14 +1019,12 @@ impl Runner {
         if self.setup.cluster.is_some() {
             return Ok(());
         }
-        for (i, mut m) in self.store.db().mailbox()?.into_iter().enumerate() {
+        for mut m in self.store.db().mailbox()? {
             if self.setup.index.elsewhere(&m.to) {
                 continue;
             }
-            let order = match self.setup.index.turn(&m.causal_key) {
-                Some((lsn, _)) => vec![lsn],
-                None if self.setup.rebase => continue,
-                None => vec![after, i as u64],
+            let Some((lsn, _)) = self.setup.index.turn(&m.causal_key) else {
+                continue;
             };
             kronik_proto::sealables::input_mut(Some(&mut m.input), &mut |s| {
                 self.reveal_stored(s, m.lsn)
@@ -1013,19 +1039,23 @@ impl Runner {
                 ),
                 _ => (None, 0),
             };
-            let unverified = lock(&self.turns).iter().any(|f| f.lsn == m.lsn && f.erased);
+            let (sql, personal, unverified) = {
+                let turns = lock(&self.turns);
+                match turns.binary_search_by_key(&m.lsn, |f| f.lsn) {
+                    Ok(i) => (turns[i].sql, turns[i].personal, turns[i].erased),
+                    Err(_) => (false, true, false),
+                }
+            };
             self.push(
-                order,
+                vec![lsn],
                 Pending {
                     actor: m.to,
                     input: m.input,
                     key: m.causal_key,
                     time,
                     subject,
-                    sql: false,
-                    // Production sent it (or a turn whose reads are not
-                    // known here): counted as personal (review N12-3).
-                    personal: true,
+                    sql,
+                    personal,
                     unverified,
                 },
             );
@@ -1769,7 +1799,7 @@ impl Runner {
                 continue;
             }
             let key = causal::child(&p.key, &p.actor, m.ordinal);
-            if self.deferred(&key) {
+            if self.deferred(&key, &to, m.msg.as_ref()) {
                 continue;
             }
             let pending = Pending {
@@ -1827,7 +1857,7 @@ impl Runner {
                 continue;
             }
             let key = causal::compensation(&p.key, &p.actor, m.ordinal, &to);
-            if self.deferred(&key) {
+            if self.deferred(&key, &to, m.msg.as_ref()) {
                 continue;
             }
             let compensates = causal::message_id(&p.key, m.ordinal);
@@ -4644,7 +4674,7 @@ impl Continuous {
             false,
             setup.index.fork_lsn,
         );
-        runner.queue_pending(setup.index.fork_lsn)?;
+        runner.queue_pending()?;
         let fork_lsn = setup.index.fork_lsn;
         Ok(Continuous {
             setup,
@@ -4727,9 +4757,7 @@ impl Continuous {
             self.runner.timer_seq.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
-        // What the last round left pending: timers not due within it, and
-        // a rebase's consequences production has run since.
-        runner.queue_pending(self.replayed_to)?;
+        runner.queue_pending()?;
         self.runner = runner;
         self.setup = setup;
         self.run().await

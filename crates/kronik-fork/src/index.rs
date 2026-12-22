@@ -203,6 +203,8 @@ pub struct ProductionIndex {
     trees: BTreeMap<String, Vec<Lsn>>,
     /// Caller commit LSN to the first synchronous callee commit in its call chain.
     pub(crate) call_starts: BTreeMap<Lsn, Lsn>,
+    /// Last prefix that does not split a synchronous call chain.
+    closed_lsn: Lsn,
     pub roots: Vec<RootInput>,
     root_time_highs: std::sync::OnceLock<Vec<(u64, usize)>>,
     /// Turn LSNs whose guest read a value whose subject was erased: in its
@@ -335,7 +337,7 @@ impl ProductionIndex {
         let mut call_starts = BTreeMap::new();
         let mut roots = Vec::new();
         let mut arrived = BTreeSet::new();
-        let mut begins: BTreeMap<Vec<u8>, Lsn> = BTreeMap::new();
+        let mut begins: BTreeMap<Vec<u8>, (Lsn, Option<Lsn>)> = BTreeMap::new();
         let mut erasures = Vec::new();
         for c in records.iter().take_while(|c| c.lsn <= to_lsn) {
             if let Record::Erasure(e) = &c.record {
@@ -343,16 +345,27 @@ impl ProductionIndex {
             }
             if let Record::TurnBegin(b) = &c.record
                 && let Some(key) = &b.causal_key
-                && (key.path.is_empty() || shard.is_some())
             {
-                begins.entry(causal::encode(key)).or_insert(c.lsn);
+                begins.entry(causal::encode(key)).or_insert((c.lsn, None));
             }
             let Record::TurnRecord(t) = &c.record else {
                 continue;
             };
             let Some(key) = &t.causal_key else { continue };
-            turns.insert(causal::encode(key), c.lsn);
+            let encoded = causal::encode(key);
+            let begin = begins.remove(&encoded);
+            turns.insert(encoded, c.lsn);
             trees.entry(key.root.clone()).or_default().push(c.lsn);
+            if c.lsn > fork_lsn
+                && matches!(t.input.as_ref().and_then(|i| i.kind.as_ref()),
+                    Some(pb::input::Kind::Message(m)) if m.source() == pb::MessageSource::Call)
+            {
+                let mut parent = key.clone();
+                parent.path.pop();
+                if let Some((_, first)) = begins.get_mut(&causal::encode(&parent)) {
+                    first.get_or_insert(c.lsn);
+                }
+            }
             if c.lsn > fork_lsn
                 && let Some(actor) = &t.actor
             {
@@ -404,10 +417,7 @@ impl ProductionIndex {
                 Some(pb::input::Kind::Connection(c)) => kronik_proto::connection::input_subject(c),
                 _ => None,
             };
-            let start_lsn = begins
-                .get(&causal::encode(key))
-                .map_or(c.lsn, |b| (*b).min(c.lsn))
-                .max(fork_lsn + 1);
+            let start_lsn = begin.map_or(c.lsn, |(lsn, _)| lsn).max(fork_lsn + 1);
             roots.push(RootInput {
                 lsn: c.lsn,
                 start_lsn,
@@ -419,6 +429,16 @@ impl ProductionIndex {
                 subject,
             });
         }
+        let mut closed_lsn = to_lsn;
+        if let Some(first) = begins.into_values().filter_map(|(_, first)| first).min() {
+            closed_lsn = first - 1;
+            for (&caller, &callee) in call_starts.iter().rev() {
+                if caller <= closed_lsn {
+                    break;
+                }
+                closed_lsn = closed_lsn.min(callee - 1);
+            }
+        }
         ProductionIndex {
             fork_lsn,
             to_lsn,
@@ -427,6 +447,7 @@ impl ProductionIndex {
             turns,
             trees,
             call_starts,
+            closed_lsn,
             roots,
             root_time_highs: std::sync::OnceLock::new(),
             erased_turns: BTreeSet::new(),
@@ -440,6 +461,34 @@ impl ProductionIndex {
             shard,
             arrived,
         }
+    }
+
+    /// A callee's writes can affect every later input. Leave the whole
+    /// suffix for catch-up, not just the turns of its incomplete tree.
+    pub(crate) fn close_calls(&mut self) {
+        if self.closed_lsn == self.to_lsn {
+            return;
+        }
+        let mut records = std::mem::take(&mut self.records);
+        std::sync::Arc::make_mut(&mut records)
+            .truncate((self.closed_lsn - self.base_lsn()) as usize);
+        let mut prefix =
+            Self::from_shared(records, self.fork_lsn, self.closed_lsn, self.shard.take());
+        prefix.base = self.base.take();
+        prefix.sealer = self.sealer.clone();
+        prefix.no_pii = self.no_pii;
+        prefix.erased_turns = std::mem::take(&mut self.erased_turns);
+        prefix.erased_outputs = std::mem::take(&mut self.erased_outputs);
+        prefix.erased_effects = std::mem::take(&mut self.erased_effects);
+        prefix.erased_sql = std::mem::take(&mut self.erased_sql);
+        prefix.erased_turns.split_off(&(self.closed_lsn + 1));
+        prefix.erased_outputs.split_off(&(self.closed_lsn + 1));
+        prefix.erased_effects.split_off(&(self.closed_lsn + 1));
+        prefix.erased_sql.retain(|_, changes| {
+            changes.truncate(changes.partition_point(|e| e.0 <= self.closed_lsn));
+            !changes.is_empty()
+        });
+        *self = prefix;
     }
 
     /// Shows the index's user data as the fork may see it (M8 §5, §9):

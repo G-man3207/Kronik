@@ -29,6 +29,13 @@ production records outside that tree before a matched callee reads state.
 For windowed checks and proposals, take the earliest start among qualifying
 roots, not the start of the first one to finish.
 
+On a live node a callee can already have committed when its caller has
+no final record (#2460). End the comparison before that callee, including
+any earlier call that crosses the new end. Omitting just the callee would
+compare later inputs without the writes they saw. An asynchronous send
+needs no such cut: keep it in the fork's mailbox until its delivery is
+recorded, unless only the fork sent it.
+
 ## Alternatives
 
 Serving production's reply would hide a change to the callee. Running the

@@ -861,12 +861,16 @@ impl Proposals {
         fork_lsn: Lsn,
         to: Lsn,
         no_pii: bool,
+        rebase: bool,
     ) -> Result<ProductionIndex, ApiError> {
-        let rebase = self.node.last_rebase()?;
-        let base = crate::pick_base(&self.data, self.node.branch(), fork_lsn, false, rebase)?;
+        let last_rebase = self.node.last_rebase()?;
+        let base = crate::pick_base(&self.data, self.node.branch(), fork_lsn, false, last_rebase)?;
         let mut index = ProductionIndex::load_from(self.node.reader(), base, fork_lsn, to)
             .await
             .map_err(internal)?;
+        if !rebase {
+            index.close_calls();
+        }
         index.reveal(&self.privacy(no_pii));
         Ok(index)
     }
@@ -905,10 +909,10 @@ impl Proposals {
                 .await
                 .map_err(internal)?;
         let Some(newest) = found.roots.last() else {
-            return Ok((head, None));
+            return Ok((found.fork_lsn(head), None));
         };
         let start = newest.logical_time_ms.saturating_sub(window_ms);
-        let mut fork_lsn = found.first_start(start).map_or(head, |lsn| lsn - 1);
+        let mut fork_lsn = found.fork_lsn(head);
         // Turns before the base, inside the window, cannot be replayed.
         let mut cut = base_time.filter(|t| *t >= start).map(|_| diff::WindowCut {
             window_ms,
@@ -1197,7 +1201,7 @@ impl Proposals {
         authority: AuthLease,
     ) -> Result<Live, ApiError> {
         crate::ensure_fork_retained(&self.node, &self.data, fork_lsn).await?;
-        let index = Arc::new(self.index(fork_lsn, to, options.no_pii).await?);
+        let index = Arc::new(self.index(fork_lsn, to, options.no_pii, rebase).await?);
         let code = self.node.code();
         let new = self.overrides(kinds)?;
         let fc = fork_kinds(
@@ -1243,7 +1247,7 @@ impl Proposals {
         ];
         // Not for an empty window: `continuous_for` starts a fork's store at
         // its fork point to answer requests, and may never build a diff.
-        let rebuild = if to > fork_lsn {
+        let rebuild = if index.to_lsn > fork_lsn {
             replay::production_store_meanwhile(self.node.env(), &index, options.mode)
         } else {
             None
@@ -2492,6 +2496,9 @@ impl Proposals {
             if env.clock.monotonic().saturating_sub(started) > self.catch_up_timeout {
                 return Ok(false);
             }
+            if live.index.to_lsn < head {
+                env.clock.sleep(Duration::from_millis(20)).await;
+            }
         }
     }
 
@@ -2540,11 +2547,17 @@ impl Proposals {
         dry_run: bool,
         authority: AuthLease,
     ) -> Result<(), ApiError> {
-        let index = live
+        let mut index = live
             .index
             .extended(self.node.reader(), head, &self.privacy(options.no_pii))
             .await
             .map_err(internal)?;
+        if !live.rebase {
+            index.close_calls();
+            if index.to_lsn == live.index.to_lsn {
+                return Ok(());
+            }
+        }
         let index = Arc::new(index);
         let setup = self.setup(
             id,
