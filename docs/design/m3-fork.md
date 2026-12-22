@@ -867,6 +867,10 @@ differs from it:
   catch-up round re-samples the whole window, `(fork_lsn, head]`, and
   reconciles the isolated trees with that sample: the trees are the one
   take §6 defines, not the union of each round's fresh roots.
+  A sampled root keeps its isolated replay only if its production tree
+  has gained no turns since the previous round. If a timer fired in the
+  meantime, catch-up replays its tree with the new recording before
+  comparing effects and checking the approval.
 - **Lists in the diff are capped** at 200 items (responses, effects, state
   entries, cumulative), 20 per sample category and error kind, 5 samples
   per cause; the counts always cover everything. Body diff operations come

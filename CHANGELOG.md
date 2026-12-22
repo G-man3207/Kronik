@@ -62,6 +62,10 @@ until the v1.0 compatibility promise takes effect.
   The idle checkpoint pass skips empty or missing WALs and leaves recently
   used connections in the pool.
 
+- **Promotion accounts for timers that fired after a proposal (#2461).**
+  On a single node, `kronik promote` no longer reports an unchanged
+  timer's effects as removed or asks for another approval on that basis.
+
 - **The CLI and `kronik mcp` use the socket in `KRONIK_CONFIG` (#2453).**
   Without an endpoint override, `propose` could read replay defaults from
   one installation and submit the proposal to another. The client now

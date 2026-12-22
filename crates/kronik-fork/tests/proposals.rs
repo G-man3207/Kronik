@@ -8,7 +8,7 @@ mod common;
 mod revocable;
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use common::*;
@@ -362,6 +362,128 @@ fn a_catch_up_that_finds_a_new_error_stops_promote() {
         last_deployment(&p).1.cause,
         pb::DeploymentCause::Deploy as i32
     );
+}
+
+fn require_approval_for_every_proposal(p: &Proc) {
+    let review = "[[rule]]\nname = 'review'\nwhen = 'true'\naction = 'require_approval'\n";
+    p.rt.block_on(p.node.set_policy(review, audit(), false, p.owner()))
+        .unwrap();
+}
+
+fn fire_reminder(p: &Proc, offset: &AtomicU64) {
+    let pending = || {
+        p.node
+            .store()
+            .db()
+            .timers(Some(("counter", "reminder")))
+            .unwrap()
+    };
+    assert_eq!(pending().len(), 1);
+    offset.store(600_000, Ordering::SeqCst);
+    p.send("counter/wake", "schedule", "600000 get");
+    wait_until("the reminder committed", || pending().is_empty());
+}
+
+#[test]
+fn a_timer_fired_after_approval_only_needs_review_if_its_effect_was_removed() {
+    let (addr, hits) = server();
+    let dir = tempdir();
+    let (p, offset) = start_shifted(dir.path());
+    p.grant("http:127.0.0.1");
+    require_approval_for_every_proposal(&p);
+    let body = format!("600000 fetch\nGET http://{addr}/reminder");
+    p.http("reminder", "schedule", &body);
+    let props = Arc::new(Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap());
+    let same = propose(&p, &props, "counter-step2", DiffOptions::default());
+    let removed = propose(&p, &props, "counter-fail-line", DiffOptions::default());
+    for prop in [&same, &removed] {
+        assert_eq!(prop.policy["outcome"], "require_approval");
+        p.rt.block_on(props.approve(
+            &prop.id,
+            audit(),
+            false,
+            Some(&prop.diff_hash),
+            None,
+            p.owner(),
+        ))
+        .unwrap();
+    }
+
+    fire_reminder(&p, &offset);
+    let err =
+        p.rt.block_on(props.promote(&removed.id, audit(), false, p.owner()))
+            .unwrap_err();
+    assert_eq!(err.code, ErrorCode::ApprovalRequired);
+    let diff = diff_json(&p, &props, &removed.id);
+    assert_eq!(diff["effects"]["removed"], 1);
+    assert_eq!(diff["effects"]["items"][0]["route"], "/reminder");
+
+    p.rt.block_on(props.promote(&same.id, audit(), false, p.owner()))
+        .unwrap();
+    let diff = diff_json(&p, &props, &same.id);
+    assert_eq!(diff["summary"]["divergent_turns"], 0);
+    assert_eq!(diff["summary"]["exact"], 1);
+    assert_eq!(diff["effects"]["removed"], 0);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_caught_up_timer_matches_a_fresh_replay_after_restart() {
+    let dir = tempdir();
+    let (p, offset) = start_shifted(dir.path());
+    p.rt.block_on(
+        p.node
+            .set_policy(REVIEW_EVERY_CHANGE, audit(), false, p.owner()),
+    )
+    .unwrap();
+    p.http("reminder", "schedule", "600000 increment");
+    let props = Arc::new(Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap());
+    let id = propose(&p, &props, "counter-step2", DiffOptions::default()).id;
+    fire_reminder(&p, &offset);
+    let review = |p: &Proc, props: &Proposals| {
+        let err =
+            p.rt.block_on(props.promote(&id, audit(), false, p.owner()))
+                .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ApprovalRequired);
+        p.rt.block_on(props.diff(&id, false, false)).unwrap()
+    };
+    let warm = review(&p, &props);
+    let diff: serde_json::Value = serde_json::from_slice(&warm).unwrap();
+    assert_eq!(diff["summary"]["turns_prod"], 3);
+    assert_eq!(diff["summary"]["turns_fork"], 3);
+    assert_eq!(diff["summary"]["divergent_turns"], 1);
+    drop(props);
+    drop(p);
+    let p = Proc::reopen(dir.path());
+    let props = Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap();
+    assert_eq!(review(&p, &props), warm);
+}
+
+#[test]
+fn timer_catch_up_does_not_repeat_a_live_get_in_an_unrelated_tree() {
+    let (addr, hits) = server();
+    let dir = tempdir();
+    let (p, offset) = start_shifted(dir.path());
+    p.grant("http:127.0.0.1");
+    require_approval_for_every_proposal(&p);
+    p.http("other", "fetch-ok", &format!("GET http://{addr}/status"));
+    p.http("reminder", "schedule", "600000 get");
+    let props = Arc::new(
+        Proposals::open(p.node.clone(), dir.path().to_path_buf())
+            .unwrap()
+            .with_live_allowlist(vec!["127.0.0.1".into()]),
+    );
+    let prop = propose(&p, &props, "counter-fetch-extra", opts(Mode::Isolated));
+    assert_eq!(prop.summary["live"], 1);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    p.rt.block_on(props.approve(&prop.id, audit(), false, None, None, p.owner()))
+        .unwrap();
+    fire_reminder(&p, &offset);
+    p.rt.block_on(props.promote(&prop.id, audit(), false, p.owner()))
+        .unwrap();
+    let diff = diff_json(&p, &props, &prop.id);
+    assert_eq!(diff["summary"]["turns_fork"], 4);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
 }
 
 /// Issue #191: a dry-run promote the policy denies still validates. It does
