@@ -131,3 +131,22 @@ An update costs logarithmic time in the number of distinct durations;
 reading either percentile takes constant time. The map uses more space
 than a vector when every duration is distinct, but repeated measurements
 of the same duration share a count.
+
+## Amendment 2026-12-22: a missing baseline is not an idle one (#2449)
+
+Retention can remove turns before a deployment without removing the
+deployment. Counting only surviving turns could either hide a regression
+or roll back an improvement. The configured history length is not proof
+of coverage: it can change, and compaction can lag behind it.
+
+Start at LSN 1 unless a segment or snapshot bounds the skipped prefix's
+logical time strictly below the start of the baseline. Equality is not
+enough: turns can share a millisecond. Check the next unread LSN against
+the log listing used for each read. A running watch need not pin turns
+it has already counted, but a restart must prove coverage again.
+
+Refuse an incomplete comparison, including a dry run. Recover committed
+rollbacks before failing a resumed watch: the deployment survives
+compaction, and a retained guard record or saved outcome must not be
+duplicated. If only the deployment establishes the rollback, record that
+fact without invented measurements.

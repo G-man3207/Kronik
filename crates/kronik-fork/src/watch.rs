@@ -116,6 +116,22 @@ fn log_err(e: LogError) -> ApiError {
     }
 }
 
+fn incomplete_history(w: &Watch) -> ApiError {
+    ApiError::new(
+        ErrorCode::BadRequest,
+        format!(
+            "retained history cannot establish complete watch windows for epoch {} \
+             starting at logical time {} ms",
+            w.epoch,
+            w.deployment_time_ms.saturating_sub(w.for_ms)
+        ),
+    )
+    .with_hint(
+        "Try a shorter --for or a newer deployment. Keep enough [retention] history \
+         for both windows before the next deployment.",
+    )
+}
+
 fn not_found(id: &str) -> ApiError {
     ApiError::new(
         ErrorCode::WatchNotFound,
@@ -260,6 +276,7 @@ fn window_json(w: &pb::GuardWindow) -> Value {
 struct Scan {
     /// The next LSN to read.
     next: Lsn,
+    incomplete: bool,
     kinds: BTreeSet<String>,
     before: Side,
     /// The final window before the deployment, kept in place of its duration counts.
@@ -279,20 +296,28 @@ struct Scan {
 }
 
 impl Scan {
-    /// Starts at the first segment that can hold a turn of the window
-    /// before the deployment (segments know their highest logical time).
+    /// Skip only a prefix whose time high-water mark precedes the inclusive baseline.
     fn start(node: &Node, w: &Watch, kinds: BTreeSet<String>) -> Result<Scan, ApiError> {
         let from_time = w.deployment_time_ms.saturating_sub(w.for_ms);
-        let first = node
-            .store()
-            .db()
-            .segments()
-            .map_err(internal)?
-            .into_iter()
-            .find(|&(_, _, last_time)| last_time >= from_time)
-            .map_or(w.deployment_lsn, |(start, _, _)| start);
+        let segments = node.store().db().segments().map_err(internal)?;
+        let first = segments.first().map_or(1, |s| s.0);
+        let mut next = segments
+            .iter()
+            .rfind(|(_, _, time)| *time < from_time)
+            .map_or(1, |(_, last, _)| last + 1);
+        if next < first
+            && node.storage_config().is_some()
+            && let Some(base) = node
+                .snapshots()?
+                .iter()
+                .rfind(|s| s.logical_time_ms < from_time)
+        {
+            next = base.lsn + 1;
+        }
+        let next = next.min(w.deployment_lsn);
         Ok(Scan {
-            next: first.clamp(1, w.deployment_lsn.max(1)),
+            next,
+            incomplete: next < first,
             kinds,
             before: Side::default(),
             before_window: None,
@@ -309,13 +334,35 @@ impl Scan {
             return Ok(());
         }
         let rollback_reason = format!("watch {}:", w.id);
-        node.reader()
-            .read(self.next, upto, |c| {
+        let reader = node.reader();
+        let starts = reader.starts().await.map_err(log_err)?;
+        let first = starts.first().copied().unwrap_or(1);
+        self.incomplete |= self.next < first;
+        if self.incomplete && first > w.deployment_lsn {
+            for (lsn, d) in node.store().db().deployments().map_err(internal)? {
+                if lsn >= first {
+                    break;
+                }
+                self.add(w, &rollback_reason, lsn, Record::Deployment(d));
+            }
+        }
+        let from = if self.incomplete {
+            first.max(w.deployment_lsn)
+        } else {
+            self.next
+        };
+        reader
+            .read_buffered_while(&starts, from, None, upto, |c| {
                 self.add(w, &rollback_reason, c.lsn, c.record);
-                Ok(())
+                Ok(true)
             })
             .await
-            .map_err(log_err)?;
+            .map_err(|e| match e {
+                LogError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
+                    incomplete_history(w)
+                }
+                other => log_err(other),
+            })?;
         self.next = upto + 1;
         Ok(())
     }
@@ -336,7 +383,7 @@ impl Scan {
             other => other,
         };
         match record {
-            Record::TurnRecord(t) => {
+            Record::TurnRecord(t) if !self.incomplete => {
                 self.hwm = self.hwm.max(t.logical_time_ms);
                 if !t
                     .actor
@@ -543,16 +590,16 @@ impl Watches {
                     tracing::error!(watch = %id, error = %e, "could not save the failed watch");
                 }
             } else {
-                drop(this.spawn(id));
+                drop(this.spawn(id, None));
             }
         }
         this
     }
 
-    fn spawn(self: &Arc<Self>, id: String) -> kronik_core::env::JoinHandle<()> {
+    fn spawn(self: &Arc<Self>, id: String, scan: Option<Scan>) -> kronik_core::env::JoinHandle<()> {
         self.node
             .env()
-            .spawn("watch", run(Arc::downgrade(self), id))
+            .spawn("watch", run(Arc::downgrade(self), id, scan))
     }
 
     fn save(&self, w: &Watch) -> Result<(), ApiError> {
@@ -656,8 +703,11 @@ impl Watches {
             error: None,
             stopped: None,
         };
+        let mut scan = Scan::start(&self.node, &w, kinds)?;
+        if scan.incomplete {
+            return Err(incomplete_history(&w));
+        }
         if dry_run {
-            let mut scan = Scan::start(&self.node, &w, kinds)?;
             scan.read(&self.node, &w, self.node.applied_lsn()).await?;
             let ev = self.evaluate(&mut scan, &w)?;
             w.triggered = ev
@@ -704,7 +754,7 @@ impl Watches {
         self.save(&w)?;
         let id = w.id.clone();
         lock(&self.watches).insert(id.clone(), w.clone());
-        let handle = self.spawn(id.clone());
+        let handle = self.spawn(id.clone(), Some(scan));
         if !wait {
             return Ok(w);
         }
@@ -784,6 +834,9 @@ impl Watches {
     /// them. Nothing is evaluated while no turn ran after the deployment: a
     /// guard would divide by zero or decide on no data.
     fn evaluate(&self, scan: &mut Scan, w: &Watch) -> Result<Evaluated, ApiError> {
+        if scan.incomplete {
+            return Err(incomplete_history(w));
+        }
         let rollback_error = self.proposals.rollback_plan(w.epoch).err().map(|e| e.code);
         let schema_changed = rollback_error == Some(ErrorCode::RollbackSchemaChanged);
         let (before, after, guard) = scan.metrics(w, schema_changed);
@@ -829,7 +882,7 @@ impl Watches {
             epoch = w.epoch,
             guard = %record.guard,
             outcome,
-            error_rate = record.after.as_ref().map_or(0.0, |a| a.error_rate),
+            error_rate = record.after.as_ref().map(|a| a.error_rate),
             "a guard fired after a deployment"
         );
         Ok(triggered_of(lsn, &record))
@@ -870,10 +923,37 @@ impl Watches {
                 triggered.push(triggered_of(*lsn, g));
             }
         }
-        if triggered.iter().any(|t| t.outcome == "rolled_back") {
+        let mut rolled_back = triggered.iter().any(|t| t.outcome == "rolled_back");
+        if scan.incomplete
+            && !rolled_back
+            && let Some((epoch, name)) = scan.rollback.take()
+        {
+            let record = pb::GuardTriggered {
+                deployment_epoch: w.epoch,
+                deployment_lsn: w.deployment_lsn,
+                watch_id: w.id.clone(),
+                guard: name,
+                action: pb::GuardAction::Rollback as i32,
+                outcome: pb::GuardOutcome::RolledBack as i32,
+                rollback_epoch: epoch,
+                reason: "recorded after a restart; retention left incomplete watch history".into(),
+                ..Default::default()
+            };
+            triggered.push(self.write(&w, record).await?);
+            rolled_back = true;
+        }
+        if rolled_back || scan.incomplete {
             self.update(id, |w| {
                 w.triggered = triggered;
-                w.status = "rolled_back".into();
+                if scan.incomplete {
+                    w.metrics = None;
+                }
+                if rolled_back {
+                    w.status = "rolled_back".into();
+                } else {
+                    w.status = "failed".into();
+                    w.error = Some(incomplete_history(w));
+                }
             })?;
             return Ok(true);
         }
@@ -901,7 +981,6 @@ impl Watches {
         // A later deployment of the watched kinds replaced the deployment:
         // nothing acts on it any more.
         let mut superseded = scan.end.is_some();
-        let mut rolled_back = false;
         if !superseded {
             for e in &ev.evaluation.errors {
                 let reported = triggered
@@ -988,8 +1067,7 @@ impl Watches {
 
 /// A watch's task: evaluate every interval until the watch is over. It
 /// holds the watches weakly, so it ends with the daemon.
-async fn run(watches: Weak<Watches>, id: String) {
-    let mut scan = None;
+async fn run(watches: Weak<Watches>, id: String, mut scan: Option<Scan>) {
     loop {
         let Some(this) = watches.upgrade() else {
             return;
@@ -1077,6 +1155,7 @@ mod tests {
         };
         let mut scan = Scan {
             next: 1,
+            incomplete: false,
             kinds: BTreeSet::from(["counter".to_owned()]),
             before: Side::default(),
             before_window: None,

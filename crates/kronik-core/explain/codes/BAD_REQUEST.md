@@ -2,6 +2,8 @@ The request could not be understood: invalid JSON, a missing or mistyped field, 
 
 The gateway also answers with this code when a request body does not arrive in time. A body that it holds in memory must arrive within 30 s. A body that it reads as it arrives, or that a cluster follower reads to forward to the leader, may send nothing for at most 30 s.
 
+`kronik watch` needs both windows, including on a dry run. If retention left a gap, try a shorter `--for` or a newer deployment. Keep enough `[retention] history` for both windows so a restart can rebuild them.
+
 The CLI and `kronik mcp` report this code if they need the file named by `KRONIK_CONFIG` and it is missing or invalid. Check the path and the setting named in the message. An explicit socket skips the file for socket lookup, but `propose` and `replay` still read it for their replay defaults.
 
 `kronik serve` also stops at start with this code when a `kronik.toml` setting is invalid, for example an empty `[gateway] idempotency_header`, or a `[secrets]` table with a zero `refresh` or a backend it cannot use.

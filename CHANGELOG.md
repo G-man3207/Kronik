@@ -17,6 +17,12 @@ until the v1.0 compatibility promise takes effect.
   History, enter `cart/u-4821` and press Enter to read that actor's turns
   without paging through the list. Enter just `cart` to filter as before.
 
+- **Deployment watches distinguish missing history from idle traffic
+  (#2449).** If retention prevents a complete comparison, `kronik watch`
+  and its dry run refuse it. A watch that loses unread history or cannot
+  rebuild its windows after a restart no longer rolls back or reports
+  success on partial data. A committed rollback is still reported.
+
 - **The CLI and `kronik mcp` use the socket in `KRONIK_CONFIG` (#2453).**
   Without an endpoint override, `propose` could read replay defaults from
   one installation and submit the proposal to another. The client now

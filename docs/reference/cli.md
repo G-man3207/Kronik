@@ -2947,6 +2947,12 @@ Only the latest deployment of its kinds can be watched (`BAD_REQUEST`
 otherwise). A later deployment of any of them ends the watch `superseded`
 without any action, so a watch never rolls back newer code.
 
+Both windows must be covered by retained history. If the baseline cannot
+be established, even `--dry-run` returns `BAD_REQUEST`; try a shorter
+`--for` or a newer deployment. A watch that loses unread history or
+cannot rebuild its windows at restart fails without acting on partial
+metrics. An already committed rollback is still reported.
+
 The watch runs in the daemon and survives the CLI and a restart. Without
 `--async`, `kronik watch` follows it, prints the metrics and each guard
 that fires to stderr, and ends with the watch; it exits 1 when the watch

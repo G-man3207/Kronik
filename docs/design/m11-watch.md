@@ -35,9 +35,14 @@ checked:
   and logical time in `[t_d - for, t_d)`.
 - `error_rate = failed / turns`, 0 without turns.
 
-The scan starts at the first segment whose highest logical time reaches
-`t_d - for` (`segments.last_time_ms`) and then reads only new records on
-each evaluation. Each measured turn updates the exact p50 and p99 once.
+The scan skips a prefix only up to a segment or snapshot whose logical
+time high-water mark is strictly below `t_d - for`, never past the
+deployment. Without such a bound the log must start at LSN 1. Each read
+must still reach the next unread LSN. A gap gives `BAD_REQUEST` at start
+or dry run and fails a running or resumed watch without evaluating guards
+or publishing partial metrics.
+
+Each measured turn updates the exact p50 and p99 once.
 An evaluation with no new measurement reuses those values even if the
 turn count or error rate changed. Once the scan passes the deployment,
 it keeps only the final metrics for the window before. For the window
@@ -159,7 +164,10 @@ A rollback deployment
 whose audit reason starts with `watch <id>:` but has no `GuardTriggered`
 yet (the daemon stopped between the two) is recorded for the guard its
 reason names, whatever the guards say now, and the watch ends
-`rolled_back`; it never rolls back twice.
+`rolled_back`; it never rolls back twice. With missing history, recovery
+uses the saved deployments and retained guard records. If it must write
+the missing record, it explains the gap in `reason` and omits the two
+windows rather than reporting measurements it cannot reconstruct.
 
 ## 4. GuardTriggered (record kind 17)
 

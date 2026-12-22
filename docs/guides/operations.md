@@ -2878,6 +2878,19 @@ before it, every 5 seconds. It runs in the daemon: the CLI can go away
 "..."` ends it without further alerts or rollbacks. `kronik watch
 --dry-run` shows the metrics now and which guards would fire.
 
+Keep enough `[retention] history` for **both** windows so the watch can
+rebuild them after a restart. For `--for 10m`, that means at least 20
+minutes through the end of the watch, plus any delay before the restart.
+If the log cannot establish complete windows, `watch` and `--dry-run`
+return `BAD_REQUEST`. Try a shorter `--for` or a newer deployment.
+Increasing retention cannot restore deleted turns.
+
+A running watch keeps measurements it has already read. If retention
+passes its next unread record, or a restart finds a gap, the watch fails
+without evaluating guards or showing partial metrics. A rollback that
+already happened still shows as `rolled_back`. A complete window with
+no traffic still counts as zero failures.
+
 A missing `watches` directory means there are no watches. If the daemon
 cannot list the directory or read a watch record, it stops at startup
 and names the path. Restore access and restart so the guards can resume.
