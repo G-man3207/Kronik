@@ -30,6 +30,28 @@ class AuditDocsTest(unittest.TestCase):
         ):
             self.assertIn(term, " ".join(paragraph.split()))
 
+    def test_cluster_membership_audit_by_release(self) -> None:
+        policy = (ROOT / "SECURITY.md").read_text().split("## Security model\n", 1)[1]
+        actions = {
+            line["action"]
+            for line in LINES
+            if line["kind"] == "cluster_member" and line["action"].startswith("cluster.")
+        }
+        self.assertTrue(actions)
+        for name, section in (("policy", policy), ("operations", AUDIT)):
+            with self.subTest(section=name):
+                paragraphs = [" ".join(p.split()) for p in section.split("\n\n")]
+                self.assertTrue(
+                    any("`v0.6.5`" in p and "membership" in p and "no audit line" in p
+                        for p in paragraphs),
+                    "missing v0.6.5 membership audit exception",
+                )
+                for action in actions:
+                    self.assertTrue(
+                        any("`v0.7.0`" in p and f"`{action}`" in p for p in paragraphs),
+                        f"missing v0.7.0 audit action: {action}",
+                    )
+
     def test_retained_inventory_and_withheld_reason(self) -> None:
         reasons = (line["reason"] for line in LINES)
         withheld = next(reason for reason in reasons if reason.startswith("[withheld:"))
