@@ -67,6 +67,11 @@ until the v1.0 compatibility promise takes effect.
   to load, you can read the full key and reach **Retry loading turns**
   without scrolling sideways at 320 CSS pixels.
 
+- **The admin UI checks approval and resend receipts (#2548).** A missing
+  or mismatched receipt no longer counts as success. The form clears the
+  previous dry-run result when you submit and asks you to refresh if it
+  cannot confirm a real change.
+
 - **The admin UI remembers pending dead-letter resends (#2547).** Opening
   the letter again no longer offers a second resend. After a lost answer,
   refresh the view to check whether the resend was recorded. Background

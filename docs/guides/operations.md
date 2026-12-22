@@ -705,8 +705,9 @@ whose replay windows are still available. If they are unavailable, the
 current diff cannot tell you what that earlier approval covered.
 
 While an approve, promote or resend is in flight, dry run or real, the
-status line says Working… and the form's result is marked busy, so
-assistive technology waits for it. A dry-run promote replays the proposal
+status line says Working… and the form clears its previous result and
+marks the result area busy, so assistive technology waits for it.
+A dry-run promote replays the proposal
 on a copy of its own, so it can take a while. The busy mark ends when the
 answer is shown, when the request fails, or when Refresh or a view change
 cancels a dry run. A real approve, promote, or resend is not cancelled by
@@ -715,12 +716,21 @@ page says the action completed, failed, or may have been sent, and a
 failure moves focus to the error. A background resend announcement names
 the original dead letter, even if you have since selected another one.
 
-For a real promotion, the UI reports success only if the receipt says
-`dry_run: false` and gives a positive deployment epoch and LSN. An empty
-response, a dry-run receipt or an invalid deployment receipt means the
-promotion **may have been sent**. Refresh the proposal to check its status
-before deciding whether to promote again. A dry run needs a matching
-dry-run receipt, which can have an LSN of zero.
+The UI checks that each receipt matches the requested dry-run mode.
+For a real change, it also checks:
+
+- **Approve:** the proposal ID, diff hash and verified-through LSN match
+  the proposal you reviewed, and the approval LSN is positive.
+- **Promote:** the deployment epoch and LSN are positive.
+- **Resend:** the receipt identifies a new turn and reports its outcome.
+  A completed resend does not mean the actor succeeded. Inspect the new
+  turn to see what happened.
+
+An empty or mismatched receipt for a real change means the request **may
+have been sent**. Refresh the proposal or Dead letters before deciding
+whether to try again. A dry-run approval has an approval LSN of zero, a
+dry-run promotion can have a deployment LSN of zero, and a dry-run resend
+has no new turn or outcome.
 
 A connection that closes before the answer, as when a proxy times out while
 a promotion catches up or the daemon restarts, is one whose request may have

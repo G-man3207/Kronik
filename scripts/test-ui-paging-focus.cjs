@@ -339,8 +339,12 @@ async function main() {
         const dryRun = JSON.parse(raw).dry_run;
         seen[index] += dryRun ? ' dry run' : ' real';
         const receipt = { dry_run: dryRun };
+        if (url.pathname.endsWith('/approve')) receipt.approval = { proposal_id: proposal.id, diff_hash: proposal.diff_hash, verified_through_lsn: proposal.verified_through_lsn, lsn: dryRun ? 0 : 2 };
         if (url.pathname.endsWith('/promote')) receipt.deployment = { epoch: 2, lsn: dryRun ? 0 : 3 };
-        if (url.pathname.endsWith('/resend') && !dryRun) receipt.turn_id = 'resent-turn';
+        if (url.pathname.endsWith('/resend') && !dryRun) {
+          receipt.turn_id = 'main:1:4';
+          receipt.outcome = { kind: 'failed', error_code: 'TURN_FAILED', message: 'failed again' };
+        }
         json(200, receipt);
       });
       return;

@@ -106,6 +106,8 @@ const invalidPromotion = {
   recipe: 'lost-answer', hash: '#proposals/p-1', hold: true, outcome: 'invalid',
   form: 'promote', label: 'Promote proposal', view: 'this proposal', session: okSession, proposal: okProposal,
 };
+const invalidApproval = { ...invalidPromotion, form: 'approve', label: 'Approve proposal' };
+const approval = { proposal_id: 'p-1', diff_hash: 'abc', verified_through_lsn: 1, lsn: 2 };
 
 // reply(n, headers) -> HTTP reply. n is 1-based for that path.
 const cases = [
@@ -166,6 +168,14 @@ const cases = [
   { ...invalidPromotion, name: 'promote-fractional-epoch', promote: () => ({ status: 200, body: { dry_run: false, deployment: { epoch: 1.5, lsn: 3 } } }) },
   { ...invalidPromotion, name: 'promote-overflow-lsn', promote: () => ({ status: 200, raw: '{"dry_run":false,"deployment":{"epoch":2,"lsn":18446744073709551616}}' }) },
   { ...invalidPromotion, name: 'promote-dry-real-receipt', dry: true, promote: () => ({ status: 200, body: { dry_run: false, deployment: { epoch: 2, lsn: 3 } } }) },
+  { ...invalidApproval, name: 'approve-no-content', promote: () => ({ status: 204, raw: '' }) },
+  { ...invalidApproval, name: 'approve-empty-receipt', promote: () => ({ status: 200, body: {} }) },
+  { ...invalidApproval, name: 'approve-dry-receipt', promote: () => ({ status: 200, body: { dry_run: true, approval } }) },
+  { ...invalidApproval, name: 'approve-dry-real-receipt', dry: true, promote: () => ({ status: 200, body: { dry_run: false, approval } }) },
+  ...Object.entries({ proposal_id: 'p-2', diff_hash: 'def', verified_through_lsn: 3, lsn: 0 }).map(([field, value]) => ({
+    ...invalidApproval, name: `approve-wrong-${field}`, promote: () => ({ status: 200, body: { dry_run: false, approval: { ...approval, [field]: value } } }),
+  })),
+  { ...invalidApproval, name: 'approve-overflow-lsn', promote: () => ({ status: 200, raw: '{"dry_run":false,"approval":{"proposal_id":"p-1","diff_hash":"abc","verified_through_lsn":1,"lsn":18446744073709551616}}' }) },
   { name: 'promote-unreadable-answer', recipe: 'lost-answer', hash: '#proposals/p-1', hold: true, outcome: 'unreadable', form: 'promote', label: 'Promote proposal', view: 'this proposal', session: () => okSession(), proposal: () => okProposal(), promote: () => invalid(200) },
   { name: 'approve-unreadable-answer', recipe: 'lost-answer', hash: '#proposals/p-1', hold: true, outcome: 'unreadable', form: 'approve', label: 'Approve proposal', view: 'this proposal', session: () => okSession(), proposal: () => okProposal(), promote: () => invalid(200) },
   { name: 'promote-dry-unreadable-answer', recipe: 'lost-answer', hash: '#proposals/p-1', hold: true, outcome: 'unreadable', form: 'promote', dry: true, session: () => okSession(), proposal: () => okProposal(), promote: () => invalid(200) },
@@ -596,7 +606,7 @@ async function run() {
       // A dry run could not have changed anything: it keeps its retry.
       const message = {
         unreadable: 'The API returned an invalid JSON response (HTTP 200).',
-        invalid: 'The API returned an invalid promotion receipt.',
+        invalid: detail.form === 'approve' ? 'The API returned an invalid approval receipt.' : 'The API returned an invalid promotion receipt.',
         lost: 'The API could not be reached. Check the connection and try again.',
       }[detail.outcome];
       await waitFor(() => document.activeElement === errorBox() && errorBox().textContent === message, 'dry run error');
