@@ -163,3 +163,9 @@ resolution rules. The key includes the imported package paths, file names
 and contents, not the absolute location of a checkout. A failed lookup
 fails the build instead of returning old code. A warm build pays for the
 listing but still skips compilation and WASI-Virt on a hit.
+
+The tree walk excludes `dist/` and `.kronik/` at the project root, not
+directories with those names under `src/` or in the SDK. `target/` is
+Cargo output only for Rust, which uses Cargo's own cache. TinyGo's list
+also covers the project and SDK: even a file in the output directory can
+be an explicit `go:embed` input ([#2614](https://github.com/G-man3207/Kronik/issues/2614)).

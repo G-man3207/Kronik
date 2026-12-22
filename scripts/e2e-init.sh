@@ -149,11 +149,14 @@ assert c["next"][2] == "go test ./test", c
 (
     cd shop-go
     export GOWORK=off
-    mkdir ../shared external
+    mkdir ../shared external target
+    printf 'package target\nconst Value = 0\n' >target/helper.go
+    printf 'package dist\nimport _ "embed"\n//go:embed target\nvar Step string\n' >dist/step.go
+    printf 0 >dist/target
     printf 'module example.com/step\n\ngo 1.27\n' >../shared/go.mod
     printf '\nrequire example.com/step v0.0.0\nreplace example.com/step => ../shared\n' >>go.mod
-    sed -e 's|^import "kronik.dev/sdk"|&\nimport "example.com/step"|' \
-        -e 's/n++/n += step.Value/' main.go >external/main.go
+    sed -e 's|^import "kronik.dev/sdk"|&\nimport "example.com/step"\nimport "shop-go/target"\nimport "shop-go/dist"|' \
+        -e "s/n++/n += step.Value + target.Value + int64(dist.Step[0] - '0')/" main.go >external/main.go
 
     check_step() {
         local cached
@@ -193,6 +196,13 @@ error = json.load(sys.stdin)["error"]
 assert "example.com/step" in error["message"], error
 ' <<<"$result"
     mv ../alternate/step.go.off ../alternate/step.go
+
+    printf 'package target\nconst Value = 1\n' >target/helper.go
+    check_step 6 False
+    check_step 6 True
+    printf 2 >dist/target
+    check_step 8 False
+    check_step 8 True
 )
 fi
 
