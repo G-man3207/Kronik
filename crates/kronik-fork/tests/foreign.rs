@@ -807,11 +807,13 @@ fn dry_runs_rebases_and_rejected_proposals_keep_no_copies() {
 
     let prop = propose_at(&p, &props, fork_lsn, "counter-body-v2", false);
     assert_eq!(prop.summary["forked"], 1, "{}", prop.summary);
+    p.http("a", "increment", "");
     let epoch =
         p.rt.block_on(props.promote(&prop.id, audit(), false, p.owner()))
             .unwrap()
             .epoch;
     let copies = host.copies.lock().unwrap().len();
+    assert_eq!(copies, 1, "promote reused the proposal's sandbox");
     assert!(*host.copies.lock().unwrap()[0].stopped.lock().unwrap());
     call(&p, "d");
     let (r, _) =

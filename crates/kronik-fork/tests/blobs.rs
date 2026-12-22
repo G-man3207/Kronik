@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use common::*;
 use kronik_blob::{BlobId, Space, SweepOptions};
+use kronik_core::env::test_fs::{FsCall, Then, hooked};
 use kronik_core::ids::ActorRef;
 use kronik_fork::diff::{DiffOptions, Mode};
 use kronik_fork::proposal::{Proposals, ProposeRequest};
@@ -1098,6 +1099,79 @@ fn a_proposal_over_a_missing_blob_is_blob_missing() {
             "{op}: {error:?}"
         );
         assert!(error.message.starts_with("blob b3:"), "{op}: {error:?}");
+    }
+}
+
+#[test]
+fn retrying_an_interrupted_catch_up_matches_a_fresh_replay() {
+    for cancel in [false, true] {
+        let dir = tempdir();
+        let fault = Arc::new(std::sync::Mutex::new(None));
+        let inject = fault.clone();
+        let p = Proc::start_env(
+            dir.path(),
+            NodeConfig {
+                blobs: Some(BlobsConfig::default()),
+                ..NodeConfig::default()
+            },
+            |env| {
+                env.fs = hooked(env.fs.clone(), move |call| {
+                    if let FsCall::Open(path, _) = call {
+                        let mut fault = inject.lock().unwrap();
+                        if let Some((_, action)) = fault.take_if(|(target, _)| target == path) {
+                            return action;
+                        }
+                    }
+                    Then::Forward
+                });
+            },
+        );
+        p.deploy("media");
+        media_fuel(&p);
+        p.http("a", "increment", "");
+        let props = Arc::new(Proposals::open(p.node.clone(), dir.path().to_owned()).unwrap());
+        let request = ProposeRequest {
+            options: opts(Mode::Continuous),
+            ..propose_request(vec![media_v2()])
+        };
+        let (prop, _) = p.rt.block_on(props.propose(request, p.owner())).unwrap();
+        assert_eq!(http_body(&p.http("a", "increment", "")), "2");
+        let blob = upload(&p, dir.path(), &document(200_000));
+        let id = BlobId::parse(&blob.hash).unwrap();
+        let path = p.node.blob_store().unwrap().object_path(&Space::Main, &id);
+        assert!(ingress(&p, http("sum", "", pb::body::Value::Blob(blob))).committed());
+        assert_eq!(http_body(&p.http("a", "increment", "")), "3");
+        let head = p.settle();
+        let promote = |dry| props.promote(&prop.id, audit(), dry, p.owner());
+        let fresh = p.rt.block_on(promote(true)).unwrap();
+        if cancel {
+            let blocked = Arc::new(tokio::sync::Notify::new());
+            let reached = blocked.clone();
+            let hold = Then::Wait(Box::pin(async move {
+                reached.notify_one();
+                std::future::pending().await
+            }));
+            *fault.lock().unwrap() = Some((path, hold));
+            p.rt.block_on(async {
+                tokio::select! {
+                    biased;
+                    _ = blocked.notified() => {}
+                    result = promote(false) => panic!("finished before the blob read: {result:?}"),
+                }
+            });
+        } else {
+            let missing = Then::Fail(std::io::ErrorKind::NotFound.into());
+            *fault.lock().unwrap() = Some((path, missing));
+            let error = p.rt.block_on(promote(false)).unwrap_err();
+            assert_eq!(error.code, kronik_core::error::ErrorCode::BlobMissing);
+        }
+        let retried = p.rt.block_on(promote(false)).unwrap();
+        assert_eq!(retried.verified_through_lsn, head);
+        assert_eq!(retried.diff_hash, fresh.diff_hash, "cancel={cancel}");
+        assert_eq!(
+            diff_json(&p, &props, &prop.id)["state"]["continuous"],
+            json!([])
+        );
     }
 }
 

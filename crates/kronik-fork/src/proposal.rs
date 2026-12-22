@@ -420,7 +420,7 @@ pub struct Proposals {
     preview_ttl: Duration,
     /// `[rebase] max_pause` (M13).
     rebase_max_pause: Duration,
-    entries: tokio::sync::Mutex<Entries>,
+    entries: Arc<tokio::sync::Mutex<Entries>>,
     /// Erasures so far (N4): previews compare it with their state's.
     erasures: std::sync::atomic::AtomicU64,
     /// Requests a preview's state takes ([`preview::MAX_PREVIEW_REQUESTS`]).
@@ -672,10 +672,10 @@ impl Proposals {
             catch_up_timeout: CATCH_UP_TIMEOUT,
             preview_ttl: preview::PREVIEW_TTL,
             rebase_max_pause: Duration::from_secs(2),
-            entries: tokio::sync::Mutex::new(Entries {
+            entries: Arc::new(tokio::sync::Mutex::new(Entries {
                 by_id: entries,
                 cached: VecDeque::new(),
-            }),
+            })),
             previews: std::sync::Mutex::new(previews),
             jobs: std::sync::Mutex::new(BTreeMap::new()),
             erasures: std::sync::atomic::AtomicU64::new(0),
@@ -1294,15 +1294,19 @@ impl Proposals {
     /// leading records at `fork_lsn + 1..`, then every turn not logged yet.
     /// A live state that has logged nothing replaces any older log.
     async fn write_log(&self, id: &str, live: &mut Live) -> Result<(), ApiError> {
-        let Some(c) = &live.continuous else {
+        let records = self.unlogged_records(live);
+        if records.is_empty() {
             return Ok(());
+        }
+        Self::append_log(&self.node, self.dir(id).join("log"), id, live, records).await
+    }
+
+    fn unlogged_records(&self, live: &Live) -> Vec<(Record, Born)> {
+        let Some(c) = &live.continuous else {
+            return Vec::new();
         };
-        let dir = self.dir(id).join("log");
         let mut records = Vec::new();
         if live.logged_to == 0 {
-            if dir.exists() {
-                std::fs::remove_dir_all(&dir).map_err(internal)?;
-            }
             // The fork's own leading records. They hold no turn values, so
             // the seal below leaves them as they are.
             let head_born = self.node.born_now();
@@ -1315,15 +1319,25 @@ impl Proposals {
                     .map(|t| (Record::TurnRecord(shown_record(t)), self.fork_born(t))),
             );
         });
-        if records.is_empty() {
-            return Ok(());
+        records
+    }
+
+    async fn append_log(
+        node: &Node,
+        dir: PathBuf,
+        id: &str,
+        live: &mut Live,
+        mut records: Vec<(Record, Born)>,
+    ) -> Result<(), ApiError> {
+        if live.logged_to == 0 && dir.exists() {
+            std::fs::remove_dir_all(&dir).map_err(internal)?;
         }
         let mut cfg = kronik_log::LogConfig::new(dir.clone(), id);
-        cfg.group_commit_window = self.node.group_commit_window();
+        cfg.group_commit_window = node.group_commit_window();
         cfg.first_lsn = live.index.fork_lsn + 1;
         let (committed, mut appended) = tokio::sync::mpsc::unbounded_channel();
         let (fatal, _) = tokio::sync::oneshot::channel();
-        let (log, opened) = kronik_log::Log::open(self.node.env(), cfg, committed, fatal)
+        let (log, opened) = kronik_log::Log::open(node.env(), cfg, committed, fatal)
             .await
             .map_err(internal)?;
         let expect = if live.logged_to == 0 {
@@ -1340,9 +1354,9 @@ impl Proposals {
         // Sealed like production's log: the fork holds revealed values. An
         // erased subject's values become tombstones, never a new key version.
         // The fence spans the seal and the append (ADR 0123 §7).
-        let fence = self.node.fork_seal_fence().await;
+        let fence = node.fork_seal_fence().await;
         for (r, born) in &mut records {
-            self.node.seal_fork_record_fenced(&fence, r, *born).await?;
+            node.seal_fork_record_fenced(&fence, r, *born).await?;
         }
         let records: Vec<Record> = records.into_iter().map(|(r, _)| r).collect();
         if let Some(last) = log.append_all(records).await.map_err(internal)? {
@@ -2188,7 +2202,7 @@ impl Proposals {
         dry_run: bool,
         authority: AuthLease,
     ) -> Result<PromoteResult, ApiError> {
-        let mut entries = self.entries.lock().await;
+        let mut entries = self.entries.clone().lock_owned().await;
         let entry = entries
             .by_id
             .get_mut(id)
@@ -2259,15 +2273,14 @@ impl Proposals {
             }
             return Err(e);
         }
-        let entry = if !dry_run && entry.live.is_none() {
+        if !dry_run && entry.live.is_none() {
             entries.reserve_replay(id).await;
-            entries.by_id.get_mut(id).ok_or_else(|| not_found(id))?
-        } else {
-            entry
-        };
+        }
+        let mut entry = tokio::sync::OwnedMutexGuard::try_map(entries, |e| e.by_id.get_mut(id))
+            .map_err(|_| not_found(id))?;
         if entry.meta.rebase.is_some() {
             return self
-                .promote_rebase(entry, id, audit, dry_run, authority)
+                .promote_rebase(&mut entry, id, audit, dry_run, authority)
                 .await;
         }
         let kinds = entry.meta.kind_versions()?;
@@ -2275,8 +2288,9 @@ impl Proposals {
         // A dry run (I12) works on its own replay state and a copy of the
         // record: it writes nothing, calls no model and leaves the kept
         // state as it was.
-        let mut dry_live = None;
-        if dry_run || entry.live.is_none() {
+        let mut live = if !dry_run && let Some(live) = entry.live.take() {
+            live
+        } else {
             let mut live = self
                 .replay(
                     id,
@@ -2293,19 +2307,7 @@ impl Proposals {
                 )
                 .await?;
             live.window_cut = entry.meta.window_cut.clone();
-            if dry_run {
-                dry_live = Some(live);
-            } else {
-                entry.live = Some(live);
-            }
-        }
-        let live = if dry_run {
-            dry_live.as_mut()
-        } else {
-            entry.live.as_mut()
-        };
-        let Some(live) = live else {
-            return Err(internal("replay state missing"));
+            live
         };
         // Skipped kinds keep their code; changed kinds must still run the code
         // main ran when the proposal was made (`created_lsn`; an empty hash:
@@ -2323,19 +2325,26 @@ impl Proposals {
             if !dry_run {
                 entry.meta.status = "stale".into();
                 self.save(&entry.meta, None)?;
-                copies::retire(entry.live.take()).await;
+                copies::retire(Some(live)).await;
             }
             return Err(e);
         }
         // 1. Catch-up.
-        if !self
-            .catch_up_to_gap(id, live, &options, dry_run, authority.clone())
-            .await?
+        let converged = match self
+            .catch_up_to_gap(id, &mut live, &options, dry_run, authority.clone())
+            .await
         {
+            Ok(converged) => converged,
+            Err(e) => {
+                copies::retire(Some(live)).await;
+                return Err(e);
+            }
+        };
+        if !converged {
             if !dry_run {
                 entry.meta.status = "stale".into();
                 self.save(&entry.meta, None)?;
-                copies::retire(entry.live.take()).await;
+                copies::retire(Some(live)).await;
             }
             return Err(ApiError::new(
                 ErrorCode::ProposalStale,
@@ -2345,16 +2354,44 @@ impl Proposals {
                 ),
             ));
         }
-        if !dry_run {
-            self.write_log(id, live).await?;
-        }
-        // 2. The policy on the whole diff.
-        let mut dry_meta = None;
-        let meta = if dry_run {
-            dry_meta.insert(entry.meta.clone())
+        let mut dry_entry;
+        let entry = if dry_run {
+            dry_entry = Entry {
+                meta: entry.meta.clone(),
+                live: Some(live),
+            };
+            &mut dry_entry
         } else {
-            &mut entry.meta
+            let records = self.unlogged_records(&live);
+            if records.is_empty() {
+                entry.live = Some(live);
+            } else {
+                let dir = self.dir(id).join("log");
+                let node = self.node.clone();
+                entry = self
+                    .node
+                    .env()
+                    .spawn("promote-log", async move {
+                        if let Err(e) =
+                            Self::append_log(&node, dir, &entry.meta.id, &mut live, records).await
+                        {
+                            copies::retire(Some(live)).await;
+                            return Err(e);
+                        }
+                        entry.live = Some(live);
+                        Ok(entry)
+                    })
+                    .await
+                    .ok_or_else(|| internal("the fork log writer was dropped"))??;
+            }
+            &mut *entry
         };
+        // 2. The policy on the whole diff.
+        let live = entry
+            .live
+            .as_ref()
+            .ok_or_else(|| internal("replay state missing"))?;
+        let meta = &mut entry.meta;
         let (d, bytes, policy) = match self.judge(id, live, &options, meta, dry_run, false).await {
             Ok(judged) => judged,
             Err(e) => {

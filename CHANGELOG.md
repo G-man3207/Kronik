@@ -45,6 +45,11 @@ until the v1.0 compatibility promise takes effect.
   Reviewers can see who requested approval, the full reason and whether
   each request is pending or answered without opening the JSON.
 
+- **Retrying `kronik promote` after an interrupted catch-up no longer
+  counts inputs twice (#2462).** On a single node, a failed replay could
+  leave a partial round in the next diff. Disconnecting while the fork
+  log was being written could also block later attempts with `INTERNAL`.
+
 - **Deployment watches distinguish missing history from idle traffic
   (#2449).** If retention prevents a complete comparison, `kronik watch`
   and its dry run refuse it. A watch that loses unread history or cannot

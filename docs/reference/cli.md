@@ -2823,6 +2823,11 @@ Propose again with `--mode both` (the default), `--mode continuous` or
 `--sample 100%`
 ([ADR 0184](../adr/0184-an-isolated-sample-is-not-promoted.md)).
 
+If a single-node catch-up fails or you lose the connection, check
+`kronik proposals show <PROPOSAL>` before retrying. If the switch already
+committed, the proposal is `promoted`. Otherwise a retry can rebuild the
+verified window rather than continuing a partially replayed round.
+
 With several shards, catch-up checks the gap on **each** shard. Both a
 dry run and a switch show `deployment.cluster.windows` and the hash of
 the diff evaluated after catch-up (`deployment.diff_hash`). A dry run

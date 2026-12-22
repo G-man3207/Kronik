@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use common::*;
+use kronik_core::env::test_fs::{FsCall, Then, hooked};
 use kronik_core::error::ErrorCode;
 use kronik_fork::diff::{DiffOptions, Mode};
 use kronik_fork::proposal::{Proposal, Proposals, ProposeRequest};
@@ -335,6 +336,61 @@ fn a_continuous_promote_that_catches_up_compares_with_production_after_it() {
         "{}",
         d["state"]
     );
+}
+
+#[test]
+fn dropping_promote_during_the_fork_append_keeps_the_log_in_step() {
+    let dir = tempdir();
+    let pause = Arc::new(std::sync::Mutex::new(None));
+    let blocked = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let p = Proc::start_env(dir.path(), NodeConfig::default(), |env| {
+        let pause = pause.clone();
+        let blocked = blocked.clone();
+        let resume = resume.clone();
+        env.fs = hooked(env.fs.clone(), move |call| {
+            if let FsCall::SyncData(path) = call
+                && pause
+                    .lock()
+                    .unwrap()
+                    .take_if(|(segment, len)| {
+                        segment == path && std::fs::metadata(path).unwrap().len() > *len
+                    })
+                    .is_some()
+            {
+                let resume = resume.clone();
+                blocked.notify_one();
+                return Then::Wait(Box::pin(async move {
+                    resume.notified().await;
+                    Ok(())
+                }));
+            }
+            Then::Forward
+        });
+    });
+    p.http("a", "increment", "");
+    let props = Arc::new(Proposals::open(p.node.clone(), dir.path().to_owned()).unwrap());
+    let prop = propose(&p, &props, "counter-step2", DiffOptions::default());
+    let log = dir.path().join("branches").join(&prop.id).join("log");
+    let segment = log.join(kronik_log::segment_name(prop.fork_lsn + 1));
+    let len = std::fs::metadata(&segment).unwrap().len();
+    p.http("a", "increment", "");
+    *pause.lock().unwrap() = Some((segment, len));
+    let promote = || props.promote(&prop.id, audit(), false, p.owner());
+    p.rt.block_on(async {
+        tokio::select! {
+            biased;
+            _ = blocked.notified() => {}
+            result = promote() => panic!("finished before the append: {result:?}"),
+        }
+    });
+    resume.notify_one();
+    p.http("a", "increment", "");
+    let head = p.node.applied_lsn();
+    let result = p.rt.block_on(promote()).unwrap();
+    assert_eq!(result.verified_through_lsn, head);
+    assert_indexed(&log, prop.fork_lsn + 6, 3);
+    assert_eq!(http_body(&p.http("a", "increment", "")), "5");
 }
 
 #[test]
