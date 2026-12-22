@@ -16,7 +16,7 @@ use kronik_api::types::{
     SecretLinkResponse, SecretResponse, SecretRestoreResponse, SecretVersionPhase, SecretsResponse,
     TimersResponse, TraceBound, TraceNode, TraceResponse, TurnResponse, TurnSummary,
 };
-use kronik_core::error::ApiError;
+use kronik_core::error::{ApiError, ErrorCode};
 use kronik_core::explain::{Topic, TopicKind};
 
 use super::units;
@@ -137,6 +137,7 @@ fn reply_lines(reply: &Reply) -> Vec<String> {
 
 pub fn turn(t: &TurnResponse, ctx: &TurnContext) -> String {
     let mut out = String::new();
+    let unknown = ErrorCode::EffectOutcomeUnknown;
     let Some(outcome) = &t.outcome else {
         let (what, rerun) = match ctx {
             TurnContext::Send { rerun, .. } => ("the message is valid; nothing was sent", rerun),
@@ -145,6 +146,13 @@ pub fn turn(t: &TurnResponse, ctx: &TurnContext) -> String {
             }
         };
         let _ = writeln!(out, "Dry run: {what}");
+        if matches!(ctx, TurnContext::Resend { .. }) {
+            let _ = writeln!(
+                out,
+                "If the original error was {unknown}: {}",
+                unknown.hint()
+            );
+        }
         out.push_str(&next(std::slice::from_ref(rerun)));
         return out;
     };
@@ -175,19 +183,22 @@ pub fn turn(t: &TurnResponse, ctx: &TurnContext) -> String {
         return out;
     }
     field(&mut out, "Error", &[failure(outcome)], "");
-    field(
-        &mut out,
-        "Dead letter",
-        &[format!("{id}: fix the cause, then resend it")],
-        "",
-    );
     let mut cmds = Vec::new();
-    if let TurnContext::Send { .. } = ctx {
-        cmds.push(format!("kronik dead-letters resend {id} --reason \"...\""));
-    }
-    if let Some(code) = &outcome.error_code {
-        cmds.push(format!("kronik explain {code}"));
-    }
+    let advice = if outcome.kind == "effect_outcome_unknown"
+        || outcome.error_code.as_deref() == Some(unknown.as_str())
+    {
+        cmds.push(unknown.docs());
+        unknown.hint()
+    } else {
+        if let TurnContext::Send { .. } = ctx {
+            cmds.push(format!("kronik dead-letters resend {id} --reason \"...\""));
+        }
+        if let Some(code) = &outcome.error_code {
+            cmds.push(format!("kronik explain {code}"));
+        }
+        "fix the cause, then resend it"
+    };
+    field(&mut out, "Dead letter", &[format!("{id}: {advice}")], "");
     cmds.push(match ctx {
         TurnContext::Send { actor, .. } => format!("kronik history {actor}"),
         TurnContext::Resend { .. } => "kronik dead-letters list".to_owned(),
@@ -749,12 +760,21 @@ pub fn dead_letters(r: &DeadLettersResponse, more: Option<Option<u32>>) -> Strin
         })
         .collect();
     let mut out = table(&["ID", "ACTOR", "INPUT", "ERROR", "RESENT AS"], rows);
+    let unknown = ErrorCode::EffectOutcomeUnknown;
+    if r.dead_letters
+        .iter()
+        .any(|d| d.resent_as.is_none() && d.error_code == unknown.as_str())
+    {
+        let _ = writeln!(out, "Warning  {unknown}: {}", unknown.hint());
+    }
     let mut cmds = Vec::new();
     if let Some(d) = r.dead_letters.iter().find(|d| d.resent_as.is_none()) {
-        cmds.push(format!(
-            "kronik dead-letters resend {} --reason \"...\"",
-            d.id
-        ));
+        if d.error_code != unknown.as_str() {
+            cmds.push(format!(
+                "kronik dead-letters resend {} --reason \"...\"",
+                d.id
+            ));
+        }
         cmds.push(format!("kronik explain {}", d.error_code));
     }
     if let (Some(limit), Some(last)) = (more, r.dead_letters.last()) {
@@ -2571,6 +2591,69 @@ mod tests {
         ] {
             assert!(lines.iter().any(|l| l == want), "{want}: {shown}");
         }
+    }
+
+    #[test]
+    fn an_uncertain_effect_needs_verification_not_a_resend_command() {
+        let response = TurnResponse {
+            dry_run: false,
+            turn_id: Some("main:12".into()),
+            outcome: Some(Outcome {
+                kind: "effect_outcome_unknown".into(),
+                error_code: Some("EFFECT_OUTCOME_UNKNOWN".into()),
+                message: None,
+            }),
+            reply: None,
+        };
+        let send = TurnContext::Send {
+            actor: "billing/a".into(),
+            rerun: String::new(),
+        };
+        let resend = TurnContext::Resend {
+            id: "main:7".into(),
+            rerun: String::new(),
+        };
+        for shown in [turn(&response, &send), turn(&response, &resend)] {
+            assert!(shown.contains("Check the target system"), "{shown}");
+            assert!(shown.contains("resend the dead letter only if"), "{shown}");
+            assert!(shown.contains("Next     kronik explain EFFECT_OUTCOME_UNKNOWN"));
+            assert!(!shown.contains("fix the cause"), "{shown}");
+            assert!(!shown.contains("kronik dead-letters resend"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_mixed_page_warns_even_when_the_uncertain_letter_is_not_first() {
+        let letter = |id: &str, code: &str| kronik_api::types::DeadLetter {
+            id: id.into(),
+            actor: "billing/a".into(),
+            input: kronik_api::types::InputSummary {
+                kind: "message".into(),
+                summary: "charge".into(),
+            },
+            error_code: code.into(),
+            message: String::new(),
+            resent_as: None,
+        };
+        let mut page = DeadLettersResponse {
+            dead_letters: vec![
+                letter("main:7", "TURN_FAILED"),
+                letter("main:12", "EFFECT_OUTCOME_UNKNOWN"),
+            ],
+            next: Some("main:12".into()),
+        };
+        let shown = dead_letters(&page, Some(Some(2)));
+        assert!(shown.contains("Check the target system"), "{shown}");
+        assert!(
+            shown.contains("kronik dead-letters resend main:7 "),
+            "{shown}"
+        );
+        page.dead_letters[0].resent_as = Some("main:12".into());
+        let shown = dead_letters(&page, Some(Some(2)));
+        assert!(shown.contains("Check the target system"), "{shown}");
+        assert!(!shown.contains("kronik dead-letters resend"), "{shown}");
+        assert!(shown.contains("Next     kronik explain EFFECT_OUTCOME_UNKNOWN"));
+        assert!(shown.contains("kronik dead-letters list --after main:12 --limit 2"));
     }
 
     #[test]

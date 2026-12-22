@@ -676,6 +676,9 @@ Dry run unchecked, the button's name says what the click commits:
 `Promote p-…: production will change`, `Approve p-…: record my approval`
 or `Resend <id>: production effects may run`. The form's warning is part
 of the button's description.
+For `EFFECT_OUTCOME_UNKNOWN`, the warning asks you to check the target
+system first. A real resend could repeat a charge or another external
+effect. Resend only if you confirm the effect did not happen.
 
 The UI offers neither Approve nor Promote while replay is running or after
 it fails: there is no completed diff. A promoted, stale or rejected proposal
