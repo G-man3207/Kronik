@@ -9,11 +9,17 @@ use crate::common;
 
 const KEY_HEX: &str = "c1a57e25c1a57e25c1a57e25c1a57e25c1a57e25c1a57e25c1a57e25c1a57e25";
 
-/// A member's directory under `root`, with its configuration.
+/// A member's directory under `root`, with its configuration. `data` and
+/// `keys` are private (0700) whatever the umask, as `kronik init` makes them.
 fn member_dir(root: &Path, name: &str) -> PathBuf {
+    use std::os::unix::fs::DirBuilderExt as _;
     let dir = root.join(name);
+    std::fs::create_dir(&dir).unwrap();
     for sub in ["data", "keys"] {
-        std::fs::create_dir_all(dir.join(sub)).unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(dir.join(sub))
+            .unwrap();
     }
     let config = format!(
         "[server]\ndata_dir = {:?}\napi_socket = {:?}\nhttp_listen = \"127.0.0.1:{}\"\n\
