@@ -227,20 +227,24 @@ async fn a_stalled_forwarded_response_gives_back_its_slot() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let timeout = Duration::from_millis(300);
-    let front = tokio::spawn(kronik_gateway::server::serve_forwarder(
-        listener,
-        1,
-        &[],
-        timeout,
-        |req, _| async move {
-            let body = if req.uri().path() == "/large" {
-                Bytes::from(vec![7; 16 << 20])
-            } else {
-                Bytes::from_static(b"next")
-            };
-            hyper::Response::new(Full::new(body))
-        },
-    ));
+    let front = tokio::spawn(async move {
+        kronik_gateway::server::serve_forwarder(
+            listener,
+            1,
+            &[],
+            timeout,
+            &kronik_gateway::server::GracefulShutdown::new(),
+            |req, _| async move {
+                let body = if req.uri().path() == "/large" {
+                    Bytes::from(vec![7; 16 << 20])
+                } else {
+                    Bytes::from_static(b"next")
+                };
+                hyper::Response::new(Full::new(body))
+            },
+        )
+        .await
+    });
     let socket = TcpSocket::new_v4().unwrap();
     socket.set_recv_buffer_size(4096).unwrap();
     let mut slow = socket.connect(addr).await.unwrap();

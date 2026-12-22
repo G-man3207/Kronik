@@ -16,6 +16,8 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
+pub use hyper_util::server::graceful::GracefulShutdown;
+use hyper_util::server::graceful::Watcher;
 use kronik_core::sync::lock;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
@@ -419,7 +421,7 @@ async fn respond(
 
 /// Both the local gateway and a forwarding follower use the same head
 /// deadline and write-stall guard. Only the local service takes upgrades.
-async fn serve_connection<I, S, B>(io: I, svc: S, ping_timeout: Duration)
+async fn serve_connection<I, S, B>(io: I, svc: S, ping_timeout: Duration, shutdown: Option<Watcher>)
 where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     S: hyper::service::HttpService<Incoming, ResBody = B>,
@@ -431,11 +433,12 @@ where
     builder
         .timer(hyper_util::rt::TokioTimer::new())
         .header_read_timeout(HEADER_TIMEOUT);
-    if let Err(e) = builder
-        .serve_connection(TokioIo::new(io), svc)
-        .with_upgrades()
-        .await
-    {
+    let connection = builder.serve_connection(TokioIo::new(io), svc);
+    let result = match shutdown {
+        Some(watcher) => watcher.watch(connection).await,
+        None => connection.with_upgrades().await,
+    };
+    if let Err(e) = result {
         tracing::debug!(error = %e, "gateway connection ended");
     }
 }
@@ -610,6 +613,7 @@ pub async fn serve(
         max_connections,
         &gateway.cfg.trusted_proxies,
         gateway.node.hub().config().ping_timeout,
+        None,
         |peer, slot| {
             let gw = gateway.clone();
             let peer = peer.ip();
@@ -628,6 +632,7 @@ pub async fn serve_forwarder<F, Fut>(
     max_connections: usize,
     trusted_proxies: &[IpNet],
     ping_timeout: Duration,
+    shutdown: &GracefulShutdown,
     forward: F,
 ) -> std::io::Result<()>
 where
@@ -640,6 +645,7 @@ where
         max_connections,
         trusted_proxies,
         ping_timeout,
+        Some(shutdown),
         |peer, slot| {
             let forward = forward.clone();
             service_fn(move |req| {
@@ -661,6 +667,7 @@ async fn serve_with<S, B>(
     max_connections: usize,
     trusted_proxies: &[IpNet],
     ping_timeout: Duration,
+    shutdown: Option<&GracefulShutdown>,
     service: impl Fn(SocketAddr, Slot) -> S,
 ) -> std::io::Result<()>
 where
@@ -676,7 +683,8 @@ where
             Accepted::Served(stream, peer, slot) => {
                 let svc = service(peer, slot);
                 let Some(acceptor) = acceptor.clone() else {
-                    tokio::spawn(serve_connection(stream, svc, ping_timeout));
+                    let watcher = shutdown.map(GracefulShutdown::watcher);
+                    tokio::spawn(serve_connection(stream, svc, ping_timeout, watcher));
                     continue;
                 };
                 tokio::spawn(async move {
@@ -685,7 +693,7 @@ where
                     {
                         Ok(Ok(tls)) => {
                             if tls.get_ref().1.alpn_protocol() != Some(ACME_TLS_ALPN) {
-                                serve_connection(tls, svc, ping_timeout).await;
+                                serve_connection(tls, svc, ping_timeout, None).await;
                             }
                         }
                         Ok(Err(e)) => tracing::debug!(%peer, error = %e, "TLS handshake failed"),

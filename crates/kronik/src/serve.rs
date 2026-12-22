@@ -17,6 +17,7 @@ use kronik_gateway::{Gateway, GatewayConfig};
 use kronik_privacy::owned_tree::{Dir, private_database};
 use kronik_sched::pool::concurrency_for;
 use kronik_sched::{NodeConfig, start_local};
+use tokio::signal::unix::{SignalKind, signal};
 
 use crate::config::{Config, Overrides};
 
@@ -864,6 +865,16 @@ async fn serve(args: ServeArgs, config: Config, mut early: Early) -> anyhow::Res
     );
     // The nonroot service's acceptor holds the API socket from the start.
     let mut accepted = early.acceptor.take().map(accept_channel).transpose()?;
+    let mut term = signal(SignalKind::terminate()).context("installing the SIGTERM handler")?;
+    let mut interrupt = signal(SignalKind::interrupt()).context("installing the SIGINT handler")?;
+    let shutdown = async {
+        tokio::select! {
+            biased;
+            _ = term.recv() => tracing::info!("SIGTERM; stopping"),
+            _ = interrupt.recv() => tracing::info!("interrupted; stopping"),
+        }
+    };
+    tokio::pin!(shutdown);
     // A cluster member (M16, ADR 0169) runs the nodes of the shards above 0
     // it leads, and follows shard 0 until it leads it; then this node runs
     // on shard 0's replicated log. Under `--rootless` it takes the lock, and
@@ -885,11 +896,34 @@ async fn serve(args: ServeArgs, config: Config, mut early: Early) -> anyhow::Res
             accepted.as_mut(),
             [early.api_tcp.as_ref(), admin],
         );
-        node_config.replication = Some(tokio::select! {
+        let forwards = kronik_gateway::server::GracefulShutdown::new();
+        let leading = cluster.lead(
+            &config,
+            early.gateway.as_ref(),
+            gateway_connections,
+            &forwards,
+        );
+        node_config.replication = tokio::select! {
             biased;
-            replicated = cluster.lead(&config, early.gateway.as_ref(), gateway_connections) => replicated?,
+            replicated = leading => Some(replicated?),
             refused = refusing => match refused? {},
-        });
+            () = &mut shutdown => None,
+        };
+        if node_config.replication.is_none() {
+            drop((early.gateway, early.api_tcp, early.admin, accepted));
+            if env
+                .timeout(config.connections.shutdown_grace.0, forwards.shutdown())
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    "the follower's gateway still had requests at the shutdown deadline"
+                );
+            }
+            cluster.shutdown_shards().await;
+            foreign.shutdown().await;
+            return Ok(());
+        }
     }
     // A cluster member locked the data directory before it opened the log.
     let ownership = match &cluster {
@@ -1144,8 +1178,6 @@ async fn serve(args: ServeArgs, config: Config, mut early: Early) -> anyhow::Res
     let api_tcp_bound = api_tcp
         .as_ref()
         .and_then(|listener| listener.local_addr().ok());
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .context("installing the SIGTERM handler")?;
     tracing::info!(
         http = %bound,
         api = %api_socket.display(),
@@ -1238,13 +1270,7 @@ async fn serve(args: ServeArgs, config: Config, mut early: Early) -> anyhow::Res
         r = unix_api => r.context("API listener failed"),
         r = api_tcp => r.context("TCP API listener failed"),
         r = admin => r.context("admin listener failed"),
-        _ = tokio::signal::ctrl_c() => {
-            tracing::info!("interrupted; stopping");
-            stopping = true;
-            Ok(())
-        }
-        _ = term.recv() => {
-            tracing::info!("SIGTERM; stopping");
+        () = shutdown => {
             stopping = true;
             Ok(())
         }
@@ -1268,10 +1294,9 @@ async fn serve(args: ServeArgs, config: Config, mut early: Early) -> anyhow::Res
     // (#1661; the listeners are closed: their futures were dropped with the
     // select).
     if stopping {
-        match node.shutdown_snapshot().await {
-            Ok(Some(m)) => tracing::info!(lsn = m.lsn, "shutdown snapshot taken"),
-            Ok(None) => tracing::info!("no shutdown snapshot: nothing new since the newest one"),
-            Err(e) => tracing::warn!(error = %e.message, "shutdown snapshot failed"),
+        shutdown_snapshot(&node).await;
+        if let Some(cluster) = &cluster {
+            cluster.shutdown_shards().await;
         }
     }
     let stopped = node
@@ -1282,6 +1307,18 @@ async fn serve(args: ServeArgs, config: Config, mut early: Early) -> anyhow::Res
     foreign.shutdown().await;
     served?;
     stopped
+}
+
+pub(crate) async fn shutdown_snapshot(node: &kronik_sched::Node) {
+    let shard = node.shard();
+    match node.shutdown_snapshot().await {
+        Ok(Some(m)) => tracing::info!(shard, lsn = m.lsn, "shutdown snapshot taken"),
+        Ok(None) => tracing::info!(
+            shard,
+            "no shutdown snapshot: nothing new since the newest one"
+        ),
+        Err(e) => tracing::warn!(shard, error = %e.message, "shutdown snapshot failed"),
+    }
 }
 
 /// After a `kronik restore`, records the system `AuditEvent` `restore`,

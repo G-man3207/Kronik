@@ -33,11 +33,13 @@ use kronik_core::error::{ApiError, ErrorCode};
 use kronik_core::ids::Lsn;
 use kronik_effects::foreign::{ForeignHost, ForeignSlot};
 use kronik_gateway::Gateway;
+use kronik_gateway::server::GracefulShutdown;
 use kronik_privacy::keystore::Keystore;
 use kronik_privacy::sealer::KeystoreSlot;
 use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
 use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
 
 use crate::cli::Mutation;
 use crate::config::Config;
@@ -1751,6 +1753,8 @@ pub struct Cluster {
     /// until the node takes it over.
     ownership: Ownership,
     ctx: Arc<Ctx>,
+    stop_shards: broadcast::Sender<()>,
+    _listener: AbortOnDrop<()>,
     /// Shard 0's files, from when this member leads it.
     files: OnceLock<snapshots::Files>,
 }
@@ -4882,11 +4886,11 @@ impl Cluster {
         .map_err(|e| anyhow!("starting cluster member {}: {e}", file.node))?;
         let _ = handler.member.set(member.clone());
         let serving = handler.clone();
-        tokio::spawn(async move {
+        let listener = AbortOnDrop(tokio::spawn(async move {
             if let Err(e) = transport::serve(listener, &id, serving, cluster_connections).await {
                 tracing::error!(error = %e, "the cluster listener stopped");
             }
-        });
+        }));
         tracing::info!(member = file.node, cluster = %file.cluster_id, listen = %listen, shards = file.shards, cluster_connections, "cluster member started");
         let code = kronik_sched::shared_code(&data, template.concurrency)
             .map_err(|e| anyhow!("the member's code store: {e}"))?;
@@ -4924,9 +4928,9 @@ impl Cluster {
             let ctx = ctx.clone();
             tokio::spawn(async move { ctx.follow_snapshots(s).await });
         }
+        let (stop_shards, _) = broadcast::channel(1);
         for s in 1..member.shards() {
-            let ctx = ctx.clone();
-            tokio::spawn(async move { ctx.supervise(s).await });
+            tokio::spawn(ctx.clone().supervise(s, stop_shards.subscribe()));
         }
         let c = ctx.clone();
         tokio::spawn(async move { c.coordinate().await });
@@ -4936,8 +4940,15 @@ impl Cluster {
             node,
             ownership,
             ctx,
+            stop_shards,
+            _listener: listener,
             files: OnceLock::new(),
         }))
+    }
+
+    pub async fn shutdown_shards(&self) {
+        let _ = self.stop_shards.send(());
+        self.stop_shards.closed().await;
     }
 
     /// The handle the node of shard 0 runs with.
@@ -4984,6 +4995,7 @@ impl Cluster {
         config: &Config,
         early: Option<&std::net::TcpListener>,
         max_connections: usize,
+        forwards: &GracefulShutdown,
     ) -> anyhow::Result<kronik_log::Replicated> {
         let early = early
             .map(std::net::TcpListener::try_clone)
@@ -5003,6 +5015,7 @@ impl Cluster {
             early,
             max_connections,
             config.connections.ping_timeout.0,
+            forwards,
         );
         tokio::pin!(front);
         loop {
@@ -5127,7 +5140,7 @@ impl Ctx {
     /// the log to the node's writer, the node copies shard 0's
     /// configuration and reports its epochs, and when the leadership goes
     /// the node stops as a crash would and the group opens again from disk.
-    async fn supervise(self: Arc<Self>, s: u32) {
+    async fn supervise(self: Arc<Self>, s: u32, mut stop: broadcast::Receiver<()>) {
         let mut synced = None;
         let mut follower_only = false;
         let mut refused: Option<(String, std::time::Instant)> = None;
@@ -5148,6 +5161,7 @@ impl Ctx {
             let status = loop {
                 tokio::select! {
                     biased;
+                    _ = stop.recv() => return,
                     status = &mut leads => break status,
                     () = tokio::time::sleep(Duration::from_secs(1)), if declined.is_some() => {
                         let written = std::fs::metadata(&report).and_then(|m| m.modified());
@@ -5174,6 +5188,7 @@ impl Ctx {
             let Some((_, sealer)) = synced.take_if(|(term, _)| *term == status.term) else {
                 tokio::select! {
                     biased;
+                    _ = stop.recv() => return,
                     _ = group.wait_for(|st| st.fatal.is_some() || st.term != status.term) => {}
                     sealer = self.sealer(s) => synced = Some((status.term, sealer)),
                 }
@@ -5264,26 +5279,43 @@ impl Ctx {
                 lsn = status.commit,
                 "leading the shard: its node runs"
             );
-            loop {
+            let stopping = loop {
                 tokio::select! {
                     biased;
-                    _ = group.wait_for(|st| st.fatal.is_some()) => break,
+                    _ = group.wait_for(|st| st.fatal.is_some()) => break false,
                     msg = node.wait_fatal() => {
                         tracing::warn!(shard = s, error = %msg, "a shard's node stopped");
-                        break;
+                        break false;
                     }
+                    Ok(()) = stop.recv() => break true,
                     () = tokio::time::sleep(Duration::from_millis(100)) => {
                         self.copy(s, &node).await;
                         self.report(s, &node).await;
                     }
                 }
-            }
+            };
             self.running.remove(s);
-            node.halt(format!("shard {s}'s leadership went"));
-            group.stop();
+            if stopping {
+                node.hub()
+                    .shutdown(self.template.connections.shutdown_grace)
+                    .await;
+                {
+                    let _permit = self.handle.snapshots.acquire().await;
+                    crate::serve::shutdown_snapshot(&node).await;
+                }
+                if let Err(e) = node.stop_native_execution() {
+                    tracing::warn!(shard = s, error = %e.message, "stopping the shard's native execution failed");
+                }
+            } else {
+                node.halt(format!("shard {s}'s leadership went"));
+                group.stop();
+            }
             scope.stop().await;
             // A pass that was in the middle of a file's deletion or copy.
             node.snapshots_idle().await;
+            if stopping {
+                return;
+            }
             drop(node);
             group.wait_for(|st| st.fatal.is_some()).await;
             self.discard_marked_state(s);
@@ -5625,6 +5657,7 @@ async fn follow(
     early: Option<std::net::TcpListener>,
     max_connections: usize,
     ping_timeout: Duration,
+    shutdown: &GracefulShutdown,
 ) -> anyhow::Result<()> {
     let gateway = Arc::new(gateway);
     let listener = match early {
@@ -5643,6 +5676,7 @@ async fn follow(
         max_connections,
         &gateway.config.trusted_proxies,
         ping_timeout,
+        shutdown,
         move |req, peer| forward(follower.clone(), req, peer),
     )
     .await
@@ -9467,19 +9501,23 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
-        let front = tokio::spawn(follow(
-            FollowerGateway {
-                member,
-                env: Env::real(tokio::runtime::Handle::current()),
-                config,
-                tls: None,
-                key: [7; 32],
-            },
-            addr,
-            Some(listener),
-            max_connections,
-            Duration::from_secs(1),
-        ));
+        let front = tokio::spawn(async move {
+            follow(
+                FollowerGateway {
+                    member,
+                    env: Env::real(tokio::runtime::Handle::current()),
+                    config,
+                    tls: None,
+                    key: [7; 32],
+                },
+                addr,
+                Some(listener),
+                max_connections,
+                Duration::from_secs(1),
+                &GracefulShutdown::new(),
+            )
+            .await
+        });
         (addr, front)
     }
 

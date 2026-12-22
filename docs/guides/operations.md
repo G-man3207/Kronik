@@ -919,7 +919,7 @@ transport settings: replay never reads them.
 | `ping_timeout` | `"30s"` | A WebSocket that answers nothing within this after a ping is closed with `ping-timeout` (1001). A WebSocket or SSE client that takes no frame for this long is closed as a slow consumer (1008), and any gateway connection whose client takes no bytes for this long is dropped |
 | `sse_heartbeat` | `"15s"` | An SSE stream gets a `: keep-alive` comment this often |
 | `close_timeout` | `"5s"` | How long a close waits for the client's close frame |
-| `shutdown_grace` | `"2s"` | On SIGTERM every WebSocket gets the close code 1012 `kronik: restart`; the daemon waits this long for the writers |
+| `shutdown_grace` | `"2s"` | On SIGTERM every WebSocket gets the close code 1012 `kronik: restart`; the daemon waits this long for the writers. A cluster member following shard 0 gives forwarded gateway requests this long to finish |
 
 An SSE stream does not hold one of `[gateway]`'s HTTP connections: it
 counts against these caps, and its TCP connection ends with it. A failed
@@ -2322,6 +2322,13 @@ Drain a member before you reboot or repair its host (M17). Stopping a member
 that leads leaves each of its shards without a leader for an election. A
 drain hands them over first, and the member keeps its id, data and votes: do
 not use `kronik cluster leave` for it, which retires the id for good.
+
+`systemctl stop`, SIGTERM and Ctrl-C stop the member even when it follows
+shard 0. Its forwarding gateway stops accepting connections and gives
+requests in progress up to `[connections] shutdown_grace` to finish. The
+member takes a shutdown snapshot of each shard it leads that has changed
+since its last snapshot. This does not transfer leadership: drain first
+and keep a majority available so the snapshots can commit.
 
 1. Check that the cluster can do without the member. Each shard needs a
    majority of its voters: one of three voters may be away, and none of two.

@@ -20,6 +20,12 @@ until the v1.0 compatibility promise takes effect.
   takes both from the same file and reports a missing or invalid selected
   file instead of falling back to the installed daemon.
 
+- **A cluster member that follows shard 0 now handles SIGTERM (#2447).**
+  `systemctl stop` used to kill the process without a shutdown. The member
+  now stops accepting gateway connections, gives requests in progress time
+  to finish and takes shutdown snapshots of the shards it leads. Ctrl-C
+  follows the same path.
+
 ## v0.7.0 — 2026-12-22
 
 "Controllable from outside", v0.7 of the build brief. The maintainers
