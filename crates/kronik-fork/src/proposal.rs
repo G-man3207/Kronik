@@ -1742,7 +1742,7 @@ impl Proposals {
             ));
         }
         self.node.check_set_routes(&kinds)?;
-        let id = format!("p-{}", &random_id(self.node.env())[..12]);
+        let id = format!("p-{}", &random_id(self.node.env())?[..12]);
         let workers = self.replay_workers(req.workers);
         Ok(Prepared {
             id,
@@ -2701,7 +2701,7 @@ impl Proposals {
                     }
                     n
                 }
-                None => format!("f-{}", &random_id(this.node.env())[..12]),
+                None => format!("f-{}", &random_id(this.node.env())?[..12]),
             };
             let mut entries = this.entries.lock().await;
             if entries.by_id.contains_key(&name) {
@@ -2920,7 +2920,7 @@ impl Proposals {
                     ));
                 }
                 let env = this.node.env();
-                let root = random_id(env);
+                let root = random_id(env)?;
                 let time = env.clock.wall_ms();
                 let live = this
                     .continuous_for(&name, entry, &actor.kind, authority.clone())

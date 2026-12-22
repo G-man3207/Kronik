@@ -347,6 +347,14 @@ impl StateView for ForkState {
 }
 
 #[cfg(test)]
+pub(crate) fn fill(byte: u8) -> impl Fn(&mut [u8]) -> Result<(), kronik_core::env::EntropyError> {
+    move |buf| {
+        buf.fill(byte);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -476,9 +484,7 @@ mod tests {
         };
         let write = |key: &str, value: &[u8]| {
             let mut v = pb::Sealable::new_plain(Some("user:1".into()), value.to_vec());
-            sealer
-                .seal_value(&mut v, &|b: &mut [u8]| b.fill(3), 1)
-                .unwrap();
+            sealer.seal_value(&mut v, &fill(3), 1).unwrap();
             pb::StateWrite {
                 key: key.into(),
                 op: pb::StateOp::Set as i32,
@@ -768,9 +774,7 @@ mod tests {
             .iter()
             .map(|(subject, cs)| {
                 let mut value = pb::Sealable::new_plain(subject.clone(), cs.clone());
-                sealer
-                    .seal_value(&mut value, &|b: &mut [u8]| b.fill(3), 2)
-                    .unwrap();
+                sealer.seal_value(&mut value, &fill(3), 2).unwrap();
                 pb::SqlChangeset {
                     changeset: Some(value),
                 }

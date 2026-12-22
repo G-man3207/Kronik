@@ -376,7 +376,14 @@ mod tests {
             )]),
         );
         sealer
-            .seal_value(&mut request, &|b: &mut [u8]| b.fill(3), 1)
+            .seal_value(
+                &mut request,
+                &|b| {
+                    b.fill(3);
+                    Ok(())
+                },
+                1,
+            )
             .unwrap();
         assert!(matches!(
             request.value,

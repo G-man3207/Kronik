@@ -400,7 +400,7 @@ impl Proposals {
             }
         }
         let head = self.node.applied_lsn();
-        let id = format!("{ID_PREFIX}{}", &random_id(self.node.env())[..12]);
+        let id = format!("{ID_PREFIX}{}", &random_id(self.node.env())?[..12]);
         let options = DiffOptions {
             mode: diff::Mode::Continuous,
             stubs: p.options.stubs.clone(),
@@ -691,7 +691,7 @@ impl Proposals {
     ) -> Result<TurnResult, ApiError> {
         let served = self.served(id)?;
         let env = self.node.env();
-        let key = causal::root(format!("{PREVIEW_ROOT}{}", random_id(env)));
+        let key = causal::root(format!("{PREVIEW_ROOT}{}", random_id(env)?));
         // shortcut: one request at a time per preview (its own lock); turns
         // in parallel on one fork's state if a preview takes real traffic.
         let mut entry = served.state.lock().await;

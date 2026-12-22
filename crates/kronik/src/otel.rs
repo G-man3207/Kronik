@@ -40,19 +40,6 @@ pub async fn start(
         None if on => node.applied_lsn(),
         None => 0,
     };
-    if on && saved.is_none() {
-        let owned = cursors.clone();
-        let entry = Entry {
-            lsn: cursor,
-            ..Entry::default()
-        };
-        node.authorized_effect(original.clone(), move || async move {
-            Ok(owned.save(TRACES, entry).await)
-        })
-        .await
-        .context("admitting the first trace cursor")?
-        .context("saving the first trace cursor")?;
-    }
     let sink_name = endpoint
         .map(kronik_otel::http::scheme_host)
         .unwrap_or_default();
@@ -64,8 +51,21 @@ pub async fn start(
         kronik_otel::http::env_headers(otel.headers_env.as_deref()).map_err(anyhow::Error::msg)?;
     let env = node.env().clone();
     if on {
-        let random = || env.random_bytes();
-        let hasher = KeyHasher::open(node.sealer().clone(), data_dir, random)?;
+        original.check()?;
+        let hasher = KeyHasher::open(node.sealer().clone(), data_dir, || env.random_bytes())?;
+        if saved.is_none() {
+            let owned = cursors.clone();
+            let entry = Entry {
+                lsn: cursor,
+                ..Entry::default()
+            };
+            node.authorized_effect(original.clone(), move || async move {
+                Ok(owned.save(TRACES, entry).await)
+            })
+            .await
+            .context("admitting the first trace cursor")?
+            .context("saving the first trace cursor")?;
+        }
         let settings = Settings {
             endpoint: endpoint.to_owned(),
             headers: headers.clone(),

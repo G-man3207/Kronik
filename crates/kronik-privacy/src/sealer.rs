@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use zeroize::{Zeroize, Zeroizing};
 
-use kronik_core::env::Clock;
+use kronik_core::env::{Clock, EntropyError};
 use kronik_core::sync::lock;
 use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
@@ -310,7 +310,7 @@ pub fn is_tombstone(s: &pb::Sealable, version: u32) -> bool {
     )
 }
 
-pub type Fill<'a> = &'a dyn Fn(&mut [u8]);
+pub type Fill<'a> = &'a dyn Fn(&mut [u8]) -> Result<(), EntropyError>;
 
 /// The context of the key derived from a subject key to key the identities
 /// of the subject's blobs (ADR 0118 §1).
@@ -618,8 +618,8 @@ impl Sealer {
     ) -> Result<SubjectKey, PrivacyError> {
         let mut fresh = Zeroizing::new([0u8; 32]);
         let mut nonce = [0u8; 24];
-        fill(&mut fresh[..]);
-        fill(&mut nonce);
+        fill(&mut fresh[..])?;
+        fill(&mut nonce)?;
         let (revision, key) = match ks.sealing_key_at_revision(subject, *fresh, nonce, wall_ms) {
             Ok(found) => found,
             Err(error) => {
@@ -736,9 +736,7 @@ impl Sealer {
             return Ok(Some(keys));
         }
         if !self.has_keystore() || !self.is_on() {
-            return Sealer::plain()
-                .blob_keys(subject, &|bytes: &mut [u8]| bytes.fill(0), 0)
-                .map(Some);
+            return Sealer::plain().existing_blob_keys(subject);
         }
         if self.erasure_floor(subject)?.is_some() {
             return Ok(None);
@@ -766,8 +764,8 @@ impl Sealer {
         }
         let mut fresh = Zeroizing::new([0u8; 32]);
         let mut nonce = [0u8; 24];
-        fill(&mut fresh[..]);
-        fill(&mut nonce);
+        fill(&mut fresh[..])?;
+        fill(&mut nonce)?;
         let (revision, key) = match ks.identity_key_at_revision(subject, *fresh, nonce, wall_ms) {
             Ok(found) => found,
             Err(error) => {
@@ -831,7 +829,7 @@ impl Sealer {
         };
         let key = self.sealing_key(&ks, subject, fill, wall_ms)?;
         let mut nonce = [0u8; 24];
-        fill(&mut nonce);
+        fill(&mut nonce)?;
         let sealed = seal(subject, &key, nonce, plain)?;
         let previous = s.value.replace(pb::sealable::Value::Sealed(pb::Sealed {
             key_version: sealed.key_version,
@@ -993,7 +991,7 @@ impl Sealer {
         };
         let key = self.sealing_key(&ks, &subject, fill, wall_ms)?;
         let mut nonce = [0u8; 24];
-        fill(&mut nonce);
+        fill(&mut nonce)?;
         let sealed = seal(&subject, &key, nonce, plain)?;
         let previous = s.value.replace(pb::sealable::Value::Sealed(pb::Sealed {
             key_version: sealed.key_version,
@@ -1212,6 +1210,14 @@ impl Sealer {
 }
 
 #[cfg(test)]
+pub(crate) fn fill(byte: u8) -> impl Fn(&mut [u8]) -> Result<(), EntropyError> {
+    move |bytes| {
+        bytes.fill(byte);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::MasterKey;
@@ -1222,11 +1228,12 @@ mod tests {
         Sealer::new(Keystore::open_owned(&owner, &master).unwrap())
     }
 
-    fn counter_fill() -> impl Fn(&mut [u8]) {
+    fn counter_fill() -> impl Fn(&mut [u8]) -> Result<(), EntropyError> {
         let n = std::sync::atomic::AtomicU8::new(1);
         move |b: &mut [u8]| {
             let x = n.fetch_add(1, Ordering::Relaxed);
             b.fill(x);
+            Ok(())
         }
     }
 
@@ -1379,10 +1386,7 @@ mod tests {
         use kronik_blob::KeyAccess as _;
         let master = MasterKey::from_bytes([1; 32]).unwrap();
         let own = Sealer::new(Arc::new(Keystore::open_memory(&master).unwrap()));
-        let version = own
-            .blob_keys("user:1", &|b: &mut [u8]| b.fill(3), 1)
-            .unwrap()
-            .key_version;
+        let version = own.blob_keys("user:1", &fill(3), 1).unwrap().key_version;
         own.erase("user:1", 2).unwrap();
         let slot = Arc::new(KeystoreSlot::default());
         let shard = Sealer::shared(slot.clone());
@@ -1824,10 +1828,6 @@ mod blob_key_tests {
 
     fn sealer() -> Sealer {
         Sealer::new(Arc::new(Keystore::open_memory(&master()).unwrap()))
-    }
-
-    fn fill(byte: u8) -> impl Fn(&mut [u8]) {
-        move |b: &mut [u8]| b.fill(byte)
     }
 
     fn found(answer: KeyAnswer) -> Zeroizing<[u8; 32]> {

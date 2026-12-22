@@ -636,7 +636,15 @@ impl Node {
         );
         let connection = connection_event(Some(&job.input));
         let gateway = match connection {
-            Some((_, ConnectionEvent::Open)) => self.hub.session().to_owned(),
+            Some((_, ConnectionEvent::Open)) => match self.hub.session() {
+                Ok(session) => session.to_owned(),
+                Err(error) => {
+                    if let Some(reply) = job.reply {
+                        let _ = reply.send(Err(error));
+                    }
+                    return;
+                }
+            },
             _ => String::new(),
         };
         // An operator's message runs there for its caller, whom that shard

@@ -180,9 +180,12 @@ impl From<Stats> for LiveStats {
 impl Hub {
     /// This hub's name among the gateways that hold a cluster's
     /// connections, one after the other.
-    pub fn session(&self) -> &str {
-        self.session
-            .get_or_init(|| kronik_core::ids::random_id(&self.env))
+    pub fn session(&self) -> Result<&str, ApiError> {
+        if let Some(session) = self.session.get() {
+            return Ok(session);
+        }
+        let session = kronik_core::ids::random_id(&self.env)?;
+        Ok(self.session.get_or_init(|| session))
     }
 
     /// The owner of `conn`, while this node holds it.
@@ -202,14 +205,14 @@ impl Hub {
     }
 
     /// Answers a shard's node about the connections of its actors.
-    pub async fn answer(&self, call: GatewayCall) -> GatewayAnswer {
+    pub async fn answer(&self, call: GatewayCall) -> Result<GatewayAnswer, ApiError> {
         let mut out = GatewayAnswer {
-            session: self.session().to_owned(),
+            session: self.session()?.to_owned(),
             ..GatewayAnswer::default()
         };
         if !call.session.is_empty() && call.session != out.session {
             out.stale = true;
-            return out;
+            return Ok(out);
         }
         match call.ask {
             Some(Ask::Held(ids)) => out.held = self.held(&ids.connections),
@@ -242,7 +245,7 @@ impl Hub {
             }
             None => {}
         }
-        out
+        Ok(out)
     }
 
     fn held(&self, ids: &[String]) -> Vec<Held> {

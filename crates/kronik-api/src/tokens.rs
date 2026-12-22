@@ -537,7 +537,7 @@ impl TokenStore {
         self.insert_prepared(meta, secret, digest)
     }
 
-    fn preview_create(
+    pub(super) fn preview_create(
         &self,
         name: &str,
         scopes: BTreeSet<Scope>,

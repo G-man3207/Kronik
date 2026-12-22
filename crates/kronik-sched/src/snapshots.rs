@@ -1368,7 +1368,7 @@ impl Node {
         }
         let tmp = root.join(format!(
             ".tmp-{}",
-            kronik_core::ids::hex(&self.env.random_bytes::<8>())
+            kronik_core::ids::hex(&self.env.random_bytes::<8>()?)
         ));
         let (manifest, bytes) = match self.write_snapshot(&storage, &branch, &tmp, reason) {
             Ok(done) => done,

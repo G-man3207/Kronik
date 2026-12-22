@@ -36,6 +36,8 @@ use key_memory::ProtectedKey;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PrivacyError {
+    #[error(transparent)]
+    Entropy(#[from] kronik_core::env::EntropyError),
     #[error("secret store: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("master key file {path}: {source}")]

@@ -880,7 +880,7 @@ async fn adopt_names_a_received_file_as_it_is() {
     );
     for meta in [&plain, &sealed] {
         let sent = std::fs::read(object(from_dir.path(), meta)).unwrap();
-        let part = store.part_path();
+        let part = store.part_path().unwrap();
         std::fs::write(&part, &sent).unwrap();
         assert!(store.adopt(Some(&part), meta, &lease).await.unwrap());
         store
@@ -890,7 +890,7 @@ async fn adopt_names_a_received_file_as_it_is() {
         assert!(!part.exists());
         assert!(std::fs::read(object(dir.path(), meta)).unwrap() == sent);
         assert!(store.leases().is_leased(&meta.id));
-        let again = store.part_path();
+        let again = store.part_path().unwrap();
         std::fs::write(&again, &sent).unwrap();
         assert!(store.adopt(Some(&again), meta, &lease).await.unwrap());
         assert!(!again.exists());
@@ -901,7 +901,7 @@ async fn adopt_names_a_received_file_as_it_is() {
     assert!(store.adopt(None, &plain, &claim).await.unwrap());
     assert!(store.leases().is_leased(&plain.id));
     let other = put(&from, None, &content(33, 10), usize::MAX).await;
-    let part = store.part_path();
+    let part = store.part_path().unwrap();
     std::fs::write(
         &part,
         std::fs::read(object(from_dir.path(), &other)).unwrap(),

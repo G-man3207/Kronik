@@ -249,7 +249,7 @@ fn stage(env: &Env, out: &Path) -> Result<RemoveDirOnDrop, String> {
     let parent = out
         .parent()
         .ok_or_else(|| error("disk has no parent directory"))?;
-    let token = env.random_bytes::<16>();
+    let token = env.random_bytes::<16>().map_err(error)?;
     let path = parent.join(format!(".microvm-{:032x}", u128::from_le_bytes(token)));
     fs::create_dir(&path).map_err(error)?;
     fs::set_permissions(&path, Permissions::from_mode(0o700)).map_err(error)?;
@@ -492,7 +492,7 @@ pub(crate) async fn data(
         out,
         reserve,
         Some((uid, gid)),
-        u128::from_be_bytes(env.random_bytes()),
+        u128::from_be_bytes(env.random_bytes().map_err(error)?),
     )
     .await
 }

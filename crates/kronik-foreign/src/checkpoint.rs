@@ -992,7 +992,7 @@ mod tests {
             name: "echo".into(),
             ..Default::default()
         };
-        let a = crate::supervisor::Actor::new(&f.ctx, decl, runtime, None);
+        let a = crate::supervisor::Actor::new(&f.ctx, decl, runtime, None).unwrap();
         let tmp = f.checkpoints_dir("echo").join(".tmp-x");
         let id = container_id("echo");
 
@@ -1061,7 +1061,7 @@ mod tests {
             memory_bytes: 100,
             ..Default::default()
         };
-        let a = crate::supervisor::Actor::new(&f.ctx, decl, runtime, None);
+        let a = crate::supervisor::Actor::new(&f.ctx, decl, runtime, None).unwrap();
         *lock(&a.spec) = b"{}".to_vec();
         let tmp = f.checkpoints_dir("echo").join(".tmp-x");
         let id = container_id("echo");
@@ -1152,7 +1152,7 @@ mod tests {
             memory_bytes: 100,
             ..Default::default()
         };
-        let a = crate::supervisor::Actor::new(&f.ctx, decl, runtime, None);
+        let a = crate::supervisor::Actor::new(&f.ctx, decl, runtime, None).unwrap();
         *lock(&a.spec) = b"{}".to_vec();
         let tmp = f.checkpoints_dir("echo").join(".tmp-x");
         let id = container_id("echo");

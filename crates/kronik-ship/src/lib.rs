@@ -1649,8 +1649,18 @@ pub async fn ship_loop(
             ),
         }
         drop(live);
-        let mut nonce = [0u8; 24];
-        env.entropy.fill(&mut nonce);
+        let nonce = match env.random_bytes() {
+            Ok(nonce) => nonce,
+            Err(error) => {
+                tracing::warn!(
+                    code = "entropy",
+                    %error,
+                    "keystore backup failed; retrying next round"
+                );
+                env.clock.sleep(interval).await;
+                continue;
+            }
+        };
         let retention = Duration::from_millis(kronik_sched::keystore_retention_ms(&data));
         match ship_keystore(
             &env,

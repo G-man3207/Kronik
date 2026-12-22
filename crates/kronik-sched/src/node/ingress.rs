@@ -210,7 +210,7 @@ impl Node {
             let waiter = Arc::new(Waiter::default());
             let rx = self.start_root(
                 actor,
-                random_id(&self.env),
+                random_id(&self.env)?,
                 input(http),
                 subject,
                 OperationOrigin::Internal,
@@ -262,6 +262,7 @@ impl Node {
             }
         }
         let reservation = admit()?;
+        let root = random_id(&self.env)?;
         let waiter = Arc::new(Waiter::default());
         inflight.insert(
             entry.clone(),
@@ -271,13 +272,7 @@ impl Node {
             },
         );
         drop(inflight);
-        let rx = self.start_root(
-            actor,
-            random_id(&self.env),
-            input(http),
-            subject,
-            OperationOrigin::Internal,
-        );
+        let rx = self.start_root(actor, root, input(http), subject, OperationOrigin::Internal);
         self.complete_later(rx, waiter.clone(), Some(entry), upload, Some(reservation));
         Ok(Ingress::Started(waiter))
     }

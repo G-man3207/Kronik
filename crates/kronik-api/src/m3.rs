@@ -1166,7 +1166,15 @@ mod tests {
         );
         let mut sealed = plain.clone();
         sealer
-            .reseal_value(&mut sealed, None, &|b| b.fill(11), 1)
+            .reseal_value(
+                &mut sealed,
+                None,
+                &|b| {
+                    b.fill(11);
+                    Ok(())
+                },
+                1,
+            )
             .unwrap();
         assert!(!sealer.is_on());
         assert!(matches!(sealed.value, Some(pb::sealable::Value::Sealed(_))));
@@ -1220,7 +1228,15 @@ mod tests {
             br#"{"issuer":"https://attacker.example","subject":"reviewer"}"#,
         );
         sealer
-            .reseal_value(&mut spoof, None, &|b| b.fill(12), 2)
+            .reseal_value(
+                &mut spoof,
+                None,
+                &|b| {
+                    b.fill(12);
+                    Ok(())
+                },
+                2,
+            )
             .unwrap();
         assert!(project_approval_identity(&sealer, Some(&spoof), &owner, true).is_err());
         let public = ReviewedApproval {

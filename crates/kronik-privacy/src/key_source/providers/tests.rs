@@ -1,7 +1,7 @@
 use super::*;
 use kronik_core::env::{
-    BoxFuture, Clock, EntropySource, File, Fs, HttpResponse, Net, NetError, Process, ProcessRunner,
-    ProcessSpec, Spawner,
+    BoxFuture, Clock, EntropyError, EntropySource, File, Fs, HttpResponse, Net, NetError, Process,
+    ProcessRunner, ProcessSpec, Spawner,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
@@ -127,8 +127,9 @@ impl Clock for Harness {
     }
 }
 impl EntropySource for Harness {
-    fn fill(&self, b: &mut [u8]) {
+    fn fill(&self, b: &mut [u8]) -> Result<(), EntropyError> {
         b.fill(7);
+        Ok(())
     }
 }
 impl Spawner for Harness {

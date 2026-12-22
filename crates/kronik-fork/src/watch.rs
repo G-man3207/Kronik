@@ -689,7 +689,7 @@ impl Watches {
             (t, wall) => t.unwrap_or(0).max(wall),
         };
         let mut w = Watch {
-            id: format!("w-{}", &random_id(env)[..12]),
+            id: format!("w-{}", &random_id(env)?[..12]),
             epoch,
             deployment_lsn: lsn,
             for_ms,

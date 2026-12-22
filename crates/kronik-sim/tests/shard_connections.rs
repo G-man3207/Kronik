@@ -213,7 +213,7 @@ impl ClusterLink for Link {
             // Over the wire, as the cluster port takes it.
             let call = GatewayCall::decode(call.encode_to_vec().as_slice()).unwrap();
             Box::pin(async move {
-                let answer = node.hub().answer(call).await.encode_to_vec();
+                let answer = node.hub().answer(call).await.unwrap().encode_to_vec();
                 GatewayAnswer::decode(answer.as_slice()).unwrap()
             })
         })

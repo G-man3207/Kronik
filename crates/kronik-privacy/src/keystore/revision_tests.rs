@@ -50,8 +50,9 @@ impl Pair {
             _dir: dir,
         }
     }
-    fn fill(&self, bytes: &mut [u8]) {
+    fn fill(&self, bytes: &mut [u8]) -> Result<(), kronik_core::env::EntropyError> {
         bytes.fill(self.entropy.fetch_add(1, Ordering::Relaxed));
+        Ok(())
     }
     fn seal(&self, sealer: &Sealer, bytes: &[u8]) -> pb::Sealable {
         let mut value = plain(bytes);

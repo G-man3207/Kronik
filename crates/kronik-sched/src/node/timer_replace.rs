@@ -1064,6 +1064,42 @@ async fn a_rebase_reload_restores_a_held_compensation_with_its_original_lsn() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn entropy_failure_keeps_a_durable_input_ahead_of_the_next_one() {
+    for due in [110, 150] {
+        let dir = tempfile::tempdir().unwrap();
+        let (env, fault) = crate::test_support::entropy_fault();
+        let node = start_local(env, dir.path(), NodeConfig::default())
+            .await
+            .unwrap();
+        node.deploy(
+            &std::fs::read(COUNTER).unwrap(),
+            audit(),
+            false,
+            node.local_operator_authority().unwrap(),
+        )
+        .await
+        .unwrap();
+        let drain = node.drain(Duration::from_secs(5)).await.unwrap();
+        node.commit(sending("sender", "a", 100, 120)).await.unwrap();
+        let timer = schedule(7, due, "increment", "");
+        node.commit(turn("schedule", "a", 101, vec![timer]))
+            .await
+            .unwrap();
+        node.reload_after_rebase().unwrap();
+        fault.size.store(32, Ordering::SeqCst);
+        drop(drain);
+        until(&node, "both inputs processed", || node.actors_idle()).await;
+        assert_eq!(fault.size.load(Ordering::SeqCst), 0);
+        let expected = if due < 120 {
+            ["timer", "message"]
+        } else {
+            ["message", "timer"]
+        };
+        assert_eq!(ran(&node, "a").await, expected);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn an_unreadable_mailbox_head_stops_delivery_before_the_next_message() {
     let dir = tempfile::tempdir().unwrap();
     let node = start_local(env(), dir.path(), NodeConfig::default())

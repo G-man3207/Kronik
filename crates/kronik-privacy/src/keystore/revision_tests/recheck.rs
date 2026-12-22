@@ -1,5 +1,5 @@
 use super::*;
-use crate::sealer::{KeystoreSlot, RECHECK};
+use crate::sealer::{KeystoreSlot, RECHECK, fill};
 use kronik_core::env::{BoxFuture, Clock};
 use std::sync::Mutex;
 
@@ -118,8 +118,7 @@ fn a_clocked_shard_sealer_reads_a_new_keystore_copy_at_once() {
     let own = Sealer::new(Arc::new(Keystore::open_memory(&master).unwrap()));
     own.set_on(true);
     let mut value = plain(b"erased on shard 0");
-    own.seal_value(&mut value, &|bytes| bytes.fill(3), 1)
-        .unwrap();
+    own.seal_value(&mut value, &fill(3), 1).unwrap();
     let copy = || {
         let backup = own.keystore().unwrap().export_backup([9; 24]).unwrap();
         Arc::new(Keystore::copy_of_backup(&master, &backup).unwrap())

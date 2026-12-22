@@ -8,6 +8,7 @@ use std::io::{self, Read as _, Write as _};
 use std::path::Path;
 use std::sync::Arc;
 
+use kronik_core::env::EntropyError;
 use kronik_privacy::keystore::keyed_hash;
 use kronik_privacy::owned_tree::Dir;
 use kronik_privacy::sealer::Sealer;
@@ -32,29 +33,24 @@ impl KeyHasher {
     pub fn open(
         sealer: Arc<Sealer>,
         data_dir: &Path,
-        random: impl FnOnce() -> [u8; 32],
+        random: impl FnOnce() -> Result<[u8; 32], EntropyError>,
     ) -> io::Result<KeyHasher> {
         if sealer.keyed_hash(KEY_HASH_PURPOSE, &[]).is_some() {
             return Ok(KeyHasher::Master(sealer));
         }
         let dir = Dir::open(data_dir)?;
         let name = OsStr::new(LOCAL_KEY_FILE);
-        match dir.create_file(name, 0o600) {
-            Ok(mut f) => {
-                let key = random();
-                f.write_all(&key)?;
-                f.sync_all()?;
-                dir.sync()?;
-                Ok(KeyHasher::Local(key))
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                dir.private_file(name)?;
-                let mut key = [0; 32];
-                dir.open_regular(name, u64::MAX)?.read_exact(&mut key)?;
-                Ok(KeyHasher::Local(key))
-            }
-            Err(e) => Err(e),
+        if dir.private_file(name)? {
+            let mut key = [0; 32];
+            dir.open_regular(name, u64::MAX)?.read_exact(&mut key)?;
+            return Ok(KeyHasher::Local(key));
         }
+        let key = random()?;
+        let mut f = dir.create_file(name, 0o600)?;
+        f.write_all(&key)?;
+        f.sync_all()?;
+        dir.sync()?;
+        Ok(KeyHasher::Local(key))
     }
 
     /// `kh:<12 hex>` of `[kind, key]`.
@@ -85,8 +81,10 @@ mod tests {
     fn without_a_master_key_the_local_key_is_created_once_and_kept() {
         let dir = tempfile::tempdir().unwrap();
         let sealer = Arc::new(Sealer::plain());
-        let a = KeyHasher::open(sealer.clone(), dir.path(), || [7; 32]).unwrap();
-        let b = KeyHasher::open(sealer, dir.path(), || [9; 32]).unwrap();
+        assert!(KeyHasher::open(sealer.clone(), dir.path(), || Err(EntropyError)).is_err());
+        assert!(!dir.path().join(LOCAL_KEY_FILE).exists());
+        let a = KeyHasher::open(sealer.clone(), dir.path(), || Ok([7; 32])).unwrap();
+        let b = KeyHasher::open(sealer, dir.path(), || Err(EntropyError)).unwrap();
         let label = a.label("counter", "carol@example.com");
         assert_eq!(label, b.label("counter", "carol@example.com"));
         assert!(label.starts_with("kh:") && label.len() == 15, "{label}");
@@ -107,7 +105,7 @@ mod tests {
         let chmod =
             |path, mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
         let refused = |says: &str| {
-            let opened = KeyHasher::open(Arc::new(Sealer::plain()), dir.path(), || [9; 32]);
+            let opened = KeyHasher::open(Arc::new(Sealer::plain()), dir.path(), || Ok([9; 32]));
             let error = opened.err().unwrap_or_else(|| panic!("opened: {says}"));
             let error = error.to_string();
             assert!(

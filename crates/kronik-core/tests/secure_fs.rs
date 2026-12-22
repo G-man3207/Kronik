@@ -12,8 +12,7 @@ struct PrivateDirectory(std::path::PathBuf);
 
 impl PrivateDirectory {
     fn new(env: &Env) -> Self {
-        let mut random = [0; 16];
-        env.entropy.fill(&mut random);
+        let random = env.random_bytes().unwrap();
         let path =
             std::env::temp_dir().join(format!("kronik-secure-{:x}", u128::from_le_bytes(random)));
         std::fs::create_dir(&path).unwrap();

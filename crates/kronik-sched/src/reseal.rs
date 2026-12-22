@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use kronik_core::env::Env;
 use kronik_core::error::{ApiError, ErrorCode};
 use kronik_core::ids::Lsn;
-use kronik_privacy::sealer::{ResealOp, Sealer};
+use kronik_privacy::sealer::{Fill, ResealOp, Sealer};
 use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
 use serde::{Deserialize, Serialize};
@@ -281,7 +281,7 @@ fn reseal_record(
     sealer: &Sealer,
     record: &mut Record,
     erased: &HashMap<String, u32>,
-    fill: &dyn Fn(&mut [u8]),
+    fill: Fill<'_>,
     wall_ms: u64,
 ) -> Result<(u64, u64), String> {
     // Do this even if all the Sealables are already sealed or tombstones.
@@ -301,7 +301,7 @@ fn reseal_record(
             return;
         }
         let ver = s.subject.as_ref().and_then(|sub| erased.get(sub).copied());
-        match sealer.reseal_value(s, ver, &fill, wall_ms) {
+        match sealer.reseal_value(s, ver, fill, wall_ms) {
             Ok(ResealOp::Sealed) => sealed += 1,
             Ok(ResealOp::Tombstone) => tombs += 1,
             Ok(ResealOp::Unchanged) => {}
@@ -459,7 +459,12 @@ impl Node {
                         };
                         match erased.get(subject).copied() {
                             Some(version) => {
-                                let _ = self.sealer().reseal_value(s, Some(version), &|_| {}, 0);
+                                let _ = self.sealer().reseal_value(
+                                    s,
+                                    Some(version),
+                                    &|b| self.env.entropy.fill(b),
+                                    0,
+                                );
                             }
                             None => plain |= matches!(s.value, Some(pb::sealable::Value::Plain(_))),
                         }

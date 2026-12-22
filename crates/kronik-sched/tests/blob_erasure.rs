@@ -23,6 +23,11 @@ use kronik_sched::{BlobsConfig, INGRESS_HASH_VERSION, Ingress, NodeConfig, TurnR
 
 const MEDIA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/guests/media.wasm");
 
+fn fill(bytes: &mut [u8]) -> Result<(), kronik_core::env::EntropyError> {
+    bytes.fill(7);
+    Ok(())
+}
+
 fn start(dir: &Path) -> Proc {
     start_in(dir, pb::PrivacyState::On)
 }
@@ -425,7 +430,6 @@ fn a_blob_first_referenced_after_its_erasure_is_deleted_when_the_record_applies(
     let dir = tempfile::tempdir().unwrap();
     let p = start(dir.path());
     let store = p.node.blob_store().unwrap().clone();
-    let fill = |bytes: &mut [u8]| bytes.fill(7);
     let keys = p.node.sealer().blob_keys("user:1", &fill, 0).unwrap();
     // Spooled as the gateway does, under an upload lease.
     let (blob, lease) = p.rt.block_on(async {
@@ -526,11 +530,7 @@ fn the_first_pass_after_an_erasure_deletes_the_subjects_loose_plain_files() {
     let discarded = p.run("write-discard", "size=200000", "user:1");
     assert!(discarded.committed(), "{discarded:?}");
     let store = p.node.blob_store().unwrap().clone();
-    let keys = p
-        .node
-        .sealer()
-        .blob_keys("user:1", &|bytes: &mut [u8]| bytes.fill(7), 0)
-        .unwrap();
+    let keys = p.node.sealer().blob_keys("user:1", &fill, 0).unwrap();
     let lease = store.leases().take("upload");
     let mut upload =
         p.rt.block_on(store.writer(Space::Main, Some(keys), u64::MAX, lease.clone()))
@@ -566,11 +566,7 @@ fn an_erasure_is_pending_until_the_collector_is_done_with_its_subjects_loose_fil
     let p = start(dir.path());
     p.write("user:1");
     let store = p.node.blob_store().unwrap().clone();
-    let keys = p
-        .node
-        .sealer()
-        .blob_keys("user:1", &|bytes: &mut [u8]| bytes.fill(7), 0)
-        .unwrap();
+    let keys = p.node.sealer().blob_keys("user:1", &fill, 0).unwrap();
     let mut writer =
         p.rt.block_on(store.writer(
             Space::Main,
@@ -647,11 +643,7 @@ fn a_failed_header_read_leaves_the_erasure_to_the_next_pass() {
         },
     );
     let store = p.node.blob_store().unwrap().clone();
-    let keys = p
-        .node
-        .sealer()
-        .blob_keys("user:1", &|bytes: &mut [u8]| bytes.fill(7), 0)
-        .unwrap();
+    let keys = p.node.sealer().blob_keys("user:1", &fill, 0).unwrap();
     let mut writer =
         p.rt.block_on(store.writer(
             Space::Main,
@@ -716,11 +708,7 @@ fn a_part_file_that_cannot_be_deleted_holds_the_erasure_back() {
     );
     let store = p.node.blob_store().unwrap().clone();
     let writer = || {
-        let keys = p
-            .node
-            .sealer()
-            .blob_keys("user:1", &|bytes: &mut [u8]| bytes.fill(7), 0)
-            .unwrap();
+        let keys = p.node.sealer().blob_keys("user:1", &fill, 0).unwrap();
         p.rt.block_on(store.writer(
             Space::Main,
             Some(keys),

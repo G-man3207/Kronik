@@ -368,7 +368,7 @@ where
         {
             continue;
         }
-        let part = Part(Some(store.part_path()));
+        let part = Part(Some(store.part_path().map_err(|e| failed(&meta, e))?));
         let own = store.root(&Space::Main);
         let local = roots(data)
             .into_iter()

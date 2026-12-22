@@ -195,7 +195,9 @@ pub trait Spawner: Send + Sync + 'static {
     fn spawn(&self, name: &'static str, fut: BoxFuture<'static, ()>);
     fn spawn_blocking(&self, name: &'static str, f: Box<dyn FnOnce() + Send + 'static>);
 }
-pub trait EntropySource: Send + Sync + 'static { fn fill(&self, buf: &mut [u8]); }
+pub trait EntropySource: Send + Sync + 'static {
+    fn fill(&self, buf: &mut [u8]) -> Result<(), EntropyError>;
+}
 pub trait Fs: Send + Sync + 'static {        // creation/rename/removal durable after sync_dir
     fn create_dir_all(&self, path: PathBuf) -> BoxFuture<'static, io::Result<()>>;
     fn open(&self, path: PathBuf, mode: OpenMode) -> BoxFuture<'static, io::Result<Arc<dyn File>>>;

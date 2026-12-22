@@ -116,7 +116,10 @@ impl Pool<'_> {
         F: Future<Output = Result<Vec<u8>, ReplayError>> + Send,
     {
         self.check()?;
-        self.env.entropy.fill(&mut request.attempt);
+        self.env
+            .entropy
+            .fill(&mut request.attempt)
+            .map_err(unavailable)?;
         let mut jobs = Vec::with_capacity(assignments.len());
         let mut replies = Vec::with_capacity(assignments.len());
         for (lane, shards) in assignments.iter().enumerate() {

@@ -128,7 +128,7 @@ fn fleet_error(error: FleetError) -> ApiError {
 fn enrollment_error(error: FleetError, spent: bool) -> ApiError {
     let code = match error {
         FleetError::Revoked => return fleet_error(error),
-        FleetError::Unavailable => ErrorCode::Unavailable,
+        FleetError::Unavailable | FleetError::Entropy(_) => ErrorCode::Unavailable,
         _ => ErrorCode::BadRequest,
     };
     let retry = if spent {
@@ -808,6 +808,12 @@ impl Fleet {
                     authority.clone(),
                 )
                 .await?;
+            let random = Zeroizing::new(
+                self.node
+                    .env()
+                    .random_bytes()
+                    .map_err(|e| enrollment_error(e.into(), false))?,
+            );
             let record = EnrollmentRecord::prepare(
                 self.node.env(),
                 &client,
@@ -833,7 +839,7 @@ impl Fleet {
                     &name,
                     scopes,
                     self.audit(token_id, &request.reason),
-                    false,
+                    random,
                     Some(tokens::FleetToken {
                         epoch: record.epoch,
                         request_id: record.request_id.clone(),
@@ -1352,7 +1358,8 @@ mod tests {
     use super::*;
     use crate::tokens::Change;
     use kronik_core::env::{
-        BoxFuture, EntropySource, Env, HttpRequest, HttpResponse, Net, NetError, TlsConfig,
+        BoxFuture, EntropyError, EntropySource, Env, HttpRequest, HttpResponse, Net, NetError,
+        TlsConfig,
     };
     use prost::bytes::Bytes;
     use std::sync::Mutex;
@@ -1535,9 +1542,9 @@ mod tests {
         count: Arc<AtomicUsize>,
     }
     impl EntropySource for CountEntropy {
-        fn fill(&self, bytes: &mut [u8]) {
+        fn fill(&self, bytes: &mut [u8]) -> Result<(), EntropyError> {
             self.count.fetch_add(1, Ordering::SeqCst);
-            self.source.fill(bytes);
+            self.source.fill(bytes)
         }
     }
 

@@ -24,6 +24,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
+use crate::error::{ApiError, ErrorCode};
+
 #[cfg(feature = "real")]
 pub mod real;
 
@@ -55,10 +57,27 @@ pub trait Spawner: Send + Sync + 'static {
     fn spawn_blocking(&self, name: &'static str, f: Box<dyn FnOnce() + Send + 'static>);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("OS entropy unavailable")]
+pub struct EntropyError;
+
+impl From<EntropyError> for ApiError {
+    fn from(error: EntropyError) -> Self {
+        Self::new(ErrorCode::Unavailable, error.to_string())
+    }
+}
+
+impl From<EntropyError> for io::Error {
+    fn from(error: EntropyError) -> Self {
+        Self::other(error)
+    }
+}
+
 /// Randomness that is *not* guest-visible by construction but feeds seeds,
 /// execution ids and tokens. Real: the OS CSPRNG. Simulated: the run seed.
 pub trait EntropySource: Send + Sync + 'static {
-    fn fill(&self, buf: &mut [u8]);
+    /// Only a successful fill makes the contents of `buf` usable.
+    fn fill(&self, buf: &mut [u8]) -> Result<(), EntropyError>;
     /// Deterministic PKCS#1 SHA-256 signature; RSA's internal blinding uses
     /// OS entropy only in the production environment, never in providers.
     fn sign_rs256(&self, _pkcs8: &[u8], _message: &[u8]) -> Result<Vec<u8>, String> {
@@ -561,10 +580,10 @@ impl Env {
         }
     }
 
-    pub fn random_bytes<const N: usize>(&self) -> [u8; N] {
+    pub fn random_bytes<const N: usize>(&self) -> Result<[u8; N], EntropyError> {
         let mut b = [0u8; N];
-        self.entropy.fill(&mut b);
-        b
+        self.entropy.fill(&mut b)?;
+        Ok(b)
     }
 }
 

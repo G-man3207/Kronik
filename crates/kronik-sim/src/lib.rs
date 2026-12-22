@@ -24,8 +24,8 @@ use std::time::Duration;
 use chacha20::ChaCha8Rng;
 use chacha20::rand_core::{Rng, SeedableRng};
 use kronik_core::env::{
-    BoxFuture, Clock, EntropySource, Process, ProcessRunner, ProcessSpec, SensitiveProcessRequest,
-    Spawner,
+    BoxFuture, Clock, EntropyError, EntropySource, Process, ProcessRunner, ProcessSpec,
+    SensitiveProcessRequest, Spawner,
 };
 
 use exec::{Handle, NodeId};
@@ -118,8 +118,9 @@ impl Spawner for SimSpawner {
 pub struct SimEntropy(pub SimRng);
 
 impl EntropySource for SimEntropy {
-    fn fill(&self, buf: &mut [u8]) {
+    fn fill(&self, buf: &mut [u8]) -> Result<(), EntropyError> {
         self.0.fill(buf);
+        Ok(())
     }
 }
 

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use kronik_core::env::{Env, Process};
+use kronik_core::env::{EntropyError, Env, Process};
 use kronik_core::sync::lock;
 use kronik_effects::foreign::{ForeignSecrets, SecretSource, Usage};
 use kronik_proto::log::v1 as pb;
@@ -374,14 +374,14 @@ impl Actor {
         decl: pb::ForeignActor,
         mut runtime: Runtime,
         secrets: Option<SecretSource>,
-    ) -> Arc<Actor> {
+    ) -> Result<Arc<Actor>, EntropyError> {
         let name = decl.name.clone();
         let port = u16::try_from(decl.port).unwrap_or(0);
         // An old checkpoint/stop must never address a removed-and-readded VM.
         let cgroup = if runtime.engine == crate::runtime::Engine::Firecracker {
             let id = format!(
                 "kronik-foreign-{:032x}",
-                u128::from_le_bytes(ctx.env.random_bytes())
+                u128::from_le_bytes(ctx.env.random_bytes()?)
             );
             runtime.root.push(&id);
             format!("{}/{}", ctx.cgroup_parent, id)
@@ -405,7 +405,7 @@ impl Actor {
                 cgroup: cgroup.clone(),
             },
         };
-        Arc::new(Actor {
+        Ok(Arc::new(Actor {
             decl,
             cgroup,
             dialer,
@@ -431,7 +431,7 @@ impl Actor {
             registered: AtomicBool::new(lock(&ctx.unlisted).contains(&runtime.root)),
             oom_kills: AtomicU64::new(0),
             runtime,
-        })
+        }))
     }
 
     pub fn name(&self) -> &str {
@@ -1506,7 +1506,7 @@ mod tests {
         let delete = format!("delete --force {}", container_id("echo"));
         let calls = || std::fs::read_to_string(&calls).unwrap_or_default();
         let deletes = |n: usize| format!("{delete}\n").repeat(n);
-        let a = Actor::new(&f.ctx, decl.clone(), runtime.clone(), None);
+        let a = Actor::new(&f.ctx, decl.clone(), runtime.clone(), None).unwrap();
         let error = async |a: &Arc<Actor>| start(&f.ctx, a).await.err().unwrap();
 
         // The exit of a run, whose start made the actor's directories.
@@ -1530,7 +1530,7 @@ mod tests {
         assert_eq!(calls(), deletes(4));
 
         lock(&f.ctx.unlisted).push(runtime.root.clone());
-        let b = Actor::new(&f.ctx, decl, runtime, None);
+        let b = Actor::new(&f.ctx, decl, runtime, None).unwrap();
         std::fs::write(&status, "1").unwrap();
         assert!(error(&b).await.contains("is still registered"));
         assert_eq!(calls(), deletes(5));
@@ -1561,7 +1561,7 @@ mod tests {
             memory_bytes: 256 << 20,
             ..pb::ForeignActor::default()
         };
-        let a = Actor::new(ctx, decl.clone(), runtime.clone(), None);
+        let a = Actor::new(ctx, decl.clone(), runtime.clone(), None).unwrap();
         let previous = "removing the actor's previous microVM";
         let error = async |a: &Arc<Actor>| start_microvm(ctx, a).await.err().unwrap();
         assert!(!error(&a).await.contains(previous));
@@ -1569,7 +1569,7 @@ mod tests {
             memory_bytes: 512 << 20,
             ..decl
         };
-        let b = Actor::new(ctx, changed, runtime, None);
+        let b = Actor::new(ctx, changed, runtime, None).unwrap();
         assert_ne!(a.cgroup, b.cgroup);
         // A's VMM after the change, then b's own after a restart.
         for (old, new) in [(&a, &b), (&b, &b)] {
@@ -1688,7 +1688,7 @@ mod tests {
                 memory_bytes: 256 << 20,
                 ..pb::ForeignActor::default()
             };
-            let a = Actor::new(ctx, decl, runtime.clone(), None);
+            let a = Actor::new(ctx, decl, runtime.clone(), None).unwrap();
             start_microvm(ctx, &a).await.err().unwrap()
         };
         for _ in 0..2 {

@@ -13,7 +13,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use kronik_core::env::Env;
+use kronik_core::env::{EntropyError, Env};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize as _, Zeroizing};
 
@@ -29,6 +29,8 @@ pub const SOURCE_MARKER: &str = "key-source.json";
 
 #[derive(Debug, thiserror::Error)]
 pub enum KeySourceError {
+    #[error(transparent)]
+    Entropy(#[from] EntropyError),
     #[error("invalid key source configuration: {0}")]
     Config(String),
     #[error("KEY_SOURCE_UNAVAILABLE: the configured key source did not answer successfully")]
@@ -53,6 +55,7 @@ impl KeySourceError {
     pub fn api_error(self) -> kronik_core::error::ApiError {
         use kronik_core::error::{ApiError, ErrorCode};
         let code = match &self {
+            Self::Entropy(e) | Self::Key(PrivacyError::Entropy(e)) => return (*e).into(),
             Self::Config(_) => ErrorCode::BadRequest,
             Self::Unavailable => ErrorCode::KeySourceUnavailable,
             Self::Pkcs11(_) => ErrorCode::KeyHelperFailed,
@@ -243,7 +246,7 @@ impl KeySource {
                     if !create || encrypted_stores(&keys)? {
                         return Err(PrivacyError::KeyMissing("the wrapped master key is missing; no key is generated over encrypted stores".into()).into());
                     }
-                    let master = MasterKey::from_bytes(env.random_bytes::<32>())?;
+                    let master = MasterKey::from_bytes(env.random_bytes::<32>()?)?;
                     let wrapped = encrypt_retry(&env, &config, &master, deadline).await?;
                     let check = unwrap_retry(&env, &config, &wrapped, deadline).await?;
                     if !master.same_key(&check) {
@@ -257,7 +260,7 @@ impl KeySource {
                 Err(e) => return Err(e.into()),
             }
         } else {
-            let fresh = create.then(|| env.random_bytes::<32>());
+            let fresh = create.then(|| env.random_bytes::<32>()).transpose()?;
             let (master, _) = if check_stores || create {
                 MasterKey::open(&config.key_path(data), &keys, fresh)?
             } else {
@@ -339,8 +342,8 @@ impl KeySource {
             check_ok: true,
         };
         if !dry_run {
-            write_envelope(
-                &self.env,
+            write_envelope_path(
+                envelope_temp(&self.env)?,
                 &self.config.envelope_path(&self.data)?,
                 &next.bytes()?,
                 true,
@@ -458,15 +461,17 @@ async fn wrap_existing_as(
         let marker = serde_json::json!({"source":wrapped.source,"key":wrapped.key,
             "id":blake3::hash(&bytes).to_hex().to_string(),
             "reason":reason(&master, stage.path()),"wall_ms":env.clock.wall_ms()});
+        let marker_temp = envelope_temp(env)?;
+        let wrapped_temp = envelope_temp(env)?;
         write_envelope_as(
-            env,
+            marker_temp,
             data,
             &data.join("keys").join(SOURCE_MARKER),
             &serde_json::to_vec(&marker).map_err(|_| KeySourceError::InvalidEnvelope)?,
             true,
             who,
         )?;
-        write_envelope_as(env, data, &path, &bytes, false, who)?;
+        write_envelope_as(wrapped_temp, data, &path, &bytes, false, who)?;
         if remove_file && std::env::var_os(crate::MASTER_KEY_ENV).is_none() {
             remove_key_file(data, old_file, who).map_err(|e| removal_failed(old_file, &e))?;
         }
@@ -663,6 +668,11 @@ fn exists_as(data: &Path, path: &Path, who: Caller) -> std::io::Result<bool> {
     }
 }
 
+fn envelope_temp(env: &Env) -> Result<OsString, EntropyError> {
+    let suffix = crate::hex(&env.random_bytes::<16>()?);
+    Ok(OsString::from(format!(".wrapped-{suffix}")))
+}
+
 /// [`write_envelope`] for a file below `data`. In the nonroot service's tree
 /// the file is made by name in the directory that holds it (which must exist),
 /// given to that directory's owner before it appears, and never written
@@ -673,12 +683,20 @@ pub fn write_envelope_in(
     path: &Path,
     bytes: &[u8],
     replace: bool,
-) -> std::io::Result<()> {
-    write_envelope_as(env, data, path, bytes, replace, Caller::this_process())
+) -> Result<(), KeySourceError> {
+    write_envelope_as(
+        envelope_temp(env)?,
+        data,
+        path,
+        bytes,
+        replace,
+        Caller::this_process(),
+    )?;
+    Ok(())
 }
 
 fn write_envelope_as(
-    env: &Env,
+    temp: OsString,
     data: &Path,
     path: &Path,
     bytes: &[u8],
@@ -686,14 +704,10 @@ fn write_envelope_as(
     who: Caller,
 ) -> std::io::Result<()> {
     let (dir, name) = match reach(data, path, who)? {
-        Reach::Path => return write_envelope(env, path, bytes, replace),
+        Reach::Path => return write_envelope_path(temp, path, bytes, replace),
         Reach::Name(dir, name) => (dir, name),
     };
     let owner = dir.stat()?;
-    let temp = OsString::from(format!(
-        ".wrapped-{}",
-        crate::hex(&env.random_bytes::<16>())
-    ));
     let result = (|| {
         let mut file = dir.create_file(&temp, 0o600)?;
         file.write_all(bytes)?;
@@ -790,13 +804,21 @@ pub fn lock_data(data: &Path) -> Result<DataOwnership, KeySourceError> {
 /// Durable private ciphertext/marker installation. Creation uses a hard link
 /// to avoid replacing another process's concurrent first key.
 pub fn write_envelope(env: &Env, path: &Path, bytes: &[u8], replace: bool) -> std::io::Result<()> {
+    write_envelope_path(envelope_temp(env)?, path, bytes, replace)
+}
+
+fn write_envelope_path(
+    temp: OsString,
+    path: &Path,
+    bytes: &[u8],
+    replace: bool,
+) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let parent = path
         .parent()
         .ok_or_else(|| std::io::Error::other("wrapped key has no parent"))?;
     std::fs::create_dir_all(parent)?;
-    let suffix = crate::hex(&env.random_bytes::<16>());
-    let temp = parent.join(format!(".wrapped-{suffix}"));
+    let temp = parent.join(temp);
     let result = (|| {
         let mut file = std::fs::OpenOptions::new()
             .write(true)

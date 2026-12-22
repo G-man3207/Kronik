@@ -1240,7 +1240,13 @@ impl Foreign {
                     continue;
                 }
                 let runtime = self.runtime_for(&decl);
-                let a = Actor::new(&self.ctx, decl, runtime, secrets.clone());
+                let a = match Actor::new(&self.ctx, decl, runtime, secrets.clone()) {
+                    Ok(a) => a,
+                    Err(error) => {
+                        tracing::error!(foreign = %name, %error, "foreign actor cannot start");
+                        continue;
+                    }
+                };
                 actors.insert(name, a.clone());
                 self.ctx
                     .env
@@ -1646,6 +1652,34 @@ mod tests {
         // The first reconcile (no actor declared) allows garbage collection.
         f.clone().reconcile_now(Box::new(BTreeMap::new), None).await;
         f
+    }
+
+    #[tokio::test]
+    async fn a_microvm_without_an_instance_id_is_not_registered() {
+        use kronik_core::env::{EntropyError, EntropySource};
+
+        struct NoEntropy;
+        impl EntropySource for NoEntropy {
+            fn fill(&self, buf: &mut [u8]) -> Result<(), EntropyError> {
+                buf.fill(7);
+                Err(EntropyError)
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut env = Env::real(tokio::runtime::Handle::current());
+        env.entropy = Arc::new(NoEntropy);
+        let f = Foreign::new(env, config(tmp.path()));
+        assert!(f.off().is_none());
+        let decl = pb::ForeignActor {
+            name: "echo".into(),
+            isolation: Isolation::Microvm.to_pb(),
+            ..Default::default()
+        };
+        let wanted = Box::new(move || BTreeMap::from([(decl.name.clone(), decl)]));
+        f.clone().reconcile_now(wanted, None).await;
+        assert!(f.status("echo").is_none());
+        f.shutdown().await;
     }
 
     #[tokio::test]

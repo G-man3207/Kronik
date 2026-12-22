@@ -2842,13 +2842,14 @@ impl Api {
             reason: &safe_reason,
         };
         let store = self.token_store()?;
-        let random = self.node.env().random_bytes::<32>();
+        // Validates first, so that a bad request writes no intent; never
+        // the token itself in the log, only its name, scopes and id.
+        let meta = store.preview_create(&r.name, scopes, &change, None)?;
         let (meta, secret) = if r.dry_run {
-            store.create(&r.name, scopes, random, &change, true)?
+            (meta, None)
         } else {
-            // Validates first, so that a bad request writes no intent; never
-            // the token itself in the log, only its name, scopes and id.
-            store.create(&r.name, scopes.clone(), random, &change, true)?;
+            let random = self.node.env().random_bytes::<32>()?;
+            let scopes = meta.scopes;
             let names = scopes.iter().map(|s| s.as_str()).collect::<Vec<_>>();
             let details = [
                 ("scopes", names.join(",")),

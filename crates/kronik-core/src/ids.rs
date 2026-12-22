@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::env::Env;
+use crate::env::{EntropyError, Env};
 
 /// A log sequence number. LSNs start at 1 and increase by 1 per record.
 pub type Lsn = u64;
@@ -195,8 +195,8 @@ pub fn shard_of(actor: &ActorRef, shards: u32) -> u32 {
 
 /// 16 bytes from the entropy source as 32 hex characters (root ids,
 /// execution ids).
-pub fn random_id(env: &Env) -> String {
-    hex(&env.random_bytes::<16>())
+pub fn random_id(env: &Env) -> Result<String, EntropyError> {
+    Ok(hex(&env.random_bytes::<16>()?))
 }
 
 #[cfg(test)]

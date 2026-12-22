@@ -86,6 +86,12 @@ pub enum BlobError {
     Io(String),
 }
 
+impl From<kronik_core::env::EntropyError> for BlobError {
+    fn from(error: kronik_core::env::EntropyError) -> Self {
+        Self::Io(error.to_string())
+    }
+}
+
 impl BlobError {
     pub(crate) fn io(what: &str, error: std::io::Error) -> BlobError {
         if error.kind() == std::io::ErrorKind::StorageFull {
