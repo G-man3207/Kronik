@@ -13,6 +13,9 @@ until the v1.0 compatibility promise takes effect.
   while the node starts, no longer logs `fatal storage failure; the daemon
   must restart` or `a start step failed after a storage failure` while it
   goes on as a follower. A node logs why it stopped once.
+- **Open actor history by kind and key in the admin UI (#2458).** In
+  History, enter `cart/u-4821` and press Enter to read that actor's turns
+  without paging through the list. Enter just `cart` to filter as before.
 
 - **The CLI and `kronik mcp` use the socket in `KRONIK_CONFIG` (#2453).**
   Without an endpoint override, `propose` could read replay defaults from

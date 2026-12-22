@@ -30,6 +30,7 @@ let vanish = false;
 const pad = (n) => String(n).padStart(3, '0');
 const deadId = (i) => `main:${i + 1}`;
 let deadReads = 0;
+const actorReads = [];
 
 function page(total, start, limit, row, cursor) {
   const rows = [];
@@ -100,6 +101,10 @@ async function main() {
     if (url.pathname === '/v1/auth/session') {
       return reply(200, { authenticated: true, oidc_enabled: false, scopes: ['read'], principal: 'fixture-reader', csrf_token: null, expires_at_ms: null });
     }
+    if (url.pathname.startsWith('/v1/actors')) actorReads.push(url.pathname);
+    if (url.pathname === '/v1/actors/counter/missing/history') {
+      return reply(404, { error: { code: 'ACTOR_NOT_FOUND', message: 'actor counter/missing has no turns' } });
+    }
     const body = answer(url);
     if (body) return reply(200, body);
     reply(404, { error: { code: 'NOT_FOUND', message: url.pathname } });
@@ -134,6 +139,13 @@ async function main() {
     assert.equal(await evaluate('location.hash'), `#deadletters/${encodeURIComponent(id)}`);
   }
   const emptyList = (v) => /: no entries\./.test(v.text);
+  async function lookup(actor) {
+    await evaluate(`document.getElementById('actor-kind').select()`);
+    await page.send('Input.insertText', { text: actor });
+    const enter = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 };
+    await page.send('Input.dispatchKeyEvent', { type: 'keyDown', ...enter, text: '\r' });
+    await page.send('Input.dispatchKeyEvent', { type: 'keyUp', ...enter });
+  }
   try {
     let v = await shown('deadletter-list', (x) => x.status === 'Dead letters loaded.' && x.rows.length > 0, 'dead letters');
     assert.equal(v.rows.length, 50);
@@ -290,6 +302,28 @@ async function main() {
     assert.equal(v.status, 'Loaded 1 actors.');
     assert.equal((await evaluate(READ('actor-history'))).text, 'Actor historySelect an actor to read its turns.');
     assert.equal(v.error, '');
+
+    counts.actors = 201;
+    counts.turns = 2;
+    v = await open('history', 'actors', 'History');
+    assert.ok(v.buttons.includes('actors-next') && !v.rows.includes('counter/a200'));
+    for (const [key, segment] of [['a200', 'a200'], ['.', '%2F.'], ['..', '%2F..'], ['a/b', 'a%2Fb'], ['%2F.', '%252F.']]) {
+      const start = actorReads.length;
+      await lookup(`counter/${key}`);
+      const name = `Actor history: counter/${key}`;
+      v = await shown('actor-history', (x) => x.heading === name && x.rows.length > 0, name);
+      assert.deepEqual(actorReads.slice(start), [`/v1/actors/counter/${segment}/history`]);
+      assert.deepEqual(v.rows, ['main:2', 'main:1']);
+      assert.deepEqual(await accessible(page.send, 'document.activeElement'), { role: 'region', name });
+      assert.equal(await evaluate('location.href'), `${origin}/ui/#history`);
+      assert.equal(await evaluate('localStorage.length + sessionStorage.length'), 0);
+    }
+    await lookup('counter/missing');
+    v = await shown('actor-history', (x) => x.error.includes('ACTOR_NOT_FOUND'), 'unknown actor');
+    assert.match(v.error, /counter\/missing/);
+    assert.equal(await evaluate('document.activeElement.id'), 'error');
+    assert.deepEqual(v.rows, []);
+    assert.doesNotMatch(v.text, /counter\/%2F\./);
   } finally {
     page.close();
     try { process.kill(-child.pid, 'SIGKILL'); } catch {}

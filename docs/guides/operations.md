@@ -738,6 +738,14 @@ not as the resend's. Opening a dead letter replaces the previous form.
 If its dry run is still pending, the UI clears its Working… message and
 ignores the result or error without moving focus from the new selection.
 
+In **History**, enter a kind such as `cart` in **Actor kind or kind/key**
+and press Enter to filter the list. Leave the field empty to list all kinds.
+If you know the actor, enter `cart/u-4821` and press Enter or choose **Open
+history**. This reads its turns directly, without paging through the actors
+or changing the list filter. Focus moves to the actor's history unless you
+move it elsewhere while the turns load. The key stays out of the page URL.
+An exact lookup clears the previous selection even if the actor is not found.
+
 Paging the actor list or the dead-letter list replaces that section. Only
 the latest filter, page or reload fills it: an answer to an earlier one that
 arrives later is ignored, so the list matches the last filter, and a page
@@ -803,7 +811,7 @@ of the page. If the list changes between requests and the next page is
 empty, the entries stay on screen with a note that no further entries
 follow. In actor history, paging or retrying a load returns focus to the
 history section unless you moved it elsewhere while waiting. For example,
-you can keep typing in **Actor kind** when the turns appear.
+you can keep typing in **Actor kind or kind/key** when the turns appear.
 The status line announces how many turns were loaded
 or, if the older page was empty, "No further turns." Next on the actor
 list or the dead-letter list says "No further actors." or "No further dead
