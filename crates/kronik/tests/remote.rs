@@ -945,27 +945,30 @@ fn a_proxy_error_page_is_reported_as_error_json() {
 
 #[test]
 fn partial_event_stream_matches_the_cli_reference() {
-    use kronik_fleet::events::{Event, Identity, ResumeCursor, sse_event};
+    use kronik_fleet::events::{Event, Identity, ResumeCursor, event_id, resume_after, sse_event};
 
-    let example = include_str!("../../../docs/reference/cli.md")
-        .split_once("```ndjson\n")
-        .unwrap()
-        .1
-        .split_once("\n```")
-        .unwrap()
-        .0;
+    let (_, reference) = include_str!("../../../docs/reference/cli.md")
+        .split_once("\n## kronik events tail\n")
+        .unwrap();
+    let block = |start: &str| {
+        let (_, text) = reference.split_once(start).unwrap();
+        text.split_once("\n```").unwrap().0
+    };
+    let example = block("```ndjson\n");
     let event: Event = serde_json::from_str(example.lines().next().unwrap()).unwrap();
     let cursor = ResumeCursor::new(Identity {
         installation: event.installation.clone(),
         branch: "main".into(),
     });
-    let body = sse_event(&event, &cursor).unwrap();
-    let url = fake_api_raw(move |_, _| {
-        Some(format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        ))
-    });
+    let serve = |body: String| {
+        fake_api_raw(move |_, _| {
+            Some(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ))
+        })
+    };
+    let url = serve(sse_event(&event, &cursor).unwrap());
     let out: common::Out = remote(
         &[("KRONIK_URL", &url)],
         &["events", "tail", "--json", "--limit", "2"],
@@ -978,6 +981,53 @@ fn partial_event_stream_matches_the_cli_reference() {
             .collect::<Vec<_>>()
     };
     assert_eq!(lines(&out.stdout), lines(example));
+
+    let script = block("```sh\n");
+    let bin = Path::new(env!("CARGO_BIN_EXE_kronik")).parent().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let checkpoint = dir.path().join("checkpoint.json");
+    let run = |url: &str| -> common::Out {
+        std::process::Command::new("sh")
+            .args(["-c", script])
+            .current_dir(dir.path())
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("KRONIK_CONFIG", "/dev/null")
+            .env("KRONIK_URL", url)
+            .output()
+            .unwrap()
+            .into()
+    };
+    let interrupted = || {
+        let run = run(&url);
+        assert_eq!(run.code, 1, "{run:?}");
+        assert!(run.stderr.contains("UNAVAILABLE"), "{run:?}");
+        let saved = std::fs::read_to_string(dir.path().join(run.stdout.trim())).unwrap();
+        assert_eq!(saved, out.stdout);
+    };
+    interrupted();
+    assert!(!checkpoint.exists());
+
+    let mut batch = sse_event(&event, &cursor).unwrap();
+    let mut next = event;
+    next.subindex += 1;
+    next.id = event_id(
+        &cursor.identity,
+        next.source,
+        next.branch.as_deref(),
+        next.subindex,
+        &next.data.record_hash,
+    )
+    .unwrap();
+    batch.push_str(&sse_event(&next, &cursor).unwrap());
+    let complete = run(&serve(batch));
+    assert_eq!(complete.code, 0, "{complete:?}");
+    let expected = resume_after(&next, &cursor).unwrap();
+    let footer = format!("{}\n", serde_json::to_string(&expected).unwrap());
+    assert_eq!(std::fs::read_to_string(&checkpoint).unwrap(), footer);
+
+    interrupted();
+    assert_eq!(std::fs::read_to_string(&checkpoint).unwrap(), footer);
 }
 
 #[test]
