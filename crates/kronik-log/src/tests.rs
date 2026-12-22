@@ -601,6 +601,8 @@ async fn bounded_reads_require_finite_endpoints_but_empty_ranges_do_no_io() {
     let h = harness();
     let reader = LogReader::new(h.env.clone(), h.cfg.dir.clone(), "main");
     // The directory does not exist: even listing it would fail.
+    reader.read(2, 1, no_records).await.unwrap();
+    reader.read(0, 0, no_records).await.unwrap();
     reader
         .read_while(2, 1, |_| panic!("empty range"))
         .await
@@ -610,6 +612,10 @@ async fn bounded_reads_require_finite_endpoints_but_empty_ranges_do_no_io() {
         .await
         .unwrap();
     std::fs::create_dir_all(&h.cfg.dir).unwrap();
+    assert!(matches!(
+        reader.read(1, 1, no_records).await,
+        Err(LogError::Corrupt(_))
+    ));
     assert!(matches!(
         reader.read_while(1, 1, |_| Ok(true)).await,
         Err(LogError::Corrupt(_))
@@ -622,9 +628,40 @@ async fn bounded_reads_require_finite_endpoints_but_empty_ranges_do_no_io() {
     encode_entry(10, &samples()[2], &mut image);
     std::fs::write(h.cfg.dir.join(segment_name(10)), &image).unwrap();
     assert!(matches!(
+        reader.read(1, 5, no_records).await,
+        Err(LogError::Corrupt(_))
+    ));
+    assert!(matches!(
         reader.read_while(1, 5, |_| Ok(true)).await,
         Err(LogError::Corrupt(_))
     ));
+}
+
+#[tokio::test]
+async fn a_finite_read_rejects_a_log_ending_cleanly_before_its_endpoint() {
+    let h = harness();
+    std::fs::create_dir_all(&h.cfg.dir).unwrap();
+    let mut image = header_bytes("main", 1);
+    encode_entry(1, &samples()[2], &mut image);
+    std::fs::write(h.cfg.dir.join(segment_name(1)), image).unwrap();
+    let reader = LogReader::new(h.env.clone(), h.cfg.dir.clone(), "main");
+
+    assert!(matches!(
+        reader.read(1, 2, no_records).await,
+        Err(LogError::Corrupt(_))
+    ));
+    assert!(reader.lookup(2).await.unwrap().is_none());
+    for upto in [1, Lsn::MAX] {
+        let mut seen = Vec::new();
+        reader
+            .read(1, upto, |c| {
+                seen.push(c.lsn);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(seen, [1]);
+    }
 }
 
 #[tokio::test]
@@ -845,6 +882,7 @@ async fn a_finite_read_of_a_damaged_active_segment_is_corrupt() {
         reader.read(13, 15, |_| Ok(())).await,
         Err(LogError::Corrupt(_))
     ));
+    assert!(matches!(reader.lookup(15).await, Err(LogError::Corrupt(_))));
     let mut seen = Vec::new();
     reader
         .read(13, 14, |c| {

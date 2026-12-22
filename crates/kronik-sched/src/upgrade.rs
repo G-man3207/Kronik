@@ -92,12 +92,7 @@ pub fn record_hash(record: &Record) -> String {
 /// [`record_hash`] of the record at `lsn` of `reader`'s log, if the log
 /// holds it.
 pub async fn hash_at(reader: &LogReader, lsn: Lsn) -> Result<Option<String>, kronik_log::LogError> {
-    let mut found = None;
-    let read = reader.read(lsn, lsn, |c| {
-        found = Some(record_hash(&c.record));
-        Ok(())
-    });
-    read.await.map(|()| found)
+    Ok(reader.lookup(lsn).await?.as_ref().map(record_hash))
 }
 
 /// The first `EngineUpgrade` after `lsn` in `reader`'s log.

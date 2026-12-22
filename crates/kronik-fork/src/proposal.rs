@@ -1416,17 +1416,10 @@ impl Proposals {
             return Ok(turn);
         }
         let reader = kronik_log::LogReader::new(self.node.env().clone(), dir, fork);
-        let mut out = None;
-        reader
-            .read(lsn, lsn, |c| {
-                if let Record::TurnRecord(t) = c.record {
-                    out = Some(t);
-                }
-                Ok(())
-            })
-            .await
-            .map_err(internal)?;
-        Ok(out)
+        Ok(match reader.lookup(lsn).await.map_err(internal)? {
+            Some(Record::TurnRecord(t)) => Some(t),
+            _ => None,
+        })
     }
 
     /// `kronik propose` that returns the finished proposal: the job of

@@ -1046,22 +1046,18 @@ async fn relocate(
     let failed = |e: &dyn std::fmt::Display| format!("state.db: {e}");
     let mut relocation =
         kronik_store::snapshot::Relocation::begin(&state).map_err(|e| failed(&e))?;
-    let (mut next, mut error) = (first, None);
+    let mut error = None;
     reader
         .read(first, lsn, |c| {
             if error.is_none() {
                 error = relocation.record(c.lsn, c.pos).err();
             }
-            next = c.lsn + 1;
             Ok(())
         })
         .await
         .map_err(|e| format!("reading the log: {e}"))?;
     if let Some(e) = error {
         return Err(failed(&e));
-    }
-    if next <= lsn {
-        return Err(format!("the log ends at {}", next - 1));
     }
     relocation.finish(first).map_err(|e| failed(&e))?;
     let path = dir.join("manifest.json");

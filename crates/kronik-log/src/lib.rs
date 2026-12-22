@@ -1839,6 +1839,13 @@ impl Batch {
     }
 }
 
+fn require_endpoint(next_lsn: Option<Lsn>, upto: Lsn) -> Result<(), LogError> {
+    if upto != Lsn::MAX && next_lsn.is_none_or(|next| next <= upto) {
+        return Err(corrupt(format!("log has no record at lsn {upto}")));
+    }
+    Ok(())
+}
+
 /// Reads durable records. Safe to use while the writer appends, as long as
 /// `upto` is at most the last acknowledged LSN.
 #[derive(Clone)]
@@ -1916,16 +1923,41 @@ impl LogReader {
 
     /// Calls `f` for every record with `from <= lsn <= upto`, in LSN order.
     ///
-    /// A hole or torn entry at an LSN inside a finite `upto` is
-    /// [`LogError::Corrupt`], in the active segment as well as a closed one,
-    /// and `f` is not called. `upto == Lsn::MAX` still returns the valid
-    /// prefix of a torn active tail.
+    /// A finite `upto` must exist, even if the log ends at a clean record
+    /// boundary. A missing or torn record is [`LogError::Corrupt`]; `f` may
+    /// already have seen earlier records. `Lsn::MAX` reads the valid prefix
+    /// of a torn active tail. Empty ranges (`from > upto` or `upto == 0`)
+    /// do no I/O.
     pub async fn read(
         &self,
         from: Lsn,
         upto: Lsn,
-        mut f: impl FnMut(Committed) -> Result<(), LogError>,
+        f: impl FnMut(Committed) -> Result<(), LogError>,
     ) -> Result<(), LogError> {
+        if from > upto || upto == 0 {
+            return Ok(());
+        }
+        require_endpoint(self.scan(from, upto, f).await?, upto)
+    }
+
+    /// Looks up an LSN that need not exist. A clean miss is `None`; a
+    /// damaged entry still fails the lookup as it does in [`Self::read`].
+    pub async fn lookup(&self, lsn: Lsn) -> Result<Option<Record>, LogError> {
+        let mut found = None;
+        self.scan(lsn, lsn, |c| {
+            found = Some(c.record);
+            Ok(())
+        })
+        .await?;
+        Ok(found)
+    }
+
+    async fn scan(
+        &self,
+        from: Lsn,
+        upto: Lsn,
+        mut f: impl FnMut(Committed) -> Result<(), LogError>,
+    ) -> Result<Option<Lsn>, LogError> {
         let starts = list_segments(&self.env, &self.dir).await?;
         let mut expected: Option<Lsn> = None;
         for (i, &start) in starts.iter().enumerate() {
@@ -1978,7 +2010,7 @@ impl LogReader {
                 break;
             }
         }
-        Ok(())
+        Ok(expected)
     }
 
     /// Calls `f` in LSN order, stopping immediately when it returns false.
@@ -2084,10 +2116,7 @@ impl LogReader {
             }
             expected = Some(progress.next_lsn);
         }
-        if upto != Lsn::MAX && expected.is_none_or(|next| next <= upto) {
-            return Err(corrupt(format!("log has no record at lsn {upto}")));
-        }
-        Ok(())
+        require_endpoint(expected, upto)
     }
 
     /// Reads records at known positions, keeping a segment open from one
