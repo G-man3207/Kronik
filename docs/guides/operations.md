@@ -966,9 +966,9 @@ The daemon keeps one open connection per SQL actor, starting at 256 and
 growing with the actors it has opened. Each connection is the database file
 and its WAL, and a 512 KiB page cache. Growth stops when two descriptors per
 actor would leave fewer than 1024 for the log, `state.db` and the listeners.
-Past that cap the least recently used connection is closed; the next turn of
-that actor opens it again, before the apply lock, so one cold actor does not
-stall every other actor's apply. `kronik serve` raises the soft open-file
+Past that cap the daemon closes the least recently used connection that is
+neither in use nor waiting for an erasure. That actor's next turn opens it
+again before the apply lock. `kronik serve` raises the soft open-file
 limit to the hard one first; the shipped unit sets `LimitNOFILE=65536`. A
 deployment with more SQL actors than the cap holds needs a higher limit, not
 a larger page cache.
@@ -977,9 +977,10 @@ On disk, the WAL of an active actor grows to about 4 MiB and keeps that size.
 After each `[retention] snapshot_interval` the daemon moves the WAL of every
 actor that did not change in that interval into the database file and empties
 it, and logs `emptied the WAL of idle actor databases` with their number and
-the bytes. An actor therefore takes the size of its data one to two intervals
-after its last change; a deployment whose actors all stay active needs 4 MiB
-more per actor.
+the bytes. This pass skips missing or empty WALs and does not displace
+recently used connections. An actor therefore takes the size of its data
+one to two intervals after its last change; a deployment whose actors all
+stay active needs 4 MiB more per actor.
 
 ### [blobs]
 

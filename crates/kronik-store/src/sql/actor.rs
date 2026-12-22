@@ -237,6 +237,10 @@ pub trait SqliteOpener: Send + Sync {
     fn open(&self, actor: &str, vfs: &str) -> rusqlite::Result<Connection>;
     /// Whether the actor's database exists (without creating it).
     fn exists(&self, actor: &str) -> bool;
+    /// Bytes available to checkpoint without opening the database.
+    fn wal_bytes(&self, _actor: &str) -> rusqlite::Result<u64> {
+        Ok(0)
+    }
 }
 
 /// `sql/<2 hex>/<actor>.db` under a root directory.
@@ -272,6 +276,22 @@ pub fn actor_file(root: &std::path::Path, actor: &str) -> std::path::PathBuf {
 impl SqliteOpener for FileOpener {
     fn exists(&self, actor: &str) -> bool {
         actor_file(&self.root, actor).exists()
+    }
+
+    fn wal_bytes(&self, actor: &str) -> rusqlite::Result<u64> {
+        let path = actor_file(&self.root, actor);
+        let stat_error = |e: std::io::Error| {
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR_FSTAT),
+                Some(e.to_string()),
+            )
+        };
+        match std::fs::metadata(path.with_extension("db-wal")) {
+            Ok(wal) if wal.len() > 0 && path.try_exists().map_err(stat_error)? => Ok(wal.len()),
+            Ok(_) => Ok(0),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(e) => Err(stat_error(e)),
+        }
     }
 
     fn open(&self, actor: &str, vfs: &str) -> rusqlite::Result<Connection> {

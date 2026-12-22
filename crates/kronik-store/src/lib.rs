@@ -794,16 +794,7 @@ impl Store {
     /// the database. Takes no apply lock: a checkpoint changes no state, only
     /// where it is.
     pub fn checkpoint_idle(&self, name: &str, floor: Lsn) -> Result<u64, StoreError> {
-        if !self.sql.exists(name) {
-            return Ok(0);
-        }
-        let db = self.sql.get(name)?;
-        let db = lock(&db);
-        let bytes = db.wal_bytes();
-        if bytes == 0 || db.applied_lsn()? > floor || !db.checkpoint_durable()? {
-            return Ok(0);
-        }
-        Ok(bytes)
+        self.sql.checkpoint_idle(name, floor)
     }
 
     fn apply_sql(&self, lsn: Lsn, t: &pb::TurnRecord) -> Result<(), StoreError> {
@@ -1134,7 +1125,7 @@ impl Store {
     fn pin_sql<'a>(
         &self,
         names: impl IntoIterator<Item = &'a String>,
-    ) -> Result<Vec<Arc<Mutex<sql::SqlActor>>>, StoreError> {
+    ) -> Result<Vec<sql::SqlLease>, StoreError> {
         let mut pinned = Vec::new();
         for name in names {
             pinned.push(self.sql.get(name)?);
@@ -1148,7 +1139,7 @@ impl Store {
         &self,
         actors: &[(String, String)],
         shadow: &Store,
-    ) -> Result<Vec<Arc<Mutex<sql::SqlActor>>>, StoreError> {
+    ) -> Result<Vec<sql::SqlLease>, StoreError> {
         let mut pinned = Vec::new();
         for (kind, key) in actors {
             let name = format!("{kind}/{key}");
@@ -1509,13 +1500,13 @@ mod sql_pool_apply_tests {
     use super::*;
     use crate::sql::{MemOpener, SqlPool, SqliteOpener};
 
-    struct Counting {
-        inner: MemOpener,
+    struct Counting<T> {
+        inner: T,
         opens: AtomicUsize,
         opens_under_lock: AtomicUsize,
     }
 
-    impl SqliteOpener for Counting {
+    impl<T: SqliteOpener> SqliteOpener for Counting<T> {
         fn open(&self, actor: &str, vfs: &str) -> rusqlite::Result<Connection> {
             self.opens.fetch_add(1, Ordering::Relaxed);
             if apply_lock_held() {
@@ -1526,6 +1517,10 @@ mod sql_pool_apply_tests {
 
         fn exists(&self, actor: &str) -> bool {
             self.inner.exists(actor)
+        }
+
+        fn wal_bytes(&self, actor: &str) -> rusqlite::Result<u64> {
+            self.inner.wal_bytes(actor)
         }
     }
 
@@ -1553,7 +1548,7 @@ mod sql_pool_apply_tests {
         }
     }
 
-    fn store(capacity: usize) -> (Arc<Store>, Arc<Counting>) {
+    fn store(capacity: usize) -> (Arc<Store>, Arc<Counting<MemOpener>>) {
         let counting = Arc::new(Counting {
             inner: MemOpener,
             opens: AtomicUsize::new(0),
@@ -1564,6 +1559,39 @@ mod sql_pool_apply_tests {
             Store::open(Connection::open_in_memory().unwrap(), pool).unwrap(),
             counting,
         )
+    }
+
+    #[test]
+    fn idle_checkpoints_skip_empty_wals_and_preserve_the_working_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let counting = Arc::new(Counting {
+            inner: sql::FileOpener {
+                root: dir.path().to_owned(),
+            },
+            opens: AtomicUsize::new(0),
+            opens_under_lock: AtomicUsize::new(0),
+        });
+        let pool = SqlPool::new(counting.clone(), 2);
+        let opens = || counting.opens.load(Ordering::Relaxed);
+        for name in ["notes/cold", "notes/old", "notes/hot"] {
+            drop(pool.get(name).unwrap());
+        }
+        assert_eq!(opens(), 3);
+        assert!(pool.checkpoint_idle("notes/cold", 0).unwrap() > 0);
+        assert_eq!(opens(), 4);
+        let wal = sql::actor_file(dir.path(), "notes/cold").with_extension("db-wal");
+        assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
+        assert_eq!(pool.checkpoint_idle("notes/cold", 0).unwrap(), 0);
+        std::fs::remove_file(wal).unwrap();
+        assert_eq!(pool.checkpoint_idle("notes/cold", 0).unwrap(), 0);
+        assert!(pool.checkpoint_idle("notes/old", 0).unwrap() > 0);
+        assert_eq!(opens(), 4);
+
+        drop(pool.get("notes/new").unwrap());
+        drop(pool.get("notes/hot").unwrap());
+        assert_eq!(opens(), 5);
+        drop(pool.get("notes/old").unwrap());
+        assert_eq!(opens(), 6);
     }
 
     fn apply_round(store: &Store, start: u64, n: usize, statement: &str) {
