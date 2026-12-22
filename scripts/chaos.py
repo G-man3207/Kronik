@@ -49,17 +49,17 @@ all of main's root inputs with the same code. There must be at least one
 root input and at least as many as acknowledged requests. Every root must
 be replayed and the behavior diff must be empty (identity replay).
 
-After that, a short privacy phase (--privacy-cycles): with the privacy mode on,
-a subject's turns make sealed HTTP requests, the subject is erased and the
-daemon is killed. Erasing destroys the key of those requests on purpose, and
-that must not read as a loss of secret coverage: after each restart, and after
-a restart that has to read the whole log because its watermark is gone, every
-scrubbed read (an actor's history) answers, and the state recovered is the
-state rebuilt from the log.
+After that, a short privacy phase (--privacy-cycles): the target echoes two
+subjects' distinct requests, one subject is erased and the daemon is killed.
+After each restart, including one without the coverage watermark and one
+rebuilt from the log, history must still show both sealed effects without
+their requests. The operator must see the retained input and reply in the
+turn API and only [erased] in place of the other subject's values.
 The first violation stops the run and keeps the data directory.
 """
 
 import argparse
+import base64
 import contextlib
 import fcntl
 import hashlib
@@ -77,6 +77,7 @@ import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import NamedTuple
 from urllib.parse import urlencode
 
 sys.dont_write_bytecode = True
@@ -109,11 +110,12 @@ class Target:
                     # its recorded result likely.
                     delay = 0.2 + rng.random() * 0.8 if rng.random() < 0.3 else rng.random() * 0.02
                 time.sleep(delay)
+                reply = body if self.path.startswith("/privacy/") else b"ok"
                 try:
                     self.send_response(200)
-                    self.send_header("content-length", "2")
+                    self.send_header("content-length", str(len(reply)))
                     self.end_headers()
-                    self.wfile.write(b"ok")
+                    self.wfile.write(reply)
                 except OSError:
                     pass  # the daemon was killed while waiting for the answer
 
@@ -365,15 +367,21 @@ def digest(data):
     return h.hexdigest()
 
 
-def rebuild_check(daemon, data):
+def rebuild_check(daemon, data, *, check_reads=None):
     """Recovered derived state == derived state rebuilt from the log alone."""
+    def restart(when):
+        seconds, _ = daemon.start()
+        if check_reads is not None:
+            check_reads(when)
+        return seconds
+
     daemon.stop()
     # The stop took a shutdown snapshot and appended its marker without waiting
     # for the applier: a process that exits first leaves state.db one record
     # behind a log that holds the marker, and recovery applies it. The state
     # to compare is the recovered one, so the daemon starts again and is killed
     # once it serves, as the rebuilt one is below.
-    daemon.start()
+    restart("before rebuilding from the log")
     daemon.kill9()
     live = digest(data)
     branch = os.path.join(data, "branches", "main")
@@ -387,7 +395,7 @@ def rebuild_check(daemon, data):
         moved.append((os.path.join(data, "snapshots"), os.path.join(kept, "snapshots")))
     for src, dst in moved:
         shutil.move(src, dst)
-    seconds, _ = daemon.start()
+    seconds = restart("on the state rebuilt from the log")
     # Killed once it serves (its replay is applied by then): a stop would
     # take a shutdown snapshot, whose marker the recovered state lacks.
     daemon.kill9()
@@ -403,7 +411,7 @@ def rebuild_check(daemon, data):
     for src, dst in moved:
         shutil.move(dst, src)
     shutil.rmtree(kept)
-    daemon.start()
+    restart("after restoring the recovered databases")
     return seconds
 
 
@@ -444,7 +452,63 @@ def free_port():
     raise SystemExit(f"no free port in {start // 2}..{start}")
 
 
-def privacy_phase(daemon, data, target, cycles):
+class PrivacyTurn(NamedTuple):
+    turn_id: str
+    subject: str
+    canary: str
+    spec: str
+
+
+def privacy_fetch(daemon: Daemon, target: Target, actor: str, subject: str, canary: str) -> PrivacyTurn:
+    path = f"/privacy/{canary}"
+    spec = f"POST http://127.0.0.1:{target.port}{path}\n\n{canary}"
+    status, body = daemon.api("POST", f"/v1/actors/{actor}/messages",
+                              {"name": "fetch", "text": spec, "subject": subject, "reason": "chaos"})
+    try:
+        turn_id = body["turn_id"]
+        if (status != 200 or not re.fullmatch(r"main:[1-9][0-9]*", turn_id)
+                or body["outcome"]["kind"] != "committed" or body["reply"]["text"] != f"200 {canary}"):
+            raise Violation(f"privacy phase: {subject} fetch failed: HTTP {status} {body}")
+    except (KeyError, TypeError) as e:
+        raise Violation(f"privacy phase: {subject} invalid fetch response: HTTP {status} {body}") from e
+    receipts = target.receipts(path)
+    if len(receipts) != 1 or receipts[0][1] != canary.encode():
+        raise Violation(f"privacy phase: {subject} expected one matching receipt for {turn_id}")
+    return PrivacyTurn(turn_id, subject, canary, spec)
+
+
+def verify_privacy(daemon: Daemon, actor: str, turns: list[PrivacyTurn], erased: str | None, when: str) -> None:
+    where = f"privacy phase: {actor} {when}"
+    status, history, _ = read_history(daemon, actor, "", 0)
+    if status != 200:
+        raise Violation(f"{where}: history answered HTTP {status}")
+    history_text = json.dumps(history)
+    try:
+        summaries = {t["turn_id"]: t for t in history["turns"]}
+        for turn_id, subject, canary, spec in turns:
+            status, turn = daemon.api("GET", f"/v1/turns/{turn_id}")
+            if status != 200 or turn["turn_id"] != turn_id or turn["actor"] != actor:
+                raise Violation(f"{where}: expected turn {turn_id}, got HTTP {status} {turn}")
+            for view in (summaries[turn_id], turn):
+                effect, = view["effects"]
+                if (view["outcome"]["kind"] != "committed" or effect["kind"] != "http.fetch"
+                        or effect["status"] != "ok" or "request" in effect or "secrets" in effect):
+                    raise Violation(f"{where}: expected a sealed HTTP fetch in {turn_id}")
+            if subject == erased and canary in json.dumps(turn):
+                raise Violation(f"{where}: erased data visible in {turn_id}")
+            if canary in history_text:
+                raise Violation(f"{where}: sealed data visible in history for {turn_id}")
+            for message, text in ((turn["input"]["msg"], spec), (turn["output"]["reply"], f"200 {canary}")):
+                expected = "[erased]" if subject == erased else text
+                value = {"text": expected, "base64": base64.b64encode(expected.encode()).decode()}
+                if message["body"]["subject"] != subject or message["body"]["value"] != value:
+                    raise Violation(f"{where}: wrong {'erased' if subject == erased else 'retained'} "
+                                    f"payload in {turn_id}")
+    except (KeyError, TypeError, ValueError) as e:
+        raise Violation(f"{where}: missing or malformed privacy turn: {e}") from e
+
+
+def privacy_phase(daemon: Daemon, data: str | Path, target: Target, cycles: int) -> None:
     """Turns of subjects make sealed requests, the subjects are erased, the daemon is killed.
 
     The key of an erased subject is destroyed on purpose, so its sealed requests
@@ -455,42 +519,35 @@ def privacy_phase(daemon, data, target, cycles):
     status, body = daemon.api("POST", "/v1/privacy/mode", {"mode": "on", "reason": "chaos: the privacy phase"})
     if status != 200:
         raise Violation(f"privacy mode on: HTTP {status} {body}")
-    actors = []
+    actors: dict[str, tuple[list[PrivacyTurn], str]] = {}
 
     def read_all(when):
-        for actor in actors:
-            status, body, _ = read_history(daemon, actor, "", 0)
-            if status != 200:
-                raise Violation(f"privacy phase: history of {actor} answered HTTP {status} {when}: {body}")
+        for actor, (turns, erased) in actors.items():
+            verify_privacy(daemon, actor, turns, erased, when)
 
     for cycle in range(1, cycles + 1):
-        actor, subject = f"counter/privacy{cycle}", f"user:privacy{cycle}"
-        actors.append(actor)
-        for i in range(2):
-            status, body = daemon.api(
-                "POST", f"/v1/actors/{actor}/messages",
-                {"name": "fetch-ok", "text": f"POST http://127.0.0.1:{target.port}/privacy/{cycle}/{i}\n\nbody",
-                 "subject": subject, "reason": "chaos"})
-            if status != 200:
-                raise Violation(f"privacy phase: a message of {subject}: HTTP {status} {body}")
+        actor = f"counter/privacy{cycle}"
+        subject, kept = f"user:privacy{cycle}", f"user:kept{cycle}"
+        turns = [privacy_fetch(daemon, target, actor, owner, f"canary-{cycle}-{i}")
+                 for i, owner in enumerate((subject, kept))]
+        verify_privacy(daemon, actor, turns, None, "before erasure")
         # Every other subject is kept: its sealed requests stay readable.
-        if cycle % 2:
-            status, body = daemon.api("POST", "/v1/privacy/erase", {"subject": subject, "reason": "chaos"})
-            if status != 200:
-                raise Violation(f"privacy phase: erasing {subject}: HTTP {status} {body}")
+        status, body = daemon.api("POST", "/v1/privacy/erase", {"subject": subject, "reason": "chaos"})
+        if status != 200:
+            raise Violation(f"privacy phase: erasing {subject}: HTTP {status} {body}")
+        actors[actor] = turns, subject
         daemon.kill9()
         recovery, _ = daemon.start()
-        read_all(f"after the cycle {cycle} and a restart")
-        print(f"privacy cycle {cycle}: {subject} {'erased' if cycle % 2 else 'kept'}, healthy again in "
-              f"{recovery:.2f} s, {len(actors)} histories read: ok", flush=True)
+        read_all(f"after cycle {cycle} and a restart")
+        print(f"privacy cycle {cycle}: {subject} erased, {kept} kept, healthy again in "
+              f"{recovery:.2f} s, {len(actors)} histories and {2 * len(actors)} turns checked: ok", flush=True)
     # A start that has no watermark reads the whole log, the erased requests included.
     daemon.stop()
     with contextlib.suppress(FileNotFoundError):
         os.remove(os.path.join(data, "secret-coverage.json"))
     daemon.start()
     read_all("after a restart without a watermark")
-    rebuild_check(daemon, data)
-    read_all("after the state was rebuilt from the log")
+    rebuild_check(daemon, data, check_reads=read_all)
 
 
 def main():

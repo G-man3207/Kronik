@@ -1095,12 +1095,16 @@ status fails the drill before restart, even if the state would recover.
     acknowledged HTTP requests. `replayed` must equal `root_inputs`.
     With `--skip-identity-replay`, the JSON report shows
     `"identity_replay": {"skipped": true}` instead of replay counts.
-  - After that, a privacy phase (`--privacy-cycles`, 2 by default): with the
-    privacy mode on, a subject's turns make sealed requests, every other
-    subject is erased and the daemon is killed. Every history must answer
-    after each restart and after a restart whose coverage watermark is gone
-    (it reads the whole log), and the recovered state must equal the state
-    rebuilt from the log.
+  - In each privacy cycle (`--privacy-cycles`, 2 by default), one actor
+    sends two distinct requests for two subjects. The test checks the
+    target's receipts, the echoed replies and both turns before erasing
+    one subject and killing the daemon. After each restart, including one
+    without the coverage watermark and one rebuilt from the log alone,
+    history must show every successful fetch without its sealed request.
+    `GET /v1/turns/{id}` with `pii:read` must show `[erased]` for the
+    erased input and reply and the original values for the retained pair,
+    in both text and base64. The test checks the rebuilt daemon before
+    restoring the original databases and compares both states as above.
   - The details are in `scripts/chaos.py`.
 - **Crash test under retention:** the `chaos-retention` job runs
   `scripts/chaos-retention.py --bin PATH --dir WORKDIR [--cycles 60]` with the
