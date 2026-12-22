@@ -9,6 +9,12 @@ pub(in crate::node) struct CallProbe {
     reply: oneshot::Sender<RemoteDone>,
 }
 
+#[derive(Default)]
+struct Recovery {
+    through: Lsn,
+    pending: BTreeMap<u32, Vec<Pending>>,
+}
+
 struct Pending {
     callee: ActorRef,
     id: String,
@@ -128,18 +134,18 @@ impl Node {
     /// One wake covers all callers that failed before the next scan. Neither
     /// startup nor the actor that timed out waits on another shard's leader.
     pub(crate) fn wake_call_recovery(&self) {
-        let Some(cluster) = &self.cfg.cluster else {
+        let Some(link) = self.sharded() else {
             return;
         };
         let mut calls = lock(&self.outboxes.calls);
         let tx = calls.get_or_insert_with(|| {
             let (tx, mut rx) = mpsc::channel(1);
             let weak = self.me.clone();
-            let link = cluster.link.clone();
             let clock = self.env.clock.clone();
             self.env.spawn("call-recovery", async move {
                 let initial = Duration::from_millis(50);
                 let mut delay = initial;
+                let mut recovery = Recovery::default();
                 if rx.recv().await.is_none() {
                     return;
                 }
@@ -147,7 +153,7 @@ impl Node {
                     let pending = tokio::select! {
                         biased;
                         _ = node.fatal.wait() => return,
-                        result = node.reconcile_calls(&link) => match result {
+                        result = node.reconcile_calls(&link, &mut recovery) => match result {
                             Ok(pending) => pending,
                             Err(e) => {
                                 node.stop(format!("reading pending calls: {e}"));
@@ -173,8 +179,12 @@ impl Node {
         let _ = tx.try_send(());
     }
 
-    async fn reconcile_calls(&self, link: &Arc<dyn ClusterLink>) -> Result<bool, StoreError> {
-        let mut pending = BTreeMap::<u32, Vec<Pending>>::new();
+    async fn reconcile_calls(
+        &self,
+        link: &Arc<dyn ClusterLink>,
+        recovery: &mut Recovery,
+    ) -> Result<bool, StoreError> {
+        let pending = &mut recovery.pending;
         let waiting = self.store.db().waiting_timed_out_calls()?;
         for call in waiting {
             let actor = match call.callee {
@@ -194,27 +204,26 @@ impl Node {
                 });
             }
         }
-        for orphan in self.store.db().orphans(false)? {
-            let Some(compensation) = orphan.compensation_id else {
-                continue;
-            };
-            let shard = link.shard_of(&orphan.callee);
-            if shard != self.shard() {
-                pending.entry(shard).or_default().push(Pending {
-                    callee: orphan.callee,
-                    id: orphan.call_message_id,
-                    compensation,
-                    previous: orphan
-                        .remote_attempt
-                        .as_deref()
-                        .and_then(TurnId::parse)
-                        .map_or(0, |t| t.lsn),
-                });
-            }
-        }
+        recovery.through = self.store.db().scan_compensations(
+            recovery.through,
+            |callee, id, compensation, attempt| {
+                let shard = link.shard_of(&callee);
+                if shard != self.shard() {
+                    pending.entry(shard).or_default().push(Pending {
+                        callee,
+                        id,
+                        compensation,
+                        previous: attempt
+                            .as_deref()
+                            .and_then(TurnId::parse)
+                            .map_or(0, |t| t.lsn),
+                    });
+                }
+            },
+        )?;
         let mut retry = false;
-        for (shard, calls) in pending {
-            for batch in calls.chunks(BATCH) {
+        for (&shard, calls) in pending.iter_mut() {
+            for batch in calls.chunks_mut(BATCH) {
                 let jobs = batch.iter().map(Pending::job).collect();
                 let Ok(Ok(answers)) = self
                     .env
@@ -225,12 +234,13 @@ impl Node {
                     continue;
                 };
                 retry |= answers.len() != batch.len();
-                for (call, done) in batch.iter().zip(answers) {
+                for (call, done) in batch.iter_mut().zip(answers) {
                     let Some(r) = done.receipt.filter(|r| call.accepts(shard, r)) else {
                         retry = true;
                         continue;
                     };
                     let state = r.state();
+                    let lsn = r.lsn;
                     if let Err(e) = self
                         .commit_origin(Record::CallReceipt(*r), OperationOrigin::Internal)
                         .await
@@ -243,11 +253,16 @@ impl Node {
                         self.wake_outbox(link.clone(), shard);
                         retry = true;
                     } else if state == State::DeadLetter {
+                        call.previous = lsn;
                         retry = true;
+                    } else if state == State::Compensated {
+                        call.compensation.clear();
                     }
                 }
             }
+            calls.retain(|call| !call.compensation.is_empty());
         }
+        pending.retain(|_, calls| !calls.is_empty());
         Ok(retry)
     }
 }

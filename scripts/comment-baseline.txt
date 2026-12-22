@@ -274,7 +274,6 @@
 29 3257b8bf20f81215fda0 crates/kronik-sched/tests/blob_holds.rs
 20 ad53e3727c570e486204 crates/kronik-sched/tests/blobs.rs
 2 74c8352093ad8df9d542 crates/kronik-sched/tests/common/mod.rs
-1 0c7ff98729b396ae20c1 crates/kronik-sched/tests/common/shards.rs
 1 687c3a2a313c90bbfb71 crates/kronik-sched/tests/connection_gauges.rs
 44 8cb7727273fcd37e530b crates/kronik-sched/tests/connections.rs
 8 65c66191caf372339553 crates/kronik-sched/tests/connections_fixture.rs

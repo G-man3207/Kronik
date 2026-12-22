@@ -57,6 +57,10 @@ async fn start(dir: &Path) -> Two {
 async fn restart(dir: &Path, two: Two) -> Two {
     let nodes = [Arc::downgrade(&two.zero), Arc::downgrade(&two.one)];
     drop(two);
+    reopen(dir, nodes).await
+}
+
+async fn reopen(dir: &Path, nodes: [std::sync::Weak<Node>; 2]) -> Two {
     until("both leaders to release the data directory", || {
         nodes.iter().all(|n| n.upgrade().is_none())
             && kronik_privacy::key_source::lock_data(dir).is_ok()
@@ -376,4 +380,38 @@ async fn remote_compensation_ack_is_not_success_and_a_resend_resolves_the_caller
         b"2"
     );
     window(dir.path(), &two).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resend_while_the_caller_is_offline_is_found_at_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let two = start(dir.path()).await;
+    fail(&two, &one().to_string(), "counter/zero", "increment flaky").await;
+    until("the caller recorded the failed compensation", || {
+        two.one.store().db().orphans(false).unwrap()[0]
+            .remote_attempt
+            .is_some()
+    })
+    .await;
+    let nodes = [Arc::downgrade(&two.zero), Arc::downgrade(&two.one)];
+    let api = Api::new(two.zero.clone());
+    let failed = two.zero.store().db().dead_letters(0, 10).unwrap()[0].lsn;
+    let path = format!("/v1/dead-letters/{}/resend", two.zero.turn_id(failed));
+    drop(two);
+    until("the caller to stop", || nodes[1].upgrade().is_none()).await;
+    send(&api, "counter/zero", "allow").await;
+    let (s, resent) = call(&api, "POST", &path, json!({"reason": "retry"})).await;
+    assert_eq!(s, 200, "{resent}");
+    drop(api);
+    let two = reopen(dir.path(), nodes).await;
+    resolved(&two.one).await;
+    assert_eq!(report(&two, false).await, json!([]));
+    let all = report(&two, true).await;
+    assert_eq!(all[0]["resolved_turn_id"], resent["turn_id"]);
+    assert_eq!(all[0]["compensation"]["state"], "done");
+    let proof = receipts(&two.one).await;
+    assert_eq!(
+        proof.iter().map(|r| r.state()).collect::<Vec<_>>(),
+        [State::DeadLetter, State::Compensated]
+    );
 }

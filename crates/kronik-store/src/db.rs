@@ -73,6 +73,8 @@ CREATE TABLE IF NOT EXISTS orphans (
   callee_turn TEXT NOT NULL, caller_kind TEXT NOT NULL, caller_key TEXT NOT NULL,
   caller_lsn INTEGER NOT NULL, compensation_id TEXT, resolved_lsn INTEGER) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS orphans_resolved ON orphans (resolved_lsn);
+CREATE INDEX IF NOT EXISTS pending_compensations ON orphans (caller_lsn)
+  WHERE resolved_lsn IS NULL AND compensation_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS remote_resolutions (
   call_message_id TEXT PRIMARY KEY, turn_id TEXT NOT NULL) WITHOUT ROWID;
 CREATE TRIGGER IF NOT EXISTS forget_resolution AFTER DELETE ON orphans BEGIN
@@ -383,6 +385,29 @@ const ACTORS_OF_KIND: &str = "SELECT kind, key, schema_version, first_lsn, last_
     FROM actors WHERE kind = ?1 AND key > ?2 ORDER BY key LIMIT ?3";
 const ACTOR_TIMERS: &str = "SELECT msg, causal, lsn, kind, key, timer_id, due_ms FROM timers \
     WHERE kind = ?1 AND key = ?2 ORDER BY due_ms, timer_id";
+
+macro_rules! orphan_history {
+    ($filter:literal) => {
+        concat!(
+            "SELECT call_message_id, callee_kind, callee_key, callee_turn, caller_kind, caller_key, \
+             caller_lsn, compensation_id, resolved_lsn, turn_id FROM orphans \
+             LEFT JOIN remote_resolutions USING (call_message_id) ",
+            $filter,
+            " ORDER BY caller_lsn, call_message_id"
+        )
+    };
+}
+
+const UNRESOLVED_ORPHANS: &str = orphan_history!("WHERE resolved_lsn IS NULL");
+const NEW_COMPENSATIONS: &str = "SELECT call_message_id, callee_kind, callee_key, compensation_id, turn_id, caller_lsn \
+     FROM orphans INDEXED BY pending_compensations LEFT JOIN remote_resolutions USING (call_message_id) \
+     WHERE resolved_lsn IS NULL AND compensation_id IS NOT NULL AND caller_lsn > ?1 \
+     UNION ALL \
+     SELECT t.call_message_id, o.callee_kind, o.callee_key, o.compensation_id, NULL, t.caller_lsn \
+     FROM timed_out_calls t CROSS JOIN orphans o USING (call_message_id) \
+     WHERE t.released_lsn > t.caller_lsn AND t.released_lsn > ?1 AND t.caller_lsn <= ?1 \
+     AND o.resolved_lsn IS NULL AND o.compensation_id IS NOT NULL \
+     ORDER BY caller_lsn, call_message_id";
 
 /// Deletes [`StateDb::compact`] runs under the store lock, and the probes
 /// that decide whether the hourly pass must run them. Tests explain these,
@@ -2586,13 +2611,12 @@ impl StateDb {
 
     /// Orphaned changes; only unresolved ones unless `all`.
     pub fn orphans(&self, all: bool) -> Result<Vec<OrphanRow>, StoreError> {
-        let mut st = self.conn.prepare_cached(
-            "SELECT call_message_id, callee_kind, callee_key, callee_turn, caller_kind, caller_key, \
-             caller_lsn, compensation_id, resolved_lsn, turn_id FROM orphans \
-             LEFT JOIN remote_resolutions USING (call_message_id) \
-             WHERE ?1 OR resolved_lsn IS NULL ORDER BY caller_lsn, call_message_id",
-        )?;
-        let rows = st.query_map([all], |r| {
+        let mut st = self.conn.prepare_cached(if all {
+            orphan_history!("")
+        } else {
+            UNRESOLVED_ORPHANS
+        })?;
+        let rows = st.query_map([], |r| {
             Ok(OrphanRow {
                 call_message_id: r.get(0)?,
                 callee: kronik_core::ids::ActorRef {
@@ -2611,6 +2635,25 @@ impl StateDb {
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Visits unresolved compensations released after `through`, including
+    /// late decisions for older callers. Returns the new applied position.
+    pub fn scan_compensations(
+        &self,
+        through: Lsn,
+        mut visit: impl FnMut(kronik_core::ids::ActorRef, String, String, Option<String>),
+    ) -> Result<Lsn, StoreError> {
+        let mut st = self.conn.prepare_cached(NEW_COMPENSATIONS)?;
+        let mut rows = st.query([i(through)])?;
+        while let Some(row) = rows.next()? {
+            let callee = kronik_core::ids::ActorRef {
+                kind: row.get(1)?,
+                key: row.get(2)?,
+            };
+            visit(callee, row.get(0)?, row.get(3)?, row.get(4)?);
+        }
+        self.applied_lsn()
     }
 
     /// Actors with SQL state ("kind/key").
@@ -6055,6 +6098,83 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(ids, ["after".to_owned()]);
+    }
+
+    #[test]
+    fn recovery_seeks_only_new_compensations_regardless_of_retained_history() {
+        let db = StateDb::open(Connection::open_in_memory().unwrap()).unwrap();
+        crate::search_plan(&db.conn, UNRESOLVED_ORPHANS, []);
+        crate::assert_search(&db.conn, NEW_COMPENSATIONS, 5);
+        db.conn
+            .execute_batch(
+                "INSERT INTO orphans VALUES \
+                 ('local', 'counter', 'a', 'main:1', 'counter', 'b', 2, 'c1', NULL), \
+                 ('remote', 'counter', 'one', 'main:1:3', 'counter', 'b', 6, 'c2', NULL); \
+                 INSERT INTO remote_resolutions VALUES ('remote', 'main:1:7');",
+            )
+            .unwrap();
+        let steps = || {
+            let mut st = db.conn.prepare(NEW_COMPENSATIONS).unwrap();
+            let ids = st
+                .query_map([5], |r| r.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(ids, ["remote"]);
+            st.get_status(rusqlite::StatementStatus::VmStep)
+        };
+        let before = steps();
+        db.conn
+            .execute_batch(
+                "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 4096) \
+                 INSERT INTO orphans SELECT 'old' || i, 'counter', 'a', '', 'counter', 'b', \
+                 6, 'done' || i, 7 FROM n;",
+            )
+            .unwrap();
+        assert_eq!(steps(), before);
+        db.conn
+            .execute_batch(
+                "INSERT INTO orphans SELECT 'none' || call_message_id, 'counter', 'a', '', \
+                 'counter', 'b', 6, NULL, NULL FROM orphans WHERE resolved_lsn IS NOT NULL; \
+                 INSERT INTO orphans SELECT 'local' || call_message_id, 'counter', 'a', '', \
+                 'counter', 'b', 2, compensation_id, NULL FROM orphans WHERE resolved_lsn IS NOT NULL;",
+            )
+            .unwrap();
+        assert_eq!(steps(), before);
+        let mut seen = Vec::new();
+        db.scan_compensations(5, |callee, id, compensation, attempt| {
+            seen.push((callee.to_string(), id, compensation, attempt));
+        })
+        .unwrap();
+        assert_eq!(
+            seen,
+            [(
+                "counter/one".into(),
+                "remote".into(),
+                "c2".into(),
+                Some("main:1:7".into())
+            )]
+        );
+    }
+
+    #[test]
+    fn a_late_compensation_is_found_once_on_either_side_of_the_cursor() {
+        let mut db = StateDb::open(Connection::open_in_memory().unwrap()).unwrap();
+        let (caller, id, callee) = timed_out_caller("late-ok", true);
+        db.apply(&[committed(1, caller)]).unwrap();
+        let through = db
+            .scan_compensations(0, |_, _, _, _| panic!("held"))
+            .unwrap();
+        db.apply(&[committed(2, callee)]).unwrap();
+        for after in [0, through] {
+            let mut ids = Vec::new();
+            let end = db
+                .scan_compensations(after, |_, id, _, _| ids.push(id))
+                .unwrap();
+            assert_eq!(ids, std::slice::from_ref(&id));
+            db.scan_compensations(end, |_, _, _, _| panic!("duplicate"))
+                .unwrap();
+        }
     }
 
     /// Issue #2054: compaction and the start forget the orphans resolved
