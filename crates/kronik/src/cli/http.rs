@@ -316,15 +316,15 @@ async fn connect_transport(
         Endpoint::Unix(path) => {
             let socket = connect_unix(path).map_err(Failure::Connect)?;
             // tokio registers the socket with its reactor: nonblocking only.
-            socket.set_nonblocking(true).map_err(Failure::Io)?;
+            socket.set_nonblocking(true).map_err(Failure::Connect)?;
             Ok(Box::new(
-                tokio::net::UnixStream::from_std(socket).map_err(Failure::Io)?,
+                tokio::net::UnixStream::from_std(socket).map_err(Failure::Connect)?,
             ))
         }
         Endpoint::Tcp { host, port, tls } => {
             let socket = connect(host, *port, *tls, timeout).map_err(Failure::Connect)?;
-            socket.set_nonblocking(true).map_err(Failure::Io)?;
-            let stream = tokio::net::TcpStream::from_std(socket).map_err(Failure::Io)?;
+            socket.set_nonblocking(true).map_err(Failure::Connect)?;
+            let stream = tokio::net::TcpStream::from_std(socket).map_err(Failure::Connect)?;
             if !tls {
                 return Ok(Box::new(stream));
             }
@@ -333,7 +333,12 @@ async fn connect_transport(
             let connector = tokio_rustls::TlsConnector::from(tls_config()?);
             let tls = tokio::time::timeout_at(deadline, connector.connect(name, stream))
                 .await
-                .map_err(|_| Failure::Timeout)?
+                .map_err(|_| {
+                    Failure::Connect(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "TLS handshake timed out",
+                    ))
+                })?
                 .map_err(tls_failure)?;
             Ok(Box::new(tls))
         }
@@ -347,7 +352,7 @@ fn tls_failure(e: io::Error) -> Failure {
     if e.kind() == io::ErrorKind::InvalidData {
         Failure::Tls(e.to_string())
     } else {
-        Failure::Io(e)
+        Failure::Connect(e)
     }
 }
 
@@ -490,7 +495,7 @@ pub fn request(
         .enable_all()
         .build()
         .map_err(|e| {
-            Failure::Io(io::Error::other(format!(
+            Failure::Connect(io::Error::other(format!(
                 "starting the client runtime failed: {e}"
             )))
         })?;
@@ -547,7 +552,7 @@ async fn hyper_handshake(
         .max_buf_size(65536)
         .handshake(TokioIo::new(transport))
         .await
-        .map_err(|e| Failure::Io(io::Error::other(format!("the HTTP connection failed: {e}"))))
+        .map_err(|e| Failure::Connect(io::Error::other(format!("the HTTP connection failed: {e}"))))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1644,7 +1649,7 @@ mod tests {
     }
 
     /// N4: a TLS error (here a peer that is not a TLS server) is `Tls`, not
-    /// retried; a connection closed mid-handshake is `Io`, retried.
+    /// retried; a connection closed mid-handshake is `Connect`, retried.
     #[test]
     fn handshake_tells_tls_errors_from_broken_connections() {
         use tokio::io::AsyncWriteExt as _;
@@ -1684,7 +1689,7 @@ mod tests {
                 .map_err(tls_failure)
         });
         assert!(
-            matches!(&r, Err(Failure::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof),
+            matches!(&r, Err(Failure::Connect(e)) if e.kind() == io::ErrorKind::UnexpectedEof),
             "{r:?}"
         );
     }

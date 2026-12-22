@@ -1005,6 +1005,52 @@ fn json_validates_the_response_before_printing_any_bytes() {
 }
 
 #[test]
+fn interrupted_secret_changes_warn_against_retrying_in_both_output_modes() {
+    let (tx, rx) = mpsc::channel();
+    let url = fake_api_raw(move |_, request| {
+        tx.send(request.to_owned()).unwrap();
+        Some("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{".to_owned())
+    });
+    for (action, method) in [("set", "PUT"), ("delete", "DELETE")] {
+        for json in [false, true] {
+            let mut cmd = command();
+            cmd.env("KRONIK_URL", &url);
+            if json {
+                cmd.arg("--json");
+            }
+            if action == "set" {
+                let (input, mut writer) = std::io::pipe().unwrap();
+                writer.write_all(b"test-value").unwrap();
+                cmd.stdin(input);
+            }
+            let out = cmd
+                .args(["secret", action, "api-key", "--reason", "rotate"])
+                .output()
+                .unwrap();
+            assert_eq!(
+                rx.try_iter().collect::<Vec<_>>(),
+                [format!("{method} /v1/secrets/api-key HTTP/1.1")],
+                "{out:?}"
+            );
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            let text = if json {
+                assert!(out.stderr.is_empty(), "{out:?}");
+                assert_eq!(error_code(&out), "UNAVAILABLE", "{out:?}");
+                String::from_utf8(out.stdout).unwrap()
+            } else {
+                assert!(out.stdout.is_empty(), "{out:?}");
+                let stderr = String::from_utf8(out.stderr).unwrap();
+                assert!(stderr.starts_with("error: UNAVAILABLE:"), "{stderr}");
+                stderr
+            };
+            assert!(text.contains("outcome is unknown"), "{text}");
+            assert!(text.contains("Do not retry automatically"), "{text}");
+            assert!(!text.contains("Retry shortly"), "{text}");
+        }
+    }
+}
+
+#[test]
 fn unreadable_turns_have_unknown_outcomes_and_are_never_retried() {
     let send = &["--json", "send", "counter/a", "inc", "--reason", "test"][..];
     let fork = &[
