@@ -1,56 +1,65 @@
-"""cluster-lists.py reads event envelopes only (#1228).
+"""The resumed cluster tail must report the new dead letter (#1228, #2451)."""
 
-The tail's cursor footer and its error JSON have no source. Treating every
-line as an event raised KeyError and hid the tail's return code.
-"""
-
-import importlib.util
 import json
+import runpy
 import sys
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "scripts"))
+SCRIPTS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(SCRIPTS))
+lists = runpy.run_path(str(SCRIPTS / "cluster-lists.py"))
 
 
-def load():
-    spec = importlib.util.spec_from_file_location(
-        "cluster_lists", ROOT / "scripts" / "cluster-lists.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+def event(shard=3, lsn=9, kind="deadletter", action="created", branch="main", source="actor"):
+    return json.dumps({
+        "schema": "kronik.event/v1",
+        "branch": branch,
+        "source": {"kind": source, "shard": shard, "lsn": lsn},
+        "data": {"kind": kind, "action": action},
+    })
+
+
+def cursor_footer():
+    return json.dumps({
+        "schema": "kronik.events-cursor/v1",
+        "identity": {"installation": "abc", "branch": "main"},
+        "streams": {},
+    })
 
 
 class TailEvents(unittest.TestCase):
-    def test_a_cursor_and_an_error_are_not_events(self):
-        lists = load()
-        cursor = json.dumps({
-            "schema": "kronik.events-cursor/v1",
-            "identity": {"installation": "abc", "branch": "main"},
-            "streams": {},
-        })
+    def test_only_the_new_dead_letter_counts(self):
+        others = [
+            event(kind="turn", action="send"),
+            event(lsn=8),
+            event(shard=2),
+            event(branch="fork"),
+            event(source="metadata"),
+            event(kind="turn"),
+            event(action="resent"),
+        ]
+        for line in others:
+            with self.subTest(line=line), self.assertRaises(SystemExit):
+                lists["check_tail"]("main:3:9", line, "", 124)
+        out = "\n".join([*others, event(), cursor_footer()])
+        lists["check_tail"]("main:3:9", out, "", 124)
+
+    def test_a_missing_event_preserves_the_tail_diagnostics(self):
         error = json.dumps({
             "error": {
                 "code": "SECRET_UNAVAILABLE",
                 "message": "event stream unavailable",
             },
         })
-        event = json.dumps({
-            "schema": "kronik.event/v1",
-            "source": {"kind": "actor", "shard": 3, "lsn": 9},
-        })
-        events = lists.tail_events("\n".join([error, cursor, event, ""]))
-        self.assertEqual([event["source"]["shard"] for event in events], [3])
-        self.assertFalse(
-            any((item.get("source") or {}).get("shard") == 2 for item in events))
-
-    def test_a_line_without_a_source_does_not_raise(self):
-        lists = load()
-        events = lists.tail_events('{"schema":"kronik.event/v1"}\nnot json\n')
-        self.assertEqual(events, [{"schema": "kronik.event/v1"}])
-        self.assertFalse(
-            any((item.get("source") or {}).get("shard") == 3 for item in events))
+        incomplete = {"schema": "kronik.event/v1"}
+        out = f"{error}\n{cursor_footer()}\n{json.dumps(incomplete)}\nnot json\n"
+        self.assertEqual(list(lists["tail_events"](out)), [incomplete])
+        with self.assertRaises(SystemExit) as failure:
+            lists["check_tail"]("main:3:9", out, "stream ended", 17)
+        message = str(failure.exception)
+        for detail in ("main:3:9", "17", repr(out), "stream ended"):
+            self.assertIn(detail, message)
 
 
 if __name__ == "__main__":

@@ -25,13 +25,12 @@ spread them and their dead letters over the shards, and fails when
 - `kronik events list --source actor-<s>` has no event of shard `s`, or
   paging `kronik events list` from the start with its cursors does not
   reach the events of every shard that has a dead letter; or
-- `kronik events tail`, from that cursor, does not show the events of a
-  new dead letter on a shard that another member leads.
+- `kronik events tail`, from that cursor, does not show `deadletter/created`
+  for the new failed turn on a shard that another member leads.
 """
 
 import argparse
 import json
-import shlex
 import subprocess
 import time
 
@@ -39,7 +38,7 @@ import cluster_member
 
 
 def ssh(host, cmd, check=True, stdin=None, timeout=120):
-    r = subprocess.run(cluster_member.argv(host, cmd), input=stdin,
+    r = subprocess.run(cluster_member.argv(host, cmd), check=False, input=stdin,
                        capture_output=True, text=True, timeout=timeout)
     if check and r.returncode != 0:
         raise SystemExit(f"ssh {host} {cmd!r} failed: {r.stdout.strip()} {r.stderr.strip()}")
@@ -54,10 +53,10 @@ def shard(turn_id):
     parts = turn_id.split(":")
     return (int(parts[1]) if len(parts) == 3 else 0, int(parts[-1]))
 
+
 def tail_events(text):
     """Event envelopes only. The tail also prints its cursor footer, and on
     failure its error JSON; neither has a source (#1228)."""
-    events = []
     for line in text.splitlines():
         line = line.strip()
         if not line:
@@ -67,8 +66,22 @@ def tail_events(text):
         except json.JSONDecodeError:
             continue
         if isinstance(item, dict) and item.get("schema") == "kronik.event/v1":
-            events.append(item)
-    return events
+            yield item
+
+
+def check_tail(turn_id, out, err, returncode):
+    shard_id, lsn = shard(turn_id)
+    source = {"kind": "actor", "shard": shard_id, "lsn": lsn}
+    branch = turn_id.partition(":")[0]
+    for event in tail_events(out):
+        data = event.get("data")
+        if (event.get("branch") == branch and event.get("source") == source
+                and isinstance(data, dict) and data.get("kind") == "deadletter"
+                and data.get("action") == "created"):
+            return
+    raise SystemExit(f"events tail: no deadletter/created for {turn_id}: "
+                     f"{returncode} {out!r} {err!r}")
+
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
@@ -171,18 +184,18 @@ def main():
     tail = subprocess.Popen(
         cluster_member.argv(host, "timeout -s INT 20 kronik events tail --json --cursor -"),
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    assert tail.stdin is not None and tail.stdout is not None and tail.stderr is not None
     tail.stdin.write(cursor)
     tail.stdin.close()
     time.sleep(3)
-    out = json.loads(kronik(host, f"send counter/{key} fail {reason} --json", check=False))
-    if shard(out["turn_id"])[0] != t:
-        raise SystemExit(f"counter/{key} moved from shard {t}: {out['turn_id']}")
+    sent = json.loads(kronik(host, f"send counter/{key} fail {reason} --json", check=False))
+    turn_id = sent["turn_id"]
+    if shard(turn_id)[0] != t:
+        raise SystemExit(f"counter/{key} moved from shard {t}: {turn_id}")
     out, err = tail.stdout.read(), tail.stderr.read()
     tail.wait(timeout=90)
-    events = tail_events(out)
-    if not any((e.get("source") or {}).get("shard") == t for e in events):
-        raise SystemExit(f"events tail: no event of shard {t}: {tail.returncode} {out!r} {err!r}")
-    print(f"events tail: shard {t}'s new dead letter (member {leaders[t]})", flush=True)
+    check_tail(turn_id, out, err, tail.returncode)
+    print(f"events tail: new dead letter {turn_id} (member {leaders[t]})", flush=True)
     print("ok")
 
 
