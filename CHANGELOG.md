@@ -6,6 +6,11 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Kronik rejects a zero `[retention] snapshot_interval` (#2465).**
+  A zero interval made the daemon check for changes without pausing, even
+  on an idle node. Set a positive duration or omit the key for the `"60m"`
+  default. `[blobs] gc_interval = "0s"` still disables the collector's timer.
+
 - **Stopping a node is no longer logged as a storage failure (#2448).**
   When `kronik serve` exits on an error after the node started, such as a
   gateway port that is already in use, that error is the only one it logs.
