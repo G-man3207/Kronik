@@ -292,7 +292,7 @@ impl Coordinator for Live {
                 {
                     Err(ReplayError::Prerequisite(ErrorCode::Unauthenticated))
                 }
-                Ok((409, _)) => Err(ReplayError::Prerequisite(ErrorCode::NotLeader)),
+                Ok((409, _)) => Err(ReplayError::LeaderUnconfirmed(member)),
                 Ok((413, _)) | Err(transport::TransportError::TooLarge(_)) => {
                     Err(ReplayError::Prerequisite(ErrorCode::PayloadTooLarge))
                 }

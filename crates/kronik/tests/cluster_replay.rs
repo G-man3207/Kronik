@@ -300,6 +300,14 @@ async fn member_port_replays_the_same_proposal_on_one_or_several_members() {
         .distributed(&stale, &code, Mode::Continuous, rpc)
         .await;
     assert!(matches!(result, Err(ReplayError::Unavailable(e)) if e.starts_with("409:")));
+    let log = fs::read_to_string(members[2].dir.join("serve.log")).unwrap();
+    assert!(
+        log.lines().any(|line| line.contains("WARN")
+            && line.contains("cannot confirm shard 0's leader")
+            && line.contains("requested_term")
+            && line.contains("local_term")),
+        "{log}"
+    );
     let masked = tokens
         .authority("masked", Scope::Fork, revocable::lease())
         .unwrap();

@@ -2125,6 +2125,12 @@ diff if approval is required again. If history has expired, the gap did
 not close in time or the proposal is stale, resolve the cause and propose
 again. Never treat missing shard evidence as an empty diff.
 
+If a member misses shard 0's heartbeats, it refuses replay and logs the
+leader and term it sees at WARN. While the same leader still holds the
+same term, `replay` and `propose` retry the refused work once after one
+second, on the same window. If they return `UNAVAILABLE`, check the named
+member's log and `kronik cluster status` before retrying.
+
 Each catch-up round rebuilds the window from the proposal's start through
 the current heads on every shard, so it ends about as far behind the heads
 as it took: on three members and 16 shards under 20 requests per second,
