@@ -1071,6 +1071,15 @@ acceptance scripts at the end of the list with the commands below. It does not r
       no other letters. The test reads every page after each restart.
       `unsafe_dead_letters` counts the verified letters once across all cycles;
     - keyed retries carry the same key and body.
+  - Both targets must receive at least one request over the run.
+    `unsafe_reached_target` and `keyed_reached_target` count effects seen
+    by the target, not messages attempted or individual retries. A run of
+    1 000 cycles or more fails unless it verifies at least one unsafe
+    `EFFECT_OUTCOME_UNKNOWN` dead letter and observes at least one keyed
+    retry. A shorter run that reaches both targets but misses either
+    recovery path finishes the remaining checks and exits non-zero. Its
+    JSON `effect_coverage` says `not exercised` and names the missing
+    paths instead of reporting `complete`.
   - Every 50 cycles and at the end, the recovered state (`state.db` and every
     SQL database) must equal the state rebuilt from the log alone.
   - At the end, the identity replay since setup must give an empty diff

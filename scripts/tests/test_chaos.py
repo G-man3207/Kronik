@@ -6,7 +6,13 @@ from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from chaos import Daemon, Violation, verify_dead_letters, verify_identity_replay
+from chaos import (
+    Daemon,
+    Violation,
+    effect_coverage,
+    verify_dead_letters,
+    verify_identity_replay,
+)
 
 UNKNOWN = "EFFECT_OUTCOME_UNKNOWN"
 
@@ -59,6 +65,40 @@ class CrashIdentityReplay(unittest.TestCase):
         verify_identity_replay(self.daemon, 4, report, skip=True)
         self.assertEqual(report["identity_replay"], {"skipped": True})
         self.daemon.cli.assert_not_called()
+
+
+class CrashEffectCoverage(unittest.TestCase):
+    def setUp(self):
+        self.report = {"cycles": 1000, "unsafe_sent": 1000, "unsafe_reached_target": 1000,
+                       "unsafe_dead_letters": 1, "keyed_sent": 1000, "keyed_reached_target": 1000,
+                       "keyed_resent": 1}
+
+    def test_one_verified_letter_and_one_retry_cover_the_run(self):
+        self.assertEqual(effect_coverage(self.report), "complete")
+
+    def test_all_effects_committed_without_a_retry(self):
+        self.report.update(unsafe_dead_letters=0, keyed_resent=0)
+        with self.assertRaisesRegex(Violation, "EFFECT_OUTCOME_UNKNOWN.*keyed retry"):
+            effect_coverage(self.report)
+
+    def test_neither_recovery_path_substitutes_for_the_other(self):
+        for field, missing in (("unsafe_dead_letters", f"unsafe {UNKNOWN}"), ("keyed_resent", "keyed retry")):
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(Violation, missing):
+                    effect_coverage(self.report | {field: 0})
+                short = self.report | {field: 0, "cycles": 999}
+                self.assertEqual(effect_coverage(short), f"not exercised: {missing}")
+
+    def test_all_effect_messages_refused_even_on_a_short_run(self):
+        self.report.update(cycles=50, unsafe_reached_target=0, keyed_reached_target=0,
+                           unsafe_dead_letters=0, keyed_resent=0)
+        with self.assertRaisesRegex(Violation, "no unsafe effect reached"):
+            effect_coverage(self.report)
+
+    def test_both_targets_must_receive_requests(self):
+        for kind in ("unsafe", "keyed"):
+            with self.subTest(kind=kind), self.assertRaisesRegex(Violation, f"no {kind} effect reached"):
+                effect_coverage(self.report | {f"{kind}_reached_target": 0, "keyed_resent": 0})
 
 
 class CrashDeadLetters(unittest.TestCase):
