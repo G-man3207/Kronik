@@ -172,7 +172,11 @@ It also runs the regressions of the microVM tool builder
 (`scripts/tests/test_build_microvm_tools.py`), which run
 `scripts/build-microvm-tools.sh` for its argument checks and for its
 cancellation of the processes it owns, without fetching or building anything.
-The `examples` step tests the dependency-free standalone `tools/loadgen`.
+The `examples` step tests `tools/loadgen` and runs the locked tests of
+`fake-payments`, `foreign-echo` and `foreign-probe` separately. The probe
+needs Linux with `/proc`, not root or gVisor. The step also builds `kronik`
+and runs the `github-flow` actor test in a temporary copy with the SDK
+from `kronik init`. Each of the four example crates must pass a test.
 The `ts` step reuses its already-built binary for the CLI/API/WIT/error
 documentation-surface gate, the frozen published log and genuine tagged
 component consumers, and the published v0.1.0 node that becomes a cluster's

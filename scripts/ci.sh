@@ -244,6 +244,7 @@ step_book() {
 # brief's check that builds the example actors, lists their imports and fails
 # if one is outside the deploy allowlist (the same check kronik deploy runs).
 step_examples() {
+    local example kronik work
     cargo fmt --manifest-path examples/Cargo.toml --all --check
     cargo clippy --manifest-path examples/Cargo.toml --locked -p kronik-sdk --all-targets -- -D warnings
     cargo clippy --manifest-path examples/Cargo.toml --locked --workspace --target wasm32-wasip2 -- -D warnings
@@ -251,6 +252,24 @@ step_examples() {
     scripts/build-examples.sh
     cargo run --quiet --locked -p kronik-runtime --example check_imports -- examples/dist/*.wasm
     cargo test --locked --manifest-path tools/loadgen/Cargo.toml
+
+    for example in fake-payments foreign-echo foreign-probe; do
+        (cd "examples/$example" && ../../scripts/cargo-test-ran.sh)
+    done
+
+    cargo build --locked --release -p kronik
+    kronik="$(cd "${CARGO_TARGET_DIR:-target}" && pwd)/release/kronik"
+    (
+        work="$(mktemp -d)"
+        trap 'rm -rf -- "$work"' EXIT
+        (cd "$work" && "$kronik" init --lang rust counter)
+        mkdir "$work/github-flow"
+        mv "$work/counter/vendor" "$work/github-flow/"
+        cp -R examples/github-flow/{Cargo.toml,rust-toolchain.toml,src,tests} "$work/github-flow/"
+        cargo generate-lockfile --manifest-path "$work/github-flow/Cargo.toml"
+        TMPDIR="$work" KRONIK_BIN="$kronik" scripts/cargo-test-ran.sh every_key_counts_on_its_own \
+            --manifest-path "$work/github-flow/Cargo.toml" --test actor
+    )
 }
 
 # The TypeScript SDK (sdk/ts): its types (the guest code and the Node.js
