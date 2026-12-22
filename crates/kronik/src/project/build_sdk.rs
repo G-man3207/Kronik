@@ -125,7 +125,7 @@ struct Job<'a> {
     name: String,
     lang: &'a str,
     versions: Vec<String>,
-    flags: String,
+    inputs: String,
     sdk: &'a Path,
 }
 
@@ -147,7 +147,7 @@ impl Job<'_> {
                 "kronik build {}\0{KRONIK_VERSION}\0{}\0{}\0{}\0",
                 self.lang,
                 self.versions.join(","),
-                self.flags,
+                self.inputs,
                 VIRT_FLAGS.join(","),
             )
             .as_bytes(),
@@ -238,7 +238,7 @@ pub fn python(dir: &Path, force: bool, entry: Option<&str>) -> Result<Built, Fai
         name,
         lang: "Python",
         versions,
-        flags: format!("{entry}\0{world}"),
+        inputs: format!("{entry}\0{world}"),
         sdk: &sdk,
     };
     job.run(force, |raw| {
@@ -284,6 +284,81 @@ fn py_entry(entry: &str, world: &str) -> String {
     text
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct GoPackage {
+    dir: PathBuf,
+    import_path: String,
+    module: Option<GoModule>,
+    #[serde(default)]
+    standard: bool,
+    #[serde(default)]
+    go_files: Vec<String>,
+    #[serde(default)]
+    cgo_files: Vec<String>,
+    #[serde(default)]
+    c_files: Vec<String>,
+    #[serde(default)]
+    h_files: Vec<String>,
+    #[serde(default)]
+    embed_files: Vec<String>,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct GoModule {
+    #[serde(skip_serializing)]
+    dir: Option<PathBuf>,
+    path: String,
+    version: Option<String>,
+    go_version: Option<String>,
+}
+
+fn go_dependencies(
+    bin: &Path,
+    dir: &Path,
+    sdk: &Path,
+    entry: &str,
+) -> Result<blake3::Hash, Failure> {
+    let list = command(bin, "tinygo")?
+        .args(["list", "-target=wasip2", "-deps", "-json", entry])
+        .current_dir(dir)
+        .output()
+        .map_err(|e| Failure::new(format!("tinygo list: {e}")))?;
+    if !list.status.success() {
+        return Err(Failure::new(format!(
+            "tinygo list failed ({}): {}",
+            list.status,
+            String::from_utf8_lossy(&list.stderr).trim_end()
+        )));
+    }
+    let mut hash = blake3::Hasher::new();
+    for package in serde_json::Deserializer::from_slice(&list.stdout).into_iter::<GoPackage>() {
+        let p = package?;
+        if p.standard {
+            continue;
+        }
+        serde_json::to_writer(&mut hash, &(&p.import_path, &p.module))?;
+        let root = p.module.as_ref().and_then(|m| m.dir.as_deref());
+        if root == Some(dir) || root == Some(sdk) {
+            continue;
+        }
+        for file in [p.go_files, p.cgo_files, p.c_files, p.h_files, p.embed_files]
+            .into_iter()
+            .flatten()
+        {
+            let path = p.dir.join(&file);
+            let mut contents = blake3::Hasher::new();
+            std::fs::File::open(&path)
+                .and_then(|mut source| std::io::copy(&mut source, &mut contents))
+                .map_err(|e| Failure::new(format!("{}: {e}", path.display())))?;
+            hash.update(file.as_bytes()).update(b"\0");
+            hash.update(contents.finalize().as_bytes());
+        }
+    }
+    Ok(hash.finalize())
+}
+
 /// A Go project: `go.mod` whose module path's last element is the name and
 /// which replaces `kronik.dev/sdk` with the SDK's directory; the entry is a
 /// package (default `.`).
@@ -319,13 +394,14 @@ pub fn go(dir: &Path, force: bool, entry: Option<&str>) -> Result<Built, Failure
         version(&bin, "wasm-tools", &["--version"], &[WASM_TOOLS])?,
         wasi_virt(&bin)?,
     ];
+    let dependencies = go_dependencies(&bin, dir, &sdk, &entry)?;
     let job = Job {
         dir,
         bin: &bin,
         name,
         lang: "Go",
         versions,
-        flags: format!("{entry}\0-target=wasip2\0actor-go"),
+        inputs: format!("{entry}\0-target=wasip2\0actor-go\0{dependencies}"),
         sdk: &sdk,
     };
     job.run(force, |raw| {

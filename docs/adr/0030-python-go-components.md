@@ -151,3 +151,15 @@ counter), like ComponentizeJS's (ADR 0002 §5).
   component (Decision 2).
 - Revisit when componentize-py or TinyGo change their WASI imports, when
   WASI 0.3 arrives (M22), or when Go's own compiler can build components.
+
+## Amendment (2026-12-22): Go builds follow local dependencies
+
+The project and SDK trees alone miss imports from sibling modules
+([#2570](https://github.com/G-man3207/Kronik/issues/2570)). Both `build`
+and the test host ask the pinned TinyGo for the entry's transitive packages
+on `wasip2` before checking the cache. This lets the compiler resolve
+`replace`, workspaces and target-specific files rather than duplicating Go's
+resolution rules. The key includes the imported package paths, file names
+and contents, not the absolute location of a checkout. A failed lookup
+fails the build instead of returning old code. A warm build pays for the
+listing but still skips compilation and WASI-Virt on a hit.
