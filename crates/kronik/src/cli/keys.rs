@@ -131,9 +131,9 @@ pub(super) fn keys(ctx: &Ctx, command: KeysCommand) -> Result<ExitCode, Error> {
                 ctx.print(
                     &serde_json::to_string(&response)
                         .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?,
-                );
+                )?;
             } else {
-                ctx.print(&render(&response.keys, response.dry_run, &[]));
+                ctx.print(&render(&response.keys, response.dry_run, &[]))?;
                 let mut target = format!("--data-dir {}", shell_quote(&data.display().to_string()));
                 if let Some(path) = &selected_config {
                     target.push_str(&format!(
@@ -161,13 +161,13 @@ pub(super) fn keys(ctx: &Ctx, command: KeysCommand) -> Result<ExitCode, Error> {
                          For kronik.service, rerun `kronik serve --init` as root with the existing mode (--rootless or --root).\n  \
                          For a foreground daemon, run `kronik serve` as the data directory owner instead.\n\
                          Verify the running daemon's source and key before retiring the old key:\n"
-                    ));
+                    ))?;
                     format!(
                         "kronik --socket {} keys status",
                         shell_quote(&config.server.api_socket.display().to_string())
                     )
                 };
-                ctx.print(&next(&[command]));
+                ctx.print(&next(&[command]))?;
             }
         }
         KeysCommand::Enroll { config: path } => {
@@ -203,16 +203,16 @@ pub(super) fn keys(ctx: &Ctx, command: KeysCommand) -> Result<ExitCode, Error> {
             if ctx.json {
                 ctx.print(&serde_json::to_string(&probe).map_err(|_| {
                     ApiError::new(ErrorCode::Internal, "Cannot encode enrollment probe")
-                })?);
+                })?)?;
             } else {
                 let probe = toml::to_string(&probe).map_err(|_| {
                     ApiError::new(ErrorCode::Internal, "Cannot encode enrollment probe")
                 })?;
-                ctx.print(&format!("Verified PKCS#11 key possession. Save this non-secret probe in {}:\n\n[keys.pkcs11.probe]\n{probe}", path.display()));
+                ctx.print(&format!("Verified PKCS#11 key possession. Save this non-secret probe in {}:\n\n[keys.pkcs11.probe]\n{probe}", path.display()))?;
                 ctx.print(&next(&[format!(
                     "kronik keys wrap --source pkcs11 --config {} --reason \"...\"",
                     shell_quote(&path.display().to_string())
-                )]));
+                )]))?;
             }
         }
     }

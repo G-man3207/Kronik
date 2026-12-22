@@ -135,6 +135,11 @@ $ kronik --json actors inspect counter/zzz
 {"error":{"code":"ACTOR_NOT_FOUND","docs":"kronik explain ACTOR_NOT_FOUND","hint":"Check the kind and key with `kronik actors list`.","message":"actor counter/zzz has no turns"}}
 ```
 
+If a client command cannot write or flush stdout, it exits 1 and reports
+the output error on stderr, even with `--json`. Discard any partial output.
+The error does not undo a change the daemon accepted. Check the resulting
+state or history before repeating a mutation.
+
 When no daemon listens on the socket, client commands fail with
 `UNAVAILABLE` and say how to start one:
 
@@ -3916,6 +3921,10 @@ main), `pii:read` and `admin` (every scope, and tokens); without
 token makes is recorded as `token:<name>` with its reason, so a name is
 never reused, even after a revoke. Creating tokens needs `admin`. The token
 is printed once; Kronik stores only its hash, in `keys/tokens.db`.
+
+If the output is lost, check `kronik token list` on the same daemon. If the
+token is live, revoke it with `kronik token revoke <name> --reason "lost output"`.
+Fix the output destination and create a replacement under a new name.
 
 ```text
 $ kronik token create --name agent-1 --reason "the CI agent"

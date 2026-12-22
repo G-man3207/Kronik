@@ -764,7 +764,7 @@ pub fn run(command: Command, global: &Global) -> ExitCode {
         Command::Explain(a) => explain_topic(&ctx, a),
     };
     result.unwrap_or_else(|e| {
-        ctx.fail(&e);
+        ctx.fail(e);
         ExitCode::FAILURE
     })
 }
@@ -776,6 +776,8 @@ enum Error {
     Local(ApiError),
     /// The daemon's error response, as it was sent.
     Remote { status: u16, body: Vec<u8> },
+    /// The output destination failed, so even `--json` must use stderr.
+    Stdout(ApiError),
 }
 
 impl From<ApiError> for Error {
@@ -789,7 +791,7 @@ impl Error {
     /// Kronik error is [`foreign_answer`].
     fn api_error(&self) -> ApiError {
         match self {
-            Error::Local(e) => e.clone(),
+            Error::Local(e) | Error::Stdout(e) => e.clone(),
             Error::Remote { status, body } => {
                 serde_json::from_slice(body).unwrap_or_else(|_| foreign_answer(*status, body))
             }
@@ -798,6 +800,19 @@ impl Error {
 }
 
 const UNKNOWN_OUTCOME_HINT: &str = "Check the API endpoint and the daemon's history before repeating a mutation. Do not retry automatically.";
+
+fn stdout_error(e: io::Error) -> Error {
+    Error::Stdout(
+        ApiError::new(
+            ErrorCode::Unavailable,
+            format!("writing to stdout failed: {e}"),
+        )
+        .with_hint(
+            "Check the output destination. A change may already have succeeded; \
+             check its result before repeating it. Do not retry automatically.",
+        ),
+    )
+}
 
 fn invalid_response() -> Error {
     ApiError::new(
@@ -1002,24 +1017,24 @@ impl Ctx {
     }
 
     /// Prints a response body unchanged, for `--json`.
-    fn print_raw(&self, body: &[u8]) {
+    fn print_raw(&self, body: &[u8]) -> Result<(), Error> {
         let mut out = io::stdout().lock();
-        let _ = out.write_all(body);
+        out.write_all(body).map_err(stdout_error)?;
         if !body.ends_with(b"\n") {
-            let _ = out.write_all(b"\n");
+            out.write_all(b"\n").map_err(stdout_error)?;
         }
-        let _ = out.flush();
+        out.flush().map_err(stdout_error)
     }
 
     /// Prints human output, including the API target for the next commands.
-    fn print(&self, text: &str) {
+    fn print(&self, text: &str) -> Result<(), Error> {
         let mut out = io::stdout().lock();
-        let _ = out.write_all(text.as_bytes());
+        out.write_all(text.as_bytes()).map_err(stdout_error)?;
         if self.explicit_endpoint
             && let Ok(endpoint) = &self.endpoint
             && text.lines().any(|l| l.starts_with("Next "))
         {
-            let _ = match endpoint {
+            match endpoint {
                 http::Endpoint::Unix(path) => match path.to_str() {
                     Some(path) => {
                         writeln!(out, "         (each with --socket {})", shell_quote(path))
@@ -1033,16 +1048,17 @@ impl Ctx {
                         "         (each with --url {url}, or export KRONIK_URL={url})"
                     )
                 }
-            };
+            }
+            .map_err(stdout_error)?;
         }
-        let _ = out.flush();
+        out.flush().map_err(stdout_error)
     }
 
-    fn print_response(&self, body: &[u8], render: impl FnOnce() -> String) {
+    fn print_response(&self, body: &[u8], render: impl FnOnce() -> String) -> Result<(), Error> {
         if self.json {
-            self.print_raw(body);
+            self.print_raw(body)
         } else {
-            self.print(&render());
+            self.print(&render())
         }
     }
 
@@ -1052,7 +1068,7 @@ impl Ctx {
         render: impl FnOnce(T) -> String,
     ) -> Result<ExitCode, Error> {
         let response = self.decode(body)?;
-        self.print_response(body, || render(response));
+        self.print_response(body, || render(response))?;
         Ok(ExitCode::SUCCESS)
     }
 
@@ -1070,12 +1086,14 @@ impl Ctx {
     /// code, message, hint and docs on stderr. As under `Next`, when the
     /// command was given `--url` and the hint names a command, a reminder
     /// that it needs `--url` too.
-    fn fail(&self, e: &Error) {
-        if self.json {
-            self.print_raw(&error_json(e));
-            return;
+    fn fail(&self, mut e: Error) {
+        if self.json && !matches!(e, Error::Stdout(_)) {
+            match self.print_raw(&error_json(&e)) {
+                Ok(()) => return,
+                Err(write_error) => e = write_error,
+            }
         }
-        let mut text = error_text(e);
+        let mut text = error_text(&e);
         if self.explicit_endpoint
             && let Ok(endpoint @ http::Endpoint::Tcp { .. }) = &self.endpoint
             && text
@@ -1103,7 +1121,7 @@ const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3600
 /// page, an empty body), so stdout is always the error JSON.
 fn error_json(e: &Error) -> Vec<u8> {
     let local = match e {
-        Error::Local(e) => e.clone(),
+        Error::Local(e) | Error::Stdout(e) => e.clone(),
         Error::Remote { body, .. } if serde_json::from_slice::<ApiError>(body).is_ok() => {
             return body.clone();
         }
@@ -1147,6 +1165,7 @@ fn transient(e: &Error) -> bool {
     match e {
         Error::Local(e) => e.code == ErrorCode::Unavailable && e.hint.as_deref() != Some(TLS_HINT),
         Error::Remote { status, .. } => matches!(status, 502..=504),
+        Error::Stdout(_) => false,
     }
 }
 
@@ -1347,7 +1366,7 @@ fn show_turn(
         (Some(id), Some(outcome)) if !dry_run && !t.dry_run => turn_exit(id, &outcome.kind)?,
         _ => return Err(invalid_response()),
     };
-    ctx.print_response(raw, || render::turn(&t, &context()));
+    ctx.print_response(raw, || render::turn(&t, &context()))?;
     Ok(exit)
 }
 
@@ -1394,7 +1413,7 @@ fn deploy(ctx: &Ctx, a: DeployArgs) -> Result<ExitCode, Error> {
             shell_quote(reason)
         );
         render::deploy(&r, &rerun, || gateway(ctx))
-    });
+    })?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1445,7 +1464,7 @@ fn send(ctx: &Ctx, a: SendArgs) -> Result<ExitCode, Error> {
             return Err(invalid_response());
         }
         let exit = turn_exit(&t.turn_id, &t.outcome.kind)?;
-        ctx.print_response(&raw, || render::fork_turn(&t, &actor.to_string()));
+        ctx.print_response(&raw, || render::fork_turn(&t, &actor.to_string()))?;
         return Ok(exit);
     }
     let raw = ctx.post(&format!("{}/messages", actor_path(&actor)), &request)?;
@@ -2039,7 +2058,7 @@ fn explain_topic(ctx: &Ctx, a: ExplainArgs) -> Result<ExitCode, Error> {
         if ctx.json {
             print_json(ctx, &Topics { topics })?;
         } else {
-            ctx.print(&render::topics(&topics));
+            ctx.print(&render::topics(&topics))?;
         }
         return Ok(ExitCode::SUCCESS);
     }
@@ -2054,7 +2073,7 @@ fn explain_topic(ctx: &Ctx, a: ExplainArgs) -> Result<ExitCode, Error> {
     if ctx.json {
         print_json(ctx, &topic)?;
     } else {
-        ctx.print(&format!("{topic}\n"));
+        ctx.print(&format!("{topic}\n"))?;
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -2063,8 +2082,7 @@ fn explain_topic(ctx: &Ctx, a: ExplainArgs) -> Result<ExitCode, Error> {
 fn print_json<T: Serialize>(ctx: &Ctx, v: &T) -> Result<(), Error> {
     let body = serde_json::to_vec(v)
         .map_err(|e| ApiError::new(ErrorCode::Internal, format!("encoding JSON failed: {e}")))?;
-    ctx.print_raw(&body);
-    Ok(())
+    ctx.print_raw(&body)
 }
 
 /// Prints a local error the way a client command does, for commands that

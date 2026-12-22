@@ -655,7 +655,7 @@ pub fn replay(ctx: &Ctx, a: ReplayArgs) -> Result<ExitCode, Error> {
     )?;
     let r: ReplayResponse = ctx.decode(&body)?;
     if ctx.json {
-        ctx.print_raw(&body);
+        ctx.print_raw(&body)?;
         return Ok(ExitCode::SUCCESS);
     }
     let diff = fetch_diff(ctx, &r.fork)?;
@@ -677,7 +677,7 @@ pub fn replay(ctx: &Ctx, a: ReplayArgs) -> Result<ExitCode, Error> {
         format!("kronik diff show {name} --md"),
         format!("kronik policy test {name}"),
     ]));
-    ctx.print(&out);
+    ctx.print(&out)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -694,7 +694,7 @@ pub fn diff(ctx: &Ctx, c: DiffCommand) -> Result<ExitCode, Error> {
     if md || summary {
         let format = if md { "md" } else { "summary" };
         let body = ctx.get(&format!("{}/diff?format={format}", fork_path(&name)))?;
-        ctx.print_raw(&body);
+        ctx.print_raw(&body)?;
         return Ok(ExitCode::SUCCESS);
     }
     // A proposal's diff is what an approval names (#1187): its hash, read
@@ -837,7 +837,7 @@ pub fn propose(ctx: &Ctx, a: ProposeArgs) -> Result<ExitCode, Error> {
             return Ok(ExitCode::SUCCESS);
         }
     } else if ctx.json {
-        ctx.print_raw(&body);
+        ctx.print_raw(&body)?;
         return Ok(ExitCode::SUCCESS);
     }
     let p = &r.proposal;
@@ -867,7 +867,7 @@ pub fn propose(ctx: &Ctx, a: ProposeArgs) -> Result<ExitCode, Error> {
         warning_lines(&mut out, &p.warnings);
         policy_lines(&mut out, &p.policy);
         out.push_str(&next(&[rerun]));
-        ctx.print(&out);
+        ctx.print(&out)?;
         return Ok(ExitCode::SUCCESS);
     }
     if p.status == "running" {
@@ -876,7 +876,7 @@ pub fn propose(ctx: &Ctx, a: ProposeArgs) -> Result<ExitCode, Error> {
             format!("kronik proposal wait {}", shell_quote(&p.id)),
             format!("kronik proposal status {}", shell_quote(&p.id)),
         ]));
-        ctx.print(&out);
+        ctx.print(&out)?;
         return Ok(ExitCode::SUCCESS);
     }
     let diff = fetch_diff(ctx, &p.fork)?;
@@ -897,7 +897,7 @@ pub fn propose(ctx: &Ctx, a: ProposeArgs) -> Result<ExitCode, Error> {
     );
     out.push('\n');
     out.push_str(&proposal_report(p, &diff));
-    ctx.print(&out);
+    ctx.print(&out)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -958,9 +958,9 @@ pub fn proposal(ctx: &Ctx, c: ProposalCommand) -> Result<ExitCode, Error> {
                 return Err(failure(&p));
             }
             if ctx.json {
-                ctx.print_raw(&body);
+                ctx.print_raw(&body)?;
             } else {
-                ctx.print(&proposal_report(&p, &fetch_diff(ctx, &p.fork)?));
+                ctx.print(&proposal_report(&p, &fetch_diff(ctx, &p.fork)?))?;
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -974,7 +974,7 @@ fn status(ctx: &Ctx, id: &str) -> Result<ExitCode, Error> {
     let body = ctx.get(&proposal_path(id))?;
     let p: ProposalInfo = ctx.decode(&body)?;
     if ctx.json {
-        ctx.print_raw(&body);
+        ctx.print_raw(&body)?;
         return Ok(if p.status == "failed" {
             ExitCode::FAILURE
         } else {
@@ -993,7 +993,7 @@ fn status(ctx: &Ctx, id: &str) -> Result<ExitCode, Error> {
         "failed" => return Err(failure(&p)),
         _ => proposal_report(&p, &fetch_diff(ctx, &p.fork)?),
     };
-    ctx.print(&out);
+    ctx.print(&out)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1104,7 +1104,7 @@ fn wait_done(
 /// A failed request in a few words, for the retry line.
 fn brief(e: &Error) -> String {
     match e {
-        Error::Local(e) => e.message.clone(),
+        Error::Local(e) | Error::Stdout(e) => e.message.clone(),
         Error::Remote { status, .. } => format!("the API answered HTTP {status}"),
     }
 }
@@ -1801,7 +1801,7 @@ pub fn promote(ctx: &Ctx, a: ProposalArgs) -> Result<ExitCode, Error> {
             "kronik actors list".to_owned(),
         ]));
         out
-    });
+    })?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1820,7 +1820,7 @@ fn rollback_by_replay(ctx: &Ctx, a: &RollbackArgs) -> Result<ExitCode, Error> {
     )?;
     let r: ProposeResponse = ctx.decode(&body)?;
     if ctx.json {
-        ctx.print_raw(&body);
+        ctx.print_raw(&body)?;
         return Ok(ExitCode::SUCCESS);
     }
     let p = &r.proposal;
@@ -1845,7 +1845,7 @@ fn rollback_by_replay(ctx: &Ctx, a: &RollbackArgs) -> Result<ExitCode, Error> {
             rb.map_or(0, |r| r.irreversible_effects)
         );
         out.push_str(&next(&[rerun]));
-        ctx.print(&out);
+        ctx.print(&out)?;
         return Ok(ExitCode::SUCCESS);
     }
     let diff = fetch_diff(ctx, &p.fork)?;
@@ -1879,7 +1879,7 @@ fn rollback_by_replay(ctx: &Ctx, a: &RollbackArgs) -> Result<ExitCode, Error> {
     out.push('\n');
     policy_lines(&mut out, &p.policy);
     out.push_str(&proposal_next(p));
-    ctx.print(&out);
+    ctx.print(&out)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1996,7 +1996,7 @@ pub fn watch(ctx: &Ctx, a: WatchArgs) -> Result<ExitCode, Error> {
         let body = watch_status(ctx, &id)?;
         let w: WatchInfo = ctx.decode(&body)?;
         if w.status != "watching" {
-            ctx.print_response(&body, || watch_report(&w));
+            ctx.print_response(&body, || watch_report(&w))?;
             return Ok(watch_exit(&w));
         }
         let line = w.metrics.as_ref().map(metrics_line);
@@ -2147,7 +2147,7 @@ pub fn watches(ctx: &Ctx, c: WatchesCommand) -> Result<ExitCode, Error> {
         WatchesCommand::Show { id } => {
             let body = ctx.get(&format!("/v1/watches/{id}"))?;
             let w: WatchInfo = ctx.decode(&body)?;
-            ctx.print_response(&body, || watch_report(&w));
+            ctx.print_response(&body, || watch_report(&w))?;
             Ok(watch_exit(&w))
         }
         WatchesCommand::Stop { id, mutation } => {
@@ -2369,7 +2369,7 @@ pub fn policy(ctx: &Ctx, c: PolicyCommand) -> Result<ExitCode, Error> {
                     None => format!("kronik diff show {} --md", shell_quote(&proposal)),
                 }]));
                 out
-            });
+            })?;
             Ok(ExitCode::SUCCESS)
         }
     }
@@ -2735,7 +2735,7 @@ mod tests {
     fn must_options(r: Result<ReplayOptions, Error>) -> ReplayOptions {
         match r {
             Ok(o) => o,
-            Err(Error::Local(e)) => panic!("{e}"),
+            Err(Error::Local(e) | Error::Stdout(e)) => panic!("{e}"),
             Err(Error::Remote { status, .. }) => panic!("remote status {status}"),
         }
     }

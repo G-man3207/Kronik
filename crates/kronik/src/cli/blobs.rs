@@ -160,11 +160,7 @@ fn inspect(ctx: &Ctx, a: InspectArgs) -> Result<ExitCode, Error> {
     } else {
         ExitCode::SUCCESS
     };
-    if ctx.json {
-        ctx.print_raw(&body);
-        return Ok(status);
-    }
-    ctx.print(&render_inspect(&r));
+    ctx.print_response(&body, || render_inspect(&r))?;
     Ok(status)
 }
 
@@ -295,14 +291,14 @@ fn get(ctx: &Ctx, a: GetArgs) -> Result<ExitCode, Error> {
     if let Some(path) = &a.output {
         if ctx.json {
             let v = serde_json::json!({"hash": a.hash, "path": path, "bytes": written});
-            ctx.print_raw(v.to_string().as_bytes());
+            ctx.print_raw(v.to_string().as_bytes())?;
         } else {
             ctx.print(&format!(
                 "Wrote {} ({}) to {}\n",
                 a.hash,
                 units::rounded_size(written),
                 path.display()
-            ));
+            ))?;
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -373,11 +369,7 @@ fn gc(ctx: &Ctx, a: GcArgs) -> Result<ExitCode, Error> {
         } else {
             ExitCode::SUCCESS
         };
-        if ctx.json {
-            ctx.print_raw(&body);
-            return Ok(status);
-        }
-        ctx.print(&render_plan(&r));
+        ctx.print_response(&body, || render_plan(&r))?;
         return Ok(status);
     }
     if a.verify {

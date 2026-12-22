@@ -105,6 +105,45 @@ fn socket_get(socket: &Path, path: &str) -> Value {
 }
 
 #[test]
+fn closed_stdout_fails_without_disclosing_a_created_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let serve = Daemon::command(env!("CARGO_BIN_EXE_kronik"), dir.path(), None);
+    let d = Daemon::spawn(dir.path(), serve);
+    for (name, json) in [("lost-human", false), ("lost-json", true)] {
+        let closed = |args: &[&str]| {
+            let (reader, writer) = std::io::pipe().unwrap();
+            drop(reader);
+            let mut c = command();
+            c.arg("--socket").arg(d.socket()).args(args);
+            if json {
+                c.arg("--json");
+            }
+            let out = c.stdout(writer).output().unwrap();
+            let err = String::from_utf8(out.stderr).unwrap();
+            assert_eq!(out.status.code(), Some(1));
+            assert!(!err.contains("kronik_"));
+            assert!(err.contains("stdout"), "{err}");
+            err
+        };
+        closed(&["token", "list"]);
+        let err = closed(&["token", "create", "--name", name, "--reason", "test"]);
+        assert!(err.contains("kronik token list"), "{err}");
+        assert!(err.contains("kronik token revoke"), "{err}");
+        let listed = d.json(None, &["token", "list"]);
+        assert!(
+            listed["tokens"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|token| token["name"] == name)
+        );
+        if json {
+            closed(&["token", "revoke", "missing", "--reason", "test"]);
+        }
+    }
+}
+
+#[test]
 fn tokens_carry_scopes_on_every_listener_and_are_recorded() {
     let dir = tempfile::tempdir().unwrap();
     let api = format!("127.0.0.1:{}", free_port());

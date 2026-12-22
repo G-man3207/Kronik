@@ -60,7 +60,7 @@ pub(super) fn integrity(ctx: &Ctx, a: IntegrityArgs) -> Result<ExitCode, Error> 
         ExitCode::FAILURE
     };
     if ctx.json {
-        ctx.print_raw(&body);
+        ctx.print_raw(&body)?;
         return Ok(status);
     }
     let mut out = String::new();
@@ -98,7 +98,7 @@ pub(super) fn integrity(ctx: &Ctx, a: IntegrityArgs) -> Result<ExitCode, Error> 
         );
         out.push_str(&next(&["kronik explain KEYSTORE_INCOMPLETE".to_owned()]));
     }
-    ctx.print(&out);
+    ctx.print(&out)?;
     Ok(status)
 }
 
