@@ -1251,7 +1251,7 @@ pub fn holds_erased_sql(snapshot: &Path) -> Result<bool, StoreError> {
             if *elsn <= applied && !queued.is_some_and(|subjects| subjects.contains(subject)) {
                 continue;
             }
-            if crate::sql::connection_holds_subject(&conn, subject).map_err(StoreError::Corrupt)? {
+            if crate::sql::connection_holds_subject(&conn, subject).map_err(sqlite)? {
                 held = true;
                 return Ok(());
             }
@@ -1521,9 +1521,7 @@ fn stamp_installed(snapshot: &Path, sql: &Path) -> Result<(), StoreError> {
                 if *elsn <= applied {
                     continue;
                 }
-                if crate::sql::connection_holds_subject(&conn, subject)
-                    .map_err(StoreError::Corrupt)?
-                {
+                if crate::sql::connection_holds_subject(&conn, subject).map_err(sqlite)? {
                     return Ok(());
                 }
             }

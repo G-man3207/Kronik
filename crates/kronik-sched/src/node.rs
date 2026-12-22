@@ -70,6 +70,9 @@ pub(crate) fn store_err(e: StoreError) -> ApiError {
     match e {
         StoreError::Corrupt(m) => ApiError::new(ErrorCode::StorageCorrupt, m),
         StoreError::Constraint(m) => ApiError::new(ErrorCode::ErasureBlocked, m),
+        StoreError::SqlStorage { context, source } => {
+            ApiError::new(ErrorCode::Unavailable, format!("{context}: {source}"))
+        }
         other => internal(other),
     }
 }

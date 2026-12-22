@@ -21,7 +21,7 @@ use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
 use kronik_store::Store;
 use kronik_store::StoreError;
-use kronik_store::sql::{MemOpener, SqlActor, TurnOpts, TurnSql, changeset_rows};
+use kronik_store::sql::{ApplyError, MemOpener, SqlActor, TurnOpts, TurnSql, changeset_rows};
 
 const SCHEMA: &str = "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL, \
      _subject TEXT DEFAULT (kronik_subject()))";
@@ -868,6 +868,117 @@ fn a_cross_subject_parent_delete_commits_and_survives_restart() {
     assert!(expect.1.is_empty());
 }
 
+#[test]
+fn a_full_actor_database_keeps_the_apply_error_and_replays_after_space_is_freed() {
+    use rusqlite::{DEFAULT_NAME, FileControl, MAIN_DB, serialize::Data};
+
+    let mut turns = guest_turns(&[
+        &[SCHEMA],
+        &["INSERT INTO notes(body) VALUES (zeroblob(65536))"],
+    ]);
+    let insert = turn(2, &[], sealable_changes(turns.pop().unwrap().changesets));
+    for at_release in [false, true] {
+        let store = Store::memory().unwrap();
+        store.apply(&[turn(1, &turns[0].ddl, vec![])]).unwrap();
+        let db = store.sql.get("notes/n").unwrap();
+        {
+            let mut actor = db.lock().unwrap();
+            let conn = &mut actor.conn;
+            if at_release {
+                let Data::Owned(image) = conn.serialize(MAIN_DB).unwrap() else {
+                    panic!("expected an ordinary in-memory database");
+                };
+                conn.deserialize(MAIN_DB, image, false).unwrap();
+                conn.file_control(DEFAULT_NAME, FileControl::SizeLimit(&mut 0))
+                    .unwrap();
+                conn.pragma_update(None, "cache_spill", false).unwrap();
+            } else {
+                conn.pragma_update(None, "max_page_count", 1).unwrap();
+            }
+        }
+        let err = store.apply(std::slice::from_ref(&insert)).unwrap_err();
+        let StoreError::SqlStorage {
+            context,
+            source: ApplyError::Sqlite { operation, source },
+        } = &err
+        else {
+            panic!("expected a storage failure: {err}");
+        };
+        assert!(context.contains("notes/n at lsn 2"), "{err}");
+        assert_eq!(
+            source.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DiskFull)
+        );
+        assert_eq!(
+            operation,
+            if at_release {
+                "release SQL apply"
+            } else {
+                "changeset apply"
+            }
+        );
+        assert!(
+            err.to_string().contains("database or disk is full"),
+            "{err}"
+        );
+        assert_eq!(actor_applied(&store), 1);
+        assert_eq!(store.db().applied_lsn().unwrap(), 1);
+        assert!(rows(&store).is_empty());
+        {
+            let actor = db.lock().unwrap();
+            assert!(actor.conn.is_autocommit());
+            if at_release {
+                actor
+                    .conn
+                    .file_control(DEFAULT_NAME, FileControl::SizeLimit(&mut 1_048_576))
+                    .unwrap();
+            } else {
+                actor
+                    .conn
+                    .pragma_update(None, "max_page_count", 256)
+                    .unwrap();
+            }
+        }
+        store.apply(std::slice::from_ref(&insert)).unwrap();
+        assert_eq!(actor_applied(&store), 2);
+        assert_eq!(
+            select::<i64, i64>(&store, "SELECT id, length(body) FROM notes"),
+            [(1, 65536)]
+        );
+    }
+}
+
+#[test]
+fn an_extended_io_error_during_sql_apply_is_not_corruption() {
+    use rusqlite::{ffi, functions::FunctionFlags};
+
+    let store = Store::memory().unwrap();
+    let db = store.sql.get("notes/n").unwrap();
+    db.lock()
+        .unwrap()
+        .conn
+        .create_scalar_function("io_failure", 0, FunctionFlags::SQLITE_INNOCUOUS, |_| {
+            Err::<i64, _>(rusqlite::Error::SqliteFailure(
+                ffi::Error::new(ffi::SQLITE_IOERR_WRITE),
+                None,
+            ))
+        })
+        .unwrap();
+    let mut turns = guest_turns(&[&[SCHEMA], &["INSERT INTO notes(body) VALUES ('row')"]]);
+    let schema = SCHEMA.replace("NOT NULL", "NOT NULL CHECK(io_failure())");
+    store.apply(&[turn(1, &[schema], vec![])]).unwrap();
+    let insert = turn(2, &[], sealable_changes(turns.pop().unwrap().changesets));
+    let err = store.apply(&[insert]).unwrap_err();
+    assert!(
+        matches!(&err, StoreError::SqlStorage { source: ApplyError::Sqlite { source, .. }, .. }
+        if source.sqlite_extended_error_code() == Some(ffi::SQLITE_IOERR_WRITE)),
+        "{err}"
+    );
+    assert_eq!(actor_applied(&store), 1);
+    assert!(rows(&store).is_empty());
+    assert!(db.lock().unwrap().conn.is_autocommit());
+}
+
 /// A --no-pii fork decodes rows before applying them. An iterator error
 /// after the first row must not turn it into the entire changeset (#1764).
 #[test]
@@ -1321,7 +1432,11 @@ fn an_omitted_subject_does_not_apply_an_unexplained_foreign_key() {
             &BTreeSet::from(["user:1".to_string()]),
         )
         .unwrap_err();
-    assert!(err.contains("not an omitted erased subject's row"), "{err}");
+    assert!(
+        err.to_string()
+            .contains("not an omitted erased subject's row"),
+        "{err}"
+    );
     assert_eq!(dst.applied_lsn().unwrap(), 1);
     dst.set_host();
     let n: i64 = dst
@@ -1346,7 +1461,16 @@ fn an_omitted_subject_does_not_apply_a_non_foreign_key_conflict() {
     let err = dst
         .apply(&turns[2], 2, &BTreeSet::from(["user:1".to_string()]))
         .unwrap_err();
-    assert!(err.contains("NOTFOUND"), "{err}");
+    assert!(
+        matches!(
+            err,
+            ApplyError::Conflict {
+                kind: rusqlite::ffi::SQLITE_CHANGESET_NOTFOUND,
+                ..
+            }
+        ),
+        "{err}"
+    );
     assert_eq!(dst.applied_lsn().unwrap(), 1);
     dst.set_host();
     let n: i64 = dst

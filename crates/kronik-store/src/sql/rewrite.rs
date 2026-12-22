@@ -9,6 +9,7 @@
 
 use std::collections::BTreeSet;
 
+use super::ApplyError;
 use super::actor::quote_ident;
 use super::ffi::{self, Change, Op, Val};
 use rusqlite::types::Value;
@@ -23,25 +24,25 @@ pub fn pseudonymize_changeset(
     cs: &[u8],
     skip: &BTreeSet<(String, usize)>,
     mut rewrite: impl FnMut(&[u8]) -> Vec<u8>,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, ApplyError> {
     if cs.is_empty() {
         return Ok(Vec::new());
     }
-    let changes = ffi::changes(cs).map_err(|e| e.to_string())?;
+    let changes = ffi::changes(cs)?;
     if changes.is_empty() {
         return Ok(cs.to_vec());
     }
-    let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+    let conn = Connection::open_in_memory()?;
     create_tables(&conn, &changes)?;
     preinsert(&conn, &changes, skip, &mut rewrite)?;
-    let session = ffi::Session::new(&conn).map_err(|e| e.to_string())?;
+    let session = ffi::Session::new(&conn)?;
     for change in &changes {
         replay(&conn, change, skip, &mut rewrite)?;
     }
-    session.changeset().map_err(|e| e.to_string())
+    Ok(session.changeset()?)
 }
 
-fn create_tables(conn: &Connection, changes: &[Change]) -> Result<(), String> {
+fn create_tables(conn: &Connection, changes: &[Change]) -> Result<(), ApplyError> {
     let mut seen = BTreeSet::new();
     for change in changes {
         if !seen.insert(change.table.clone()) {
@@ -49,7 +50,10 @@ fn create_tables(conn: &Connection, changes: &[Change]) -> Result<(), String> {
         }
         let ncol = change.pk.len().max(change.old.len()).max(change.new.len());
         if ncol == 0 {
-            return Err(format!("SQL changeset for {} has no columns", change.table));
+            return Err(ApplyError::Invalid(format!(
+                "SQL changeset for {} has no columns",
+                change.table
+            )));
         }
         let cols = (0..ncol)
             .map(|i| format!("c{i}"))
@@ -71,7 +75,7 @@ fn create_tables(conn: &Connection, changes: &[Change]) -> Result<(), String> {
                 quote_ident(&change.table)
             )
         };
-        conn.execute_batch(&sql).map_err(|e| e.to_string())?;
+        conn.execute_batch(&sql)?;
     }
     Ok(())
 }
@@ -84,7 +88,7 @@ fn preinsert(
     changes: &[Change],
     skip: &BTreeSet<(String, usize)>,
     rewrite: &mut impl FnMut(&[u8]) -> Vec<u8>,
-) -> Result<(), String> {
+) -> Result<(), ApplyError> {
     let mut present = BTreeSet::new();
     for change in changes {
         let key = row_key(change, &image_of(change), skip, rewrite);
@@ -124,7 +128,7 @@ fn replay(
     change: &Change,
     skip: &BTreeSet<(String, usize)>,
     rewrite: &mut impl FnMut(&[u8]) -> Vec<u8>,
-) -> Result<(), String> {
+) -> Result<(), ApplyError> {
     match change.op {
         Op::Insert => insert_image(conn, change, &change.new, skip, rewrite),
         Op::Delete => delete_row(conn, change, skip, rewrite),
@@ -138,7 +142,7 @@ fn insert_image(
     image: &[Option<Val>],
     skip: &BTreeSet<(String, usize)>,
     rewrite: &mut impl FnMut(&[u8]) -> Vec<u8>,
-) -> Result<(), String> {
+) -> Result<(), ApplyError> {
     let ncol = change.pk.len().max(change.old.len()).max(change.new.len());
     let cols = (0..ncol)
         .map(|i| format!("c{i}"))
@@ -159,7 +163,7 @@ fn insert_image(
         params_from_iter(params),
     )
     .map(|_| ())
-    .map_err(|e| format!("SQL changeset insert into {}: {e}", change.table))
+    .map_err(|e| ApplyError::sqlite(format!("SQL changeset insert into {}", change.table), e))
 }
 
 fn update_row(
@@ -167,7 +171,7 @@ fn update_row(
     change: &Change,
     skip: &BTreeSet<(String, usize)>,
     rewrite: &mut impl FnMut(&[u8]) -> Vec<u8>,
-) -> Result<(), String> {
+) -> Result<(), ApplyError> {
     let ncol = change.pk.len().max(change.old.len()).max(change.new.len());
     let mut sets = Vec::new();
     let mut params = Vec::new();
@@ -193,7 +197,7 @@ fn update_row(
         params_from_iter(params),
     )
     .map(|_| ())
-    .map_err(|e| format!("SQL changeset update of {}: {e}", change.table))
+    .map_err(|e| ApplyError::sqlite(format!("SQL changeset update of {}", change.table), e))
 }
 
 fn delete_row(
@@ -201,14 +205,14 @@ fn delete_row(
     change: &Change,
     skip: &BTreeSet<(String, usize)>,
     rewrite: &mut impl FnMut(&[u8]) -> Vec<u8>,
-) -> Result<(), String> {
+) -> Result<(), ApplyError> {
     let (wheres, params) = pk_where(change, &change.old, skip, rewrite, 0)?;
     conn.execute(
         &format!("DELETE FROM {} WHERE {wheres}", quote_ident(&change.table)),
         params_from_iter(params),
     )
     .map(|_| ())
-    .map_err(|e| format!("SQL changeset delete from {}: {e}", change.table))
+    .map_err(|e| ApplyError::sqlite(format!("SQL changeset delete from {}", change.table), e))
 }
 
 fn pk_where(
@@ -217,7 +221,7 @@ fn pk_where(
     skip: &BTreeSet<(String, usize)>,
     rewrite: &mut impl FnMut(&[u8]) -> Vec<u8>,
     already: usize,
-) -> Result<(String, Vec<Value>), String> {
+) -> Result<(String, Vec<Value>), ApplyError> {
     let mut wheres = Vec::new();
     let mut params = Vec::new();
     for (i, is_pk) in change.pk.iter().enumerate() {
@@ -233,10 +237,10 @@ fn pk_where(
         }
     }
     if wheres.is_empty() {
-        return Err(format!(
+        return Err(ApplyError::Invalid(format!(
             "SQL changeset for {} has no primary key to match",
             change.table
-        ));
+        )));
     }
     Ok((wheres.join(" AND "), params))
 }
