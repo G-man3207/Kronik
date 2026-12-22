@@ -384,6 +384,8 @@ type CopyHook = Box<dyn Fn(&Path) -> std::io::Result<()>>;
 #[cfg(test)]
 thread_local! {
     static STATE_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DURING_STATE_COPY: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
     static BEFORE_ACTOR_COPY: std::cell::RefCell<Option<Box<dyn Fn()>>> =
         const { std::cell::RefCell::new(None) };
     static AFTER_STATE_COPY: std::cell::Cell<Option<fn(&Store)>> = const { std::cell::Cell::new(None) };
@@ -665,10 +667,36 @@ impl Store {
         apply
     }
 
+    /// VACUUM cannot run in the pinned transaction. Compact its private backup
+    /// after releasing the WAL, and never publish the backup's free pages.
+    fn copy_pinned_state(&self, reader: Connection, path: &Path) -> Result<(), StoreError> {
+        let stage = path.with_extension("committed");
+        let raw = stage.join("db");
+        #[cfg(not(test))]
+        let progress = rusqlite::backup::NO_PROGRESS;
+        #[cfg(test)]
+        let progress = Some(|p: rusqlite::backup::Progress| {
+            if p.remaining > 0
+                && let Some(pause) = DURING_STATE_COPY.take()
+            {
+                pause();
+            }
+        });
+        let backup = create_private(&stage).map(|()| reader.backup(MAIN_DB, &raw, progress));
+        drop(reader);
+        self.db().finish_snapshot_read();
+        let backed_up = backup.map_err(io)?;
+        let copied = (|| {
+            backed_up?;
+            vacuum_into(&Connection::open(raw)?, path)
+        })();
+        copied.and(std::fs::remove_dir_all(stage).map_err(io))
+    }
+
     /// Copies `state.db` and every actor database at one applied LSN into
-    /// `dir` (created). The apply lock covers the state copy and registration
-    /// of the SQL actors. Each actor is copied once, by this pass or by the
-    /// first writer to reach it, before that writer applies its batch.
+    /// `dir` (created). The apply lock covers pinning the state reader and
+    /// registering the SQL actors. Each actor is copied once, by this pass
+    /// or by the first writer to reach it, before that writer applies its batch.
     pub fn snapshot_to(&self, dir: &Path) -> Result<SnapshotCopy, StoreError> {
         self.snapshot_to_with_ingress_ttl(dir, None)
     }
@@ -682,7 +710,7 @@ impl Store {
     ) -> Result<SnapshotCopy, StoreError> {
         std::fs::create_dir_all(dir.join("sql")).map_err(io)?;
         let state_path = dir.join("state.db");
-        let (lsn, logical_time_ms, cut) = {
+        let (lsn, logical_time_ms, cut, reader) = {
             let mut apply = self.apply_lock();
             if apply.snapshot.is_some() {
                 return Err(StoreError::Busy("a snapshot is already in progress".into()));
@@ -695,9 +723,7 @@ impl Store {
             if let Some(ttl) = ttl_ms {
                 db.expire_ingress_before(logical_time_ms.saturating_sub(ttl))?;
             }
-            db.backup_to(&state_path)?;
-            #[cfg(test)]
-            STATE_COPIES.with(|n| n.set(n.get() + 1));
+            let lsn = self.applied.get();
             let cut = Arc::new(SqlSnapshot {
                 root: dir.join("sql"),
                 actors: db
@@ -707,9 +733,20 @@ impl Store {
                     .collect(),
                 error: Mutex::new(None),
             });
+            let reader = db.pin_snapshot(lsn)?;
+            if reader.is_none() {
+                db.backup_to(&state_path)?;
+            }
             *apply.snapshot = Some(cut.clone());
-            (self.applied.get(), logical_time_ms, cut)
+            (lsn, logical_time_ms, cut, reader)
         };
+        if let Some(reader) = reader
+            && let Err(e) = self.copy_pinned_state(reader, &state_path)
+        {
+            *lock(&cut.error) = Some(e);
+        }
+        #[cfg(test)]
+        STATE_COPIES.with(|n| n.set(n.get() + 1));
         #[cfg(test)]
         if let Some(hook) = AFTER_STATE_COPY.take() {
             hook(self);
@@ -2387,6 +2424,69 @@ mod tests {
             assert!(s.db().ingress("notes", "n", "latest").unwrap().is_some());
             assert_eq!(s.state_hash().unwrap(), copy.state_hash);
         }
+    }
+
+    #[test]
+    fn a_writer_and_an_erasure_finish_during_the_state_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::file_store(dir.path(), 4);
+        notes(&store);
+        commit_row(&store, 2, "first");
+        store
+            .db()
+            .conn()
+            .execute_batch("CREATE TABLE large AS SELECT zeroblob(1048576) AS body")
+            .unwrap();
+        let before = store.state_hash().unwrap();
+        let writer = store.clone();
+        let (start, go) = std::sync::mpsc::channel();
+        let (done, committed) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            go.recv().unwrap();
+            commit_row(&writer, 3, "later");
+            writer.apply(&[erasure_of(4)]).unwrap();
+            done.send(writer.applied.get()).unwrap();
+        });
+        DURING_STATE_COPY.set(Some(Box::new(move || {
+            start.send(()).unwrap();
+            assert_eq!(committed.recv_timeout(Duration::from_secs(3)).unwrap(), 4);
+        })));
+        let snap = dir.path().join("snap");
+        let copy = store.snapshot_to(&snap).unwrap();
+        assert!(DURING_STATE_COPY.take().is_none());
+        handle.join().unwrap();
+        assert_eq!(copy.lsn, 2);
+        assert_eq!(copy.state_hash, before);
+        assert_eq!(snapshot_lsn(&snap).unwrap(), 2);
+        assert_eq!(note_rows(&actor_file(&snap.join("sql"), "notes/n")), 1);
+        assert_eq!(
+            std::fs::metadata(dir.path().join("state.db-wal"))
+                .unwrap()
+                .len(),
+            0
+        );
+        let next = dir.path().join("next");
+        assert_eq!(store.snapshot_to(&next).unwrap().lsn, 4);
+        assert_eq!(note_rows(&actor_file(&next.join("sql"), "notes/n")), 0);
+    }
+
+    #[test]
+    fn a_failed_state_copy_releases_the_cut_and_its_wal_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::file_store(dir.path(), 4);
+        notes(&store);
+        let snap = dir.path().join("bad");
+        std::fs::create_dir_all(snap.join("state.committed")).unwrap();
+        assert!(store.snapshot_to(&snap).is_err());
+        store.apply(&[erasure_of(2)]).unwrap();
+        assert_eq!(
+            std::fs::metadata(dir.path().join("state.db-wal"))
+                .unwrap()
+                .len(),
+            0
+        );
+        let next = dir.path().join("next");
+        assert_eq!(store.snapshot_to(&next).unwrap().lsn, 2);
     }
 
     #[test]

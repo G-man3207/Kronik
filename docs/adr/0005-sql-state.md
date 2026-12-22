@@ -865,3 +865,26 @@ actor rather than an open transaction and connection per actor, and keeps
 the exact-LSN restore and snapshot format. A copy failure belongs to the
 snapshot, never to the durable batch. The snapshot joins every slot even
 on failure, before the caller can remove its staging directory.
+
+## Amendment (2026-12-22): pin the state reader at the snapshot cut
+
+Copying `state.db` under the apply lock still stopped all commits for
+the largest database (#2558). After ingress expiry and before releasing
+the lock, a second connection now starts a read transaction and reads
+`applied_lsn`. That read, not `BEGIN`, pins the WAL at the same LSN as
+the actor slots. SQLite's online backup copies that view outside both
+the apply lock and the live connection's mutex. An in-memory store has
+no second connection and still copies under the lock.
+
+`VACUUM INTO` cannot run in that transaction. Instead it compacts the
+backup after the reader closes. Only the compact file is published:
+shipping the backup itself could include free pages. The private backup
+costs one extra `state.db` on disk while compacting. It lives inside the
+partial snapshot, so the startup sweep removes it after a crash. A
+failed backup still joins the actor copies before cleanup.
+
+Writes can grow the WAL during backup. A truncate for erasure or reseal
+would wait for the reader while holding the writer's mutex. It runs
+instead when the reader closes, even if the backup failed. Snapshot
+workers keep the node's snapshot lock through their file operations even
+if their caller stops waiting.

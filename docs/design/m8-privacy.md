@@ -671,14 +671,14 @@ Where the code differs from the sections above:
   not leave the previous backup's wrapped keys in the file renamed into
   `keys/`. `Keystore::erase` runs
   `wal_checkpoint(TRUNCATE)` after its commit, before the `Erasure` record
-  is written; applying the record checkpoints `state.db` under the apply
-  lock (skipped inside an overlay and in a bulk replay, whose journal is
-  off), then each actor database it touched after that lock is released.
-  A checkpoint a reader blocks is
-  logged as a warning. Snapshots copy `state.db` and the actor databases
-  with `VACUUM INTO` (the actor database's attach limit is raised to 1 for
-  it), so no free page reaches a snapshot; the state hash is computed from
-  the logical content and is unchanged. `secrets.db` is still copied with
+  is written. Applying the record checkpoints `state.db` and the affected
+  actor databases after releasing the apply lock (skipped in an overlay
+  or bulk replay). A snapshot reader defers the `state.db` checkpoint
+  until its backup ends; a checkpoint another reader blocks is logged
+  as a warning. Snapshots compact that private backup and copy the actor
+  databases with `VACUUM INTO` (the actor database's attach limit is
+  raised to 1 for it), so no free page reaches a published snapshot.
+  The logical state hash is unchanged. `secrets.db` is still copied with
   the backup API.
 - **Recovery (§6.1)** is built: `state.db` keeps the applied erasures
   (`erasures (subject, key_version, lsn)`), and at start the node commits

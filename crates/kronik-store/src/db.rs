@@ -329,6 +329,8 @@ pub struct KindRow {
 
 pub struct StateDb {
     conn: Connection,
+    /// While a snapshot pins the WAL, whether to truncate it when the reader closes.
+    snapshot_checkpoint: std::cell::Cell<Option<bool>>,
     /// Opens SQL changesets and the headers of saved responses at apply.
     pub(super) sealer: std::sync::Arc<Sealer>,
     /// Startup catch-up: `trees` rows go to an unindexed stage and
@@ -538,6 +540,7 @@ impl StateDb {
         conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
         let db = StateDb {
             conn,
+            snapshot_checkpoint: std::cell::Cell::new(None),
             sealer: std::sync::Arc::new(Sealer::plain()),
             bulk: false,
             trees_pending: Vec::new(),
@@ -590,6 +593,7 @@ impl StateDb {
         }
         Ok(StateDb {
             conn,
+            snapshot_checkpoint: std::cell::Cell::new(None),
             sealer: std::sync::Arc::new(Sealer::plain()),
             bulk: false,
             trees_pending: Vec::new(),
@@ -829,6 +833,33 @@ impl StateDb {
         Ok(())
     }
 
+    /// BEGIN alone does not pin a WAL view. Read its LSN before releasing the writer.
+    pub(crate) fn pin_snapshot(&self, lsn: Lsn) -> Result<Option<Connection>, StoreError> {
+        let path = self.file_path();
+        if path.is_empty() || !self.conn.is_autocommit() {
+            return Ok(None);
+        }
+        let reader = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        reader.execute_batch("BEGIN")?;
+        let pinned: i64 =
+            reader.query_row("SELECT v FROM meta WHERE k = 'applied_lsn'", [], |r| {
+                r.get(0)
+            })?;
+        if pinned as Lsn != lsn {
+            return Err(StoreError::Busy(
+                "the snapshot reader is not at the applied LSN".into(),
+            ));
+        }
+        self.snapshot_checkpoint.set(Some(false));
+        Ok(Some(reader))
+    }
+
+    pub(crate) fn finish_snapshot_read(&self) {
+        if self.snapshot_checkpoint.take() == Some(true) {
+            self.checkpoint();
+        }
+    }
+
     /// A consistent, compact copy of `state.db` at `path` (replaced):
     /// `VACUUM INTO` copies live rows only, never free pages (H11).
     pub fn backup_to(&self, path: &std::path::Path) -> Result<(), StoreError> {
@@ -846,7 +877,11 @@ impl StateDb {
             "state.db WAL checkpoint ran under the apply lock"
         );
         if !self.bulk && self.conn.is_autocommit() {
-            checkpoint_truncate(&self.conn, "state.db");
+            if self.snapshot_checkpoint.get().is_some() {
+                self.snapshot_checkpoint.set(Some(true));
+            } else {
+                checkpoint_truncate(&self.conn, "state.db");
+            }
         }
     }
 

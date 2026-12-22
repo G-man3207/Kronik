@@ -645,8 +645,11 @@ seconds" (docs/design/m6-storage.md §9).
 
 ### Snapshot apply-lock hold
 
-`Store::snapshot_to` holds the apply lock for one `state.db` copy and
-the list of SQL actors at that LSN, not for actor copies or hashing.
+`Store::snapshot_to` holds the apply lock for ingress expiry, the SQL
+actor list and the first read of `state.db`, not for the file copies or
+hashing. `a_writer_and_an_erasure_finish_during_the_state_backup` pauses
+SQLite between backup steps until another thread has applied both a
+turn and an erasure. It checks the original cut and the next snapshot.
 `a_snapshot_of_two_hundred_sql_actors_copies_state_once_under_writes`
 in `crates/kronik-store/src/snapshot.rs` commits a SQL turn on another
 thread at every actor step, in reverse actor order. It checks the copy

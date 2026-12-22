@@ -27,7 +27,7 @@ A **snapshot** is a consistent copy of a branch's materialized state at one
 LSN `L` (I4: derived, rebuildable from the log):
 
 ```text
-snapshots/main/<L>/state.db          VACUUM INTO copy of branches/main/state.db
+snapshots/main/<L>/state.db          compact copy of branches/main/state.db
 snapshots/main/<L>/sql/<file>        VACUUM INTO copy of every actor database
 snapshots/main/<L>/secrets.db        backup of keys/secrets.db (encrypted under the master key)
 snapshots/main/<L>/blobs.idx         the blobs the state roots, one per line (M26 §7; only when there are any)
@@ -56,15 +56,16 @@ bytes; a manifest without it (v0.4) reads as none.
   The snapshot and its retention pass use that mark to expire saved
   ingress responses (§5).
 - **Consistency.** Under the same lock as an apply batch, the snapshot
-  copies `state.db` at `L = applied_lsn` and registers its SQL actors.
+  pins a WAL reader at `L = applied_lsn` and registers its SQL actors.
   Each actor database is copied once, by the snapshot or just before the
   first later batch that changes it, whichever comes first (ADR 0005).
-  Actor copies and hashing take no apply lock. Every database therefore
-  reflects `L` even as applies continue. The copies use `VACUUM INTO`
-  (live rows only, so pages freed by an erasure never reach a snapshot;
-  M8), `secrets.db` uses SQLite's online backup API. The temporary
-  directory is renamed into place, then the manifest is written and
-  fsynced. A snapshot already at `L`, which a new cut replaces when
+  The state backup, actor copies and hashing take no apply lock. Every
+  database therefore reflects `L` even as applies continue. The private
+  online backup of `state.db` and the actor databases are compacted with
+  `VACUUM INTO` (live rows only; M8). The private backup is removed
+  before publication. `secrets.db` uses SQLite's online backup API.
+  The temporary directory is renamed into place, then the manifest is
+  written and fsynced. A snapshot already at `L`, which a new cut replaces when
   it still holds rows an erasure deletes (m8-privacy.md §14), is first
   renamed to `.old-<L>`, out of the snapshot names, and deleted once the
   new manifest is durable. After a failure or a crash before then, the
@@ -367,7 +368,7 @@ before anything moves into place.
   the node serves (#1563).
 
   Each snapshot expires the keys and their pins under the apply lock
-  immediately before copying `state.db`. If expiry fails,
+  immediately before pinning the `state.db` view. If expiry fails,
   the snapshot fails and the previous snapshot stays in place. The
   retention pass after publication uses the copied mark for ingress
   expiry even if more turns have committed. Independent compaction
