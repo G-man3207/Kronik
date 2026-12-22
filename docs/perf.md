@@ -1111,12 +1111,17 @@ status fails the drill before restart, even if the state would recover.
   `notes` actors once and never again, and kills the daemon with `SIGKILL`
   under counter load. After every restart the daemon must be healthy, every
   idle actor must still have its one row, and the log's first LSN must not go
-  down; by the end retention must have compacted. A start that stops at the log's
-  start (`STORAGE_CORRUPT: state is at lsn N, but the log starts at M`) is a
-  violation. A read that answers 503 `SECRET_UNAVAILABLE` is one too, as in
-  `chaos.py`; `--read-retry-budget SECONDS` lets a run against an older
-  release retry it that long and counts the retries. About three minutes for
-  60 cycles.
+  down. The run needs at least one idle actor (`--idle`) and one successful
+  counter increment. The script reads the first retained segment's LSN before
+  restarting. At the last crash it must satisfy
+  `log_first_lsn_at_crash > last_idle_lsn + 1`. If the log still includes
+  the record immediately after the last idle write, recovery can replay
+  from that write and the run has not tested the gap. A start that
+  stops at the log's start (`STORAGE_CORRUPT: state is at lsn N, but the log
+  starts at M`) is a violation. So is a read that answers 503
+  `SECRET_UNAVAILABLE`, as in `chaos.py`; `--read-retry-budget SECONDS` lets
+  a run against an older release retry it that long and counts the retries.
+  About three minutes for 60 cycles.
 - **DST:** the `dst-seeds` and `dst-relay-ts` jobs run
   `scripts/dst.sh [SEEDS] [JOBS] [harness options]`; it drives kronik-sim's
   harness over a range of seeds, split across processes. `SEEDS` is `A..B`
