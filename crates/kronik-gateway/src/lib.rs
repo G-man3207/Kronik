@@ -1165,6 +1165,7 @@ impl Gateway {
             body_withheld,
         };
         let main = kronik_blob::Space::Main;
+        let keyed = !http.idempotency_key.is_empty() || http.idempotency_header.is_some();
         let (waiter, joined) = match self.node.ingress_with(actor, http, subject, extras) {
             Ok(Ingress::Done(r)) => return Ok(self.turn_answer(&r, &main).await),
             Ok(Ingress::Started(w)) => (w, false),
@@ -1185,10 +1186,17 @@ impl Gateway {
             .await
         {
             Ok(r) => Ok(self.turn_answer(&r?, &main).await),
-            Err(_) if joined => Err(ApiError::new(
-                ErrorCode::IdempotencyInFlight,
-                "the original request with this Idempotency-Key is still running",
-            )),
+            Err(_) if keyed => {
+                let error = if joined {
+                    ApiError::from(ErrorCode::IdempotencyInFlight)
+                } else {
+                    self.timed_out()
+                };
+                Err(error.with_hint(format!(
+                    "Repeat the original request with the same input and the same key in the {} header before the key expires.",
+                    self.cfg.idempotency_header
+                )))
+            }
             Err(_) => Err(self.timed_out()),
         }
     }
@@ -1907,7 +1915,11 @@ impl Gateway {
         let turn = router.send(id, actor, http, subject, authority);
         let mut answer = match self.node.env().timeout(self.cfg.timeout, turn).await {
             Ok(r) => self.turn_answer(&r?, &space).await,
-            Err(_) => return Err(self.timed_out()),
+            Err(_) => {
+                return Err(self.timed_out().with_hint(
+                    "Check the preview's history with `kronik diff show <preview> --json` before retrying. Each request starts a new turn, even with a key.",
+                ));
+            }
         };
         // The upload's blob is the input's now; the turn's result is in.
         drop(upload);

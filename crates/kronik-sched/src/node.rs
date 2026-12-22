@@ -1849,7 +1849,7 @@ impl Node {
             ApiError::new(
                 ErrorCode::NotLeader,
                 "this member stopped leading the actor's shard while it held the request, \
-                 which may have been carried out; send it again with the same Idempotency-Key",
+                 which may have been carried out",
             )
         } else {
             e

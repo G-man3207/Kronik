@@ -16,6 +16,12 @@ until the v1.0 compatibility promise takes effect.
   protection. `kronik serve` now stops with `BAD_REQUEST`. Use the header
   name alone, such as `"X-Idem"`, or omit the setting for `"Idempotency-Key"`.
 
+- **Gateway timeouts give request-specific retry advice (#2553).** For
+  keyed HTTP requests, the hint names the configured header and tells
+  clients to keep the original input and key. For unkeyed requests,
+  previews and connection opens, it says to check history first: a retry
+  can run the operation twice.
+
 - **A blob request to a foreign actor no longer blocks the caller (#2540).**
   Only inline request bodies are supported. A held blob now traps the turn
   with `NOT_IMPLEMENTED` in production and replay. Even after an earlier

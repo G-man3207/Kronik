@@ -1,5 +1,5 @@
-A request repeated an `Idempotency-Key` while the original request with that key was still running. The repeat waited for the original until the gateway timeout and then got this code. The original still completes.
+A repeat with the same key in `[gateway] idempotency_header` (`Idempotency-Key` by default) waited for the original request until the gateway timeout. The original still completes.
 
-To fix it, retry later with the same key and the same request. Once the original has committed, the repeat gets the stored response and creates no new turn. Keys are stored per actor, for 24 hours by default.
+Repeat the original request with the same input and key in that header. Once the original commits, the repeat gets the stored response without a new turn until `idempotency_ttl` expires (24 hours by default). After that, check history before retrying.
 
 See also: `GATEWAY_TIMEOUT`, `IDEMPOTENCY_KEY_REUSED`.

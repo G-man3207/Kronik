@@ -5891,7 +5891,7 @@ async fn forward(
         Some(res) => res,
         None => not_leader(
             "the leader stopped leading or answering while it held the request, which may \
-             have been carried out; send it again with the same Idempotency-Key",
+             have been carried out",
         ),
     }
 }

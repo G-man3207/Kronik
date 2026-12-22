@@ -1,4 +1,4 @@
-The `Idempotency-Key` was already used for this actor with a different request. Keys apply per actor and are stored with the response for 24 hours by default, so one key stands for exactly one request.
+The key in `[gateway] idempotency_header` (`Idempotency-Key` by default) was already used for this actor with a different request. Keys apply per actor and are stored with the response for 24 hours by default.
 
 Typical causes: a client that reuses keys, or a retry that differs from the original, for example a new timestamp in the body.
 

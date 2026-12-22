@@ -185,7 +185,7 @@ codes! {
         "Make the handler cheaper, or raise the fuel with `kronik limits set <kind> --fuel <n> --reason '...'`.";
     GatewayTimeout = "GATEWAY_TIMEOUT", 504, "M1",
         "The turn outlived the gateway timeout",
-        "The turn still completes; repeat the request with the same Idempotency-Key to get its response.";
+        "Check the actor's history before retrying. The turn can still commit, and a retry may run the operation twice.";
     HostRedactionFailure = "HOST_REDACTION_FAILURE", 500, "M28",
         "The host could not safely disclose a recorded effect result",
         "Inspect the turn and its effects; repair the scrub inventory or reduce free output, and check the external system before resending.";
@@ -197,10 +197,10 @@ codes! {
         "Fetch the scheme's default port by omitting `:port`; ports are not part of the capability.";
     IdempotencyInFlight = "IDEMPOTENCY_IN_FLIGHT", 409, "M1",
         "The original request with this key is still running",
-        "Retry later with the same Idempotency-Key and the same request.";
+        "Repeat the original request with the same input and the same key in the configured idempotency header before the key expires.";
     IdempotencyKeyReused = "IDEMPOTENCY_KEY_REUSED", 422, "M1",
         "The key was already used for a different request",
-        "Use a new Idempotency-Key for a different request.";
+        "For a new operation, use a new key in the configured idempotency header. For a retry, keep the original key and input.";
     ImageInvalid = "IMAGE_INVALID", 400, "M7",
         "The image cannot be used",
         "Pin the image by digest (`<ref>@sha256:<digest>` or `oci-layout:<dir>`) and check that it is a linux image for this host.";
@@ -242,7 +242,7 @@ codes! {
         "Use what this version supports; `kronik --version` shows the version.";
     NotLeader = "NOT_LEADER", 503, "M16",
         "This cluster member does not lead the log the request needs",
-        "Retry shortly, or send the request to the leader that the message names.";
+        "If the request may have run, check history before retrying. Otherwise retry shortly or use the leader named in the message.";
     PayloadTooLarge = "PAYLOAD_TOO_LARGE", 413, "M1",
         "The body or message is over the limit",
         "Send less data; messages are limited to 1 MiB by default.";

@@ -648,6 +648,8 @@ async fn timeout_then_retry_gives_one_turn_and_the_same_response() {
         .await;
     assert_eq!(first.status, 504);
     assert_eq!(code(&first), "GATEWAY_TIMEOUT");
+    let error: ApiError = serde_json::from_slice(&first.body).unwrap();
+    assert!(error.hint.unwrap().contains("Idempotency-Key"));
     let _ = busy.await;
 
     let retry = gw
@@ -676,6 +678,64 @@ async fn timeout_then_retry_gives_one_turn_and_the_same_response() {
         .handle(post("/counter/b/increment", Some("k1"), b"x"))
         .await;
     assert_eq!(other.status, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timeout_advice_follows_the_key_used_for_admission() {
+    let (_dir, node) = common::room_node(Default::default()).await;
+    let gw = Gateway::new(
+        node.clone(),
+        GatewayConfig {
+            timeout: Duration::ZERO,
+            idempotency_header: "X-Idem".into(),
+            subject_from: SubjectFrom::parse("header:x-user-id"),
+            trusted_proxies: vec![kronik_gateway::IpNet::parse("10.0.0.0/8").unwrap()],
+            ..GatewayConfig::default()
+        },
+    );
+    let _hold = node.drain(Duration::from_secs(5)).await.unwrap();
+    let mut request = common::request("/room/lobby/members", false);
+    request.peer = Some("10.1.2.3".parse().unwrap());
+    request
+        .headers
+        .push(("X-User-Id".into(), "user:123".into()));
+    let mut keyed = request.clone();
+    keyed.headers.push(("x-idem".into(), "private-key".into()));
+    for (status, code) in [
+        (504, ErrorCode::GatewayTimeout),
+        (409, ErrorCode::IdempotencyInFlight),
+    ] {
+        let response = gw.handle(keyed.clone()).await;
+        let error: ApiError = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!((response.status, error.code), (status, code));
+        let hint = error.hint.unwrap();
+        for expected in ["X-Idem", "same key", "same input"] {
+            assert!(hint.contains(expected), "{hint}");
+        }
+        assert!(!hint.contains("Idempotency-Key") && !hint.contains("private-key"));
+    }
+
+    let check_history = |response: HttpResponse| {
+        let error: ApiError = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(
+            (response.status, error.code),
+            (504, ErrorCode::GatewayTimeout)
+        );
+        let hint = error.hint.unwrap();
+        assert!(hint.contains("history") && hint.contains("twice"), "{hint}");
+        assert!(!hint.contains("X-Idem") && !hint.contains("Idempotency-Key"));
+    };
+    check_history(gw.handle(request.clone()).await);
+    request
+        .headers
+        .push(("Idempotency-Key".into(), "ignored".into()));
+    request.headers.push(("X-Idem".into(), String::new()));
+    check_history(gw.handle(request).await);
+    for (path, ws) in [("/room/lobby/ws", true), ("/room/lobby/events", false)] {
+        let mut open = common::request(path, ws);
+        open.headers.push(("X-Idem".into(), "open-key".into()));
+        check_history(gw.open_connection(open).await.response);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

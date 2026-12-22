@@ -675,7 +675,12 @@ fn a_held_request_answers_by_the_class_of_the_logs_stop() {
         }
         let e = p.rt.block_on(held).unwrap().unwrap_err();
         assert_eq!(e.code, ErrorCode::Unavailable, "{stop}: {e:?}");
-        assert_eq!(p.node.held_error(e).code, want, "{stop}");
+        let held = p.node.held_error(e);
+        assert_eq!(held.code, want, "{stop}");
+        if want == ErrorCode::NotLeader {
+            assert!(!held.message.contains("Idempotency-Key"));
+            assert!(held.hint.unwrap().contains("history"));
+        }
         let after = kronik_core::error::ApiError::new(ErrorCode::Unavailable, "the node stopped");
         assert_eq!(p.node.held_error(after).code, want, "{stop}");
     }
