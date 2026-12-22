@@ -25,12 +25,13 @@ use kronik_cluster::transport::{self, Identity};
 use kronik_core::env::Env;
 use kronik_core::ids::{ActorRef, TurnId, shard_of};
 use kronik_fork::cluster::{ClusterHistory, Point, Start};
-use kronik_fork::diff::Mode;
+use kronik_fork::diff::{Mode, diff_hash};
 use kronik_fork::privacy::ForkPrivacy;
 use kronik_fork::replay::cluster::distributed::{PATH, Pool, Work};
 use kronik_fork::{ForkKind, ReplayError};
 use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
+use kronik_proto::sealables::input_sealed;
 use kronik_runtime::{CodeStore, PoolSize, build_engine};
 use members::{Member, three_members, three_members_with, until};
 use serde_json::{Value, json};
@@ -455,38 +456,135 @@ fn fork_modes(socket: &Path, at: &str, heads: [u64; 2]) {
     }
 }
 
-#[test]
-fn a_follower_can_finish_with_a_new_subject_key_but_not_after_a_privacy_change() {
-    let root = tempfile::Builder::new()
-        .prefix("kronik-replay-privacy-")
-        .tempdir_in("/var/tmp")
-        .unwrap();
+fn privacy_cluster(root: &Path) -> [Member; 3] {
     let mut members = three_members_with(
-        root.path(),
+        root,
         "2",
         "",
         &["--test-hold", "replay-reply", "--concurrency", "24"],
     );
     inputs(&mut members);
     let socket = members[0].dir.join("api.sock");
+    run(&socket, &["privacy", "mode", "on", "--reason", "test"]);
+    members
+}
+
+const PRIVATE_TEXT: &str = "private-replay-payload";
+
+fn private_message(socket: &Path, shard: u32, name: &str, subject: &str) -> u64 {
+    let actor = counters(shard).next().unwrap();
+    let turn = api(
+        socket,
+        "POST",
+        &format!("/v1/actors/{actor}/messages"),
+        json!({"name":name, "text":PRIVATE_TEXT, "subject":subject, "reason":"test"}),
+    );
+    assert_eq!(turn["outcome"]["kind"], "committed", "{turn}");
+    let id = TurnId::parse(turn["turn_id"].as_str().unwrap()).unwrap();
+    assert_eq!(id.shard, shard);
+    id.lsn
+}
+
+fn replayed(members: &mut [Member], worker: usize, id: &str) {
+    let reached = members[worker].dir.join("data/test-hold-reached");
+    until(members, "the member has replayed its assignment", |m| {
+        fs::remove_file(&reached).map_err(|e| {
+            let socket = m[0].dir.join("api.sock");
+            let job = api(&socket, "GET", &format!("/v1/proposals/{id}"), Value::Null);
+            assert_eq!(job["status"], "running", "no work on {reached:?}: {job}");
+            e.to_string()
+        })
+    });
+}
+
+#[test]
+fn sealed_proposals_match_on_one_and_three_members_before_and_after_erasure() {
+    let root = tempfile::Builder::new()
+        .prefix("kronik-replay-sealed-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let mut members = privacy_cluster(root.path());
+    let socket = members[0].dir.join("api.sock");
+    let subject = "user:replay-subject";
+    let heads = [0, 1].map(|shard| {
+        private_message(&socket, shard, "note", subject);
+        private_message(&socket, shard, "increment", subject)
+    });
+    replicated(&mut members, heads);
+    let records = common::log_records(&members[0].dir);
+    let sealed = records
+        .iter()
+        .filter_map(Record::turn)
+        .filter(|t| t.input.as_ref().is_some_and(input_sealed))
+        .count();
+    assert_eq!(sealed, 2);
+
+    let wasm = base64::engine::general_purpose::STANDARD.encode(guest("counter-step2"));
+    for erased in [false, true] {
+        if erased {
+            run(&socket, &["privacy", "erase", subject, "--reason", "test"]);
+            let heads = leader_heads(&members);
+            replicated(&mut members, heads);
+        }
+        for no_pii in [false, true] {
+            let propose = |threads, dry_run: bool| {
+                api(
+                    &socket,
+                    "POST",
+                    "/v1/proposals",
+                    json!({
+                        "wasm_base64":[wasm], "mode":"both", "no_pii":no_pii,
+                        "threads":threads, "dry_run":dry_run, "async":!dry_run, "reason":"test"
+                    }),
+                )
+            };
+            let one = &propose(1, true)["proposal"];
+            for member in &members {
+                fs::write(member.dir.join("data/test-hold-armed"), "").unwrap();
+            }
+            let job = propose(3, false);
+            let id = job["proposal"]["id"].as_str().unwrap();
+            for worker in 0..members.len() {
+                replayed(&mut members, worker, id);
+                fs::remove_file(members[worker].dir.join("data/test-hold-armed")).unwrap();
+            }
+            let three = run(&socket, &["proposal", "wait", id, "--timeout", "30s"]);
+            assert_eq!(three["cluster"], one["cluster"]);
+            assert_eq!(three["policy"], one["policy"]);
+            let out = common::Out::from(cli(&socket, &["diff", "show", id]).output().unwrap());
+            assert_eq!(out.code, 0, "{out:?}");
+            assert_eq!(diff_hash(out.stdout.as_bytes()), three["diff_hash"]);
+            let same_id = out.stdout.replace(id, one["id"].as_str().unwrap());
+            assert_eq!(diff_hash(same_id.as_bytes()), one["diff_hash"]);
+            let diff = out.json();
+            assert_eq!(diff["options"]["no_pii"], no_pii);
+            let summary = &diff["summary"];
+            assert_eq!(summary["replayed"], 6, "{summary}");
+            assert_eq!(summary["unverifiable"], if erased { 4 } else { 0 });
+            if no_pii || erased {
+                assert!(!out.stdout.contains(PRIVATE_TEXT));
+                assert!(!out.stdout.contains(subject));
+            }
+            if !erased {
+                let masked = summary["pii_masked"].as_u64().unwrap();
+                assert_eq!(masked > 0, no_pii, "{summary}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_follower_can_finish_with_a_new_subject_key_but_not_after_a_privacy_change() {
+    let root = tempfile::Builder::new()
+        .prefix("kronik-replay-privacy-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let mut members = privacy_cluster(root.path());
+    let socket = members[0].dir.join("api.sock");
     let follower = members[1].dir.join("data");
     let armed = follower.join("test-hold-armed");
-    let reached = follower.join("test-hold-reached");
-    run(&socket, &["privacy", "mode", "on", "--reason", "test"]);
-    let note = |subject: &str| {
-        let turn = api(
-            &socket,
-            "POST",
-            &format!("/v1/actors/{}/messages", counters(0).next().unwrap()),
-            json!({"name":"note", "text":"private", "subject":subject, "reason":"test"}),
-        );
-        assert_eq!(turn["outcome"]["kind"], "committed", "{turn}");
-        TurnId::parse(turn["turn_id"].as_str().unwrap())
-            .unwrap()
-            .lsn
-    };
-    let first = note("user:1");
-    replicated(&mut members, [first, 0]);
+    let first = private_message(&socket, 1, "note", "user:1");
+    replicated(&mut members, [0, first]);
     let held = |members: &mut [Member]| {
         fs::write(&armed, "").unwrap();
         let job = run(
@@ -505,13 +603,12 @@ fn a_follower_can_finish_with_a_new_subject_key_but_not_after_a_privacy_change()
                 "test",
             ],
         );
-        until(members, "the follower has replayed its assignment", |_| {
-            fs::remove_file(&reached).map_err(|e| e.to_string())
-        });
-        job["proposal"]["id"].as_str().unwrap().to_owned()
+        let id = job["proposal"]["id"].as_str().unwrap();
+        replayed(members, 1, id);
+        id.to_owned()
     };
     let id = held(&mut members);
-    let next = note("user:2");
+    let next = private_message(&socket, 0, "note", "user:2");
     replicated(&mut members, [next, 0]);
     fs::remove_file(&armed).unwrap();
     let done = run(&socket, &["proposal", "wait", &id, "--timeout", "30s"]);
@@ -526,6 +623,9 @@ fn a_follower_can_finish_with_a_new_subject_key_but_not_after_a_privacy_change()
     replicated(&mut members, heads);
     fs::remove_file(&armed).unwrap();
     refused(&socket, &["proposal", "wait", &id], "UNAVAILABLE");
+    refused(&socket, &["diff", "show", &id], "BAD_REQUEST");
+    let branch = members[0].dir.join("data/branches").join(&id);
+    assert!(!branch.join("diff.json").try_exists().unwrap());
     assert!(
         fs::read_to_string(members[1].dir.join("serve.log"))
             .unwrap()
