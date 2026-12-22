@@ -1213,6 +1213,40 @@ fn m3_commands_against_a_daemon() {
     }
 }
 
+#[test]
+fn propose_reports_the_configured_or_explicit_replay_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = Daemon::start(dir.path());
+    let deploy = d.run(&["deploy", COUNTER, "--reason", "first deploy"]);
+    assert_eq!(deploy.code, 0, "{deploy:?}");
+    let send = d.run(&["send", "counter/a", "increment", "--reason", "traffic"]);
+    assert_eq!(send.code, 0, "{send:?}");
+
+    let config = dir.path().join("client.toml");
+    for (default, flags, expected) in [
+        ("isolated", &[][..], "isolated"),
+        ("continuous", &[], "continuous"),
+        ("isolated", &["--mode", "continuous"], "continuous"),
+    ] {
+        std::fs::write(&config, format!("[replay]\ndefault_mode = \"{default}\"\n")).unwrap();
+        let out: Out = common::command()
+            .env("KRONIK_CONFIG", &config)
+            .arg("--socket")
+            .arg(d.socket())
+            .args(["propose", STEP2, "--reason", "step by 2"])
+            .args(flags)
+            .output()
+            .unwrap()
+            .into();
+        assert_eq!(out.code, 0, "{out:?}");
+        let replayed = format!("Replayed 1 of 1 root inputs ({expected}),");
+        assert!(
+            out.stdout.contains(&replayed),
+            "{default} {flags:?}: {out:?}"
+        );
+    }
+}
+
 /// Issue #1187: an approval is for the diff the reviewer read. `kronik diff
 /// show` names that diff by its hash, in full, and `kronik approve
 /// --diff-hash` approves that one. After a real promote replaced the diff,
