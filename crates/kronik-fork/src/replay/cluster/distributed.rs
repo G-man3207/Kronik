@@ -10,6 +10,7 @@ use std::task::Poll;
 use super::*;
 use crate::cluster::{Saved, privacy_stamp};
 use crate::diff::{DiffOptions, Mode};
+use crate::privacy::ForkPrivacy;
 use kronik_core::authority::Principal;
 pub(super) use wire::{Action, Change, Finish};
 use wire::{Component, Dependency, Output, Overlay, Reply, Request, Turns};
@@ -48,6 +49,19 @@ pub struct Results {
 
 fn unavailable(e: impl std::fmt::Display) -> ReplayError {
     ReplayError::Unavailable(e.to_string())
+}
+
+/// Check the live replica, including any keystore installed while preparing the reply.
+pub fn check_privacy(
+    privacy: &ForkPrivacy,
+    expected: blake3::Hash,
+    sealing: bool,
+) -> Result<(), ReplayError> {
+    if privacy.sealer.is_on() != sealing || privacy_stamp(privacy).map_err(unavailable)? != expected
+    {
+        return Err(unavailable("cluster replay privacy changed"));
+    }
+    Ok(())
 }
 
 fn check(authority: &AuthLease) -> Result<(), ReplayError> {
@@ -133,11 +147,8 @@ impl ClusterReplay {
     }
 
     fn check_inputs(&self, secrets: &Option<Vec<u8>>, sealing: bool) -> Result<(), ReplayError> {
-        let privacy = &self.setups[0].privacy;
-        if privacy_stamp(privacy).map_err(unavailable)? != self.privacy_stamp
-            || privacy.sealer.is_on() != sealing
-            || self.secret_stamp()? != *secrets
-        {
+        check_privacy(&self.setups[0].privacy, self.privacy_stamp, sealing)?;
+        if self.secret_stamp()? != *secrets {
             return Err(unavailable("cluster replay prerequisites changed"));
         }
         Ok(())

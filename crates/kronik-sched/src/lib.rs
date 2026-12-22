@@ -250,7 +250,7 @@ pub struct TestHold {
     pub reached: std::path::PathBuf,
 }
 
-/// Where a [`TestHold`] stops a turn.
+/// Where a [`TestHold`] stops a turn or a cluster replay worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HoldPoint {
     /// A guest's writer finished its blob (named, durable or not); the
@@ -261,11 +261,14 @@ pub enum HoldPoint {
     /// The turn's record is built and its blobs are durable; it is not
     /// appended.
     BeforeCommit,
+    /// After replay, before the member checks its reply against the current keystore.
+    ReplayReply,
 }
 
 /// Waits at `point` while `hold` is set for it and `armed` exists, after
 /// writing `reached`. Removing `armed` ends the wait.
-pub(crate) async fn test_hold(
+#[doc(hidden)]
+pub async fn test_hold(
     hold: Option<&TestHold>,
     fs: &Arc<dyn kronik_core::env::Fs>,
     point: HoldPoint,
@@ -277,10 +280,7 @@ pub(crate) async fn test_hold(
     if !fs.exists(hold.armed.clone()).await.unwrap_or(false) {
         return;
     }
-    tracing::warn!(
-        ?point,
-        "test hold: the turn waits here until the armed file is removed"
-    );
+    tracing::warn!(?point, "test hold: waiting until the armed file is removed");
     if let Ok(file) = fs
         .open(
             hold.reached.clone(),

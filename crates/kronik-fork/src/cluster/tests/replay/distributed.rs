@@ -165,6 +165,50 @@ async fn independent(code: &CodeStore) -> History {
 }
 
 #[tokio::test]
+async fn a_masked_worker_reply_is_bound_to_the_original_pseudonyms() {
+    use crate::replay::cluster::distributed::check_privacy;
+    use kronik_privacy::{MasterKey, keystore::Pseudonyms, sealer::Sealer};
+
+    let privacy = |key| {
+        let master = MasterKey::from_bytes([key; 32]).unwrap();
+        ForkPrivacy {
+            sealer: Arc::new(Sealer::plain().with_pseudonyms(Pseudonyms::new(&master).unwrap())),
+            no_pii: true,
+        }
+    };
+    let code = &code();
+    let mut h = independent(code).await;
+    h.privacy = privacy(1);
+    let h = &h;
+    let fork = replay(h, code, "counter", Point::Lsn(0)).await;
+    let (authority, _) = operator(Principal::Local);
+    let pool = &pool(h, &[2], &authority);
+    let result = fork
+        .distributed(pool, code, Mode::Continuous, |member, body| async move {
+            let work = Work::decode(&body)?;
+            let expected = work.privacy_stamp()?;
+            let sealing = work.sealing();
+            assert_eq!(work.member(), member);
+            let reply = work
+                .execute(
+                    &h.source(&|s| Some(h.heads[s as usize])),
+                    code,
+                    None,
+                    |_| None,
+                    pool.authority,
+                )
+                .await?;
+            check_privacy(&h.privacy, expected, sealing)?;
+            check_privacy(&privacy(2), expected, sealing)?;
+            Ok(reply)
+        })
+        .await;
+    assert!(
+        matches!(result, Err(ReplayError::Unavailable(e)) if e == "cluster replay privacy changed")
+    );
+}
+
+#[tokio::test]
 async fn a_snapshot_expiring_ingress_changes_neither_the_window_nor_the_worker_result() {
     let a = actor(1);
     let request = |time, key: &str| {

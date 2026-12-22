@@ -192,7 +192,7 @@ impl ServeArgs {
     }
 }
 
-/// Where `--test-hold` stops a turn (M26 §17).
+/// Where `--test-hold` stops a turn or replay worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 enum TestHoldPoint {
     /// After a guest's writer finished its blob.
@@ -201,6 +201,7 @@ enum TestHoldPoint {
     RecordAppended,
     /// Before the turn's record is appended.
     BeforeCommit,
+    ReplayReply,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -681,6 +682,7 @@ fn node_config(
                 TestHoldPoint::BlobFinished => kronik_sched::HoldPoint::BlobFinished,
                 TestHoldPoint::RecordAppended => kronik_sched::HoldPoint::RecordAppended,
                 TestHoldPoint::BeforeCommit => kronik_sched::HoldPoint::BeforeCommit,
+                TestHoldPoint::ReplayReply => kronik_sched::HoldPoint::ReplayReply,
             },
             armed: data_dir.join("test-hold-armed"),
             reached: data_dir.join("test-hold-reached"),

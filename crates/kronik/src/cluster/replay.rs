@@ -16,7 +16,7 @@ use kronik_core::error::{ApiError, ErrorCode};
 use kronik_fork::cluster::ClusterHistory;
 use kronik_fork::privacy::ForkPrivacy;
 pub(super) use kronik_fork::replay::cluster::distributed::PATH;
-use kronik_fork::replay::cluster::distributed::{Purpose, Work};
+use kronik_fork::replay::cluster::distributed::{Purpose, Work, check_privacy};
 use kronik_privacy::keystore::Pseudonyms;
 use kronik_privacy::sealer::Sealer;
 
@@ -186,9 +186,10 @@ async fn execute(
         ensure!(node.as_ref().is_some_and(|n| n.sealer().is_on() == sealing));
     }
     let master = p.master().await.map_err(anyhow::Error::msg)?;
-    let keys = p.slot.get();
-    ensure!(!p.keystore.behind(leader));
-    let sealer = if keys.is_some() {
+    let expected = work.privacy_stamp()?;
+    p.keystore.wait_for_copy(leader).await?;
+    let store = p.slot.get().map(|keys| keys.store());
+    let sealer = if store.is_some() {
         Sealer::shared(p.slot.clone())
     } else {
         ensure!(!sealing && node.is_none() && !ctx.data.join("keys/keystore.db").try_exists()?);
@@ -269,8 +270,18 @@ async fn execute(
             authority,
         )
         .await?;
-    ensure!(!p.keystore.behind(leader));
-    ensure!(keys.as_ref().map(Arc::as_ptr) == p.slot.get().as_ref().map(Arc::as_ptr));
+    kronik_sched::test_hold(
+        ctx.template.test_hold.as_ref(),
+        &ctx.env.fs,
+        kronik_sched::HoldPoint::ReplayReply,
+        ctx.env.clock.as_ref(),
+    )
+    .await;
+    p.keystore.wait_for_copy(leader).await?;
+    if store != p.slot.get().map(|keys| keys.store()) {
+        ensure!(store.is_some(), "a plain replay acquired a keystore");
+        check_privacy(&privacy, expected, sealing)?;
+    }
     ensure!(node.as_ref().is_none_or(|n| n.sealer().is_on() == sealing));
     Ok(result)
 }

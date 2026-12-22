@@ -66,6 +66,11 @@ until the v1.0 compatibility promise takes effect.
   On a single node, `kronik promote` no longer reports an unchanged
   timer's effects as removed or asks for another approval on that basis.
 
+- **New subjects no longer interrupt cluster replay (#2463).** With
+  privacy mode on, `kronik propose` could fail with `UNAVAILABLE` when
+  a member received a new subject's key while replaying its part of the
+  window. Erasures still invalidate the result.
+
 - **The CLI and `kronik mcp` use the socket in `KRONIK_CONFIG` (#2453).**
   Without an endpoint override, `propose` could read replay defaults from
   one installation and submit the proposal to another. The client now
