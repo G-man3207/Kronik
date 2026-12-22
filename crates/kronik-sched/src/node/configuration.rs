@@ -348,13 +348,19 @@ impl Node {
         Ok((epoch, lsn))
     }
 
-    /// Hands the declared foreign actors of the current epoch to the
-    /// foreign host, which starts and stops sandboxes to match.
-    pub async fn reconcile_foreign(&self) {
+    /// Brings the sandboxes in line with the declarations current when
+    /// the foreign host takes its reconcile lock.
+    pub(super) async fn reconcile_foreign(self: &Arc<Self>) {
         let Some(host) = &self.foreign else {
             return;
         };
-        let declared: Vec<pb::ForeignActor> = self.config_now().foreign_actors().cloned().collect();
+        let node = self.clone();
+        let declared = Box::new(move || {
+            node.config_now()
+                .foreign_actors()
+                .map(|actor| (actor.name.clone(), actor.clone()))
+                .collect()
+        });
         let secrets = self
             .native_recovery_authority()
             .ok()
@@ -379,15 +385,16 @@ impl Node {
         }))
     }
 
-    /// `kronik foreign add`: writes a `ForeignActor` add record (the caller
-    /// has validated and fetched the image), then starts the sandbox.
-    /// Returns (epoch, lsn); lsn is 0 for a dry run.
+    /// `kronik foreign add`: writes a `ForeignActor` add record, then starts
+    /// the sandbox. `image_hold` pins the fetched image until the host takes
+    /// over. Returns (epoch, lsn); lsn is 0 for a dry run.
     pub async fn foreign_add(
         &self,
         mut record: pb::ForeignActor,
         audit: pb::Audit,
         dry_run: bool,
         authority: AuthLease,
+        image_hold: impl Send + 'static,
     ) -> Result<(u64, Lsn), ApiError> {
         authority.check()?;
         self.check_running()?;
@@ -401,30 +408,16 @@ impl Node {
                 ),
             ));
         }
-        let (epoch, lsn) = {
-            let guard = self.lock_deploy_authorized(&authority).await?;
-            if self.config_now().foreign(&record.name).is_some() {
-                return Err(ApiError::new(
-                    ErrorCode::ForeignExists,
-                    format!("foreign actor {} is already declared", record.name),
-                ));
-            }
-            let epoch = self.epoch() + 1;
-            if dry_run {
-                return Ok((epoch, 0));
-            }
-            record.epoch = epoch;
-            record.op = pb::ForeignOp::Add as i32;
-            record.audit = Some(audit);
-            let name = record.name.clone();
-            let lsn = self
-                .commit_config_authorized(guard, epoch, Record::ForeignActor(record), authority)
-                .await?;
-            tracing::info!(name, epoch, lsn, "foreign actor added");
-            (epoch, lsn)
-        };
-        self.reconcile_foreign().await;
-        Ok((epoch, lsn))
+        let guard = self.lock_deploy_authorized(&authority).await?;
+        if self.config_now().foreign(&record.name).is_some() {
+            return Err(ApiError::new(
+                ErrorCode::ForeignExists,
+                format!("foreign actor {} is already declared", record.name),
+            ));
+        }
+        record.op = pb::ForeignOp::Add as i32;
+        self.commit_foreign(guard, record, audit, dry_run, authority, image_hold)
+            .await
     }
 
     /// `kronik foreign remove`: writes a `ForeignActor` remove record, then
@@ -438,33 +431,67 @@ impl Node {
     ) -> Result<(u64, Lsn), ApiError> {
         authority.check()?;
         self.check_alive()?;
-        let (epoch, lsn) = {
-            let guard = self.lock_deploy_authorized(&authority).await?;
-            if self.config_now().foreign(name).is_none() {
-                return Err(ApiError::new(
-                    ErrorCode::ForeignNotFound,
-                    format!("no foreign actor {name} is declared"),
-                ));
-            }
-            let epoch = self.epoch() + 1;
-            if dry_run {
-                return Ok((epoch, 0));
-            }
-            let record = Record::ForeignActor(pb::ForeignActor {
-                epoch,
-                op: pb::ForeignOp::Remove as i32,
-                name: name.to_owned(),
-                audit: Some(audit),
-                ..Default::default()
-            });
-            let lsn = self
-                .commit_config_authorized(guard, epoch, record, authority)
-                .await?;
-            tracing::info!(name, epoch, lsn, "foreign actor removed");
-            (epoch, lsn)
+        let guard = self.lock_deploy_authorized(&authority).await?;
+        if self.config_now().foreign(name).is_none() {
+            return Err(ApiError::new(
+                ErrorCode::ForeignNotFound,
+                format!("no foreign actor {name} is declared"),
+            ));
+        }
+        let record = pb::ForeignActor {
+            op: pb::ForeignOp::Remove as i32,
+            name: name.to_owned(),
+            ..Default::default()
         };
-        self.reconcile_foreign().await;
-        Ok((epoch, lsn))
+        self.commit_foreign(guard, record, audit, dry_run, authority, ())
+            .await
+    }
+
+    async fn commit_foreign(
+        &self,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+        mut record: pb::ForeignActor,
+        audit: pb::Audit,
+        dry_run: bool,
+        authority: AuthLease,
+        image_hold: impl Send + 'static,
+    ) -> Result<(u64, Lsn), ApiError> {
+        let epoch = self.epoch() + 1;
+        if dry_run {
+            return Ok((epoch, 0));
+        }
+        record.epoch = epoch;
+        record.audit = Some(audit);
+        let node = self.arc()?;
+        let task = self.env.spawn("config", async move {
+            let _image_hold = image_hold;
+            let name = record.name.clone();
+            let remove = record.op == pb::ForeignOp::Remove as i32;
+            let committed = node
+                .commit_config_locked(
+                    &guard,
+                    epoch,
+                    Record::ForeignActor(record),
+                    OperationOrigin::Request(authority),
+                    None,
+                )
+                .await;
+            let published = node.epoch() == epoch;
+            drop(guard);
+            if let Ok(lsn) = committed {
+                if remove {
+                    tracing::info!(name, epoch, lsn, "foreign actor removed");
+                } else {
+                    tracing::info!(name, epoch, lsn, "foreign actor added");
+                }
+            }
+            if published {
+                node.reconcile_foreign().await;
+            }
+            committed.map(|lsn| (epoch, lsn))
+        });
+        task.await
+            .ok_or_else(|| ApiError::new(ErrorCode::Unavailable, "the node is stopping"))?
     }
 
     /// `kronik limits set`: unset fields keep their value. Answers the

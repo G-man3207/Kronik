@@ -5,6 +5,7 @@
 //! forks and the test host have none, so foreign calls there are never live
 //! (I7).
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -35,6 +36,10 @@ pub trait ForeignSecrets: Send + Sync + 'static {
 /// The resolver a node hands to its foreign host.
 pub type SecretSource = Arc<dyn ForeignSecrets>;
 
+/// Reads the node's current foreign actors by name, after the host has
+/// serialized this reconcile with earlier ones.
+pub type Declarations = Box<dyn FnOnce() -> BTreeMap<String, pb::ForeignActor> + Send>;
+
 pub trait ForeignHost: Send + Sync + 'static {
     /// Starts every declared actor that is not running and stops every
     /// running actor that is no longer declared (I5: the declarations are
@@ -44,7 +49,7 @@ pub trait ForeignHost: Send + Sync + 'static {
     /// `secrets` is `None` on a node without a secret store.
     fn reconcile(
         &self,
-        declared: Vec<pb::ForeignActor>,
+        declared: Declarations,
         secrets: Option<SecretSource>,
     ) -> BoxFuture<'static, ()>;
 

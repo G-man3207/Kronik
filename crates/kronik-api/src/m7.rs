@@ -278,7 +278,13 @@ impl Api {
         record.audit = Some(audit.clone());
         let added = self
             .node
-            .foreign_add(plan.record.clone(), audit, r.dry_run, req.authority.clone())
+            .foreign_add(
+                plan.record.clone(),
+                audit,
+                r.dry_run,
+                req.authority.clone(),
+                plan.hold.clone(),
+            )
             .await;
         let warnings = plan.warnings.clone();
         // A dry run or a refused write keeps no blob of the image.

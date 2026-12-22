@@ -11,7 +11,7 @@ use std::time::Duration;
 use kronik_core::env::{BoxFuture, Env, HttpRequest, HttpResponse, NetError};
 use kronik_core::error::{ApiError, ErrorCode};
 use kronik_core::sync::lock;
-use kronik_effects::foreign::{ForeignHost, SecretSource, unavailable, valid_name};
+use kronik_effects::foreign::{Declarations, ForeignHost, SecretSource, unavailable, valid_name};
 use kronik_proto::log::v1 as pb;
 
 use crate::blobs::BlobStore;
@@ -177,8 +177,7 @@ pub struct AddPlan {
     pub hold: Arc<AddHold>,
 }
 
-/// Keeps an add's image (manifest digest) out of garbage collection while
-/// the add is between its fetch and its record.
+/// Keeps an add's image out of garbage collection through reconciliation.
 pub struct AddHold {
     ctx: Arc<Ctx>,
     digest: String,
@@ -233,6 +232,12 @@ pub struct Cleaned {
     pub failed: u64,
 }
 
+enum ReconcileState {
+    New,
+    Ready,
+    Stopped,
+}
+
 /// The foreign actors of one daemon.
 pub struct Foreign {
     pub(crate) ctx: Arc<Ctx>,
@@ -240,8 +245,7 @@ pub struct Foreign {
     pub(crate) actors: Mutex<BTreeMap<String, Arc<Actor>>>,
     /// Every copy started (M14), so shutdown stops the live ones.
     pub(crate) copies: Mutex<Vec<std::sync::Weak<crate::checkpoint::CopyInner>>>,
-    /// Serializes reconciles; true once leftovers were cleaned up.
-    reconcile: tokio::sync::Mutex<bool>,
+    reconcile: tokio::sync::Mutex<ReconcileState>,
     /// The lock on `run_dir` (held for the daemon's life), or why this
     /// daemon runs no foreign actors: another daemon holds it (§3).
     run_lock: Result<Option<std::fs::File>, String>,
@@ -412,7 +416,7 @@ impl Foreign {
             cfg,
             actors: Mutex::new(BTreeMap::new()),
             copies: Mutex::new(Vec::new()),
-            reconcile: tokio::sync::Mutex::new(false),
+            reconcile: tokio::sync::Mutex::new(ReconcileState::New),
             run_lock,
             layout,
         };
@@ -836,6 +840,7 @@ impl Foreign {
     /// Stops every sandbox and every fork's copy (daemon shutdown) and
     /// removes this daemon's cgroup parent once it is empty.
     pub async fn shutdown(&self) {
+        *self.reconcile.lock().await = ReconcileState::Stopped;
         let actors: Vec<Arc<Actor>> = std::mem::take(&mut *lock(&self.actors))
             .into_values()
             .collect();
@@ -925,7 +930,7 @@ impl Foreign {
     /// before the first one.
     async fn collect_unused(&self) {
         let reconciled = self.reconcile.lock().await;
-        if *reconciled {
+        if matches!(*reconciled, ReconcileState::Ready) {
             self.collect_garbage(self.declared()).await;
         }
     }
@@ -1178,29 +1183,24 @@ impl Foreign {
         cleaned
     }
 
-    async fn reconcile_now(
-        self: Arc<Self>,
-        declared: Vec<pb::ForeignActor>,
-        secrets: Option<SecretSource>,
-    ) {
-        let mut cleaned = self.reconcile.lock().await;
-        if self.run_lock.is_err() {
+    async fn reconcile_now(self: Arc<Self>, declared: Declarations, secrets: Option<SecretSource>) {
+        let mut state = self.reconcile.lock().await;
+        if self.run_lock.is_err() || matches!(*state, ReconcileState::Stopped) {
             // Another daemon owns run_dir: touch none of its sandboxes.
             return;
         }
-        let first = !*cleaned;
+        let first = matches!(*state, ReconcileState::New);
         if first {
             // Also when the layout move failed: a killed daemon's
             // sandboxes go even if no actor of this one may start.
             self.cleanup_leftovers().await;
-            *cleaned = true;
+            *state = ReconcileState::Ready;
         }
         if let Some(why) = self.off() {
             tracing::error!(why, "no foreign actor starts");
             return;
         }
-        let wanted: BTreeMap<String, pb::ForeignActor> =
-            declared.into_iter().map(|d| (d.name.clone(), d)).collect();
+        let wanted = declared();
         let stale: Vec<Arc<Actor>> = {
             let mut actors = lock(&self.actors);
             let names: Vec<String> = actors
@@ -1210,23 +1210,20 @@ impl Foreign {
                 .collect();
             names.iter().filter_map(|n| actors.remove(n)).collect()
         };
-        let mut removed = false;
+        let removed = !stale.is_empty();
         for a in stale {
             tracing::info!(foreign = a.name(), "stopping foreign actor");
             a.stop().await;
-            if !wanted.contains_key(a.name()) {
-                removed = true;
-                let bundle = self.ctx.paths.bundle(a.name());
-                let checkpoints = self.ctx.paths.actor(a.name()).join("checkpoints");
-                let _ = self
-                    .ctx
-                    .env
-                    .blocking("foreign-cleanup", move || {
-                        let _ = std::fs::remove_dir_all(checkpoints);
-                        std::fs::remove_dir_all(bundle)
-                    })
-                    .await;
-            }
+            let bundle = self.ctx.paths.bundle(a.name());
+            let checkpoints = self.ctx.paths.actor(a.name()).join("checkpoints");
+            let _ = self
+                .ctx
+                .env
+                .blocking("foreign-cleanup", move || {
+                    let _ = std::fs::remove_dir_all(checkpoints);
+                    std::fs::remove_dir_all(bundle)
+                })
+                .await;
         }
         // The first reconcile also collects what the last run left (a round
         // deferred by a fetch when it stopped).
@@ -1261,7 +1258,7 @@ impl Foreign {
                 tracing::warn!(foreign = a.name(), state = s.state.as_str(), error = ?s.error, "foreign actor is not running after start");
             }
         }
-        drop(cleaned);
+        drop(state);
     }
 }
 
@@ -1271,7 +1268,7 @@ pub struct Host(pub Arc<Foreign>);
 impl ForeignHost for Host {
     fn reconcile(
         &self,
-        declared: Vec<pb::ForeignActor>,
+        declared: Declarations,
         secrets: Option<SecretSource>,
     ) -> BoxFuture<'static, ()> {
         Box::pin(self.0.clone().reconcile_now(declared, secrets))
@@ -1647,8 +1644,52 @@ mod tests {
         cfg.disk_reserve = reserve;
         let f = Foreign::new(Env::real(tokio::runtime::Handle::current()), cfg);
         // The first reconcile (no actor declared) allows garbage collection.
-        f.clone().reconcile_now(Vec::new(), None).await;
+        f.clone().reconcile_now(Box::new(BTreeMap::new), None).await;
         f
+    }
+
+    #[tokio::test]
+    async fn a_queued_reconcile_does_not_restart_an_actor_removed_while_it_waited() {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = add_manager(tmp.path(), 0).await;
+        let plan = f
+            .prepare_add(add(&packed_image(tmp.path(), 1024)), None)
+            .await
+            .unwrap();
+        let actors = Arc::new(Mutex::new(BTreeMap::from([(
+            plan.record.name.clone(),
+            plan.record.clone(),
+        )])));
+        let current = actors.clone();
+        let guard = f.reconcile.lock().await;
+        let mut queued = Host(f.clone()).reconcile(Box::new(move || lock(&current).clone()), None);
+        tokio::select! {
+            biased;
+            () = &mut queued => panic!("reconcile did not wait for the lock"),
+            () = std::future::ready(()) => {}
+        }
+        lock(&actors).clear();
+        drop(guard);
+        queued.await;
+        assert!(f.status(&plan.record.name).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_late_reconcile_cannot_start_a_sandbox_after_shutdown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = add_manager(tmp.path(), 0).await;
+        let plan = f
+            .prepare_add(add(&packed_image(tmp.path(), 1024)), None)
+            .await
+            .unwrap();
+        let name = plan.record.name.clone();
+        let late = Host(f.clone()).reconcile(
+            Box::new(move || BTreeMap::from([(plan.record.name.clone(), plan.record)])),
+            None,
+        );
+        f.shutdown().await;
+        late.await;
+        assert!(f.status(&name).is_none());
     }
 
     /// A packed layout image of `bytes` in one layer.
@@ -1857,7 +1898,7 @@ mod tests {
         cfg.runsc_path = "/bin/true".into();
         let f = Foreign::new(Env::real(tokio::runtime::Handle::current()), cfg);
         assert_eq!(f.ctx.blobs.dir(), dir);
-        f.clone().reconcile_now(Vec::new(), None).await;
+        f.clone().reconcile_now(Box::new(BTreeMap::new), None).await;
         assert!(blobs(&f).is_empty(), "{:?}", blobs(&f));
     }
 }

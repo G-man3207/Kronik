@@ -114,7 +114,7 @@ impl ForeignCopy for Copy {
 impl ForeignHost for Host {
     fn reconcile(
         &self,
-        _: Vec<pb::ForeignActor>,
+        _: kronik_effects::foreign::Declarations,
         _: Option<kronik_effects::foreign::SecretSource>,
     ) -> BoxFuture<'static, ()> {
         Box::pin(async {})
@@ -246,6 +246,7 @@ fn a_continuous_fork_talks_to_a_copy_from_the_nearest_checkpoint() {
         audit(),
         false,
         p.owner(),
+        (),
     ))
     .unwrap();
     let call = |body: &str| {
@@ -377,6 +378,7 @@ fn pg_node(dir: &std::path::Path, host: &Arc<Host>) -> (Proc, Arc<Proposals>, u6
         audit(),
         false,
         p.owner(),
+        (),
     ))
     .unwrap();
     call(&p, "a");
@@ -662,6 +664,7 @@ fn a_not_held_body_to_a_copy_is_a_denial_and_never_sent() {
         audit(),
         false,
         p.owner(),
+        (),
     ))
     .unwrap();
     // A hash learned as text: no turn holds a blob by it.

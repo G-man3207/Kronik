@@ -4629,8 +4629,14 @@ microVMs.
 
 They are managed with `kronik foreign add`, `list`, `logs` and `remove`
 (see the [CLI reference](../reference/cli.md)). Declaring and removing them
-is recorded history, like deployments. Without systemd, run `kronik
-foreign cleanup` after the daemon crashed or was killed.
+is recorded history, like deployments. Once the change is recorded,
+disconnecting the client does not cancel it. `kronik foreign list` shows
+the declarations, so an actor can disappear from the list before the
+daemon finishes stopping its sandbox and deleting its bundle and
+checkpoints. The actor's persistent data stays.
+
+Without systemd, run `kronik foreign cleanup` after the daemon crashed or
+was killed.
 
 Where things are:
 
