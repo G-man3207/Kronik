@@ -39,6 +39,11 @@ moment, restarts it on the same data directory and checks:
   recovery (state.db and every SQL database) is the same as the state
   rebuilt from the log alone.
 
+Both targets must receive requests. A run of 1000 cycles or more must
+observe both an unsafe outcome-unknown dead letter and a keyed retry.
+A shorter run that misses either reports "not exercised", finishes the
+remaining checks and exits non-zero.
+
 At the end, a fork right after the setup (the deploys and grants) replays
 all of main's root inputs with the same code. There must be at least one
 root input and at least as many as acknowledged requests. Every root must
@@ -78,6 +83,7 @@ sys.dont_write_bytecode = True
 from kronikd import Daemon, Violation, artifact  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
+FULL_CYCLES = 1000
 
 
 def median(values):
@@ -290,6 +296,24 @@ def verify_dead_letters(daemon: Daemon, expected: dict[str, tuple[str, str]], cy
     return len(seen)
 
 
+def effect_coverage(report: dict) -> str:
+    for kind in ("unsafe", "keyed"):
+        if not report[f"{kind}_reached_target"]:
+            raise Violation(f"no {kind} effect reached the target")
+
+    missing = []
+    if not report["unsafe_dead_letters"]:
+        missing.append("unsafe EFFECT_OUTCOME_UNKNOWN")
+    if not report["keyed_resent"]:
+        missing.append("keyed retry")
+    if not missing:
+        return "complete"
+    detail = "not exercised: " + ", ".join(missing)
+    if report["cycles"] >= FULL_CYCLES:
+        raise Violation(detail)
+    return detail
+
+
 def verify_identity_replay(daemon: Daemon, setup_lsn: int, report: dict, *, skip: bool) -> None:
     if skip:
         report["identity_replay"] = {"skipped": True}
@@ -477,7 +501,7 @@ def main():
                    help="the work directory on a real disk, removed at the start and kept after a violation")
     p.add_argument("--port", type=int,
                    help="the gateway's port (default: a free one below the ephemeral range, claimed)")
-    p.add_argument("--cycles", type=int, default=1000)
+    p.add_argument("--cycles", type=int, default=FULL_CYCLES)
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--verify-every", type=int, default=50)
     p.add_argument("--healthy-timeout", type=float, default=60)
@@ -516,8 +540,9 @@ def main():
     expected_letters = {}
     durable_time = 0
     recoveries = []
-    report = {"cycles": 0, "acknowledged": 0, "retried_keys": 0, "rebuild_checks": 0, "unsafe_sent": 0,
-              "unsafe_reached_target": 0, "unsafe_dead_letters": 0, "keyed_sent": 0, "keyed_resent": 0}
+    report = {"cycles": 0, "acknowledged": 0, "retried_keys": 0, "rebuild_checks": 0,
+              "unsafe_sent": 0, "unsafe_reached_target": 0, "unsafe_dead_letters": 0,
+              "keyed_sent": 0, "keyed_reached_target": 0, "keyed_resent": 0}
     started = time.time()
 
     daemon.start()
@@ -627,27 +652,34 @@ def main():
             # so it ends, committed or failed, once the daemon is back.
             for actor, _ in effects:
                 kind = "unsafe" if actor.startswith("u") else "keyed"
-                receipts = target.receipts(f"/{kind}/{actor}")
-                report[f"{kind}_sent"] += 1
-                if kind == "unsafe" and len(receipts) > 1:
-                    raise Violation(f"cycle {cycle}: the unsafe effect {actor} was sent {len(receipts)} times")
-                if kind == "keyed":
-                    if len(set(receipts)) > 1:
-                        raise Violation(f"cycle {cycle}: {actor}'s requests differ: {receipts}")
-                    report["keyed_resent"] += max(0, len(receipts) - 1)
-                if kind == "unsafe" and receipts:
-                    report["unsafe_reached_target"] += 1
+                path = f"/{kind}/{actor}"
                 # History lists ended turns only, so the first one is final. A
                 # request that reached the target had a durable TurnBegin, so
                 # its turn must end. One the target never got may still have
                 # been under way (cut off by the kill: outcome unknown), or
                 # its message was never durable and there is no turn at all.
-                for _ in range(600 if receipts else 40):
+                for attempt in range(600):
                     turns.fetch(f"counter/{actor}")
                     if turns.by[f"counter/{actor}"]:
                         break
+                    if attempt == 40 and not target.receipts(path):
+                        break
                     time.sleep(0.05)
+                receipts = target.receipts(path)
+                if kind == "unsafe":
+                    report["unsafe_sent"] += 1
+                    if receipts:
+                        report["unsafe_reached_target"] += 1
+                    if len(receipts) > 1:
+                        raise Violation(f"cycle {cycle}: the unsafe effect {actor} was sent {len(receipts)} times")
                 else:
+                    report["keyed_sent"] += 1
+                    if len(receipts) > 1 and len(set(receipts)) > 1:
+                        raise Violation(f"cycle {cycle}: {actor}'s requests differ: {receipts}")
+                    if receipts:
+                        report["keyed_reached_target"] += 1
+                        report["keyed_resent"] += len(receipts) - 1
+                if not turns.by[f"counter/{actor}"]:
                     if receipts:
                         raise Violation(f"cycle {cycle}: {actor} reached the target, but no turn of it ended")
                     continue
@@ -670,6 +702,8 @@ def main():
             print(f"cycle {cycle}: {len(jobs)} requests and {len(effects)} effects, killed after "
                   f"{kill_after:.2f} s, healthy again in {recovery:.2f} s, {len(clients.acks)} "
                   f"acknowledged so far: ok", flush=True)
+
+        report["effect_coverage"] = effect_coverage(report)
 
         if not args.verify_every or args.cycles % args.verify_every:
             rebuild_check(daemon, data)
@@ -698,7 +732,7 @@ def main():
     report["history_retries"] = turns.retries
     report["seconds"] = round(time.time() - started, 1)
     print(json.dumps(report))
-    return 1 if "violation" in report else 0
+    return 0 if "violation" not in report and report["effect_coverage"] == "complete" else 1
 
 if __name__ == "__main__":
     sys.exit(main())
