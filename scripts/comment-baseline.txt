@@ -227,7 +227,7 @@
 6 d61867129be38b3fbd89 crates/kronik-sched/src/host.rs
 6 83d1a083c82d9a2f4218 crates/kronik-sched/src/lib.rs
 3 1a645c60657582ee185d crates/kronik-sched/src/native_execution.rs
-299 f95c6862faedd49c3924 crates/kronik-sched/src/node.rs
+293 e29ea88a9cf900a42d51 crates/kronik-sched/src/node.rs
 22 cc4ba47768e2a00ca79b crates/kronik-sched/src/node/audit_records.rs
 38 cf8b83bccf99f14008da crates/kronik-sched/src/node/cluster.rs
 1 7e9415961d75aaf6d413 crates/kronik-sched/src/node/cluster/tests.rs

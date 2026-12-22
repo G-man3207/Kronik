@@ -313,6 +313,7 @@ impl Job {
 
 enum Queued {
     Mailbox(String),
+    Timer(u64, u64),
     Ready(Box<Job>),
 }
 
@@ -320,7 +321,7 @@ impl Queued {
     fn ready(&self) -> Option<&Job> {
         match self {
             Self::Ready(job) => Some(job),
-            Self::Mailbox(_) => None,
+            Self::Mailbox(_) | Self::Timer(..) => None,
         }
     }
 
@@ -335,6 +336,7 @@ impl Queued {
     fn state_job(&self) -> Option<StateJob<'_>> {
         let job = match self {
             Self::Mailbox(id) => return Some(StateJob::Message(id)),
+            Self::Timer(id, due) => return Some(StateJob::Timer(*id, *due)),
             Self::Ready(job) => job,
         };
         if job.rerun.is_some() {
@@ -368,6 +370,7 @@ struct BlobRetry {
 /// The worker keeps this across attempts of one job, including blob retries.
 struct JobProgress<'a> {
     node: &'a Node,
+    admitted_timer: Option<tokio::sync::SemaphorePermit<'a>>,
     /// Who waits for the job's result, until it is answered.
     reply: Option<Reply>,
     /// The log can have a record of the input: its own turn's guest started,
@@ -1517,7 +1520,7 @@ impl Node {
             // Later timers are the timer loop's.
             let due = lock(&node.wheel).take_due_by(&mut overdue, &row.to, row.released_ms);
             for (actor, id, due_ms) in due {
-                node.fire_timer(actor, id, due_ms);
+                node.push_local(actor, Queued::Timer(id, due_ms));
             }
             node.enqueue_mailbox(row.to, row.message_id);
         }
@@ -2024,8 +2027,22 @@ impl Node {
                 changed.await;
                 continue;
             };
+            let mut admitted_timer = None;
             let job = match job {
                 Queued::Ready(job) => *job,
+                Queued::Timer(id, due_ms) => {
+                    let Ok(permit) = self.permits.acquire().await else {
+                        self.hold_actor(&actor);
+                        self.gate.turn_ended();
+                        return;
+                    };
+                    let Some(job) = self.load_timer(&actor, id, due_ms) else {
+                        self.gate.turn_ended();
+                        continue;
+                    };
+                    admitted_timer = Some(permit);
+                    job
+                }
                 Queued::Mailbox(id) => match self.load_mailbox(&id) {
                     Ok(job) => job,
                     Err(e) => {
@@ -2061,6 +2078,7 @@ impl Node {
             );
             let mut progress = JobProgress {
                 node: &self,
+                admitted_timer,
                 reply: job.reply,
                 may_have_run: job.rerun.is_some(),
                 begun: job.rerun.is_some(),
@@ -2624,7 +2642,9 @@ impl Node {
             .filter_map(Queued::ready)
             .filter_map(Job::resend_of)
             .collect();
-        let (timers, mailbox, gone_letters) = {
+        let now = self.timer_now();
+        let mut wheel = Wheel::default();
+        let (mailbox, gone_letters) = {
             let db = self.store.db();
             let mut gone = HashSet::new();
             for lsn in resends {
@@ -2632,11 +2652,9 @@ impl Node {
                     gone.insert(lsn);
                 }
             }
-            (
-                db.timers(None).map_err(store_err)?,
-                db.mailbox_entries(|_| true).map_err(store_err)?,
-                gone,
-            )
+            db.scan_timer_deadlines(|actor, id, due_ms| wheel.add(actor, id, due_ms, now))
+                .map_err(store_err)?;
+            (db.mailbox_entries(|_| true).map_err(store_err)?, gone)
         };
         enum Restored {
             Timer((ActorRef, u64, u64)),
@@ -2644,20 +2662,8 @@ impl Node {
         }
         let mut gone = Vec::new();
         {
-            // The wheel stays locked until the restored timers and messages
-            // are queued (wheel, then actors): the timer loop, which keeps
-            // running, takes none of the timers due now, and queues one that
-            // comes due meanwhile behind them, as at a start. The timers are
-            // queued from the rows read above: `fire_timer` would read each
-            // again and can lock the wheel.
-            let now = self.timer_now();
             let mut w = lock(&self.wheel);
-            *w = Wheel::default();
-            let mut rows = HashMap::new();
-            for t in timers {
-                w.add(t.actor.clone(), t.timer_id, t.due_ms, now);
-                rows.insert((t.actor.clone(), t.timer_id), t);
-            }
+            *w = wheel;
             let mut order = Vec::new();
             let mut overdue = overdue_for_mailbox(&w, &mailbox, now.logical_ms);
             for row in mailbox {
@@ -2665,7 +2671,9 @@ impl Node {
                 order.extend(due.into_iter().map(Restored::Timer));
                 order.push(Restored::Message(row));
             }
-            order.extend(w.take_due(now).into_iter().map(Restored::Timer));
+            while w.next_wait(now) == Some(Duration::ZERO) {
+                order.extend(w.take_due(now).into_iter().map(Restored::Timer));
+            }
             let positions: HashMap<_, _> = order
                 .iter()
                 .enumerate()
@@ -2698,10 +2706,8 @@ impl Node {
             }
             for (i, restored) in order.into_iter().enumerate() {
                 match restored {
-                    Restored::Timer((actor, id, _)) => {
-                        if let Some(row) = rows.remove(&(actor, id)) {
-                            self.enqueue_timer(row);
-                        }
+                    Restored::Timer((actor, id, due)) => {
+                        self.push_local(actor, Queued::Timer(id, due))
                     }
                     Restored::Message(row) => self.enqueue_mailbox(row.to, row.message_id),
                 }
@@ -2882,7 +2888,9 @@ impl Node {
         progress.may_have_run = rerun.is_some();
         origin.check()?;
         self.check_alive()?;
-        if let Some(answered) = self.check_new_input(actor, &input, rerun.as_ref())? {
+        if progress.admitted_timer.is_none()
+            && let Some(answered) = self.check_new_input(actor, &input, rerun.as_ref())?
+        {
             return Ok(answered);
         }
         if let Some(hold) = &self.cfg.test_hold_switch {
@@ -3502,12 +3510,15 @@ impl Node {
             actor: actor.clone(),
             sealer: self.sealer.clone(),
         });
-        let permit = tokio::select! {
-            biased;
-            () = async { match &origin { OperationOrigin::Internal => std::future::pending::<()>().await, OperationOrigin::Request(authority) => authority.cancelled().await } } => {
-                return Err(ApiError::new(ErrorCode::Unauthenticated, "queued actor request revoked"));
-            }
-            permit = self.permits.acquire() => permit.map_err(|_| ApiError::new(ErrorCode::Unavailable, "the node is stopping"))?,
+        let permit = match progress.admitted_timer.take() {
+            Some(permit) => permit,
+            None => tokio::select! {
+                biased;
+                () = async { match &origin { OperationOrigin::Internal => std::future::pending::<()>().await, OperationOrigin::Request(authority) => authority.cancelled().await } } => {
+                    return Err(ApiError::new(ErrorCode::Unauthenticated, "queued actor request revoked"));
+                }
+                permit = self.permits.acquire() => permit.map_err(|_| ApiError::new(ErrorCode::Unavailable, "the node is stopping"))?,
+            },
         };
         origin.check()?;
         self.check_alive()?;
@@ -5165,21 +5176,21 @@ impl Node {
         self.wheel_notify.notify_one();
     }
 
-    fn fire_timer(&self, actor: ActorRef, id: u64, due_ms: u64) {
+    fn load_timer(&self, actor: &ActorRef, id: u64, due_ms: u64) -> Option<Job> {
+        if lock(&self.wheel).due(actor, id).is_some() {
+            self.timer_done(actor, id);
+            return None;
+        }
         let payload = self
             .store
             .db()
             .timer_at(&actor.kind, &actor.key, id, due_ms);
-        match payload {
-            Ok(Some((msg, causal_key, lsn))) => self.enqueue_timer(kronik_store::db::TimerRow {
-                actor,
-                timer_id: id,
-                due_ms,
-                msg,
-                causal_key,
-                lsn,
-            }),
-            Ok(None) => self.timer_done(&actor, id),
+        let (msg, causal_key, lsn) = match payload {
+            Ok(Some(row)) => row,
+            Ok(None) => {
+                self.timer_done(actor, id);
+                return None;
+            }
             Err(error) => {
                 // A failed read is not a missing timer (#280): put the id
                 // back on the wheel so take_due retries, instead of
@@ -5190,35 +5201,29 @@ impl Node {
                     error = %error,
                     "reading the timer row failed; the timer stays scheduled"
                 );
-                self.timer_retry(&actor, id, due_ms);
+                self.timer_retry(actor, id, due_ms);
+                return None;
             }
-        }
-    }
-
-    fn enqueue_timer(&self, row: kronik_store::db::TimerRow) {
-        let subject = body_subject(Some(&row.msg));
-        let input = pb::Input {
-            kind: Some(pb::input::Kind::Timer(pb::TimerInput {
-                timer_id: row.timer_id,
-                msg: Some(row.msg),
-                due_ms: row.due_ms,
-                scheduled_by: self.turn_id(row.lsn).to_string(),
-            })),
         };
-        self.enqueue(
-            row.actor,
-            Job {
-                input,
-                probe: None,
-                causal_key: row.causal_key,
-                parent_time: row.due_ms,
-                subject,
-                reply: None,
-                rerun: None,
-                origin: OperationOrigin::Internal,
-                born: Born::Lsn(row.lsn),
+        let subject = body_subject(Some(&msg));
+        Some(Job {
+            input: pb::Input {
+                kind: Some(pb::input::Kind::Timer(pb::TimerInput {
+                    timer_id: id,
+                    msg: Some(msg),
+                    due_ms,
+                    scheduled_by: self.turn_id(lsn).to_string(),
+                })),
             },
-        );
+            probe: None,
+            causal_key,
+            parent_time: due_ms,
+            subject,
+            reply: None,
+            rerun: None,
+            origin: OperationOrigin::Internal,
+            born: Born::Lsn(lsn),
+        })
     }
 
     /// The configuration of the current epoch.
@@ -5462,24 +5467,28 @@ async fn disk_space_loop(node: Weak<Node>, dir: std::path::PathBuf) {
 
 /// Fires due timers: sleeps until the next timer is due, by logical time or
 /// by its monotonic deadline ([`Wheel`]), or until a new timer arrives, then
-/// queues each due timer's turn.
+/// queues one batch before yielding to the workers.
 async fn timer_loop(node: Weak<Node>) {
     loop {
         let Some(n) = node.upgrade() else { return };
         let now = n.timer_now();
-        let (due, next) = {
+        let next = {
             let mut w = lock(&n.wheel);
-            (w.take_due(now), w.next_wait(now))
+            for (actor, id, due_ms) in w.take_due(now) {
+                n.push_local(actor, Queued::Timer(id, due_ms));
+            }
+            w.next_wait(now)
         };
-        for (actor, id, due_ms) in due {
-            n.fire_timer(actor, id, due_ms);
-        }
         let wait = next
             .unwrap_or(Duration::from_secs(60))
             .clamp(Duration::from_millis(1), Duration::from_secs(60));
         let sleep = n.env.clock.sleep(wait);
         let notify = n.wheel_notify.clone();
         drop(n);
+        if next == Some(Duration::ZERO) {
+            sleep.await;
+            continue;
+        }
         let notified = notify.notified();
         tokio::select! {
             biased;
