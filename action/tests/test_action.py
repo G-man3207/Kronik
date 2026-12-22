@@ -765,30 +765,31 @@ class PromoteTest(ActionTest):
             pin = step["uses"].split("@")[1]
             script = self.tmp / "kronik_action.py"
             script.write_bytes(subprocess.check_output(["git", "-C", str(ROOT), "show", f"{pin}:action/kronik_action.py"]))
-            legacy = workflow.get("env", {}).get("KRONIK_VERSION") == "0.6.5"
 
             self.gh.main_head = MERGE_SHA
             scen = scenario("require_approval")
             p, _ = self.run_action("propose", scen, event={}, event_name="push", script=script)
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
             verified = self.outputs()
-            self.assertEqual(verified.get("diff-hash"), None if legacy else DIFF_HASH)
-            diff_hash = verified["diff-hash"] if "diff-hash" in step["with"] else ""
+            diff_hash = verified["diff-hash"]
+            self.assertEqual(diff_hash, DIFF_HASH)
+            self.gh.approvals = [self.approval("bob")]
+            with self.subTest(workflow=path.name, review="same diff"):
+                p, calls = self.promote(scen, verified["proposal-id"], diff_hash, script=script)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertEqual(self.subcommands(calls)[-2:], ["approve", "promote"])
+                self.assertEqual(calls[-2]["argv"][3:5], ["--diff-hash", diff_hash])
+                self.assertEqual(self.outputs()["status"], "promoted")
+
             with self.subTest(workflow=path.name, review="diff changed"):
-                self.gh.approvals = [self.approval("bob")]
                 changed = "b3:" + "cd" * 32
                 scen["wait"]["stdout"]["diff_hash"] = changed
                 scen["approve"]["stdout"]["approval"]["diff_hash"] = changed
                 p, calls = self.promote(scen, verified["proposal-id"], diff_hash, script=script)
-                if legacy:
-                    self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-                    self.assertEqual(self.subcommands(calls)[-2:], ["approve", "promote"])
-                    self.assertNotIn("--diff-hash", calls[-2]["argv"])
-                else:
-                    self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
-                    self.assertIn("APPROVAL_DIFF_MISMATCH", p.stdout)
-                    self.assertNotIn("approve", self.subcommands(calls))
-                    self.assertNotIn("promote", self.subcommands(calls))
+                self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                self.assertIn("APPROVAL_DIFF_MISMATCH", p.stdout)
+                self.assertNotIn("approve", self.subcommands(calls))
+                self.assertNotIn("promote", self.subcommands(calls))
 
             for reply in (
                 {},
@@ -800,8 +801,8 @@ class PromoteTest(ActionTest):
                     scen["promote"]["stdout"] = reply
                     p, calls = self.promote(scen, script=script, diff_hash=diff_hash)
                     self.assertEqual(self.subcommands(calls).count("promote"), 1)
-                    self.assertEqual(p.returncode, 0 if legacy else 1, p.stdout + p.stderr)
-                    self.assertIn("Promoted: epoch" if legacy else "No valid deployment receipt", p.stdout)
+                    self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                    self.assertIn("No valid deployment receipt", p.stdout)
 
             self.gh.main_head = "c" * 40
             for sha, conclusion in (
@@ -813,8 +814,8 @@ class PromoteTest(ActionTest):
                     self.gh.runs = [{"id": 43, "head_sha": sha, "status": "completed", "conclusion": conclusion}]
                     p, calls = self.promote(scenario(), script=script, diff_hash=diff_hash)
                     self.assertNotIn("promote", self.subcommands(calls))
-                    self.assertEqual(p.returncode, 0 if legacy else 1, p.stdout + p.stderr)
-                    self.assertIn("Status `skipped`" if legacy else "no newer push run", p.stdout)
+                    self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                    self.assertIn("no newer push run", p.stdout)
 
     def test_changed_diff_requires_new_verification_and_review(self):
         p, _ = self.run_action("propose", scenario("require_approval"), event={}, event_name="push")
@@ -1242,8 +1243,11 @@ class LintTest(unittest.TestCase):
         self.assertNotIn("environment", verify)
         self.assertEqual(promote["needs"], "verify")
         self.assertEqual(promote["environment"], "kronik-production")
-        (propose,) = [step for step in verify["steps"] if step.get("id") == "propose"]
         (deploy,) = promote["steps"]
+        self.assert_verified_outputs(verify, deploy)
+
+    def assert_verified_outputs(self, verify, deploy):
+        (propose,) = [step for step in verify["steps"] if step.get("id") == "propose"]
         self.assertEqual(propose["with"]["command"], "propose")
         self.assertEqual(deploy["with"]["command"], "promote")
         self.assertEqual(deploy["uses"], propose["uses"])
@@ -1271,7 +1275,6 @@ class LintTest(unittest.TestCase):
         self.assertEqual(propose["concurrency"], {"group": "kronik-propose-${{ github.event.pull_request.number }}", "cancel-in-progress": True})
         self.assertEqual(verify["if"], "github.event_name == 'push'")
         self.assertEqual(verify["permissions"], {"contents": "read", "checks": "write"})
-        self.assertEqual(verify["outputs"], {"proposal-id": "${{ steps.propose.outputs.proposal-id }}"})
         for job in (propose, verify):
             self.assertNotIn("environment", job)
         self.assertEqual(promote["needs"], "verify")
@@ -1289,7 +1292,7 @@ class LintTest(unittest.TestCase):
             self.assertEqual(steps[0]["env"], {"KRONIK_URL": "${{ secrets.KRONIK_URL }}", "KRONIK_TOKEN": "${{ secrets.KRONIK_TOKEN }}"})
             self.assertNotIn("TOKEN", json.dumps(steps[0]["with"]))
         (step,) = [s for s in promote["steps"] if s.get("with", {}).get("command") == "promote"]
-        self.assertEqual(step["with"]["proposal"], "${{ needs.verify.outputs.proposal-id }}")
+        self.assert_verified_outputs(verify, step)
         self.assertEqual(step["with"]["environment"], promote["environment"])
 
     @unittest.skipIf(yaml is None, "PyYAML is not installed; skipping shellcheck of the run: blocks")
