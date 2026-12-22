@@ -1069,7 +1069,8 @@ status fails the drill before restart, even if the state would recover.
   - The daemon is killed at a random moment and restarted.
   - After every restart it checks:
     - no acknowledged turn is lost or applied twice;
-    - a retry with the same `Idempotency-Key` gets the same turn;
+    - every acknowledgement has a nonempty `Kronik-Turn-Id`. Retrying a
+      request with the same `Idempotency-Key` returns the same answer and turn id;
     - the first turn after the restart is later in logical time than every
       turn in the recovered log;
     - no unsafe request is sent twice;
@@ -1077,7 +1078,8 @@ status fails the drill before restart, even if the state would recover.
       dead letter with the same turn id, actor and error code, and there are
       no other letters. The test reads every page after each restart.
       `unsafe_dead_letters` counts the verified letters once across all cycles;
-    - keyed retries carry the same key and body.
+    - every keyed delivery carries an `Idempotency-Key` of 64 lowercase
+      hexadecimal digits. Retries must repeat both the key and the body.
   - Both targets must receive at least one request over the run.
     `unsafe_reached_target` and `keyed_reached_target` count effects seen
     by the target, not messages attempted or individual retries. A run of

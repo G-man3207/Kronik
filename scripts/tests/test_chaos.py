@@ -9,12 +9,14 @@ from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from chaos import (
+    Clients,
     Daemon,
     Violation,
     effect_coverage,
     privacy_phase,
     verify_dead_letters,
     verify_identity_replay,
+    verify_keyed_receipts,
 )
 
 UNKNOWN = "EFFECT_OUTCOME_UNKNOWN"
@@ -68,6 +70,58 @@ class CrashIdentityReplay(unittest.TestCase):
         verify_identity_replay(self.daemon, 4, report, skip=True)
         self.assertEqual(report["identity_replay"], {"skipped": True})
         self.daemon.cli.assert_not_called()
+
+
+class CrashKeyedReceipts(unittest.TestCase):
+    def setUp(self):
+        self.report = {"keyed_reached_target": 0, "keyed_resent": 0}
+        self.receipt = ("ab" * 32, b"pay 10")
+
+    def test_missing_or_malformed_keys_never_count_even_when_identical(self):
+        for key in (None, "", "a" * 63, "a" * 65, "g" * 64):
+            for count in (1, 2):
+                with self.subTest(key=key, count=count), self.assertRaisesRegex(Violation, "Idempotency-Key"):
+                    verify_keyed_receipts("k1", [(key, b"pay 10")] * count, self.report, 1)
+        self.assertEqual(self.report, {"keyed_reached_target": 0, "keyed_resent": 0})
+
+    def test_a_later_retry_must_keep_both_key_and_body(self):
+        for retry in [(None, b"pay 10"), ("cd" * 32, b"pay 10"), (self.receipt[0], b"pay 20")]:
+            with self.subTest(retry=retry), self.assertRaisesRegex(Violation, "requests differ"):
+                verify_keyed_receipts("k1", [self.receipt, self.receipt, retry], self.report, 1)
+        self.assertEqual(self.report, {"keyed_reached_target": 0, "keyed_resent": 0})
+
+    def test_count_reached_effects_separately_from_identical_retries(self):
+        for count in (0, 1, 3):
+            verify_keyed_receipts(f"k{count}", [self.receipt] * count, self.report, 1)
+        self.assertEqual(self.report, {"keyed_reached_target": 2, "keyed_resent": 2})
+
+
+class CrashIngressRetries(unittest.TestCase):
+    def acknowledge(self, turn):
+        clients = Clients(0)
+        with mock.patch("chaos.post", return_value=(200, "1", turn)):
+            clients.worker([("k1-0", "/counter/c0/increment", b"")], 0)
+        return clients
+
+    def test_missing_turn_id_is_not_an_acknowledgement(self):
+        for turn in (None, "", " \t"):
+            with self.subTest(turn=turn):
+                clients = self.acknowledge(turn)
+                self.assertNotIn("k1-0", clients.acks)
+                self.assertIn("Kronik-Turn-Id", clients.errors[0])
+
+    def test_only_the_same_answer_from_the_same_turn_counts(self):
+        clients = self.acknowledge("main:7")
+        report = {"retried_keys": 0}
+        for reply in (None, (500, "1", "main:7"), (200, "2", "main:7"), (200, "1", None),
+                      (200, "1", ""), (200, "1", "main:8")):
+            with (self.subTest(reply=reply), mock.patch("chaos.post", return_value=reply),
+                  self.assertRaisesRegex(Violation, "retrying k1-0")):
+                clients.verify_retry("k1-0", report, 1)
+        self.assertEqual(report["retried_keys"], 0)
+        with mock.patch("chaos.post", return_value=(200, "1", "main:7")):
+            clients.verify_retry("k1-0", report, 1)
+        self.assertEqual(report["retried_keys"], 1)
 
 
 class CrashEffectCoverage(unittest.TestCase):

@@ -25,16 +25,15 @@ moment, restarts it on the same data directory and checks:
   carries its own Idempotency-Key and is retried with it until it is
   acknowledged, and then each counter's and each notes actor's answers are
   exactly 1..n, where n is its counter value or row count;
-- an ingress retry never makes a new turn: requests acknowledged before the
-  kill, sent again with their key after the restart, get the same answer
-  from the same turn;
+- every acknowledgement has a nonempty Kronik-Turn-Id. Requests sent
+  again with their key after the restart get the same answer and turn id;
 - logical time never goes below what is durable: the first turn after the
   restart has a later logical time than every turn in the recovered log;
 - effects: a POST to the `unsafe` target is never sent twice; when the kill
   leaves its outcome unknown, the re-executed turn fails with
   EFFECT_OUTCOME_UNKNOWN and its message becomes a dead letter; the
-  `idempotency-keyed` target gets retries with the same key and body; no
-  other dead letter appears;
+  `idempotency-keyed` target receives a 64-digit lowercase hex key and
+  every retry has the same key and body; no other dead letter appears;
 - every --verify-every cycles and at the end, the derived state after
   recovery (state.db and every SQL database) is the same as the state
   rebuilt from the log alone.
@@ -173,6 +172,9 @@ class Clients:
             while True:
                 r = post(self.port, path, key, body)
                 if r is not None and r[0] == 200:
+                    if not (r[2] or "").strip():
+                        self.errors.append(f"{key}: HTTP 200 without a Kronik-Turn-Id")
+                        return
                     with self.lock:
                         if key in self.acks:
                             self.errors.append(f"{key} was acknowledged twice")
@@ -186,6 +188,14 @@ class Clients:
                     return
                 self.resume.wait(timeout=max(0.0, deadline - time.time()))
                 time.sleep(0.01)
+
+    def verify_retry(self, key: str, report: dict, cycle: int) -> None:
+        path, answer, turn, _ = self.acks[key]
+        body = f"note {key}".encode() if path.startswith("/notes/") else b""
+        r = post(self.port, path, key, body)
+        if r is None or r[0] != 200 or r[1].strip() != answer or r[2] != turn:
+            raise Violation(f"cycle {cycle}: retrying {key} gave {r}, not {answer!r} from {turn}")
+        report["retried_keys"] += 1
 
 
 def effect_worker(daemon, actor, spec, wait):
@@ -296,6 +306,18 @@ def verify_dead_letters(daemon: Daemon, expected: dict[str, tuple[str, str]], cy
         missing = next(turn_id for turn_id in expected if turn_id not in seen)
         raise Violation(f"cycle {cycle}: missing dead letter {missing} for {expected[missing][0]}")
     return len(seen)
+
+
+def verify_keyed_receipts(actor: str, receipts: list[tuple[str | None, bytes]], report: dict, cycle: int) -> None:
+    if not receipts:
+        return
+    first = receipts[0]
+    if not re.fullmatch(r"[0-9a-f]{64}", first[0] or ""):
+        raise Violation(f"cycle {cycle}: {actor} sent an invalid Idempotency-Key: {first[0]!r}")
+    if any(receipt != first for receipt in receipts):
+        raise Violation(f"cycle {cycle}: {actor}'s requests differ: {receipts}")
+    report["keyed_reached_target"] += 1
+    report["keyed_resent"] += len(receipts) - 1
 
 
 def effect_coverage(report: dict) -> str:
@@ -673,12 +695,7 @@ def main():
             # An ingress retry never makes a new turn.
             before = sorted(k for k, a in clients.acks.items() if a[3] < killed_at and k.startswith(f"k{cycle}-"))
             for key in rng.sample(before, min(20, len(before))):
-                path, answer, turn, _ = clients.acks[key]
-                body = f"note {key}".encode() if path.startswith("/notes/") else b""
-                r = post(args.port, path, key, body)
-                if r is None or r[0] != 200 or r[1].strip() != answer or r[2] != turn:
-                    raise Violation(f"cycle {cycle}: retrying {key} gave {r}, not {answer!r} from {turn}")
-                report["retried_keys"] += 1
+                clients.verify_retry(key, report, cycle)
 
             # No acknowledged turn lost, none applied twice.
             answers = {}
@@ -731,11 +748,7 @@ def main():
                         raise Violation(f"cycle {cycle}: the unsafe effect {actor} was sent {len(receipts)} times")
                 else:
                     report["keyed_sent"] += 1
-                    if len(receipts) > 1 and len(set(receipts)) > 1:
-                        raise Violation(f"cycle {cycle}: {actor}'s requests differ: {receipts}")
-                    if receipts:
-                        report["keyed_reached_target"] += 1
-                        report["keyed_resent"] += len(receipts) - 1
+                    verify_keyed_receipts(actor, receipts, report, cycle)
                 if not turns.by[f"counter/{actor}"]:
                     if receipts:
                         raise Violation(f"cycle {cycle}: {actor} reached the target, but no turn of it ended")
