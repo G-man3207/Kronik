@@ -612,9 +612,10 @@ step_s3() {
             rm -f "$log"
             return 1
         fi
-        if ! grep -Eq '^test [a-z0-9_:]*s3[a-z0-9_:]* \.\.\. ok$' "$log"; then
+        if ! grep -Eq '^test [a-z0-9_:]*s3[a-z0-9_:]* \.\.\. ok$' "$log" ||
+            ! grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored; 0 measured;' "$log"; then
             rm -f "$log"
-            echo "error: no S3 test of $package --test $test ran" >&2
+            echo "error: $package --test $test must pass at least one S3 test and skip none" >&2
             return 1
         fi
         rm -f "$log"

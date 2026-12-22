@@ -106,9 +106,10 @@ with `s3` in its name in `kronik-ship`'s `ship` and `blobs` and
 `kronik-otel`'s `audit_export`) against moto's S3 server in Docker
 (`scripts/s3.sh`). That covers multipart uploads, ranged reads, conditional
 creates and listing by prefix, which the directory buckets of the `test`
-step do not reach. Without Docker it is skipped with a message; under
-`KRONIK_TEST_S3=require`, as in CI, a skip in the step or in a test fails, and
-so does a binary in which no S3 test ran. Run as root, the
+step do not reach. Without Docker the step skips with a message, or fails
+under `KRONIK_TEST_S3=require` as in CI. With Docker, each binary must
+run at least one S3 test and every selected test must pass. An ignored
+test fails the step even when the others pass. Run as root, the
 `foreign` step also runs, under `KRONIK_FOREIGN_TESTS=require`, every unit
 test of `kronik-foreign` (`--lib`, whole, so that a root test in any of its
 modules runs as root: the rehearsals of the microVM launcher in `sys::tests`,
