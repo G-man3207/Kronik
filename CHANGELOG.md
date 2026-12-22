@@ -59,6 +59,10 @@ until the v1.0 compatibility promise takes effect.
   takes both from the same file and reports a missing or invalid selected
   file instead of falling back to the installed daemon.
 
+- **`kronik propose` reports the replay mode it used (#2485).** When
+  `[replay] default_mode` was `isolated` or `continuous` and `--mode` was
+  omitted, the CLI said both modes ran. Only the report was wrong.
+
 - **A cluster member that follows shard 0 now handles SIGTERM (#2447).**
   `systemctl stop` used to kill the process without a shutdown. The member
   now stops accepting gateway connections, gives requests in progress time

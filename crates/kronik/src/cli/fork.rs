@@ -88,10 +88,6 @@ pub enum Mode {
 }
 
 /// The replay mode as words, e.g. "isolated and continuous".
-fn mode_text(m: Option<Mode>) -> &'static str {
-    mode_words(&arg_value(m.unwrap_or(Mode::Both)))
-}
-
 fn mode_words(mode: &str) -> &'static str {
     match mode {
         "isolated" => "isolated",
@@ -805,6 +801,8 @@ pub fn propose(ctx: &Ctx, a: ProposeArgs) -> Result<ExitCode, Error> {
         .iter()
         .map(|p| read_file(p, "the component").map(|b| STANDARD.encode(b)))
         .collect::<Result<Vec<_>, _>>()?;
+    let options = a.options.api()?;
+    let mode = mode_words(&options.mode);
     // Always a job (a dry run is the exception: the API answers it at
     // once), followed here: a broken connection loses no replay and still
     // names the proposal.
@@ -818,7 +816,7 @@ pub fn propose(ctx: &Ctx, a: ProposeArgs) -> Result<ExitCode, Error> {
                 .collect(),
             window_ms: a.window,
             at: a.at,
-            options: a.options.api()?,
+            options,
             reason: reason.to_owned(),
             dry_run: a.mutation.dry_run,
             run_async: !a.mutation.dry_run,
@@ -894,7 +892,7 @@ pub fn propose(ctx: &Ctx, a: ProposeArgs) -> Result<ExitCode, Error> {
         "Replayed {} of {} root inputs ({}), verified through {label} {}",
         int(&s["replayed"]),
         int(&s["root_inputs"]),
-        mode_text(a.options.mode),
+        mode,
         p.verified_through_lsn
     );
     out.push('\n');

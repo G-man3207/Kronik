@@ -2490,10 +2490,11 @@ $ kronik diff show p-d8e829aa6c7a --md
 Proposes new code (M3), one component per changed actor type: Kronik forks
 main, deploys the code in the fork, replays the root inputs of the window
 (1 hour of logical time back from the newest root input by default, or
-from `--at`) in the replay mode from the configuration file (`both` by
-default; see `kronik replay`), writes the behavior diff and evaluates the
-policy. The replay options are those of `kronik replay`, `--stub` rule
-files included (stubbed effects count as synthetic). A denied
+from `--at`), writes the behavior diff and evaluates the policy. The
+`Replayed` line shows which modes ran: `--mode` overrides `[replay]
+default_mode` in the CLI's configuration file (`both` by default).
+The replay options are those of `kronik replay`, `--stub` rule files
+included (stubbed effects count as synthetic). A denied
 proposal gets the status `rejected`. With `--dry-run` the replay runs and
 the policy is evaluated, but nothing is kept. On one shard, a dry run can
 still send replay-safe GETs to hosts in `[fork] live_allowlist`. The **Grounding**
