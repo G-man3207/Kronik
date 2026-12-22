@@ -665,6 +665,61 @@ fn shipped_plain_blob() -> (tempfile::TempDir, Remote, pb::BlobRef, Vec<u8>) {
     (bucket, remote, blob, key)
 }
 
+#[test]
+fn shipping_and_restore_refuse_an_incomplete_snapshot_blob_index() {
+    let src = tempdir("blob-index-src-");
+    let bucket = tempdir("blob-index-bucket-");
+    let remote = Remote::open(&format!("file://{}", bucket.path().display()), None).unwrap();
+    let p = start(src.path());
+    p.deploy();
+    let blob = p.blob(70_000, "k1");
+    p.snapshot();
+    let mut snapshot = p.node.snapshots().unwrap().pop().unwrap();
+    let base = format!("main/snapshots/{:020}", snapshot.lsn);
+    let dir = src
+        .path()
+        .join(format!("snapshots/main/{:020}", snapshot.lsn));
+    let index = dir.join("blobs.idx");
+    let manifest = dir.join("manifest.json");
+    let original = std::fs::read(&manifest).unwrap();
+    let damaged = b"fork_lsn 42\n";
+    let file = snapshot
+        .files
+        .iter_mut()
+        .find(|f| f.path == "blobs.idx")
+        .unwrap();
+    file.size = damaged.len() as u64;
+    file.blake3 = blake3::hash(damaged).to_string();
+    std::fs::write(&index, damaged).unwrap();
+    std::fs::write(&manifest, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+    let err = p.ship(&remote, src.path()).unwrap_err();
+    assert!(err.to_string().contains("blobs.idx"), "{err}");
+    assert!(!bucket.path().join(&base).join("manifest.json").exists());
+
+    std::fs::write(&index, format!("{}\n", blob.hash)).unwrap();
+    std::fs::write(&manifest, original).unwrap();
+    p.ship(&remote, src.path()).unwrap();
+    std::fs::remove_file(index).unwrap();
+    let err = p.ship(&remote, src.path()).unwrap_err();
+    assert!(err.to_string().contains("blobs.idx"), "{err}");
+    assert_references_complete(&p.rt, &remote);
+
+    let key = std::fs::read(src.path().join("keys/master.key")).unwrap();
+    let dst = destination("blob-index-dst-", &key);
+    snapshot.files.retain(|f| f.path != "blobs.idx");
+    p.rt.block_on(remote.put(
+        &format!("{base}/manifest.json"),
+        serde_json::to_vec(&snapshot).unwrap(),
+    ))
+    .unwrap();
+    let err = restore_main(&remote, dst.path()).unwrap_err();
+    assert!(
+        matches!(&err, ShipError::Damaged(why) if why.contains("blobs.idx")),
+        "{err}"
+    );
+    assert!(!dst.path().join("branches/main/state.db").exists());
+}
+
 /// A stand-in for a local file whose bytes changed since its object was
 /// shipped (M26's `privacy reseal` seals a file in place): its header's
 /// body digest differs; the frames are kept, which the shipper does not

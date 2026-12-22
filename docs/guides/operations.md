@@ -4179,9 +4179,13 @@ The dry run names a reason for each file:
 
 `--immediate` skips the second pass's grace. It stays safe, because leases
 and running turns keep what they use. If the collector cannot list the
-local snapshots or forks, read a snapshot manifest or read a fork's blob
-roots, it stops before sweeping blobs, even with `--immediate`. Check that
-the daemon can read the reported path, then retry with `--dry-run`.
+local snapshots or forks, read a snapshot manifest or verify the blob
+roots, it stops before sweeping blobs, even with `--immediate`. A malformed
+fork `blobs.roots` or a missing or damaged `blobs.idx` declared by a snapshot
+is `STORAGE_CORRUPT`. Snapshots without blob roots need no index. Check the
+reported path and recover damaged files from an intact copy before retrying
+with `--dry-run`.
+
 An operator's pass records `blobs.gc` before deleting anything. If the
 pass fails, `blobs.gc.failed` records the error code. Revoking the caller's
 access stops further deletions; a deletion already admitted can finish.
@@ -4273,6 +4277,11 @@ amended). A blob of an erased subject is never uploaded. A blob's object is
 deleted only after its local file has been collected, at the end of a
 round, after the segments and snapshots that referenced it have left the
 bucket.
+
+Shipping and restore check each snapshot's `blobs.idx` against its manifest
+(size, BLAKE3 and number of blob IDs). An invalid index stops the round
+before it deletes remote blobs. `--allow-missing-blobs` does not allow a
+damaged index: without it, restore cannot tell which blobs are needed.
 
 `<data_dir>/ship-blobs.db` records what was uploaded. If it is lost, the
 next rounds ask the bucket before uploading again, and take an object

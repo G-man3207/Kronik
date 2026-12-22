@@ -18,6 +18,7 @@ use std::time::Duration;
 use kronik_core::env::Env;
 use kronik_core::ids::{CodeHash, Lsn};
 use kronik_privacy::key_source::{KeySource, KeySourceError, Keys, Wrapped};
+use kronik_sched::blob_gc::snapshot_roots;
 use kronik_sched::snapshots::{self, Manifest, SnapshotFile};
 use object_store::aws::{AmazonS3ConfigKey, AwsCredential, AwsCredentialProvider};
 use object_store::path::Path as Key;
@@ -1062,10 +1063,6 @@ async fn blocking_ship<T: Send + 'static>(
     }
 }
 
-fn matches_manifest(file: &SnapshotFile, hash: &blake3::Hasher) -> bool {
-    hash.count() == file.size && hash.finalize().to_hex().as_str() == file.blake3
-}
-
 struct UploadReader {
     file: std::fs::File,
     snapshot: Option<(SnapshotFile, blake3::Hasher)>,
@@ -1077,7 +1074,7 @@ impl std::io::Read for UploadReader {
         if let Some((expected, hash)) = &mut self.snapshot {
             hash.update(&buf[..n]);
             if hash.count() > expected.size
-                || (n == 0 && !buf.is_empty() && !matches_manifest(expected, hash))
+                || (n == 0 && !buf.is_empty() && !expected.matches(hash))
             {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -1343,7 +1340,10 @@ async fn ship_round(
         state.save(data)?;
     }
     let local = local?;
+    let mut roots = BTreeSet::new();
     for (dir, m) in &local {
+        let ids = snapshot_roots(dir, m)?;
+        roots.extend(ids.iter().copied());
         if state.snapshots.contains(&m.lsn) {
             continue;
         }
@@ -1365,14 +1365,7 @@ async fn ship_round(
                 .await?;
         }
         // The blobs its state roots go first (step 1).
-        round
-            .ship(
-                remote,
-                blobs::roots_file(&dir.join("blobs.idx"))?,
-                &mut report,
-                fault,
-            )
-            .await?;
+        round.ship(remote, ids, &mut report, fault).await?;
         let base = format!("{branch}/snapshots/{:020}", m.lsn);
         for (f, path) in m.files.iter().zip(paths) {
             let rel = format!("{base}/{}.zst", f.path);
@@ -1454,20 +1447,10 @@ async fn ship_round(
     // snapshots are a subset of the local ones, whose references are roots.
     if blobs::Shipped::path(data).exists() {
         fault("blob-delete")?;
-        let mut roots = BTreeSet::new();
         // A snapshot that retention removed during this round may still be
         // in the bucket (the deletions above used the list read before):
         // its blobs are not roots any more, so this step waits a round.
-        let mut pruned = false;
-        for (dir, _) in &local {
-            if !dir.exists() {
-                pruned = true;
-                break;
-            }
-            for id in blobs::roots_file(&dir.join("blobs.idx"))? {
-                roots.insert(id.file_name());
-            }
-        }
+        let pruned = local.iter().any(|(dir, _)| !dir.exists());
         round.index()?;
         round.shipped()?;
         if let (false, Some(index), Some(shipped)) = (pruned, &round.index, &round.shipped) {
@@ -2482,7 +2465,7 @@ async fn stage_after_keys(
     }
     // Staged as the whole snapshot tree that the install puts in place (#1630).
     let snap = stage.join("snapshots").join(format!("{:020}", m.lsn));
-    download_snapshot(remote, &snap, branch, &m).await?;
+    let listed = download_snapshot(remote, &snap, branch, &m).await?;
     if mode != KeystoreMode::Without && snap.join("secrets.db").exists() {
         // The snapshot holds a secret store, so the key is needed after all.
         match (&master, deferred) {
@@ -2506,7 +2489,7 @@ async fn stage_after_keys(
     // The blobs: downloaded into the stage and checked without keys; a
     //    subject's blob also with its keys in the keystore step.
     let (mut blob_report, keyed) =
-        blobs::stage(remote, stage, &snap, &blob_refs, &erasures).await?;
+        blobs::stage(remote, stage, &snap, listed, &blob_refs, &erasures).await?;
     // The keys every subject's blob reference names (M26 §9.6): the log's
     // and the staged ones (the snapshot's index among them).
     let blob_keys: BTreeSet<(String, u32)> = blob_refs
@@ -3225,7 +3208,7 @@ async fn download_snapshot(
     snap_dir: &Path,
     branch: &str,
     m: &Manifest,
-) -> Result<(), ShipError> {
+) -> Result<Vec<kronik_blob::BlobId>, ShipError> {
     // Nothing is fetched or written for a manifest whose paths are unsound.
     let destinations = names::snapshot_destinations(snap_dir, &m.files)?;
     let base = format!("{branch}/snapshots/{:020}", m.lsn);
@@ -3242,7 +3225,7 @@ async fn download_snapshot(
             .create_new(true)
             .open(dest)?;
         let decoded = get_decoded(remote, &rel, f.size, file).await?;
-        if !matches_manifest(f, &decoded.hash) {
+        if !f.matches(&decoded.hash) {
             return Err(ShipError::Damaged(format!(
                 "{} does not match the manifest",
                 f.path
@@ -3253,7 +3236,10 @@ async fn download_snapshot(
         snap_dir.join("manifest.json"),
         serde_json::to_vec_pretty(m).unwrap_or_default(),
     )?;
-    Ok(())
+    snapshot_roots(snap_dir, m).map_err(|e| match e.kind() {
+        std::io::ErrorKind::InvalidData => ShipError::Damaged(e.to_string()),
+        _ => ShipError::Io(e),
+    })
 }
 
 /// The lowest `base_lsn` of a `StateRebase` switch after `after` whose base

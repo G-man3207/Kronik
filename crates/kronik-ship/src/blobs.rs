@@ -235,18 +235,6 @@ impl Index {
     }
 }
 
-/// The identities a roots file (`blobs.idx`) lists; none when it is absent.
-pub(crate) fn roots_file(path: &Path) -> Result<Vec<BlobId>, ShipError> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => Ok(text
-            .lines()
-            .filter_map(|l| BlobId::parse(l.trim()).ok())
-            .collect()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(e.into()),
-    }
-}
-
 /// The header of a stored blob file.
 fn read_header(file: &std::fs::File) -> Result<Header, String> {
     let mut bytes = vec![0u8; HEADER_LEN];
@@ -421,7 +409,7 @@ pub(crate) async fn delete_gone(
     data: &Path,
     shipped: &Shipped,
     index: &Index,
-    snapshot_roots: &BTreeSet<String>,
+    snapshot_roots: &BTreeSet<BlobId>,
     fault: &(dyn Fn(&str) -> std::io::Result<()> + Sync),
 ) -> Result<u64, ShipError> {
     let mut deleted = 0;
@@ -429,7 +417,7 @@ pub(crate) async fn delete_gone(
         let Some(id) = BlobId::from_file_name(&name) else {
             continue;
         };
-        if local_path(data, &id).exists() || snapshot_roots.contains(&name) {
+        if local_path(data, &id).exists() || snapshot_roots.contains(&id) {
             continue;
         }
         match index.get(&id.to_string())? {
@@ -510,6 +498,7 @@ pub(crate) async fn stage(
     remote: &Remote,
     stage: &Path,
     snap: &Path,
+    listed: Vec<BlobId>,
     refs: &BTreeMap<String, pb::BlobRef>,
     erasures: &[(String, u32, u64)],
 ) -> Result<(StagedBlobs, Vec<(BlobMeta, PathBuf)>), ShipError> {
@@ -531,7 +520,6 @@ pub(crate) async fn stage(
             let v = erased_through.entry(subject).or_default();
             *v = (*v).max(version);
         }
-        let listed = roots_file(&snap.join("blobs.idx"))?;
         if !listed.is_empty() {
             let mut st = conn
                 .prepare("SELECT size, subject, key_version FROM blobs WHERE hash = ?1")
@@ -923,9 +911,16 @@ mod tests {
                 ..Default::default()
             };
             let refs = BTreeMap::from([(r.hash.clone(), r)]);
-            let (staged, _) = stage(&remote, dir.path(), &dir.path().join("snap"), &refs, &[])
-                .await
-                .unwrap();
+            let (staged, _) = stage(
+                &remote,
+                dir.path(),
+                &dir.path().join("snap"),
+                vec![],
+                &refs,
+                &[],
+            )
+            .await
+            .unwrap();
             let err = finish(staged, false).unwrap_err();
             assert!(matches!(err, ShipError::BlobMissing(_)), "{err}");
             assert!(!path.try_exists().unwrap());
@@ -955,9 +950,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = local_path(dir.path(), &meta.id);
         let refs = BTreeMap::from([(meta.id.to_string(), meta.to_pb())]);
-        let (staged, keyed) = stage(&remote, dir.path(), &dir.path().join("snap"), &refs, &[])
-            .await
-            .unwrap();
+        let (staged, keyed) = stage(
+            &remote,
+            dir.path(),
+            &dir.path().join("snap"),
+            vec![],
+            &refs,
+            &[],
+        )
+        .await
+        .unwrap();
         assert_eq!(finish(staged, false).unwrap().restored, 1);
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         assert_eq!(keyed, [(meta, path)]);

@@ -37,6 +37,7 @@ use kronik_proto::log::v1 as pb;
 
 use crate::Node;
 use crate::node::internal;
+use crate::snapshots::{BlobTotals, Manifest};
 
 /// The file a snapshot carries its blob roots in (M26 §7).
 pub const SNAPSHOT_INDEX: &str = "blobs.idx";
@@ -149,15 +150,64 @@ pub(crate) fn write_roots_file(
     crate::durable::write_synced(path, text.as_bytes())
 }
 
-/// The identities of a roots file. Lines that are not blob identities (a
-/// header) are skipped; a file that cannot be read is an error, never an
-/// empty set.
-fn read_roots_file(path: &Path) -> std::io::Result<BTreeSet<BlobId>> {
-    let text = std::fs::read_to_string(path)?;
-    Ok(text
-        .lines()
-        .filter_map(|line| BlobId::parse(line.trim()).ok())
-        .collect())
+fn read_roots_file(path: &Path) -> io::Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
+    }
+}
+
+fn invalid_roots(path: &Path, why: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("{}: {why}", path.display()),
+    )
+}
+
+fn roots_error(e: io::Error) -> ApiError {
+    if e.kind() == io::ErrorKind::InvalidData {
+        ApiError::new(ErrorCode::StorageCorrupt, e.to_string())
+    } else {
+        internal(e)
+    }
+}
+
+fn parse_roots(path: &Path, lines: std::str::Lines<'_>) -> io::Result<Vec<BlobId>> {
+    let mut ids = Vec::new();
+    for line in lines {
+        let id = BlobId::parse(line).map_err(|_| invalid_roots(path, "invalid blob ID"))?;
+        if ids.last().is_some_and(|last| *last >= id) {
+            return Err(invalid_roots(path, "blob IDs are not strictly increasing"));
+        }
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+/// The snapshot's blob roots, checked against the manifest before use.
+pub fn snapshot_roots(dir: &Path, manifest: &Manifest) -> io::Result<Vec<BlobId>> {
+    let path = dir.join(SNAPSHOT_INDEX);
+    let mut entries = manifest.files.iter().filter(|f| f.path == SNAPSHOT_INDEX);
+    let Some(text) = read_roots_file(&path)? else {
+        if entries.next().is_none() && manifest.blobs == BlobTotals::default() {
+            return Ok(Vec::new());
+        }
+        return Err(invalid_roots(&path, "missing snapshot blob index"));
+    };
+    let mut hash = blake3::Hasher::new();
+    hash.update(text.as_bytes());
+    if !entries.next().is_some_and(|file| file.matches(&hash)) || entries.next().is_some() {
+        return Err(invalid_roots(&path, "index does not match the manifest"));
+    }
+    let ids = parse_roots(&path, text.lines())?;
+    if ids.len() as u64 != manifest.blobs.count {
+        return Err(invalid_roots(
+            &path,
+            "blob count does not match the manifest",
+        ));
+    }
+    Ok(ids)
 }
 
 /// A fork of `<data>/branches`: its fork LSN and the blobs its base state
@@ -165,32 +215,28 @@ fn read_roots_file(path: &Path) -> std::io::Result<BTreeSet<BlobId>> {
 struct ForkRoots {
     name: OsString,
     fork_lsn: Option<Lsn>,
-    ids: BTreeSet<BlobId>,
+    ids: Vec<BlobId>,
 }
 
 /// The fork LSN of a fork directory: the header of its `blobs.roots`, or
 /// the `fork_lsn` of its `proposal.json` (a fork from before blobs).
-fn fork_of(dir: &Path, name: OsString) -> Result<Option<ForkRoots>, ApiError> {
+fn fork_of(dir: &Path, name: OsString) -> io::Result<Option<ForkRoots>> {
     let roots = dir.join(FORK_ROOTS);
-    match std::fs::read_to_string(&roots) {
-        Ok(text) => {
-            let fork_lsn = text
-                .lines()
-                .next()
-                .and_then(|line| line.strip_prefix("fork_lsn "))
-                .and_then(|n| n.trim().parse().ok());
-            let ids = text
-                .lines()
-                .filter_map(|line| BlobId::parse(line.trim()).ok())
-                .collect();
-            return Ok(Some(ForkRoots {
-                name,
-                fork_lsn,
-                ids,
-            }));
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(internal(format!("{}: {e}", roots.display()))),
+    if let Some(text) = read_roots_file(&roots)? {
+        let (header, ids) = text
+            .split_once('\n')
+            .ok_or_else(|| invalid_roots(&roots, "missing fork_lsn header"))?;
+        let fork_lsn = header
+            .strip_prefix("fork_lsn ")
+            .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|n| n.parse::<Lsn>().ok())
+            .filter(|&lsn| lsn < Lsn::MAX)
+            .ok_or_else(|| invalid_roots(&roots, "invalid fork_lsn header"))?;
+        return Ok(Some(ForkRoots {
+            name,
+            fork_lsn: Some(fork_lsn),
+            ids: parse_roots(&roots, ids.lines())?,
+        }));
     }
     #[derive(serde::Deserialize)]
     struct Proposal {
@@ -200,14 +246,19 @@ fn fork_of(dir: &Path, name: OsString) -> Result<Option<ForkRoots>, ApiError> {
     let bytes = match std::fs::read(&proposal) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(internal(format!("{}: {e}", proposal.display()))),
+        Err(e) => {
+            return Err(io::Error::new(
+                e.kind(),
+                format!("{}: {e}", proposal.display()),
+            ));
+        }
     };
     Ok(Some(ForkRoots {
         name,
         fork_lsn: serde_json::from_slice::<Proposal>(&bytes)
             .ok()
             .map(|p| p.fork_lsn),
-        ids: BTreeSet::new(),
+        ids: Vec::new(),
     }))
 }
 
@@ -233,7 +284,7 @@ fn forks(data: &Path, branch: &str) -> Result<Vec<ForkRoots>, ApiError> {
         if !metadata.is_dir() {
             continue;
         }
-        if let Some(fork) = fork_of(&dir, name)? {
+        if let Some(fork) = fork_of(&dir, name).map_err(roots_error)? {
             out.push(fork);
         } else {
             tracing::warn!(
@@ -280,8 +331,8 @@ impl Roots for NodeRoots {
             .map_err(|e| BlobError::Io(e.to_string()))?;
         let mut out: BTreeSet<BlobId> = rooted
             .iter()
-            .filter_map(|hash| BlobId::parse(hash).ok())
-            .collect();
+            .map(|hash| BlobId::parse(hash))
+            .collect::<Result<_, _>>()?;
         out.extend(
             self.other
                 .iter()
@@ -323,7 +374,11 @@ impl Node {
         for fork in &forks {
             // A fork whose point cannot be read keeps every record the log
             // holds: the floor goes to the start.
-            floor = floor.min(fork.fork_lsn.map_or(1, |lsn| lsn + 1));
+            floor = floor.min(
+                fork.fork_lsn
+                    .and_then(|lsn| lsn.checked_add(1))
+                    .unwrap_or(1),
+            );
         }
         if let Some(store) = &self.blobs
             && let Some(lease) = store.leases().lowest_floor()
@@ -337,14 +392,10 @@ impl Node {
     fn other_blob_roots(&self, forks: Vec<ForkRoots>) -> Result<BTreeSet<BlobId>, ApiError> {
         let data = self.blob_data_dir()?;
         let mut out = BTreeSet::new();
-        for (dir, _) in crate::snapshots::try_list(&data, self.branch(), true).map_err(internal)? {
-            match read_roots_file(&dir.join(SNAPSHOT_INDEX)) {
-                Ok(ids) => out.extend(ids),
-                // A snapshot from before blobs has no index: its state
-                // roots no blob.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(internal(format!("{}: {e}", dir.display()))),
-            }
+        for (dir, manifest) in
+            crate::snapshots::try_list(&data, self.branch(), true).map_err(internal)?
+        {
+            out.extend(snapshot_roots(&dir, &manifest).map_err(roots_error)?);
         }
         for fork in forks {
             out.extend(fork.ids);
@@ -857,14 +908,20 @@ impl Node {
             }
         }
         let data = self.blob_data_dir()?;
-        for (dir, manifest) in crate::snapshots::list(&data, self.branch()) {
-            if read_roots_file(&dir.join(SNAPSHOT_INDEX)).is_ok_and(|ids| ids.contains(&id)) {
+        for (dir, manifest) in
+            crate::snapshots::try_list(&data, self.branch(), true).map_err(internal)?
+        {
+            if snapshot_roots(&dir, &manifest)
+                .map_err(roots_error)?
+                .binary_search(&id)
+                .is_ok()
+            {
                 roots.push(BlobRoot::Snapshot { lsn: manifest.lsn });
             }
         }
         let mut names: Vec<_> = forks
             .into_iter()
-            .filter(|fork| fork.ids.contains(&id))
+            .filter(|fork| fork.ids.binary_search(&id).is_ok())
             .map(|fork| fork.name.to_string_lossy().into_owned())
             .collect();
         names.sort();
@@ -1015,7 +1072,12 @@ mod tests {
             "../../tests/compatibility/v0.4.1/data/snapshots/main/00000000000000000020/manifest.json",
         );
         let old: crate::snapshots::Manifest =
-            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(
+            snapshot_roots(path.parent().unwrap(), &old)
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(old.blobs, crate::snapshots::BlobTotals::default());
         let new = crate::snapshots::Manifest {
             blobs: crate::snapshots::BlobTotals {
@@ -1051,7 +1113,7 @@ mod tests {
         let roots = fork_of(&fork, "f1".into()).unwrap().unwrap();
         assert_eq!(roots.fork_lsn, Some(41));
         let ids: Vec<String> = roots.ids.iter().map(|id| id.to_string()).collect();
-        assert_eq!(ids, [a.clone(), b]);
+        assert_eq!(ids, [a, b]);
         let proposal = dir.path().join("branches/p-1");
         std::fs::create_dir_all(&proposal).unwrap();
         std::fs::write(
@@ -1073,11 +1135,19 @@ mod tests {
         points.sort();
         // `broken`, with neither file, is no fork (review L-4).
         assert_eq!(points, [Some(17), Some(41)]);
-        let snapshot = dir.path().join("idx");
-        write_roots_file(&snapshot, None, std::slice::from_ref(&a)).unwrap();
+    }
+
+    #[test]
+    fn a_released_snapshot_needs_every_root_its_manifest_declares() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/compatibility/v0.5.0/data/snapshots/main/00000000000000000059");
+        let mut manifest: Manifest =
+            serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(snapshot_roots(&dir, &manifest).unwrap().len(), 3);
+        manifest.blobs.count += 1;
         assert_eq!(
-            read_roots_file(&snapshot).unwrap(),
-            [BlobId::parse(&a).unwrap()].into()
+            snapshot_roots(&dir, &manifest).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
         );
     }
 }
