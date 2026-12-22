@@ -55,15 +55,16 @@ bytes; a manifest without it (v0.4) reads as none.
 - `logical_time_ms` is the high-water mark in the copied `state.db`.
   The snapshot and its retention pass use that mark to expire saved
   ingress responses (§5).
-- **Consistency.** The store gets an apply lock that `Store::apply` holds
-  for a whole batch (actor databases first, then `state.db`); the snapshot
-  takes it, so `state.db` and every actor database are at exactly `L =
-  applied_lsn`. `state.db` and the actor databases are copied with `VACUUM
-  INTO` (live rows only, so pages freed by an erasure never reach a
-  snapshot; M8), `secrets.db` with SQLite's online backup API, into a
-  temporary directory that is renamed into place, then the manifest is
-  written and fsynced. Applies wait meanwhile (turns keep running; their
-  records queue). A snapshot already at `L`, which a new cut replaces when
+- **Consistency.** Under the same lock as an apply batch, the snapshot
+  copies `state.db` at `L = applied_lsn` and registers its SQL actors.
+  Each actor database is copied once, by the snapshot or just before the
+  first later batch that changes it, whichever comes first (ADR 0005).
+  Actor copies and hashing take no apply lock. Every database therefore
+  reflects `L` even as applies continue. The copies use `VACUUM INTO`
+  (live rows only, so pages freed by an erasure never reach a snapshot;
+  M8), `secrets.db` uses SQLite's online backup API. The temporary
+  directory is renamed into place, then the manifest is written and
+  fsynced. A snapshot already at `L`, which a new cut replaces when
   it still holds rows an erasure deletes (m8-privacy.md §14), is first
   renamed to `.old-<L>`, out of the snapshot names, and deleted once the
   new manifest is durable. After a failure or a crash before then, the
@@ -365,9 +366,8 @@ before anything moves into place.
   bodies' blob pins, so startup runs expiry at the replayed mark before
   the node serves (#1563).
 
-  Each snapshot attempt expires the keys and their pins under the apply
-  lock immediately before copying `state.db`. If the applied LSN or the
-  mark moves, the copy retries and runs expiry again. If expiry fails,
+  Each snapshot expires the keys and their pins under the apply lock
+  immediately before copying `state.db`. If expiry fails,
   the snapshot fails and the previous snapshot stays in place. The
   retention pass after publication uses the copied mark for ingress
   expiry even if more turns have committed. Independent compaction

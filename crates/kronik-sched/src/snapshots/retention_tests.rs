@@ -1138,9 +1138,7 @@ fn the_interval_retries_a_failed_deferred_erasure() {
     run(async {
         let node = start(dir.path()).await;
         let owner = || node.local_operator_authority().unwrap();
-        node.deploy(&std::fs::read(NOTES).unwrap(), audit(), false, owner())
-            .await
-            .unwrap();
+        history(&node).await;
         let mut note = message("add", "");
         note.body = Some(pb::Sealable::new_plain(
             Some("user:1".into()),
@@ -1149,6 +1147,10 @@ fn the_interval_retries_a_failed_deferred_erasure() {
         let to = ActorRef::parse("notes/n").unwrap();
         let r = node.send(to, note, audit(), false, owner()).await.unwrap();
         assert!(r.expect("a turn").committed());
+        let old = node.snapshot_configured("manual").await.unwrap();
+        let older = snapshots_dir(dir.path(), node.branch()).join(dir_name(old.lsn));
+        let storage = node.storage_config().unwrap();
+        assert_eq!(node.log_first(storage).unwrap(), 1);
         // A turn of `notes/n` has its savepoint open when the erasure is
         // applied, so the delete waits for its end, and fails there.
         let db = node.store().sql.get("notes/n").unwrap();
@@ -1178,11 +1180,15 @@ fn the_interval_retries_a_failed_deferred_erasure() {
         assert!(err.message.contains("has not committed"), "{}", err.message);
         assert!(!err.message.contains("open SQL turn"), "{}", err.message);
         assert_eq!(rows(), 1);
+        assert!(older.exists());
+        assert_eq!(node.log_first(storage).unwrap(), 1);
 
         query_only(false);
         let applied = node.applied_lsn();
         let taken = node.snapshot_if_changed("interval").await.unwrap();
         assert_eq!(taken.map(|m| m.lsn), Some(applied));
+        assert!(!older.exists());
+        assert!(node.log_first(storage).unwrap() > 1);
         assert_eq!(rows(), 0);
         let cut = snapshots_dir(dir.path(), node.branch()).join(dir_name(applied));
         assert!(!kronik_store::snapshot::holds_erased_sql(&cut).unwrap());

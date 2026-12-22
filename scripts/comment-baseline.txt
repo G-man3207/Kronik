@@ -328,7 +328,7 @@
 14 d5dc69ae424d987992ff crates/kronik-store/src/db/connections.rs
 38 66d4239b214409100fae crates/kronik-store/src/lib.rs
 3 d87475037e1b10ddc896 crates/kronik-store/src/rebase/tests.rs
-71 87f8602980d54b777049 crates/kronik-store/src/snapshot.rs
+67 a1a0526540dbb778f337 crates/kronik-store/src/snapshot.rs
 96 e778f7840be3b84eeb72 crates/kronik-store/src/sql/actor.rs
 17 55a38f74209a754d553a crates/kronik-store/src/sql/ffi.rs
 5 34284739014ec56d4e22 crates/kronik-store/src/sql/mod.rs
