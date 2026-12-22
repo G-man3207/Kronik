@@ -3524,9 +3524,11 @@ start, even on an idle node (#1858). The shipper removes the corresponding
 remote copies on its next round.
 
 `kronik snapshot list` shows them, newest first. `kronik integrity` prints
-the applied LSN, the state hash and a hash of the log, which is how a
-restore is compared with the node it came from. A client does not inherit
-`serve --config`. In a [restore drill](https://github.com/G-man3207/Kronik/wiki/Restore#procedure),
+the applied LSN and the state and log hashes at that LSN, even if the
+node keeps taking writes. `--through` changes only the log hash's upper
+bound, not the state hash or the reported applied LSN.
+
+A client does not inherit `serve --config`. In a [restore drill](https://github.com/G-man3207/Kronik/wiki/Restore#procedure),
 use the recovered node's `server.api_socket` even if both daemons run on
 the same machine. With `source_lsn` set to the source's recorded applied
 LSN, run these checks before sending any traffic to the recovered node:

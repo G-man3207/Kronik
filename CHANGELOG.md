@@ -11,6 +11,11 @@ until the v1.0 compatibility promise takes effect.
   changing the shared lockfile. Update the lockfile with Cargo before
   rebuilding. A first build can still create a missing lockfile.
 
+- **`kronik integrity` reports the LSN of the state it hashed (#2613).**
+  A write during the check could advance the reported LSN and log hash
+  without changing the state hash, making a correct restore look different
+  from its source.
+
 - **Replay keeps the cause of a failed actor call (#2541).** A replay
   stopped by a missing prerequisite, a missing key, erased data or corrupt
   state now reports the same error code and recovery hint whether the

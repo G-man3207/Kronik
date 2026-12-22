@@ -490,19 +490,16 @@ fn epoch_stable(store: &Store, g: u64) -> bool {
     store.apply_epoch.load(Ordering::Acquire) == g
 }
 
-/// An even apply epoch and a quiet deferred-erasure cut, or `None` while
-/// either is in progress.
-fn hash_cut(store: &Store) -> Option<(u64, u64)> {
+/// An even apply epoch, a quiet deferred-erasure cut and the applied LSN
+/// sampled inside them, or `None` while either is in progress.
+fn hash_cut(store: &Store) -> Option<(u64, u64, Lsn)> {
     if store.sql.erasure_deferred() {
         return None;
     }
     let epoch = wait_even_epoch(store);
     let cut = store.sql_cut.sample()?;
-    if hash_cut_stable(store, epoch, cut) {
-        Some((epoch, cut))
-    } else {
-        None
-    }
+    let lsn = store.applied.get();
+    hash_cut_stable(store, epoch, cut).then_some((epoch, cut, lsn))
 }
 
 fn hash_cut_stable(store: &Store, epoch: u64, cut: u64) -> bool {
@@ -788,11 +785,11 @@ impl Store {
     /// (ADR 0153). An in-memory store has no file to copy: it hashes the
     /// live connections and retries if an apply lands mid-hash.
     pub fn state_hash(&self) -> Result<String, StoreError> {
-        self.state_hash_with_reserve(0)
+        self.state_hash_with_reserve(0).map(|(_, hash)| hash)
     }
 
-    /// Like [`Self::state_hash`], leaving `reserve` bytes free on the copy's file system.
-    pub fn state_hash_with_reserve(&self, reserve: u64) -> Result<String, StoreError> {
+    /// The applied LSN and its state hash, leaving `reserve` bytes free on the copy's file system.
+    pub fn state_hash_with_reserve(&self, reserve: u64) -> Result<(Lsn, String), StoreError> {
         if self.cow.is_some() {
             return self.state_hash_consistent(HashScope::Integrity);
         }
@@ -815,26 +812,27 @@ impl Store {
     /// replies. Replay runs recorded inputs, never gateway retries (ADR 0217).
     pub fn replay_state_hash(&self) -> Result<String, StoreError> {
         self.state_hash_consistent(HashScope::Replay)
+            .map(|(_, hash)| hash)
     }
 
-    fn state_hash_from_files(&self, state_path: &Path, reserve: u64) -> Result<String, StoreError> {
+    fn state_hash_from_files(
+        &self,
+        state_path: &Path,
+        reserve: u64,
+    ) -> Result<(Lsn, String), StoreError> {
         let mut waiting = false;
         for _ in 0..HASH_RETRIES {
             #[cfg(test)]
             fire_state_hash_hook();
-            let Some((epoch, cut)) = hash_cut(self) else {
+            let Some((epoch, cut, lsn)) = hash_cut(self) else {
                 // `None` is also an apply or a delete in flight: only a
                 // queued erasure is one waiting for a turn (#1459).
                 waiting |= self.sql.erasure_deferred();
                 std::thread::yield_now();
                 continue;
             };
-            if !hash_cut_stable(self, epoch, cut) {
-                waiting |= self.sql.erasure_deferred();
-                continue;
-            }
             if let Some(hash) = self.copy_and_hash(state_path, epoch, cut, reserve)? {
-                return Ok(hash);
+                return Ok((lsn, hash));
             }
             waiting |= self.sql.erasure_deferred();
         }
@@ -862,6 +860,10 @@ impl Store {
         if !hash_cut_stable(self, epoch, cut) {
             return Ok(None);
         }
+        #[cfg(test)]
+        if let Some(hook) = AFTER_STATE_COPY.take() {
+            hook(self);
+        }
         Ok(Some(hash_snapshot_at(&staging.0, &dest_state, &actors)?))
     }
 
@@ -876,25 +878,25 @@ impl Store {
             .ok_or_else(|| StoreError::Corrupt(format!("actor {name} has no database file")))
     }
 
-    fn state_hash_consistent(&self, scope: HashScope) -> Result<String, StoreError> {
+    fn state_hash_consistent(&self, scope: HashScope) -> Result<(Lsn, String), StoreError> {
         let mut waiting = false;
         for _ in 0..HASH_RETRIES {
             #[cfg(test)]
             fire_state_hash_hook();
-            let Some((epoch, cut)) = hash_cut(self) else {
+            let Some((epoch, cut, lsn)) = hash_cut(self) else {
                 // `None` is also an apply or a delete in flight: only a
                 // queued erasure is one waiting for a turn (#1459).
                 waiting |= self.sql.erasure_deferred();
                 std::thread::yield_now();
                 continue;
             };
-            if !hash_cut_stable(self, epoch, cut) {
-                waiting |= self.sql.erasure_deferred();
-                continue;
-            }
             let hash = self.state_hash_locked(scope)?;
+            #[cfg(test)]
+            if let Some(hook) = AFTER_STATE_COPY.take() {
+                hook(self);
+            }
             if hash_cut_stable(self, epoch, cut) {
-                return Ok(hash);
+                return Ok((lsn, hash));
             }
             waiting |= self.sql.erasure_deferred();
         }
@@ -2645,6 +2647,32 @@ mod tests {
                     .starts_with(HASH_COPY_PREFIX)
             });
         assert!(!left, "a hash copy was left under sql/");
+    }
+
+    #[test]
+    fn an_apply_after_the_integrity_copy_does_not_advance_its_lsn() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::file_store(dir.path(), 4);
+        notes(&store);
+        let before = store.state_hash().unwrap();
+        AFTER_STATE_COPY.set(Some(|s| commit_row(s, 2, "later")));
+        let (lsn, hash) = store.state_hash_with_reserve(0).unwrap();
+        assert_eq!(lsn, 1);
+        assert_eq!(hash, before);
+        assert_eq!(store.applied.get(), 2);
+        assert_ne!(store.state_hash().unwrap(), hash);
+    }
+
+    #[test]
+    fn an_in_memory_hash_retries_the_lsn_and_state_together() {
+        let store = Store::memory().unwrap();
+        notes(&store);
+        let before = store.state_hash().unwrap();
+        AFTER_STATE_COPY.set(Some(|s| commit_row(s, 2, "later")));
+        let (lsn, hash) = store.state_hash_with_reserve(0).unwrap();
+        assert_eq!(lsn, 2);
+        assert_ne!(hash, before);
+        assert_eq!(hash, store.state_hash().unwrap());
     }
 
     #[test]

@@ -1718,7 +1718,7 @@ impl Node {
     }
 
     /// Only one integrity copy at a time may spend the space above the log reserve.
-    pub async fn integrity_state_hash(&self) -> Result<String, ApiError> {
+    pub async fn integrity_state_hash(&self) -> Result<(Lsn, String), ApiError> {
         use rusqlite::ErrorCode as Sqlite;
 
         let _one = self.integrity_lock.lock().await;

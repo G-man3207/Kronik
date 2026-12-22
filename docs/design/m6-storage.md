@@ -562,8 +562,10 @@ subjects whose sealed values have no key in the keystore, for a caller with
   databases and does not hold the apply lock across the copy or the hash
   (ADR 0153); a turn's open savepoint is not in the copy. The copy is named
   `.hash-copy-` under `sql/` and deleted after; one a crash left is swept
-  at start. A snapshot hashes its own copies the same way, so `state_hash`
-  is always the applied LSN's.
+  at start. The store captures `applied_lsn` with the state it hashes.
+  A commit after the copy cannot advance that LSN or the default log
+  bound. An in-memory store retries both the LSN and the hash if an
+  apply overlaps the hash.
 - `log_hash` = BLAKE3 over the encoded records `log_first_lsn..=through_lsn`
   (`applied_lsn` unless `through` is given). The handler keeps that hasher
   and resumes from the last LSN it hashed, instead of reading the log from
