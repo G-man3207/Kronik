@@ -99,9 +99,20 @@ impl Api {
     /// source up to the source's applied LSN.
     async fn integrity(&self, req: &AuthorizedRequest) -> Result<ApiResponse> {
         let through = crate::Query::parse(&req.query)?.num("through")?;
+        let state = self.node.integrity_state_hash().await?;
+        let response = self
+            .integrity_at(state, through, req.caller.has(Scope::PiiRead))
+            .await?;
+        ok(&response)
+    }
+
+    async fn integrity_at(
+        &self,
+        (applied, state_hash): (u64, String),
+        through: Option<u64>,
+        pii: bool,
+    ) -> Result<IntegrityResponse> {
         let store = self.node.store();
-        let state_hash = self.node.integrity_state_hash().await?;
-        let applied = self.node.applied_lsn();
         if let Some(t) = through.filter(|t| *t == 0 || *t > applied) {
             return Err(ApiError::new(
                 ErrorCode::BadRequest,
@@ -113,7 +124,7 @@ impl Api {
         let (retention_history_ms, newest_logical_time_ms, retention_cutoff_ms) =
             match self.node.storage_config() {
                 Some(storage) => {
-                    let newest = self.node.store().db().time_hwm().map_err(internal)?;
+                    let newest = store.db().time_hwm().map_err(internal)?;
                     let cutoff = kronik_sched::snapshots::history_cutoff(newest, storage.history);
                     (storage.history.as_millis() as u64, newest, cutoff)
                 }
@@ -144,10 +155,10 @@ impl Api {
         // Without `pii:read` a caller sees how many subjects lack a key, not
         // which (m8-privacy §5, #1518).
         let keys_missing_count = keys_missing.len() as u64;
-        if !req.caller.has(Scope::PiiRead) {
+        if !pii {
             keys_missing.clear();
         }
-        ok(&IntegrityResponse {
+        Ok(IntegrityResponse {
             keys_missing,
             keys_missing_count,
             applied_lsn: applied,
@@ -209,20 +220,21 @@ impl LogHashState {
 }
 
 #[cfg(test)]
-static INTEGRITY_LOG_FROM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+thread_local! {
+    static INTEGRITY_LOG_FROM: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 fn reset_log_from() {
     #[cfg(test)]
-    INTEGRITY_LOG_FROM.store(0, std::sync::atomic::Ordering::Relaxed);
+    INTEGRITY_LOG_FROM.set(0);
 }
 
 fn note_log_from(from: u64) {
     #[cfg(test)]
     {
-        use std::sync::atomic::Ordering;
-        let cur = INTEGRITY_LOG_FROM.load(Ordering::Relaxed);
+        let cur = INTEGRITY_LOG_FROM.get();
         if cur == 0 || from < cur {
-            INTEGRITY_LOG_FROM.store(from, Ordering::Relaxed);
+            INTEGRITY_LOG_FROM.set(from);
         }
     }
     #[cfg(not(test))]
@@ -369,7 +381,6 @@ mod tests {
     #![allow(clippy::disallowed_methods)]
 
     use std::sync::Arc;
-    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     use kronik_core::env::Env;
@@ -411,6 +422,41 @@ mod tests {
         panic!("snapshot did not apply past {before}");
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn integrity_bounds_the_log_by_the_copied_state_not_a_later_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env::real(tokio::runtime::Handle::current());
+        let node = start_local(env, dir.path(), NodeConfig::default())
+            .await
+            .unwrap();
+        let api = Api::new(node.clone());
+        let grant = |host: &str| json!({"kind": "counter", "capability": format!("http:{host}"), "reason": "r"});
+        let (status, body) = call(&api, "POST", "/v1/grants", grant("one.example")).await;
+        assert_eq!(status, 200, "{body}");
+        let (status, before) = call(&api, "GET", "/v1/integrity", Value::Null).await;
+        assert_eq!(status, 200, "{before}");
+        let state = node.integrity_state_hash().await.unwrap();
+
+        let (status, body) = call(&api, "POST", "/v1/grants", grant("two.example")).await;
+        assert_eq!(status, 200, "{body}");
+        let later = node.applied_lsn();
+        assert!(later > state.0);
+        let response = api.integrity_at(state.clone(), None, false).await.unwrap();
+        assert_eq!(response.applied_lsn, before["applied_lsn"]);
+        assert_eq!(response.through_lsn, response.applied_lsn);
+        assert_eq!(response.state_hash, before["state_hash"]);
+        assert_eq!(response.log_hash, before["log_hash"]);
+        assert!(matches!(
+            api.integrity_at(state, Some(later), false).await,
+            Err(e) if e.code == super::ErrorCode::BadRequest
+        ));
+        let (status, after) = call(&api, "GET", "/v1/integrity", Value::Null).await;
+        assert_eq!(status, 200, "{after}");
+        assert_eq!(after["applied_lsn"], later);
+        assert_ne!(after["state_hash"], before["state_hash"]);
+        assert_ne!(after["log_hash"], before["log_hash"]);
+    }
+
     /// Issue #163: the log hash resumes. A repeat does not read, a later tip
     /// reads only the new records, and `through` of a saved tip does not
     /// start at LSN 1.
@@ -431,7 +477,7 @@ mod tests {
         assert_eq!(status, 200, "{again}");
         assert_eq!(again, first);
         assert_eq!(
-            INTEGRITY_LOG_FROM.load(Ordering::Relaxed),
+            INTEGRITY_LOG_FROM.get(),
             0,
             "a repeat integrity read the log"
         );
@@ -439,7 +485,7 @@ mod tests {
         snapshot(&api, &node).await;
         let (status, later) = call(&api, "GET", "/v1/integrity", Value::Null).await;
         assert_eq!(status, 200, "{later}");
-        let from = INTEGRITY_LOG_FROM.load(Ordering::Relaxed);
+        let from = INTEGRITY_LOG_FROM.get();
         assert!(from > 1, "extended the log hash from LSN {from}");
         assert_ne!(later["log_hash"], first["log_hash"]);
 
@@ -454,7 +500,7 @@ mod tests {
         assert_eq!(through["log_hash"], first["log_hash"]);
         assert_eq!(through["through_lsn"], applied);
         assert_eq!(
-            INTEGRITY_LOG_FROM.load(Ordering::Relaxed),
+            INTEGRITY_LOG_FROM.get(),
             0,
             "through a saved tip scanned the log"
         );
