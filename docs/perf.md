@@ -1147,9 +1147,12 @@ acceptance scripts at the end of the list with the commands below. It does not r
   processes. `KRONIK_SIM_SEEDS=A..B` gives one of them a range and
   `KRONIK_SIM_SEED=N` one seed. The script refuses an empty range and fails
   unless each of the three simulations reports every seed of it, so a
-  simulation that a filter or a rename leaves out fails the run (#1960). A
-  replica that answers an append before its fsync, a planted bug, must fail
-  `tests/cluster.rs` in its first 16 seeds. Each `tests/shards.rs` seed
+  simulation that a filter or a rename leaves out fails the run (#1960).
+  The planted bug makes a replica answer an append before its fsync.
+  One of the first 16 seeds of `tests/cluster.rs` must identify an acknowledged
+  LSN whose entry is missing or different in the recovered logs. Too few
+  acknowledgements, a timeout or disagreement between replicas cannot
+  satisfy this check. Each `tests/shards.rs` seed
   also checks compensated calls across power loss, both when the callee
   committed but its answer was lost and when the request arrived after a
   “not run” receipt. With the callee answering before fsync, a planted-bug
