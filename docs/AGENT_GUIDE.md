@@ -86,13 +86,12 @@ personal data unless your token has `pii:read`.
   route, state, close and frame counts. `query_history` with `connection`
   gives one connection's turns, with what each sent and whether the frames
   were written.
-- A body larger than its kind's blob threshold (an upload, a large `fetch`
-  response, a blob an actor wrote) is a blob, outside the log. History and
-  trace show a turn's blob references (`blobs` in their JSON, a `BLOBS`
-  column or a trailing `blob …` in text): each is the hash and size an
-  `inspect_blob` call takes. The API's turn JSON shows a body that is a blob
-  as its reference too. "Large bodies and blobs" below says what you must
-  know about them.
+- `query_history` and `trace_turn` show blob references, not blob bytes.
+  When a turn has blobs, look in `turns[].blobs` in history or `turn.blobs`
+  in a trace. Each reference has the full `hash` and the `size` in bytes.
+  The CLI shortens the hash in the `BLOBS` column and the trailing `blob …`
+  in a trace. Use `--json` for the full hash. See "Large bodies and blobs"
+  below.
 
 Check `outcome.kind` in `query_history`, `trace_turn` and `send_to_fork`.
 A successful tool call does not mean the turn committed. Filtering only
@@ -362,12 +361,18 @@ no blobs. When you write or review such code:
 - **Forks** read production's blobs, and the blobs a fork's turns write go
   to the fork's own space.
 
-History shows a turn's input, writes and effects, not its blobs. A hash
-shows in an app's own answers and state (`inspect_actor`, which also counts
-the blobs an actor holds), in a diff's bodies, in `blob_gc_plan`, and in the
-API's turn JSON (`GET /v1/turns/{id}`: a blob body as its reference, its
-subject only with `pii:read`).
-`inspect_blob` with a hash gives the blob's state, size and what keeps it:
+Call `inspect_blob` with `{"hash": "<hash>"}`. Copy the full `hash` from a
+history or trace reference, including `b3:` or `b3s:`. Do not pass the
+whole reference: `size` is returned metadata, not an argument, and passing
+it gives `BAD_REQUEST`. Optionally add `"verify": true` to read and check
+the whole file.
+
+You can also find a hash in an app's own answers and state (`inspect_actor`,
+which also counts the blobs an actor holds), in a diff's bodies, in
+`blob_gc_plan`, and in the API's turn JSON (`GET /v1/turns/{id}`: a blob
+body as its reference, its subject only with `pii:read`).
+
+`inspect_blob` gives the blob's state, size and what keeps it:
 `held` by an actor, a `pin` (a queued message, a timer, a dead letter, a
 saved response, a running turn), a `log` record within retention, a
 `snapshot`, a `fork` or a `lease`. `blob_gc_plan` lists the files nothing

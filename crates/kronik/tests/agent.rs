@@ -186,6 +186,53 @@ impl Agent {
     }
 }
 
+#[tokio::test]
+async fn an_agent_inspects_a_blob_using_the_guide_example() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = Daemon::start(dir.path());
+    d.operator(&[
+        "deploy",
+        guest("media").to_str().unwrap(),
+        "--reason",
+        "setup",
+    ]);
+    assert_eq!(post(&d.http, "/media/a/put?size=42", ""), 200);
+    let token = d.api(
+        "POST",
+        "/v1/tokens",
+        json!({"name": "reader", "scopes": ["read"], "reason": "agent test"}),
+    );
+    let mut agent = Agent::connect(&d.socket(), token["secret"].as_str().unwrap()).await;
+    let guide = agent.resource("kronik://agent-guide").await;
+    agent.allowed = guide_tools(&guide);
+
+    let mut history = agent
+        .call("query_history", json!({"actor": "media/a"}))
+        .await
+        .unwrap();
+    let turn = &mut history["turns"][0];
+    let trace = agent
+        .call("trace_turn", json!({"turn_id": turn["turn_id"]}))
+        .await
+        .unwrap();
+    assert_eq!(trace["turn"]["blobs"], turn["blobs"]);
+    let reference = turn["blobs"][0].take();
+    assert_eq!(reference["size"], 42);
+
+    let (_, usage) = guide.split_once("`inspect_blob` with `").unwrap();
+    let (example, _) = usage.split_once('`').unwrap();
+    let args = example.replace("<hash>", reference["hash"].as_str().unwrap());
+    let blob = agent
+        .call("inspect_blob", serde_json::from_str(&args).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(blob["hash"], reference["hash"]);
+    assert_eq!(blob["size"], reference["size"]);
+    let error = agent.call("inspect_blob", reference).await.unwrap_err();
+    assert_eq!(error["error"]["code"], "BAD_REQUEST");
+    agent.client.cancel().await.unwrap();
+}
+
 #[test]
 fn an_agent_runs_the_golden_path_with_only_the_guide() {
     let dir = tempfile::tempdir().unwrap();
