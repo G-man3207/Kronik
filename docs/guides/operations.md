@@ -3704,12 +3704,13 @@ does.
   `<data_dir>/ship.json` records what is already up. A round does not
   open a closed segment that file already lists, unless a privacy reseal
   marked the segment to be uploaded again. It checks the active segment
-  when the file is longer than the uploaded prefix. If retention removes
-  a segment after the listing but before the read, it is skipped; the
-  round still uploads the rest. A closed segment that does not decode to
+  when the file is longer than the uploaded prefix or the shipper is
+  replacing the log. If retention removes a segment during upload, the
+  round retries rather than leave a gap in an existing backup.
+  A closed segment that does not decode to
   its end is not uploaded: the round fails with `closed segment … is
   invalid at offset …`. On a single shard, `restore` accepts a partial
-  record only on the bucket's highest segment, which `kronik serve`
+  record only on the highest published segment, which `kronik serve`
   truncates when it starts. Multi-shard backups ship only complete records.
 - **What is never uploaded:** the plaintext master key or its bootstrap
   credentials. File/env keys need a separate backup; KMS sources ship
@@ -3737,6 +3738,14 @@ way, before `[log] disk_reserve` refuses work: retention deletes as without
 shipping, and the daemon logs `retention released the ship hold` for each
 segment that the bucket does not have. What the node still has is shipped when
 the bucket is back.
+
+If the first segment left on a single shard starts beyond the backup,
+the shipper records the previous log range in `main/segment-window.json`
+before uploading. Keep that file with the bucket. Until the new log and
+a covering snapshot are published together, `restore` still recovers
+the previous backup. It checks the whole published range for gaps. The
+shipper removes the file after pruning the old segments. Older restore
+binaries may refuse a bucket while that file is present.
 
 How far the bucket is behind shows in `kronik_ship_behind_seconds`, in `ship`
 of `GET /v1/health` (`behind_ms`, and `through_lsn`: the bucket has the closed

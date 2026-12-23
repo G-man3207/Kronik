@@ -296,7 +296,7 @@
 5 dab05206ecad393e4c94 crates/kronik-ship/src/compress_tests.rs
 4 7a39711bf7cbbc2fb0b9 crates/kronik-ship/src/credential_tests.rs
 5 51bcbcbd2b6b055da65d crates/kronik-ship/src/install_tests.rs
-151 59462bbb7d4c0b78b0d3 crates/kronik-ship/src/lib.rs
+148 81d1cff023c6fe6171c4 crates/kronik-ship/src/lib.rs
 7 c5562b8a9f2bedc15553 crates/kronik-ship/src/names.rs
 1 062bbb45a9d61b665c3c crates/kronik-ship/tests/blob_keys.rs
 27 4e7ea459c6fd427253f4 crates/kronik-ship/tests/blobs.rs
