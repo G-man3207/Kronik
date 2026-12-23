@@ -339,16 +339,21 @@ count as an exhausted `UNAVAILABLE` re-run.
   delivered goes out at the next start.
 - **A call lost to a restart.** A queued call lives only in the process
   that queued it, so a restart loses a call its callee had not run yet; a
-  call whose callee turn had begun (a `TurnBegin`) is re-run instead. At
-  start, before any turn runs, each timed-out call still waiting
-  (`released_lsn` unset) whose callee turn is not re-run is closed as a
-  failed `CALL` turn of its callee with `UNAVAILABLE` ("the daemon stopped
-  while the call waited for its callee"), built from the caller's record
-  (the call's message, sender, chain, message id and causal key). Its values
-  are read back from that record, so the closing record is sealed with that
-  record's LSN as its provenance (ADR 0123 §1): a value of a subject erased
-  since, the message of a request that can no longer be opened included,
-  becomes the erasure's tombstone, never a value under a new key version.
+  call whose callee turn had begun (a `TurnBegin`) is re-run instead.
+  Before any turn runs, startup checks both the waiting calls of failed
+  callers (`released_lsn` unset) and the recorded timeouts of open callers
+  (#2677). For a local call with neither a saved delivery nor an open
+  callee turn, it records a failed `CALL` turn of the callee with
+  `UNAVAILABLE` ("the daemon stopped while the call waited for its callee").
+  An open caller that fails on re-run thus finds the failed delivery and
+  never holds a compensation for a call that cannot finish.
+  The closing record takes the message, sender, chain, message id and
+  causal key from the caller's final record or, for an open caller, its
+  `TurnBegin` and `EffectResult`. The caller's final record supplies the
+  LSN for sealing, or its `TurnBegin` does if it is still open (ADR 0123
+  §1). A value of a subject erased since, including a message whose request
+  can no longer be opened, becomes the erasure's tombstone, never a value
+  under a new key version.
   Applying that record resolves the call as a callee that did not commit:
   the held compensation is dropped, there is no orphan, and the
   `timed_out_calls` row goes, in a rebuild of the log too. A waiting call
