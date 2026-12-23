@@ -21,7 +21,7 @@ use common::{
     Proc, audit, http, log_records, matcher_builds, msg, repoint_open_turn, start_proc,
     start_proc_env, start_proc_here, wait_parked,
 };
-use kronik_core::env::Env;
+use kronik_core::env::{BoxFuture, Env, Spawner};
 use kronik_core::ids::ActorRef;
 use kronik_effects::{Delivery, Rate};
 use kronik_proto::Record;
@@ -957,6 +957,117 @@ fn call_crash_before_the_result_is_recorded_reuses_the_saved_response() {
     assert_eq!(reply_of(&a), "reply 1");
     assert_eq!(a.effects[0].kind, "actor.call");
     assert_eq!(a.effects[0].status, pb::EffectStatus::Ok as i32);
+}
+
+struct PollActorsAtSpawn {
+    real: Arc<dyn Spawner>,
+    paused: std::sync::mpsc::Sender<BoxFuture<'static, ()>>,
+}
+
+impl Spawner for PollActorsAtSpawn {
+    fn spawn(&self, name: &'static str, mut task: BoxFuture<'static, ()>) {
+        if name == "actor" {
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(task.as_mut().poll(&mut cx).is_pending());
+            self.paused.send(task).unwrap();
+        } else {
+            self.real.spawn(name, task);
+        }
+    }
+
+    fn spawn_blocking(&self, name: &'static str, job: Box<dyn FnOnce() + Send>) {
+        self.real.spawn_blocking(name, job);
+    }
+}
+
+#[test]
+fn a_retried_call_waits_for_the_open_callees_original_execution() {
+    use std::sync::atomic::Ordering;
+
+    let dir = tempfile::tempdir().unwrap();
+    let p = start_with(
+        dir.path(),
+        NodeConfig {
+            test_hold_after_call: true,
+            ..NodeConfig::default()
+        },
+    );
+    for guest in ["counter-calls-tally", "notes-tally"] {
+        p.rt.block_on(
+            p.node
+                .deploy(&common::guest(guest), audit(), false, p.owner()),
+        )
+        .unwrap();
+    }
+    p.send_detached("counter/a", msg("call", "counter/b increment"));
+    p.wait_until("B's call to tally", |p| {
+        turns_from(p, "notes/tally", pb::MessageSource::Call) == 1
+    });
+    let open = p.node.store().db().open_turns().unwrap();
+    let [a, b] = open.as_slice() else {
+        panic!("expected two open turns: {open:?}");
+    };
+    assert_eq!(a.actor.to_string(), "counter/a");
+    assert_eq!(b.actor.to_string(), "counter/b");
+    assert!(
+        p.node
+            .store()
+            .db()
+            .open_effects(&a.execution_id)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(p.kv("counter/b", "n"), None);
+    drop(p);
+
+    let gate = Arc::new(kronik_sched::SwitchHold::default());
+    let (paused, workers) = std::sync::mpsc::channel();
+    let p = start_proc_env(
+        dir.path(),
+        NodeConfig {
+            test_hold_switch: Some(gate.clone()),
+            ..NodeConfig::default()
+        },
+        |env| {
+            env.spawner = Arc::new(PollActorsAtSpawn {
+                real: env.spawner.clone(),
+                paused,
+            })
+        },
+    );
+    assert_eq!(gate.arrived.load(Ordering::SeqCst), 2);
+    assert_eq!(p.node.probe.turns_run.load(Ordering::SeqCst), 0);
+    p.rt.spawn(workers.try_recv().unwrap());
+    p.wait_until("A's retry behind B's open turn", |p| {
+        p.node.queued_jobs(&b.actor) == 1
+    });
+    p.rt.spawn(workers.try_recv().unwrap());
+    p.wait_until("both workers to finish", |p| p.node.actors_idle());
+
+    assert_eq!(p.open_turns(), 0);
+    assert_eq!(p.kv("counter/b", "n").as_deref(), Some("1"));
+    assert_eq!(turns_from(&p, "counter/b", pb::MessageSource::Call), 1);
+    let turns = turn_records(&p.records());
+    let caller = turns
+        .iter()
+        .find(|t| t.execution_id == a.execution_id)
+        .unwrap();
+    let callee = turns
+        .iter()
+        .find(|t| t.execution_id == b.execution_id)
+        .unwrap();
+    assert_eq!(
+        callee.outcome.as_ref().unwrap().kind(),
+        pb::OutcomeKind::Committed
+    );
+    let call = &caller.effects[0];
+    assert_eq!(call.kind, "actor.call");
+    assert_eq!(call.status(), pb::EffectStatus::Ok);
+    let id = kronik_core::causal::message_id(caller.causal_key.as_ref().unwrap(), call.ordinal);
+    let (lsn, saved) = p.node.store().db().call_outcome(&id).unwrap().unwrap();
+    assert_eq!(call.callee_source.as_ref().unwrap().lsn, lsn);
+    assert_eq!(callee.outcome.as_ref(), Some(&saved));
+    assert_eq!(reply_of(caller), "reply 1");
 }
 
 /// Every effect records when it started in the turn and how long it took

@@ -1436,6 +1436,7 @@ impl Node {
         // skip them, so each still gets exactly one (M24 §4.8).
         let mut rerun_closes = HashSet::new();
         let rerun_count = reruns.len();
+        let rerun_gate = node.gate.switch().await;
         for (actor, mut begin, recorded, begun_at) in reruns {
             if let Some(pb::input::Kind::Http(h)) =
                 begin.input.as_mut().and_then(|i| i.kind.as_mut())
@@ -1506,6 +1507,7 @@ impl Node {
                 },
             );
         }
+        drop(rerun_gate);
         #[cfg(test)]
         if let Some(hold) = node.cfg.test_hold_open_connections.clone() {
             hold.park(&node).await;

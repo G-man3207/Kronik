@@ -216,7 +216,10 @@ Internal kinds have none.
 the same execution id; inserted when the `TurnBegin` is applied, removed by
 the turn record) and `open_effects` (their `EffectResult`s). At startup,
 before the mailbox is re-queued and before the gateway and API accept
-requests, each open turn is re-run in `TurnBegin` LSN order on its actor:
+requests, the node queues open turns in `TurnBegin` LSN order. It holds
+the turn-start gate until they are all queued. When both ends of a local
+`call` are open, this keeps the caller's retry from entering the callee's
+queue before the original turn. Each turn is re-run on its actor:
 
 - same execution id, input, code hash, engine version, logical time, seed,
   causal key and configuration epoch; no new `TurnBegin`;
@@ -487,9 +490,11 @@ produce an exact grant command. Secret names must match
   (hidden `serve --test-hold-after-call` holds the caller at exactly that
   point) getting the saved response without the callee running again.
 - **In-process (more targeted).** `crates/kronik-sched/tests/effects.rs`
-  drops the daemon's tokio runtime at the same points, and covers denied
-  effects, compensations and orphans, timers, rate limits and the secret
-  leak scan of every file.
+  drops the daemon's tokio runtime at the same points. It also restarts
+  with both caller and callee open, polling each worker as it is spawned
+  and letting the caller retry first. Other tests cover denied effects,
+  compensations and orphans, timers, rate limits and the secret leak scan
+  of every file.
 - **DST.** A simulated external service on the supervisor node (survives
   daemon crashes) with idempotency-key dedup and fault injection; invariants:
   no request before its durable `TurnBegin`, no duplicate processing for
