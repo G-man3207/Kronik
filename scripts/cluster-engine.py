@@ -52,10 +52,11 @@ when
 The members stay on the new engine. The old binary is kept as
 /usr/local/bin/kronik.before-engine-test.
 
-With --roll one `kronik upgrade roll` on the member that leads shard 0
-changes the members in place of the steps above, without the control
-(#2003, ADR 0212). That member must reach every other member as root with
-`ssh` at the host the member advertises. The roll's result must show every
+With --roll one `kronik upgrade roll` changes the members in place of the
+steps above, without the control (#2003, ADR 0212). It runs on the leader
+of shard 0, except with --fault health, when it runs on the member whose
+daemon fails. That host must reach every other member as root with `ssh`
+at the host the member advertises. The roll's result must show every
 member drained, checked, switched and healthy, its drain ended and healthy
 again, before the next member begins, in the order above. With --fault the
 second member in that order fails: `check` makes its `kronik upgrade check`
@@ -263,6 +264,10 @@ def roll_faults(result, order, fault, old, new):
     code = (result.get("error") or {}).get("error", {}).get("code")
     if code != CODES.get(fault):
         out.append(f"the roll's error is {code}, not {CODES.get(fault)}")
+    if fault == "health":
+        local = [m["member_id"] for m in result["members"] if m["host"] == "local"]
+        if local != [order[1]]:
+            out.append(f"the roll ran on {local}, not on failed member {order[1]}")
     engine = old if fault else new
     for m in result["members"]:
         if m["engine"] != engine or m["drained"]:
@@ -323,9 +328,9 @@ def main():
     ap.add_argument("--control", type=float, default=20.0, help="how long the first member is stopped, s")
     ap.add_argument("--wait", type=float, default=180.0, help="for a member or its shards to return, s")
     ap.add_argument("--roll", action="store_true",
-                    help="change the members with one `kronik upgrade roll` on the leader of shard 0")
+                    help="change the members with one `kronik upgrade roll`")
     ap.add_argument("--fault", choices=sorted(CODES),
-                    help="with --roll: the second member's step that fails")
+                    help="with --roll: the second member's step that fails (health runs the roll there)")
     a = ap.parse_args()
     if a.fault and not a.roll:
         ap.error("--fault needs --roll")
@@ -493,7 +498,8 @@ def main():
             ssh(faulted, f"mv {a.binary} {a.binary}.real && cat > {a.binary} && "
                 f"chmod 755 {a.binary}", stdin=fault_script(a.fault, f"{a.binary}.real"))
         try:
-            r = ssh(ms[first_leader]["host"], f"kronik --json upgrade roll --binary {a.binary} "
+            host = faulted if a.fault == "health" else ms[first_leader]["host"]
+            r = ssh(host, f"kronik --json upgrade roll --binary {a.binary} "
                     "--reason 'cluster-engine.py'", check=False, timeout=7200)
         finally:
             if faulted:

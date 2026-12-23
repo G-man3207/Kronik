@@ -19,6 +19,10 @@ until the v1.0 compatibility promise takes effect.
   replayed state at one epoch. If a switch loses its reply, check the
   deployment before retrying.
 
+- **Rolling upgrades (#2674).** If the new daemon fails to start on the
+  member running `kronik upgrade roll`, the command can now confirm its
+  drain with the other members and roll back the switch.
+
 - **Cluster log recovery (#2670).** A replica could truncate a damaged
   record that the shard had already applied. It now reports
   `STORAGE_CORRUPT` and leaves the segment unchanged, including when a
