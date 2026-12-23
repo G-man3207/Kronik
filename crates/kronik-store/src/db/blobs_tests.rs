@@ -827,6 +827,39 @@ fn an_actors_charge_is_its_holds_timers_messages_and_dead_letters() {
     assert_eq!(pending, 0, "settled at media/a's turn");
 }
 
+#[test]
+fn catchup_settles_the_senders_charge_like_full_apply() {
+    let sent = blob(0x46, 11);
+    let out = pb::OutboundMessage {
+        to: Some(pb::ActorRef {
+            kind: "media".into(),
+            key: "b".into(),
+        }),
+        msg: Some(msg_with(vec![sent.clone()])),
+        ordinal: 1,
+        message_id: "m1".into(),
+    };
+    let delivery = [
+        at(1, turn("e1", operator(), true, vec![], vec![out], vec![])),
+        at(2, taken_from_a(&sent, "e2", "m1")),
+    ];
+    let mut full = db();
+    let mut catchup = db();
+    for db in [&mut full, &mut catchup] {
+        db.apply(&delivery).unwrap();
+        assert_held(db, &sent, 2);
+    }
+
+    let next = [at(3, record("e3", http(None, ""), None))];
+    full.apply(&next).unwrap();
+    let rows = crate::db::CatchupRows::of(&next, 2).unwrap().unwrap();
+    catchup.apply_rows(rows).unwrap();
+
+    let charges = |db: &StateDb| (release_count(db), db.charged_bytes("media", "a").unwrap());
+    assert_eq!(charges(&full), (0, 0));
+    assert_eq!(charges(&catchup), charges(&full));
+}
+
 /// A leader of another shard took the messages (`OutboxDelivered`): the
 /// mailbox pin goes with the row, and the sender's charge lasts until its
 /// next turn. A retention pass that probes orphan pins with no LSN does not

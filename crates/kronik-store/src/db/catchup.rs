@@ -461,6 +461,7 @@ impl StateDb {
                     a.turns,
                     a.set_schema
                 ])?;
+                blobs::settle_charges(&tx, kind, key, a.last_lsn)?;
             }
         }
         {
