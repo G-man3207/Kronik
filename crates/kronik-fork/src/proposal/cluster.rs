@@ -62,9 +62,7 @@ struct Evidence {
 impl Evidence {
     fn update(&mut self, meta: &mut Proposal) -> Result<(), ApiError> {
         let d = &mut self.report.diff;
-        if let Some(info) = &mut meta.rebase {
-            info.irreversible_effects = d.irreversible.as_ref().map_or(0, |i| i.count);
-        }
+        meta.update_rebase_effects(d);
         meta.manifest = Some(self.saved.clone());
         meta.cluster = d.base.cluster.clone();
         meta.cluster_sampled = Some(std::mem::take(&mut self.sampled));

@@ -32,6 +32,10 @@ until the v1.0 compatibility promise takes effect.
   a caller cannot finish, promotion returns `PROPOSAL_STALE` and leaves
   main unchanged.
 
+- **Rollback status after catch-up (#2675).** On a single node, proposal
+  status now shows the irreversible effect count from the latest saved
+  diff, even when promotion stops for approval.
+
 - **Ship and recover every shard of a cluster (#2000).** Use a fresh
   backup prefix on every member. `cluster status` checks each shard's
   coverage and `restore --dry-run` verifies a consistent recovery point.
