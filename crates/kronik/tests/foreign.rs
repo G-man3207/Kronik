@@ -425,6 +425,53 @@ fn a_foreign_answer_too_large_for_the_cluster_port_runs_once() {
 }
 
 #[test]
+fn foreign_fetch_example_needs_its_own_grant_and_keeps_the_response_inline() {
+    if !should_run() {
+        return;
+    }
+    let (dir, _cleanup, _daemon) = sandbox_echo("kronik-foreign-fetch-", &[], 512 << 20);
+    let run = |line: &str| {
+        let out: common::Out = common::command()
+            .current_dir(ROOT)
+            .arg("--socket")
+            .arg(dir.join("api.sock"))
+            .arg("--json")
+            .args(line.strip_prefix("kronik ").unwrap().split_whitespace())
+            .output()
+            .unwrap()
+            .into();
+        assert_eq!(out.code, 0, "{line}: {out:?}");
+        out.json()
+    };
+    let mut commands = include_str!("../../../docs/reference/wit.md")
+        .split_once("### Calling a foreign actor\n")
+        .unwrap()
+        .1
+        .split_once("```sh\n")
+        .unwrap()
+        .1
+        .split_once("\n```")
+        .unwrap()
+        .0
+        .lines();
+    let send = commands.next_back().unwrap();
+    let grant = commands.next_back().unwrap();
+    for setup in commands {
+        run(setup);
+    }
+    run("kronik grant media http:echo --reason test");
+    assert_eq!(
+        run(send)["reply"]["text"],
+        "denied(CAPABILITY_NOT_GRANTED: foreign:echo)"
+    );
+    run("kronik revoke media http:echo --reason test");
+    run(grant);
+    assert_eq!(run(send)["reply"]["text"], "status 200 inline 2");
+    run("kronik limits set media --effect-response-size 1B --reason test");
+    assert_eq!(run(send)["reply"]["text"], "too-large");
+}
+
+#[test]
 fn foreign_actors_end_to_end() {
     if !should_run() {
         return;
