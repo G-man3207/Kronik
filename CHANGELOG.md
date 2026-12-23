@@ -19,6 +19,11 @@ until the v1.0 compatibility promise takes effect.
   never ran could stay pending until a second restart. The first restart
   now closes the lost call and drops the compensation.
 
+- **Secret recovery after deployment (#2697).** A restart now restores the
+  configuration epoch of a deployment. An open turn that recorded a
+  successful `secret.reveal` at that epoch no longer fails with
+  `SECRET_VERSION_GONE` when the recorded version is still available.
+
 - **Rollback by replay across shards (#1071).** Review one diff covering
   every shard, approve it and promote to restore the previous code and its
   replayed state at one epoch. If a switch loses its reply, check the

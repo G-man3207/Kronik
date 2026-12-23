@@ -215,7 +215,12 @@ Internal kinds have none.
 `state.db` tracks `open_turns` (a `TurnBegin` without a turn record with
 the same execution id; inserted when the `TurnBegin` is applied, removed by
 the turn record) and `open_effects` (their `EffectResult`s). At startup,
-before the mailbox is re-queued and before the gateway and API accept
+the node rebuilds configuration history from `config_records` and
+`deployments` in LSN order, just as a fork does from a snapshot. A deployment
+advances the epoch even when no grant or limit changes, so a recorded reveal
+can be checked against the exact epoch of its `TurnBegin`.
+
+Before the mailbox is re-queued and before the gateway and API accept
 requests, the node queues open turns in `TurnBegin` LSN order. It holds
 the turn-start gate until they are all queued. When both ends of a local
 `call` are open, this keeps the caller's retry from entering the callee's

@@ -1125,7 +1125,7 @@ impl Node {
                     pending += 1;
                     local_mailbox(&config, to, &mut remote_mailboxes)
                 })?,
-                db.config_records()?,
+                db.config_history()?,
                 db.open_turns()?,
                 db.erasure_records()?,
             )

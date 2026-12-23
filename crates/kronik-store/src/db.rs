@@ -2048,6 +2048,18 @@ impl StateDb {
         Ok(out)
     }
 
+    /// Records for rebuilding `ConfigHistory`, including deployments, in LSN order.
+    pub fn config_history(&self) -> Result<Vec<(Lsn, Record)>, StoreError> {
+        let mut records = self.config_records()?;
+        records.extend(
+            self.deployments()?
+                .into_iter()
+                .map(|(lsn, deployment)| (lsn, Record::Deployment(deployment))),
+        );
+        records.sort_by_key(|(lsn, _)| *lsn);
+        Ok(records)
+    }
+
     /// The policy in force: the `Policy` record with the highest epoch.
     pub fn policy(&self) -> Result<Option<(Lsn, pb::Policy)>, StoreError> {
         let row: Option<(i64, Vec<u8>)> = self
@@ -5168,6 +5180,32 @@ mod tests {
                 .map(|m| &m.message_id)
                 .collect::<Vec<_>>(),
             vec![&released.message_id]
+        );
+    }
+
+    #[test]
+    fn config_history_interleaves_deployments_with_other_records_in_log_order() {
+        let mut db = StateDb::open(Connection::open_in_memory().unwrap()).unwrap();
+        let deployment = |epoch| {
+            Record::Deployment(pb::Deployment {
+                epoch,
+                ..Default::default()
+            })
+        };
+        let limits = Record::Limits(pb::Limits {
+            epoch: 2,
+            kind: "counter".into(),
+            ..Default::default()
+        });
+        db.apply(&[
+            committed(1, deployment(1)),
+            committed(2, limits.clone()),
+            committed(3, deployment(3)),
+        ])
+        .unwrap();
+        assert_eq!(
+            db.config_history().unwrap(),
+            [(1, deployment(1)), (2, limits), (3, deployment(3))]
         );
     }
 
