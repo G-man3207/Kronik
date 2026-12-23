@@ -814,6 +814,19 @@ pub(crate) fn prepare_member_state(
     Ok(Some(m.lsn))
 }
 
+/// A shard's replica opens before its node, including on an in-place restart.
+/// Protect the local applied prefix without opening any actor databases.
+pub fn replica_log(data: &Path) -> kronik_log::LogConfig {
+    let mut log = kronik_log::LogConfig::new(data.join("branches/main/log"), "main");
+    log.read_applied = Some(|dir| {
+        let branch = dir.parent().ok_or("missing branch directory")?;
+        let markers =
+            kronik_store::snapshot::read_markers(branch, true, None).map_err(|e| e.to_string())?;
+        Ok(markers.map_or(0, |m| m.state))
+    });
+    log
+}
+
 /// Deletes the state a node left: the next one starts as for a missing
 /// `state.db` ([`prepare_state`]).
 pub fn discard_state(data: &Path, branch: &str) -> Result<(), String> {

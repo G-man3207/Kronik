@@ -107,6 +107,9 @@ pub enum Mutation {
     NoDirSync,
 }
 
+/// Reads the local applied LSN for a log directory before a repair.
+pub type ReadApplied = fn(&Path) -> Result<Lsn, String>;
+
 /// Log settings.
 #[derive(Debug, Clone)]
 pub struct LogConfig {
@@ -133,6 +136,10 @@ pub struct LogConfig {
     /// A header that does not parse on a file longer than the header is
     /// `STORAGE_CORRUPT` even when the segment's start LSN is above this.
     pub acknowledged_through: Lsn,
+    /// A replica can follow an intact log without opening the node's store
+    /// (ADR 0204). Before repairing a header or tail, also protect through
+    /// this LSN. A failed read forbids the repair.
+    pub read_applied: Option<ReadApplied>,
     /// Test hook: the largest body [`Log::append`] accepts, so a test can
     /// reach the limit without 128 MiB records. Values above [`MAX_RECORD`]
     /// count as [`MAX_RECORD`].
@@ -154,9 +161,23 @@ impl LogConfig {
             mutation: None,
             first_lsn: 1,
             acknowledged_through: 0,
+            read_applied: None,
             max_record_bytes: MAX_RECORD,
             replication: None,
         }
+    }
+
+    fn protected_through(&self) -> Result<Lsn, LogError> {
+        let Some(read) = self.read_applied else {
+            return Ok(self.acknowledged_through);
+        };
+        let applied = read(&self.dir).map_err(|e| {
+            corrupt(format!(
+                "cannot determine the applied LSN for {}: {e}; nothing was truncated",
+                self.dir.display()
+            ))
+        })?;
+        Ok(self.acknowledged_through.max(applied))
     }
 
     /// The largest record body an append accepts.
@@ -1092,7 +1113,7 @@ fn scan_active(
     image: &[u8],
 ) -> Result<Option<SegmentScan>, LogError> {
     let Some(header) = parse_header(image) else {
-        if start <= cfg.acknowledged_through {
+        if start <= cfg.protected_through()? {
             // A segment is created, header fsynced, before its
             // first record; this one held an acknowledged record.
             return Err(corrupt(format!(
@@ -1128,17 +1149,20 @@ fn scan_active(
     let scan = scan_entries(image, &header, header.start_lsn, Lsn::MAX, no_records)?;
     // Kind 255 consumes no LSN, so a CRC-valid one must not
     // license truncating an acknowledged suffix.
-    if scan.has_tail && scan.next_lsn <= cfg.acknowledged_through {
+    if !scan.has_tail {
+        return Ok(Some(scan));
+    }
+    let through = cfg.protected_through()?;
+    if scan.next_lsn <= through {
         return Err(corrupt(format!(
             "the active segment {} is invalid at offset {} (lsn {}), \
-             but records through lsn {} were acknowledged and \
+             but records through lsn {through} were acknowledged and \
              applied: an acknowledged record is damaged, not a torn \
              tail, and nothing was truncated. Keep the data \
              directory; restore it from a shipped copy or a backup",
             path.display(),
             scan.valid_end,
             scan.next_lsn,
-            cfg.acknowledged_through
         )));
     }
     Ok(Some(scan))

@@ -149,6 +149,13 @@ commit index from the leader's appends, and from its heartbeats only through
 an entry that has the leader's term there: a match point the leader still
 holds can predate a replaced disk or an older copy (#1412).
 
+Before repairing a torn header or tail, a replica reads the applied LSN
+from its shard's `state.db`, even on an in-place group restart. Damage at
+or below that LSN, or a marker it cannot read, stops recovery with
+`STORAGE_CORRUPT` and leaves the segment unchanged. A missing database
+protects no entries. An intact log needs no marker to follow the leader
+([ADR 0204](../adr/0204-follow-after-a-failed-shard-start.md)).
+
 ## 4. What a leader runs
 
 The leader of shard 0 runs the node: the scheduler, the gateway, the API and

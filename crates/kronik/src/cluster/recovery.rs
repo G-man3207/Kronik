@@ -212,8 +212,8 @@ impl Plan {
             change: Some(pb::cluster_meta::Change::Member(first)),
         });
         let env = Env::real(tokio::runtime::Handle::current());
-        let path = config.server.data_dir.join("branches/main/log");
-        let mut log = kronik_log::LogConfig::new(path.clone(), "main");
+        let mut log = super::replica_log(&config.server.data_dir);
+        let path = log.dir.clone();
         log.segment_max_bytes = config.log.segment_max_mb * 1024 * 1024;
         log.acknowledged_through = self.positions[0];
         let (mut replica, _) = kronik_log::Replica::open(&env, log).await?;

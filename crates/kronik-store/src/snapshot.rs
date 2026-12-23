@@ -1744,15 +1744,17 @@ pub struct Markers {
 /// read is counted in [`Markers::unread`] and is not treated as current.
 /// `state.db`'s own applied LSN is never assumed: a missing or corrupt
 /// `meta` row, or a file that cannot be read, is an error, not LSN 0 (#1946).
-/// Only a `state.db` with no table but `meta`, which holds nothing, reads 0.
+/// Only an incomplete schema with no tables or just an empty `meta` reads 0.
 pub fn read_markers(
     branch_dir: &Path,
     read_only: bool,
     log_first: Option<Lsn>,
 ) -> Result<Option<Markers>, StoreError> {
     let state_db = branch_dir.join("state.db");
-    if !state_db.exists() {
-        return Ok(None);
+    match state_db.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io(e)),
+        Ok(_) => {}
     }
     let conn = Connection::open_with_flags(&state_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(sqlite)?;
@@ -1824,17 +1826,19 @@ pub fn read_markers(
     Ok(Some(out))
 }
 
-/// Whether a `state.db` has no table but `meta`: a crash or a power loss left
-/// it before its schema was complete (the schema is in a WAL that is not
-/// synced). It holds nothing, and the store that opens it completes the
-/// schema at applied LSN 0.
+/// A crash before the schema was complete can leave no tables or just an
+/// empty `meta`. A row we cannot read is not an empty table.
 fn holds_nothing(conn: &Connection) -> Result<bool, StoreError> {
-    conn.query_row(
-        "SELECT count(*) = 0 FROM sqlite_schema WHERE name <> 'meta'",
-        [],
-        |r| r.get(0),
-    )
-    .map_err(sqlite)
+    let entries: i64 = conn
+        .query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))
+        .map_err(sqlite)?;
+    match entries {
+        0 => Ok(true),
+        1 if conn.table_exists(None, "meta").map_err(sqlite)? => conn
+            .query_row("SELECT NOT EXISTS(SELECT 1 FROM meta)", [], |r| r.get(0))
+            .map_err(sqlite),
+        _ => Ok(false),
+    }
 }
 
 /// `applied_lsn` of an actor database, without waiting for a lock the caller
@@ -3767,6 +3771,14 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_broken_state_db_link_is_not_a_missing_database() {
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("missing", dir.path().join("state.db")).unwrap();
+        assert!(read_markers(dir.path(), true, None).is_err());
     }
 
     /// A `state.db` a crash left before its schema was complete has no table
