@@ -729,10 +729,15 @@ ADR 0171 records the decisions; this is how they run.
 ### Off-host recovery after loss of every member disk
 
 With multiple shards, `[ship]` must name the same fresh prefix on every
-member. Each shard's leader ships its committed prefix and dependencies,
-and its successor publishes in a separate term directory. `cluster status`
-reports off-host coverage by shard. The scalar `ship` in `GET /v1/health`
-and `kronik_ship_behind_seconds` on shard 0 are not cluster coverage.
+member. Before claiming that prefix with `cluster.json`, shard 0's leader
+waits for its in-memory membership book to cover the committed log. It
+takes the pinned actors from that book, not the `members` file, whose
+save can lag behind routing.
+
+Each shard's leader ships its committed prefix and dependencies, and its
+successor publishes in a separate term directory. `cluster status` reports
+off-host coverage by shard. The scalar `ship` in `GET /v1/health` and
+`kronik_ship_behind_seconds` on shard 0 are not cluster coverage.
 
 `restore` uses the independently kept master key and the bucket, never a
 member directory. It closes the shipped positions under the dependencies

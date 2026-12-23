@@ -702,6 +702,17 @@ impl Member {
         kronik_core::ids::shard_of(actor, self.shards())
     }
 
+    /// The actors pinned to shard 0, in actor order, once the book has
+    /// read through shard 0's current commit.
+    pub async fn committed_pins(&self) -> Vec<String> {
+        self.read_through(self.meta().commit()).await;
+        current_book(&self.book)
+            .pinned
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
     /// The last configuration barrier committed on shard 0.
     pub fn barrier(&self) -> Option<pb::ClusterBarrier> {
         current_book(&self.book).barrier.clone()
@@ -2919,6 +2930,24 @@ mod tests {
         leader.record(shards).await.unwrap();
         stopped.notified().await;
         (leader, closed)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn committed_pins_wait_for_the_book_to_read_every_placement_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let (leader, behind) = with_its_book_behind(dir.path()).await;
+        for key in ["b", "a"] {
+            let pins = pb::ClusterPinned {
+                actors: vec![ActorRef::new("counter", key).unwrap().to_pb()],
+            };
+            leader
+                .record(pb::cluster_meta::Change::Pinned(pins))
+                .await
+                .unwrap();
+        }
+        let (pins, ()) = tokio::join!(biased; leader.committed_pins(), async { drop(behind) });
+        assert_eq!(pins, ["counter/a", "counter/b"]);
+        settled(&leader, dir.path()).await;
     }
 
     /// #1172: a join chooses its id from a book that has read every member

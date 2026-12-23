@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use kronik_core::env::Env;
-use kronik_core::ids::{ActorRef, shard_of};
+use kronik_core::ids::{ActorRef, TurnId, shard_of};
 use kronik_sched::{NodeConfig, snapshots::StorageConfig, start_local};
 use kronik_ship::{Remote, ShipState};
 use serde_json::{Value, json};
@@ -143,7 +143,7 @@ fn shipping_follows_majority_commit_even_without_another_append() {
 
 const KEY_HEX: &str = "c1a57e25c1a57e25c1a57e25c1a57e25c1a57e25c1a57e25c1a57e25c1a57e25";
 
-fn init_and_serve(dir: &Path, key: &Path, settings: &str) -> common::Daemon {
+fn init(dir: &Path, key: &Path, settings: &str) {
     fs::create_dir_all(dir.join("data")).unwrap();
     let config = dir.join("kronik.toml");
     fs::write(
@@ -167,7 +167,6 @@ fn init_and_serve(dir: &Path, key: &Path, settings: &str) -> common::Daemon {
         .unwrap();
     let init = common::Out::from(init);
     assert_eq!(init.code, 0, "cluster init: {init:?}");
-    serve(dir)
 }
 
 fn serve(dir: &Path) -> common::Daemon {
@@ -192,6 +191,102 @@ fn status(config: &Path) -> Value {
     out.json()
 }
 
+fn wait_for_publication(source: &common::Daemon) -> Value {
+    let config = source.dir.join("kronik.toml");
+    let live = status(&config);
+    let heads = [0, 1].map(|i| live["shards"][i]["local"]["commit_index"].as_u64().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(45);
+    loop {
+        let inventory = status(&config);
+        let backup = &inventory["backup"];
+        let shards = &backup["shards"];
+        if backup["inventory_complete"] == true
+            && heads.iter().enumerate().all(|(i, head)| {
+                shards[i]["shipped_lsn"]
+                    .as_u64()
+                    .is_some_and(|lsn| lsn >= *head)
+            })
+        {
+            break inventory;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{heads:?}: {inventory}\n{}",
+            source.log()
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+#[test]
+fn the_first_backup_keeps_pinned_actors_even_when_saving_the_book_fails() {
+    let root = tempfile::Builder::new()
+        .prefix("kronik-ship-pins-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let old = root.path().join("old");
+    let data = old.join("data");
+    let actor = (0..)
+        .map(|n| ActorRef::new("counter", format!("k{n}")).unwrap())
+        .find(|actor| shard_of(actor, 2) == 1)
+        .unwrap();
+    let single = start(&data, None);
+    single.deploy("counter");
+    assert_eq!(single.send(&actor.to_string(), "increment", ""), "1");
+    drop(single);
+
+    let key = root.path().join("master.key");
+    fs::rename(data.join("keys/master.key"), &key).unwrap();
+    let bucket = root.path().join("bucket");
+    let url = format!("file://{}", bucket.display());
+    let ship = format!("[ship]\nenabled = true\nurl = {url:?}\n");
+    init(&old, &key, &ship);
+    let book = data.join("cluster/members");
+    let initial = fs::read(&book).unwrap();
+    let pins = kronik_cluster::member::pinned_in(&initial).unwrap();
+    assert!(pins.is_empty());
+    fs::create_dir(book.with_extension("tmp")).unwrap();
+    let mut first = serve(&old);
+    first.wait_until("both shards have the deployment", |d| {
+        d.api("GET", "/v1/cluster/status", Value::Null)["configuration_epoch"].is_u64()
+    });
+    let published = wait_for_publication(&first);
+    let term = published["backup"]["shards"][0]["term"].as_u64().unwrap();
+    first.kill9();
+    assert_eq!(fs::read(&book).unwrap(), initial);
+    let manifest = fs::read(bucket.join("cluster.json")).unwrap();
+    let manifest: kronik_ship::cluster::Manifest = serde_json::from_slice(&manifest).unwrap();
+    assert_eq!(manifest.pinned, [actor.to_string()]);
+
+    let new = root.path().join("new");
+    let out = common::Out::from(
+        common::command()
+            .args(["restore", "--from", &url, "--master-key-file"])
+            .arg(&key)
+            .arg("--data-dir")
+            .arg(new.join("data"))
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(out.code, 0, "{out:?}");
+    init(&new, &key, "");
+    let restored = serve(&new);
+    let turn = restored.api(
+        "POST",
+        &format!("/v1/actors/{actor}/messages"),
+        json!({"name": "increment", "reason": "check placement"}),
+    );
+    assert_eq!(turn["reply"]["text"], "2", "{turn}");
+    let id = TurnId::parse(turn["turn_id"].as_str().unwrap()).unwrap();
+    assert_eq!(id.shard, 0);
+    drop(restored);
+
+    fs::remove_dir(book.with_extension("tmp")).unwrap();
+    let next = serve(&old);
+    let latest = wait_for_publication(&next);
+    assert!(latest["backup"]["shards"][0]["term"].as_u64().unwrap() > term);
+}
+
 #[test]
 fn a_two_shard_backup_survives_member_loss_but_not_a_missing_shard() {
     let root = tempfile::Builder::new()
@@ -210,7 +305,8 @@ fn a_two_shard_backup_survives_member_loss_but_not_a_missing_shard() {
     };
     let old = root.join("old");
     let config = old.join("kronik.toml");
-    let mut source = init_and_serve(&old, &key, "");
+    init(&old, &key, "");
+    let mut source = serve(&old);
     source.api(
         "POST",
         "/v1/privacy/mode",
@@ -270,31 +366,6 @@ fn a_two_shard_backup_survives_member_loss_but_not_a_missing_shard() {
         reply
     };
     assert_eq!(send(&a, "increment", "")["reply"]["text"], "1");
-    let wait_for_publication = || {
-        let live = status(&config);
-        let heads = [0, 1].map(|i| live["shards"][i]["local"]["commit_index"].as_u64().unwrap());
-        let deadline = Instant::now() + Duration::from_secs(45);
-        loop {
-            let inventory = status(&config);
-            let backup = &inventory["backup"];
-            let shards = &backup["shards"];
-            if backup["inventory_complete"] == true
-                && heads.iter().enumerate().all(|(i, head)| {
-                    shards[i]["shipped_lsn"]
-                        .as_u64()
-                        .is_some_and(|lsn| lsn >= *head)
-                })
-            {
-                break inventory;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "{heads:?}: {inventory}\n{}",
-                source.log()
-            );
-            std::thread::sleep(Duration::from_millis(250));
-        }
-    };
     let copy = |from: &Path, to: &Path| {
         assert!(
             std::process::Command::new("cp")
@@ -306,7 +377,7 @@ fn a_two_shard_backup_survives_member_loss_but_not_a_missing_shard() {
                 .success()
         );
     };
-    let early = wait_for_publication();
+    let early = wait_for_publication(&source);
     let receiver = root.join("receiver");
     copy(&bucket.join("shards/1"), &receiver);
     assert_eq!(send(&a, "forward", &b.key)["reply"]["text"], "2");
@@ -328,7 +399,7 @@ fn a_two_shard_backup_survives_member_loss_but_not_a_missing_shard() {
         })
     };
     let before = histories(&source);
-    let inventory = wait_for_publication();
+    let inventory = wait_for_publication(&source);
     let shards = &inventory["backup"]["shards"];
     assert_eq!(shards.as_array().unwrap().len(), 2);
     let shipped = [0, 1].map(|i| {
@@ -409,7 +480,8 @@ fn a_two_shard_backup_survives_member_loss_but_not_a_missing_shard() {
             assert!(!lagged_data.exists());
         }
     }
-    let mut redelivered = init_and_serve(&lagged, &key, "");
+    init(&lagged, &key, "");
+    let mut redelivered = serve(&lagged);
     redelivered.wait_until("the pending forward is delivered once", |d| {
         matches!(d.try_api("GET", &format!("/v1/actors/{b}"), Value::Null), Some((200, state)) if state["state"][0]["text"] == "1")
     });
@@ -445,7 +517,8 @@ fn a_two_shard_backup_survives_member_loss_but_not_a_missing_shard() {
             "{dir:?}"
         );
     }
-    let first = init_and_serve(&new, &key, "");
+    init(&new, &key, "");
+    let first = serve(&new);
     let remote_history = format!("/v1/actors/{b}/history");
     first.wait_until("the recovered shard 1 serves", |d| {
         matches!(

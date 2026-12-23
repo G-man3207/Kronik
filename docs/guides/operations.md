@@ -3755,7 +3755,11 @@ instead. Before relying on backups:
 1. Use the same new, empty `ship.url` on all members. A legacy bucket
    contains only shard 0. Keep the master key separately, or keep access
    to the KMS key. Neither a member disk nor a copy of the bucket alone
-   is a recovery plan.
+   is a recovery plan. If `cluster init` converted a populated node,
+   `cluster.json` lists its existing actors under `pinned` so they stay
+   on shard 0 after restore. If an earlier backup omitted any of them,
+   use a new prefix. Do not edit the manifest: each shard head records
+   its hash.
 2. Check `kronik cluster status --json` for `backup.inventory_complete`
    and `backup.shards[]`. Check each `shipped_lsn` against that shard's
    commit index, and alert on its `age_ms` and `error`. A leader change
