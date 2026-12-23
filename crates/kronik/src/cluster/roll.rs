@@ -23,7 +23,8 @@ use serde::{Deserialize, Serialize};
 
 use super::drain::{Members, View, leader, led, newest, shards};
 use super::{
-    ConfigArg, audit_of, cluster_dir, cluster_error, load_config, require_member, runtime,
+    ConfigArg, MemberFile, audit_of, cluster_dir, cluster_error, load_config, require_member,
+    runtime,
 };
 use crate::cli::{Mutation, shell_quote};
 
@@ -193,15 +194,14 @@ fn execute(args: RollArgs, json: bool) -> anyhow::Result<(RollOutput, Option<Api
         rt,
         members,
         hosts: BTreeMap::new(),
-        config: args.config.config.clone(),
-        reason: args.mutation.reason.clone().unwrap_or_default(),
-        count: me.shards,
+        me,
+        mutation: args.mutation,
     };
-    let seen = live.settled(me.node)?;
+    let seen = live.settled()?;
     let book = newest(&seen).map_or(&[][..], |v| &v.members);
     live.hosts = book
         .iter()
-        .filter(|m| !m.removed() && m.member_id != me.node)
+        .filter(|m| !m.removed() && m.member_id != live.me.node)
         .map(|m| Ok((m.member_id, ssh_host(m.member_id, &m.advertise)?)))
         .collect::<anyhow::Result<_>>()?;
     let binary = path_text(&args.binary)?;
@@ -212,8 +212,8 @@ fn execute(args: RollArgs, json: bool) -> anyhow::Result<(RollOutput, Option<Api
         facts.insert(m.member_id, host_facts(m.member_id, &ran)?);
     }
     let mut out = plan(&seen, &facts, &live.hosts, binary, installed)?;
-    out.cluster_id = me.cluster_id;
-    if args.mutation.dry_run {
+    out.cluster_id = live.me.cluster_id.clone();
+    if live.mutation.dry_run {
         return Ok((out, None));
     }
     let roll = Roll {
@@ -316,19 +316,18 @@ struct Live {
     members: Members,
     /// Every member but this one, by the host that `ssh` reaches it on.
     hosts: BTreeMap<NodeId, String>,
-    config: PathBuf,
-    reason: String,
-    count: u32,
+    me: MemberFile,
+    mutation: Mutation,
 }
 
 impl Live {
     /// The members' answers, once they show a cluster that a roll can
     /// begin on.
-    fn settled(&mut self, me: NodeId) -> anyhow::Result<Vec<View>> {
+    fn settled(&mut self) -> anyhow::Result<Vec<View>> {
         let mut round = 1;
         loop {
-            let seen = self.rt.block_on(self.members.ask(me));
-            match refusal(&seen, self.count) {
+            let seen = self.rt.block_on(self.members.ask(self.me.node));
+            match refusal(&seen, self.me.shards) {
                 None => return Ok(seen),
                 Some(e) if round == REFUSALS => return Err(super::coded(e)),
                 Some(_) => round += 1,
@@ -340,16 +339,23 @@ impl Live {
 
 impl Ops for Live {
     fn drain(&mut self, member: NodeId, end: bool) -> Result<String, ApiError> {
-        let config = self.config.clone();
-        let reason = self.reason.clone();
-        let led = self
+        let audit = audit_of(&self.mutation).map_err(cluster_error)?;
+        let output = self
             .rt
-            .block_on(super::drain::quietly(config, member, end, reason))
+            .block_on(super::drain::apply(
+                &mut self.members,
+                &self.me,
+                member,
+                end,
+                audit,
+                false,
+                |_| {},
+            ))
             .map_err(cluster_error)?;
         Ok(if end {
             "its drain ended".to_owned()
         } else {
-            format!("drained; it handed over {}", shards(&led))
+            format!("drained; it handed over {}", shards(&output.led_shards))
         })
     }
 
@@ -358,7 +364,7 @@ impl Ops for Live {
         let (mut good, mut why) = (0, String::new());
         loop {
             let seen = self.rt.block_on(self.members.ask(member));
-            match unhealthy(&seen, member, engine, drained, self.count) {
+            match unhealthy(&seen, member, engine, drained, self.me.shards) {
                 None if good + 1 == HEALTHY_ROUNDS => {
                     return Ok(format!(
                         "healthy on {engine}: every shard has a leader and every voter has \
@@ -1749,10 +1755,13 @@ mod tests {
     #[test]
     fn a_switch_needs_a_passing_health_check_to_confirm_the_engine() {
         for failure in [format!("switch {B}"), format!("health {B} drained")] {
-            let (out, _, _) = roll(&[(2, &failure), (2, &format!("check {A}"))]);
-            assert_eq!(out.outcome, RollOutcome::Stopped);
-            assert_eq!(out.members[0].engine, "unverified");
-            assert!(out.members[0].drained);
+            for rollback in [format!("check {A}"), format!("health {A} drained")] {
+                let (out, _, asked) = roll(&[(2, &failure), (2, &rollback)]);
+                assert_eq!(out.outcome, RollOutcome::Stopped);
+                assert_eq!(asked.last().unwrap(), &format!("2 {rollback}"));
+                assert_eq!(out.members[0].engine, "unverified");
+                assert!(out.members[0].drained);
+            }
         }
 
         let (out, _, _) = roll(&[(2, &format!("switch {B}"))]);

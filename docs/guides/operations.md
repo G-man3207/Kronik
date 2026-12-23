@@ -4409,8 +4409,11 @@ member. A check that does not pass, or a member that is not healthy within
 three minutes, stops the roll. The roll then puts back the old binary on the
 members it switched, the last first, by the same steps, after the members
 still on the old engine have checked the shards that switched, and exits 1
-with the failure. The [CLI
-reference](../reference/cli.md#kronik-upgrade-roll) has the details.
+with the failure. If the new daemon fails to start on the host running the
+roll, the command can still confirm the drain with the other members. It
+must find a leader for every shard and verify the restored daemon's health
+before it ends the drain. The [CLI reference](../reference/cli.md#kronik-upgrade-roll)
+has the details.
 
 If the rollback also fails, the roll stops and lists each member's engine
 and drain state. `unverified` means the roll attempted a switch but did not

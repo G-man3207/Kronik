@@ -8,7 +8,7 @@
 //! sees it lead one.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,6 +18,7 @@ use kronik_cluster::member::Member;
 use kronik_cluster::raft::NodeId;
 use kronik_cluster::transport::{self, REQUEST_TIMEOUT};
 use kronik_core::error::{ApiError, ErrorCode};
+use kronik_proto::log::v1 as pb;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
@@ -72,7 +73,7 @@ pub(crate) struct DrainOutput {
     drained: bool,
     /// The shards the member led when the command began. A drain that has
     /// succeeded has moved them all.
-    led_shards: Vec<u64>,
+    pub(super) led_shards: Vec<u64>,
 }
 
 pub fn run(cmd: NodeCommand, json: bool) -> std::process::ExitCode {
@@ -91,18 +92,42 @@ pub fn run(cmd: NodeCommand, json: bool) -> std::process::ExitCode {
 }
 
 async fn drain(args: DrainArgs, json: bool) -> anyhow::Result<DrainOutput> {
-    use prost::Message as _;
     let audit = audit_of(&args.mutation)?;
     let config = load_config(&args.config.config)?;
     let dir = cluster_dir(&config);
     let me = require_member(&dir)?;
     let mut members = Members::new(&dir, &me).await?;
-    let node = args.node;
+    apply(
+        &mut members,
+        &me,
+        args.node,
+        args.end,
+        audit,
+        args.mutation.dry_run,
+        |line| {
+            if !json {
+                println!("{line}");
+            }
+        },
+    )
+    .await
+}
+
+pub(super) async fn apply(
+    members: &mut Members,
+    me: &MemberFile,
+    node: NodeId,
+    end: bool,
+    audit: pb::Audit,
+    dry_run: bool,
+    tell: impl Fn(&str),
+) -> anyhow::Result<DrainOutput> {
+    use prost::Message as _;
     let mut seen = Vec::new();
     for round in 1.. {
         seen = members.ask(node).await;
         in_cluster(&seen, node, &me.cluster_id)?;
-        let why = leaderless(&seen).or_else(|| refusal(&seen, node).filter(|_| !args.end));
+        let why = leaderless(&seen).or_else(|| refusal(&seen, node).filter(|_| !end));
         match why {
             None => break,
             Some(why) if round == REFUSALS => return Err(coded(why)),
@@ -110,23 +135,18 @@ async fn drain(args: DrainArgs, json: bool) -> anyhow::Result<DrainOutput> {
         }
     }
     let output = DrainOutput {
-        dry_run: args.mutation.dry_run,
+        dry_run,
         cluster_id: me.cluster_id.clone(),
         member_id: node,
-        drained: !args.end,
+        drained: !end,
         led_shards: led(&seen, node),
-    };
-    let tell = |line: &str| {
-        if !json {
-            println!("{line}");
-        }
     };
     if output.dry_run {
         tell(&plan(&output));
         return Ok(output);
     }
     let answered = seen.iter().any(|v| v.local_member_id == node);
-    let path = format!("/{}/{node}", if args.end { "undrain" } else { "drain" });
+    let path = format!("/{}/{node}", if end { "undrain" } else { "drain" });
     let body = Bytes::from(audit.encode_to_vec());
     let until = Instant::now() + GIVE_UP;
     let (mut recorded, mut complete, mut said) = (false, false, String::new());
@@ -136,7 +156,7 @@ async fn drain(args: DrainArgs, json: bool) -> anyhow::Result<DrainOutput> {
         } else {
             let wait = members.record(&seen, &path, &body).await?;
             recorded = wait.is_none();
-            if recorded && args.end {
+            if recorded && end {
                 break;
             }
             Some(wait.unwrap_or_else(|| format!("the drain of member {node} is recorded")))
@@ -147,7 +167,7 @@ async fn drain(args: DrainArgs, json: bool) -> anyhow::Result<DrainOutput> {
             Some(why) if Instant::now() > until => {
                 let stuck = stuck(&seen, node).filter(|_| recorded);
                 let why = stuck.as_ref().unwrap_or(why);
-                return Err(coded(gave_up(node, args.end, recorded, why)));
+                return Err(coded(gave_up(node, end, recorded, why)));
             }
             Some(why) if *why != said => {
                 tell(why);
@@ -162,26 +182,6 @@ async fn drain(args: DrainArgs, json: bool) -> anyhow::Result<DrainOutput> {
     }
     tell(&result(&output));
     Ok(output)
-}
-
-/// A drain of `node`, or its end, for `kronik upgrade roll`, which reports
-/// it itself: the shards the member led when it began.
-pub(super) async fn quietly(
-    config: PathBuf,
-    node: NodeId,
-    end: bool,
-    reason: String,
-) -> anyhow::Result<Vec<u64>> {
-    let args = DrainArgs {
-        config: ConfigArg { config },
-        node,
-        end,
-        mutation: Mutation {
-            reason: Some(reason),
-            dry_run: false,
-        },
-    };
-    Ok(drain(args, true).await?.led_shards)
 }
 
 /// What `--dry-run` prints.

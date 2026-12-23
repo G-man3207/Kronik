@@ -52,9 +52,10 @@ def step(member, action, ok=True, rollback=False):
     return {"member_id": member, "action": action, "ok": ok, "rollback": rollback}
 
 
-def result(outcome, steps, engines, code=None):
+def result(outcome, steps, engines, code=None, local=1):
     return {"outcome": outcome, "steps": steps,
-            "members": [{"member_id": m, "engine": e, "drained": False}
+            "members": [{"member_id": m, "engine": e, "drained": False,
+                         "host": "local" if m == local else f"host{m}"}
                         for m, e in engines.items()],
             "error": {"error": {"code": code}} if code else None}
 
@@ -81,11 +82,22 @@ class RollFaults(unittest.TestCase):
         self.assertEqual(roll_faults(done, [2, 3, 1], "health", "old", "new")[0][:21],
                          "the roll's steps were")
 
+    def test_a_failed_start_must_roll_back_on_the_host_running_the_roll(self):
+        steps = ([step(2, a) for a in FORWARD] + [step(3, a) for a in FORWARD[:3]]
+                 + [step(3, "health", False), step(1, "check", rollback=True)]
+                 + [step(m, a, rollback=True) for m in [3, 2] for a in FORWARD])
+        done = result("rolled_back", steps, {2: "old", 3: "old", 1: "old"}, "UNAVAILABLE", local=3)
+        self.assertEqual(roll_faults(done, [2, 3, 1], "health", "old", "new"), [])
+        done["members"][1]["host"] = "host3"
+        done["members"][2]["host"] = "local"
+        self.assertEqual(roll_faults(done, [2, 3, 1], "health", "old", "new"),
+                         ["the roll ran on [1], not on failed member 3"])
+
     def test_a_rollback_that_failed_or_left_a_member_behind(self):
         steps = ([step(3, a) for a in FORWARD] + [step(2, a) for a in FORWARD[:3]]
                  + [step(2, "health", False)]
                  + [step(2, "drain", rollback=True), step(2, "check", False, True)])
-        done = result("stopped", steps, {3: "new", 2: "new", 1: "old"}, "UNAVAILABLE")
+        done = result("stopped", steps, {3: "new", 2: "new", 1: "old"}, "UNAVAILABLE", local=2)
         self.assertEqual(roll_faults(done, [3, 2, 1], "health", "old", "new"),
                          [f"the rollback's steps were {steps[10:]}",
                           "the roll's outcome is stopped, not rolled_back",
