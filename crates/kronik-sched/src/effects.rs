@@ -3704,7 +3704,7 @@ mod secret_tests {
             ..Default::default()
         }]);
         let snapshot = crate::secrets::CertifiedSecretSnapshot {
-            values: vec![("key".into(), value.clone())],
+            values: Arc::from([("key".into(), value.clone())]),
             references: Some(published.clone()),
             fingerprint: [1; 32],
         };
@@ -3713,7 +3713,7 @@ mod secret_tests {
             published.as_ref()
         );
         let uncovered = crate::secrets::CertifiedSecretSnapshot {
-            values: vec![("key".into(), value.clone()), ("key".into(), value.clone())],
+            values: Arc::from([("key".into(), value.clone()), ("key".into(), value.clone())]),
             references: Some(published.clone()),
             fingerprint: [1; 32],
         };
@@ -3721,13 +3721,13 @@ mod secret_tests {
         // A reference that names another secret, or that has no identity of
         // its own, covers no value either.
         let renamed = crate::secrets::CertifiedSecretSnapshot {
-            values: vec![("other".into(), value.clone())],
+            values: Arc::from([("other".into(), value.clone())]),
             references: Some(published),
             fingerprint: [1; 32],
         };
         assert!(snapshot_secret_scope(&renamed).is_none());
         let unresolved = crate::secrets::CertifiedSecretSnapshot {
-            values: vec![("key".into(), value)],
+            values: Arc::from([("key".into(), value)]),
             references: Some(Arc::from([pb::SecretRef {
                 name: "key".into(),
                 version_hash: vec![2; 16],
@@ -3737,7 +3737,7 @@ mod secret_tests {
         };
         assert!(snapshot_secret_scope(&unresolved).is_none());
         let unknown = crate::secrets::CertifiedSecretSnapshot {
-            values: Vec::new(),
+            values: Arc::from([]),
             references: None,
             fingerprint: [2; 32],
         };

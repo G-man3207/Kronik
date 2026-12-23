@@ -798,7 +798,7 @@ impl Foreign {
         &self,
         name: &str,
         tail: usize,
-        secrets: Vec<(String, Arc<zeroize::Zeroizing<Vec<u8>>>)>,
+        secrets: kronik_privacy::SecretInventory,
     ) -> Result<Option<LogTail>, ApiError> {
         if !valid_name(name) {
             return Ok(None);
@@ -1478,10 +1478,10 @@ mod tests {
             .logs(
                 "echo",
                 10,
-                vec![(
+                Arc::from([(
                     "literal".into(),
                     Arc::new(zeroize::Zeroizing::new(b"true".to_vec())),
-                )],
+                )]),
             )
             .await
             .unwrap()
@@ -1490,7 +1490,7 @@ mod tests {
         assert!(!result.truncated);
 
         std::fs::write(&log, vec![b'1'; (crate::logs::ROTATE_BYTES / 4) as usize]).unwrap();
-        let error = f.logs("echo", 1, Vec::new()).await.unwrap_err();
+        let error = f.logs("echo", 1, Arc::default()).await.unwrap_err();
         assert_eq!(error.code, ErrorCode::SecretUnavailable);
         assert!(error.message.contains("REDACTION_OUTPUT_LIMIT"));
     }

@@ -866,7 +866,7 @@ async fn wait_abandoned(node: &Node) {
 fn token_values(node: &Node) -> Vec<Vec<u8>> {
     node.secret_values()
         .unwrap()
-        .into_iter()
+        .iter()
         .filter(|(name, _)| name == "token")
         .map(|(_, bytes)| bytes.to_vec())
         .collect()

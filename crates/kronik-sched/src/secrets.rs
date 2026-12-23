@@ -26,7 +26,7 @@ use kronik_effects::Config;
 use kronik_effects::http::{CompiledScrubber, ScrubError};
 use kronik_privacy::secret_backend::config::{Backends, Settings, lies_under};
 use kronik_privacy::secret_backend::{BackendError, Fetched, SecretBackend, file::FileBackend};
-use kronik_privacy::{SecretMeta, SecretRowMeta, SecretStore, SecretValue};
+use kronik_privacy::{SecretInventory, SecretMeta, SecretRowMeta, SecretStore, SecretValue};
 use kronik_proto::secret::{LEGACY_SECRET_VERSION_MAX, MAX_SECRET_VERSION};
 use kronik_proto::{Record, log::v1 as pb};
 use pb::secret_version::Phase;
@@ -267,13 +267,13 @@ struct Held {
 /// `base_lsn`: a PREFIX of the applied log, not a moment. Mutations after
 /// the base dirty only the names they touch; untouched names keep serving
 /// under this certificate while a rebuild builds the next one.
-#[derive(Clone)]
 struct NativeCoverage {
     revision: u64,
     epoch: u64,
     captured_at: Duration,
-    fingerprint: [u8; 32],
-    references: Option<Arc<[pb::SecretRef]>>,
+    snapshot: Arc<CertifiedSecretSnapshot>,
+    retained: Vec<(String, u64)>,
+    live: Arc<SnapshotLiveness>,
     base_lsn: u64,
 }
 struct SnapshotLiveness {
@@ -281,14 +281,11 @@ struct SnapshotLiveness {
     changed: tokio::sync::Notify,
 }
 #[derive(Default)]
-struct RetiredNativeCoverage {
-    _coverage: Option<NativeCoverage>,
-    live: Option<Arc<SnapshotLiveness>>,
-}
+struct RetiredNativeCoverage(Option<Arc<NativeCoverage>>);
 impl Drop for RetiredNativeCoverage {
     fn drop(&mut self) {
-        if let Some(live) = &self.live {
-            live.changed.notify_waiters();
+        if let Some(coverage) = &self.0 {
+            coverage.live.changed.notify_waiters();
         }
     }
 }
@@ -392,15 +389,12 @@ impl SecretSnapshotPublication {
             || publication.coverage.as_ref().is_none_or(|coverage| {
                 coverage.revision != publication.revision
                     || coverage.epoch != self.epoch
+                    || !Arc::ptr_eq(&coverage.live, &self.live)
                     || coverage
                         .captured_at
                         .saturating_add(self.cache.settings.refresh)
                         != self.until
             })
-            || publication
-                .native_certificate_live
-                .as_ref()
-                .is_none_or(|live| !Arc::ptr_eq(live, &self.live))
         {
             drop(publication);
             return Err(denied());
@@ -461,8 +455,7 @@ struct CacheState {
     /// The highest dirty LSN: the whole-inventory gate (all names certified
     /// only when the coverage's base reaches it).
     dirty_max: u64,
-    coverage: Option<NativeCoverage>,
-    native_certificate_live: Option<Arc<SnapshotLiveness>>,
+    coverage: Option<Arc<NativeCoverage>>,
     native_catalogue_capture: Option<Arc<NativeCatalogueCapture>>,
     bytes: usize,
     /// Names whose last value an effect used was older than `refresh`
@@ -580,14 +573,11 @@ impl SecretCache {
         }
     }
     fn retire_certificate(state: &mut CacheState) -> RetiredNativeCoverage {
-        let live = state.native_certificate_live.take();
-        if let Some(live) = &live {
-            live.current.store(false, Ordering::Release);
+        let retired = RetiredNativeCoverage(state.coverage.take());
+        if let Some(coverage) = &retired.0 {
+            coverage.live.current.store(false, Ordering::Release);
         }
-        RetiredNativeCoverage {
-            _coverage: state.coverage.take(),
-            live,
-        }
+        retired
     }
     fn clear_coverage(&self) {
         let retired = {
@@ -1049,13 +1039,21 @@ impl SecretCache {
     }
 
     fn complete(&self, epoch: u64) -> bool {
-        let state = lock(&self.state);
-        !state.native_current.is_pending()
-            && state.coverage.as_ref().is_some_and(|coverage| {
-                epoch == coverage.epoch
-                    && coverage.base_lsn >= state.dirty_max
-                    && self.unexpired(coverage.captured_at)
-            })
+        self.native_coverage(&lock(&self.state), epoch).is_some()
+    }
+
+    fn native_coverage<'a>(
+        &self,
+        state: &'a CacheState,
+        epoch: u64,
+    ) -> Option<&'a Arc<NativeCoverage>> {
+        state.coverage.as_ref().filter(|coverage| {
+            !state.native_current.is_pending()
+                && epoch == coverage.epoch
+                && coverage.base_lsn >= state.dirty_max
+                && coverage.snapshot.values.len() == state.values.len() + state.scrub_file.len()
+                && self.unexpired(coverage.captured_at)
+        })
     }
 
     /// A certificate is current for `refresh` after the capture it was built
@@ -1068,37 +1066,26 @@ impl SecretCache {
     }
 
     /// Certified scrub inventory shares the existing controlled buffers; it grants no operational access.
-    #[allow(clippy::type_complexity)]
-    pub fn values(&self, epoch: u64) -> Result<Vec<(String, Arc<Zeroizing<Vec<u8>>>)>, ApiError> {
-        Ok(self.native_snapshot(epoch)?.values)
-    }
-    fn native_snapshot(&self, epoch: u64) -> Result<CertifiedSecretSnapshot, ApiError> {
+    pub fn values(&self, epoch: u64) -> Result<SecretInventory, ApiError> {
         let state = lock(&self.state);
-        self.native_snapshot_locked(&state, epoch)
+        let coverage = self
+            .native_coverage(&state, epoch)
+            .ok_or_else(unavailable)?;
+        Ok(coverage.snapshot.values.clone())
     }
-    fn native_snapshot_locked(
-        &self,
-        state: &CacheState,
-        epoch: u64,
-    ) -> Result<CertifiedSecretSnapshot, ApiError> {
-        let NativeCoverage {
-            revision,
-            epoch: at_epoch,
-            captured_at,
-            fingerprint,
-            references,
-            base_lsn,
-        } = state.coverage.clone().ok_or_else(unavailable)?;
-        if state.native_current.is_pending() || !self.unexpired(captured_at) {
-            return Err(unavailable());
-        }
-        if state.dirty_max > base_lsn {
-            return Err(unavailable());
-        }
-        if epoch != at_epoch {
-            return Err(unavailable());
-        }
-        let _ = revision;
+}
+
+/// Certified values and their immutable native coverage identity travel together.
+pub struct CertifiedSecretSnapshot {
+    pub values: SecretInventory,
+    pub fingerprint: [u8; 32],
+    /// Privacy pattern provenance only; None means an actual needle lacks a proven identity.
+    pub references: Option<Arc<[pb::SecretRef]>>,
+}
+
+impl CertifiedSecretSnapshot {
+    fn capture(state: &CacheState, fingerprint: [u8; 32]) -> Result<Self, ApiError> {
+        let references = pattern_references(state);
         let values = state
             .values
             .iter()
@@ -1109,30 +1096,22 @@ impl SecretCache {
                     .iter()
                     .map(|((name, _), bytes)| (name.clone(), bytes.clone())),
             )
-            .collect::<Vec<_>>();
+            .collect::<SecretInventory>();
         if references.as_ref().is_some_and(|references| {
             references.len() != values.len()
                 || references
                     .iter()
-                    .zip(&values)
+                    .zip(values.iter())
                     .any(|(reference, (name, _))| &reference.name != name)
         }) {
             return Err(unavailable());
         }
-        Ok(CertifiedSecretSnapshot {
+        Ok(Self {
             values,
             fingerprint,
-            references,
+            references: references.map(Arc::from),
         })
     }
-}
-
-/// Certified values and their immutable native coverage identity travel together.
-pub struct CertifiedSecretSnapshot {
-    pub values: Vec<(String, Arc<Zeroizing<Vec<u8>>>)>,
-    pub fingerprint: [u8; 32],
-    /// Privacy pattern provenance only; None means an actual needle lacks a proven identity.
-    pub references: Option<Arc<[pb::SecretRef]>>,
 }
 
 pub struct SecretRuntime {
@@ -1799,70 +1778,55 @@ impl Node {
     /// for them (#1938): audit text, an audit page and metric labels match
     /// one secrets publication with one matcher, not one per field or item.
     pub fn secret_scrubber(&self) -> Result<LogScrubber<'static>, ApiError> {
-        Ok(self.log_scrubber(&self.native_secret_snapshot()?))
+        Ok(self.log_scrubber(self.native_secret_snapshot()?.as_ref()))
     }
     /// Native-only: member factories bind their physical global certificate instead.
-    pub fn native_secret_snapshot(&self) -> Result<CertifiedSecretSnapshot, ApiError> {
-        self.check_alive()?;
-        let epoch = self.epoch();
-        let snapshot = match self.runtime()?.cache.native_snapshot(epoch) {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
+    pub fn native_secret_snapshot(&self) -> Result<Arc<CertifiedSecretSnapshot>, ApiError> {
+        self.read_secret_coverage()
+            .map(|coverage| coverage.snapshot.clone())
+            .inspect_err(|_| {
                 // A reader that finds the catalogue uncertified wakes the
                 // rebuild. The exporter and the CLI retry the documented
                 // window, and a cycle parked on its periodic tick must not
                 // make a read-only workload wait the whole tick for a
                 // certificate its own demand needs.
-                self.runtime()?.cache.revision_changed.notify_one();
-                return Err(error);
+                self.wake_rebuild();
+            })
+    }
+
+    /// Every read checks the backing rows of the exact publication it captured.
+    /// An older probe must not retire a replacement that raced it.
+    fn read_secret_coverage(&self) -> Result<Arc<NativeCoverage>, ApiError> {
+        self.check_alive()?;
+        let runtime = self.runtime()?;
+        let epoch = self.epoch();
+        let coverage = runtime
+            .cache
+            .native_coverage(&lock(&runtime.cache.state), epoch)
+            .cloned()
+            .ok_or_else(unavailable)?;
+        if runtime
+            .file
+            .probe_retained_versions(&coverage.retained)
+            .is_err()
+        {
+            let mut state = lock(&runtime.cache.state);
+            if state
+                .coverage
+                .as_ref()
+                .is_some_and(|c| Arc::ptr_eq(c, &coverage))
+            {
+                let retired = SecretCache::retire_certificate(&mut state);
+                drop(state);
+                drop(retired);
             }
-        };
+            return Err(unavailable());
+        }
         if self.epoch() != epoch {
             return Err(unavailable());
         }
         self.check_alive()?;
-        if let Err(error) = self.probe_store_identity() {
-            self.runtime()?.cache.revision_changed.notify_one();
-            return Err(error);
-        }
-        Ok(snapshot)
-    }
-
-    /// The certificate must cover the retained bytes' physical readability:
-    /// on every certified read, every active native ledger row's retained
-    /// bytes must still load from the store. A replaced, damaged or
-    /// unloadable store retires the certificate, so scrubbed reads stall
-    /// instead of answering from a snapshot whose backing bytes are gone.
-    /// The probe is one row load per active secret — it keeps the whole-log
-    /// rescan out of the read path, not the values themselves.
-    fn probe_store_identity(&self) -> Result<(), ApiError> {
-        let runtime = self.runtime()?;
-        let rows = {
-            let state = lock(&runtime.cache.state);
-            state
-                .registry
-                .values()
-                .filter(|row| active(row) && row.backend == "file")
-                .cloned()
-                .collect::<Vec<_>>()
-        };
-        for row in rows {
-            let physical: u64 = row.source_version.parse().map_err(|_| unavailable())?;
-            // The retained load covers live values and deleted rows (they
-            // stay scrub needles) alike, and decrypts under the store's
-            // keyed identity, which fails on any ciphertext damage or store
-            // replacement.
-            let readable = runtime
-                .file
-                .retained_version_for_scrub(&row.name, physical)
-                .map_err(|_| unavailable())?
-                .is_some();
-            if !readable {
-                runtime.cache.clear_coverage();
-                return Err(unavailable());
-            }
-        }
-        Ok(())
+        Ok(coverage)
     }
     /// Snapshot and its held generation are captured under ONE registry/value lock.
     pub fn native_secret_snapshot_with_publication(
@@ -1872,60 +1836,26 @@ impl Node {
         // cycle parked on its periodic tick must not make a read-only
         // workload wait the whole tick for a certificate its own demand
         // needs.
-        if let Some(runtime) = &self.secret_runtime
-            && !runtime.cache.complete(self.epoch())
-        {
-            runtime.cache.revision_changed.notify_one();
-        }
         self.check_alive()?;
         let node = Arc::downgrade(&self.me().ok_or_else(unavailable)?);
         let execution = self.native_snapshot_execution();
         let recovery = self.native_recovery_authority()?;
-        let cache = self.runtime()?.cache.clone();
-        let epoch = self.epoch();
-        // The events of a failed capture are logged after the cache mutex is
-        // released: it is the publication fence, and nothing under it does I/O
-        // ([`SecretSnapshotPublication::lock_cache`]).
-        enum Missed {
-            Snapshot(ApiError),
-            LiveToken,
-        }
-        let captured = {
-            let state = lock(&cache.state);
-            match cache.native_snapshot_locked(&state, epoch) {
-                Err(error) => Err(Missed::Snapshot(error)),
-                Ok(snapshot) => match state.native_certificate_live.clone() {
-                    None => Err(Missed::LiveToken),
-                    Some(live) => {
-                        let at = state
-                            .coverage
-                            .as_ref()
-                            .map_or(self.env.clock.monotonic(), |coverage| coverage.captured_at);
-                        Ok((snapshot, live, at))
-                    }
-                },
-            }
-        };
-        let (snapshot, live, at) = match captured {
-            Ok(captured) => captured,
-            Err(Missed::Snapshot(error)) => {
-                tracing::warn!(step = "snapshot", code = %error.code, "publication snapshot failed");
-                return Err(error);
-            }
-            Err(Missed::LiveToken) => {
-                tracing::warn!(step = "live", "publication live token missing");
-                return Err(unavailable());
-            }
-        };
+        let coverage = self.read_secret_coverage().inspect_err(|error| {
+            self.wake_rebuild();
+            tracing::warn!(step = "snapshot", code = %error.code, "publication snapshot failed");
+        })?;
+        let runtime = self.runtime()?;
         let publication = SecretSnapshotPublication {
             node,
             env: self.env.clone(),
             execution,
             recovery,
-            cache,
-            live,
-            epoch,
-            until: at.saturating_add(self.runtime()?.settings.refresh),
+            cache: runtime.cache.clone(),
+            live: coverage.live.clone(),
+            epoch: coverage.epoch,
+            until: coverage
+                .captured_at
+                .saturating_add(runtime.settings.refresh),
         };
         if let Err(error) = publication.check_current() {
             tracing::warn!(
@@ -1936,16 +1866,10 @@ impl Node {
             );
             return Err(error);
         }
-        if let Err(error) = self.probe_store_identity() {
-            tracing::warn!(step = "probe", code = %error.code, "publication probe failed");
-            return Err(error);
-        }
-        Ok((Arc::new(snapshot), publication))
+        Ok((coverage.snapshot.clone(), publication))
     }
-    // As SecretCache::values: the scrub inventory's shape is the API.
-    #[allow(clippy::type_complexity)]
-    pub fn secret_values(&self) -> Result<Vec<(String, Arc<Zeroizing<Vec<u8>>>)>, ApiError> {
-        Ok(self.native_secret_snapshot()?.values)
+    pub fn secret_values(&self) -> Result<SecretInventory, ApiError> {
+        Ok(self.native_secret_snapshot()?.values.clone())
     }
 
     /// The scrub inventory for text that is about to be written to the log,
@@ -1968,15 +1892,14 @@ impl Node {
     /// Call it before taking a lock. The cycle's pass and the rebuild take
     /// the per-name locks of the names they visit, and a caller that holds
     /// one while it waits waits for itself until the bound runs out.
-    #[allow(clippy::type_complexity)]
-    pub async fn certified_secret_values(&self) -> Option<Vec<(String, Arc<Zeroizing<Vec<u8>>>)>> {
-        Some(self.wait_for_secret_snapshot(true).await?.values)
+    pub async fn certified_secret_values(&self) -> Option<SecretInventory> {
+        Some(self.wait_for_secret_snapshot(true).await?.values.clone())
     }
 
     /// [`Node::certified_secret_values`] as a scrubber over the matcher the
     /// node keeps for them, as [`Node::secret_scrubber`] (#1938).
     pub async fn certified_secret_scrubber(&self) -> Option<LogScrubber<'static>> {
-        Some(self.log_scrubber(&self.wait_for_secret_snapshot(true).await?))
+        Some(self.log_scrubber(self.wait_for_secret_snapshot(true).await?.as_ref()))
     }
 
     /// The loop behind [`Node::certified_secret_values`]. An audit event
@@ -1985,7 +1908,7 @@ impl Node {
     pub(crate) async fn wait_for_secret_snapshot(
         &self,
         give_up_when_failing: bool,
-    ) -> Option<CertifiedSecretSnapshot> {
+    ) -> Option<Arc<CertifiedSecretSnapshot>> {
         let runtime = self.secret_runtime.as_ref()?;
         let mut polls = 0u32;
         let mut deadline = None;
@@ -3909,7 +3832,7 @@ impl Node {
         // One writer at a time: two refreshes finish apart from the
         // inventory lock, and both write through the same temporary file.
         let _writing = runtime.watermark_io.lock().await;
-        let Ok(snapshot) = self.native_secret_snapshot() else {
+        let Ok(coverage) = self.read_secret_coverage() else {
             return;
         };
         let store_generation = runtime
@@ -3924,8 +3847,8 @@ impl Node {
                 schema: coverage::SCHEMA.into(),
                 branch: self.branch().to_owned(),
                 certified_through_lsn: through,
-                coverage_epoch: self.epoch(),
-                coverage_fingerprint: kronik_core::ids::hex(&snapshot.fingerprint),
+                coverage_epoch: coverage.epoch,
+                coverage_fingerprint: kronik_core::ids::hex(&coverage.snapshot.fingerprint),
                 store_generation,
             },
         )
@@ -4228,7 +4151,18 @@ impl Node {
         if !SecretCache::finish_file_corpus(&mut state, &file_changes) {
             return Err(unavailable());
         }
-        let references = pattern_references(&state).map(Arc::from);
+        let snapshot = Arc::new(CertifiedSecretSnapshot::capture(&state, fingerprint)?);
+        let mut retained = Vec::new();
+        for row in state
+            .registry
+            .values()
+            .filter(|row| active(row) && row.backend == "file")
+        {
+            let physical = row.source_version.parse().map_err(|_| unavailable())?;
+            retained.push((row.name.clone(), physical));
+        }
+        retained.sort_unstable();
+        retained.dedup();
         // The certificate this one displaces is retired like any other: its
         // liveness goes, so a publication taken from it fails its check and
         // its holder prepares again. Publishers can reach this point at the
@@ -4237,15 +4171,15 @@ impl Node {
         // check but could never be admitted would be retried for as long as
         // the displaced certificate's age allows.
         let displaced = SecretCache::retire_certificate(&mut state);
-        state.coverage = Some(NativeCoverage {
+        state.coverage = Some(Arc::new(NativeCoverage {
             revision,
             epoch,
             captured_at,
-            fingerprint,
-            references,
+            snapshot,
+            retained,
+            live,
             base_lsn: head,
-        });
-        state.native_certificate_live = Some(live);
+        }));
         // The delta's names are certified through the new base.
         for name in &touched_names {
             state.dirty.insert(name.clone(), head);

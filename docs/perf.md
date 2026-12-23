@@ -2214,6 +2214,23 @@ after it none, and an audit event with a reason, a target and three detail
 fields builds one. Fifty audit events, fifty token creations, fifty scrapes
 and fifty pushes under one inventory build one each.
 
+### Certified reads with many retained versions (issue #2622)
+
+The timings above and those for blob downloads below predate batching.
+A certificate now holds one shared snapshot, its values and the ordered
+physical versions to check. A read with built-in secrets takes the store's
+connection lock once and runs one ordered query, including deleted versions.
+It releases the lock before decrypting. A delete that names the same physical
+version as a set does not cause a second decryption.
+
+The check still reads and decrypts every required version on every read.
+Its work and the temporary ciphertext it holds grow with the retained bytes.
+An in-memory snapshot alone cannot tell whether the backing file has been
+replaced or a single row damaged. Either must stop the read, even while the
+snapshot is warm ([ADR 0108](adr/0108-durable-secret-coverage-watermark.md)).
+`a_retained_probe_takes_one_lock_and_one_statement_for_the_whole_inventory`
+counts connection locks and SQLite statements for 1, 112 and 128 versions.
+
 ## A segment open per turn of a history or a trace (issue #1947)
 
 `GET /v1/actors/{kind}/{key}/history`, behind `kronik history`, and

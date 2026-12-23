@@ -296,7 +296,7 @@ impl Api {
         let reads: Vec<_> = (0..shards.count())
             .filter(|s| *s != self.node.shard())
             .map(|s| {
-                let read = shards.read(s, path.to_owned(), q.encode(), pii, Vec::new());
+                let read = shards.read(s, path.to_owned(), q.encode(), pii, Arc::default());
                 self.node.env().spawn("api-shard-read", read)
             })
             .collect();
@@ -371,7 +371,7 @@ impl Api {
             (Some(row), _) => self.connection_now(row, pii).await,
             (None, Some((shards, shard))) => {
                 let path = format!("/v1/connections/{id}");
-                let read = shards.read(shard, path, String::new(), pii, Vec::new());
+                let read = shards.read(shard, path, String::new(), pii, Arc::default());
                 match Self::shard_page::<Connection>(read.await) {
                     Ok(connection) => connection,
                     Err(failed) => return Ok(failed),

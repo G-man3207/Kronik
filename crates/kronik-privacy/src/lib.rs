@@ -23,7 +23,7 @@ mod file_custody_tests;
 
 use std::io::Write as _;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
@@ -482,6 +482,9 @@ fn require_no_snapshot_sidecars(snapshot: &Path) -> Result<(), PrivacyError> {
     }
     Ok(())
 }
+
+/// Secret names and shared, zeroizing values for scrubbing output.
+pub type SecretInventory = Arc<[(String, Arc<Zeroizing<Vec<u8>>>)]>;
 
 /// A secret value with its version.
 pub struct SecretValue {
@@ -1153,6 +1156,8 @@ impl SecretStore {
     }
 
     fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        #[cfg(test)]
+        tests::CONNECTION_LOCKS.set(tests::CONNECTION_LOCKS.get() + 1);
         lock(&self.conn)
     }
 
@@ -1336,6 +1341,46 @@ impl SecretStore {
         physical_version: u64,
     ) -> Result<Option<SecretValue>, PrivacyError> {
         self.read(name, Some(physical_version), true)
+    }
+
+    /// Checks the physical versions required by a scrub certificate, including
+    /// deleted rows. `versions` is sorted by (name, physical version) and unique.
+    /// A store may also hold rows outside that certificate.
+    pub fn probe_retained_versions(&self, versions: &[(String, u64)]) -> Result<(), PrivacyError> {
+        if versions.is_empty() {
+            return Ok(());
+        }
+        if let SecretStoreCustody::Owned(owned) = &self.custody {
+            owned.check()?;
+        }
+        let mut encrypted = Vec::with_capacity(versions.len());
+        {
+            let conn = self.conn();
+            let mut statement = conn.prepare_cached(
+                "SELECT name, version, nonce, ciphertext, version_hash, created_wall_ms \
+                 FROM secrets ORDER BY name, version",
+            )?;
+            let mut rows = statement.query([])?;
+            for (name, version) in versions {
+                let version = sql_version(*version)?;
+                loop {
+                    let row = rows.next()?.ok_or(PrivacyError::SecretRowIncomplete)?;
+                    if row.get_ref(0)? != rusqlite::types::ValueRef::Text(name.as_bytes())
+                        || row.get::<_, i64>(1)? != version
+                    {
+                        continue;
+                    }
+                    row.get::<_, [u8; 16]>(4)?;
+                    stored_wall(row.get(5)?)?;
+                    encrypted.push((row.get::<_, [u8; 24]>(2)?, row.get::<_, Vec<u8>>(3)?));
+                    break;
+                }
+            }
+        }
+        for ((name, version), (nonce, ciphertext)) in versions.iter().zip(encrypted) {
+            self.decrypt(name, *version, &nonce, &ciphertext)?.zeroize();
+        }
+        Ok(())
     }
 
     /// The newest version of every secret that is not deleted.
@@ -1559,12 +1604,70 @@ impl SecretStore {
 mod tests {
     use super::*;
 
+    thread_local! {
+        pub(super) static CONNECTION_LOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     fn store(key: u8) -> SecretStore {
         SecretStore::open(
             Connection::open_in_memory().unwrap(),
             &MasterKey::from_bytes([key; 32]).unwrap(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_retained_probe_takes_one_lock_and_one_statement_for_the_whole_inventory() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let store = store(7);
+        let versions: Vec<_> = (1..=128)
+            .map(|v| {
+                store
+                    .set_at("key", v, b"value", [v as u8; 24], v, "op", "set")
+                    .unwrap();
+                ("key".to_owned(), v)
+            })
+            .collect();
+        store.delete("key", 64, 129).unwrap();
+        let statements = Arc::new(AtomicUsize::new(0));
+        let count = statements.clone();
+        store
+            .conn()
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(move |_: TraceEvent<'_>| {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }),
+            )
+            .unwrap();
+        for required in [&versions[..1], &versions[16..], &versions[..]] {
+            CONNECTION_LOCKS.set(0);
+            store.probe_retained_versions(required).unwrap();
+            assert_eq!(CONNECTION_LOCKS.get(), 1);
+            assert_eq!(statements.swap(0, Ordering::Relaxed), 1);
+        }
+        store
+            .conn()
+            .execute(
+                "UPDATE secrets SET ciphertext = x'00' WHERE version = 32",
+                [],
+            )
+            .unwrap();
+        store.probe_retained_versions(&versions[32..]).unwrap();
+        assert!(matches!(
+            store.probe_retained_versions(&versions),
+            Err(PrivacyError::Decrypt(_))
+        ));
+        store
+            .conn()
+            .execute("DELETE FROM secrets WHERE version = 32", [])
+            .unwrap();
+        assert!(matches!(
+            store.probe_retained_versions(&versions),
+            Err(PrivacyError::SecretRowIncomplete)
+        ));
     }
 
     #[test]
