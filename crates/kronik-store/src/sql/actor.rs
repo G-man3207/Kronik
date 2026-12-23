@@ -238,43 +238,31 @@ pub trait SqliteOpener: Send + Sync {
     fn open(&self, actor: &str, vfs: &str) -> rusqlite::Result<Connection>;
     /// Whether the actor's database exists (without creating it).
     fn exists(&self, actor: &str) -> bool;
+    /// Directory of persistent actor databases, if any.
+    fn root(&self) -> Option<&std::path::Path> {
+        None
+    }
     /// Bytes available to checkpoint without opening the database.
     fn wal_bytes(&self, _actor: &str) -> rusqlite::Result<u64> {
         Ok(0)
     }
 }
 
-/// `sql/<2 hex>/<actor>.db` under a root directory.
+/// `sql/<2 hex>/<64 hex>.db` under a root directory.
 pub struct FileOpener {
     pub root: std::path::PathBuf,
 }
 
-/// The longest actor name kept whole in its file name: with `-<8 hex>.db`
-/// and SQLite's `-journal`, 255 bytes, the most a file name may have. Every
-/// actor database created so far has a name this short: longer ones could
-/// not create their journal.
-const MAX_WHOLE_NAME: usize = 235;
-
 pub fn actor_file(root: &std::path::Path, actor: &str) -> std::path::PathBuf {
     let h = blake3::hash(actor.as_bytes()).to_hex();
-    let safe: String = actor
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '~'
-            }
-        })
-        .collect();
-    if safe.len() > MAX_WHOLE_NAME {
-        // A key of up to 256 bytes: a prefix and the whole hash (`safe` is ASCII).
-        return root.join(&h[..2]).join(format!("{}-{h}.db", &safe[..100]));
-    }
-    root.join(&h[..2]).join(format!("{safe}-{}.db", &h[..8]))
+    root.join(&h[..2]).join(format!("{h}.db"))
 }
 
 impl SqliteOpener for FileOpener {
+    fn root(&self) -> Option<&std::path::Path> {
+        Some(&self.root)
+    }
+
     fn exists(&self, actor: &str) -> bool {
         actor_file(&self.root, actor).exists()
     }
@@ -3387,18 +3375,13 @@ mod tests {
     }
 
     #[test]
-    fn every_valid_key_has_a_file_name_and_short_names_keep_theirs() {
-        let root = std::path::Path::new("/data/sql");
-        // As existing data directories have it.
-        assert_eq!(
-            actor_file(root, "notes/n0"),
-            root.join("ec").join("notes~n0-ec100964.db")
-        );
+    fn every_valid_key_leaves_room_for_the_journal() {
         let dir = tempfile::tempdir().unwrap();
         let opener = FileOpener {
             root: dir.path().to_path_buf(),
         };
-        let longest = format!("notes/{}", "k".repeat(256));
+        let longest = format!("{}/{}", "n".repeat(63), "k".repeat(256));
+        kronik_core::ids::ActorRef::parse(&longest).unwrap();
         let name = actor_file(dir.path(), &longest);
         let len = name.file_name().unwrap().len();
         assert!(len + "-journal".len() <= 255, "{}", name.display());
@@ -3410,19 +3393,34 @@ mod tests {
     }
 
     #[test]
-    fn the_longest_whole_name_and_the_first_hashed_one_open() {
+    fn keys_with_the_same_safe_spelling_have_separate_databases() {
         let dir = tempfile::tempdir().unwrap();
         let opener = FileOpener {
             root: dir.path().to_path_buf(),
         };
-        for (len, whole) in [(MAX_WHOLE_NAME, true), (MAX_WHOLE_NAME + 1, false)] {
-            let actor = format!("notes/{}", "k".repeat(len - "notes/".len()));
-            let name = actor_file(dir.path(), &actor);
-            let name_len = name.file_name().unwrap().len();
-            assert_eq!(name_len == len + "-12345678.db".len(), whole, "{len}");
-            let conn = opener.open(&actor, "unix").unwrap();
-            conn.execute_batch("CREATE TABLE t (x); INSERT INTO t VALUES (1);")
-                .unwrap();
+        let a = "notes/a.b";
+        let b = "notes/aéb";
+        for name in [a, b] {
+            kronik_core::ids::ActorRef::parse(name).unwrap();
+            let hash = blake3::hash(name.as_bytes()).to_hex();
+            assert_eq!(
+                actor_file(dir.path(), name),
+                dir.path().join(&hash[..2]).join(format!("{hash}.db"))
+            );
+        }
+        assert_ne!(actor_file(dir.path(), a), actor_file(dir.path(), b));
+        for (name, value) in [(a, 1), (b, 2)] {
+            assert!(!opener.exists(name));
+            let conn = opener.open(name, "unix").unwrap();
+            conn.execute("CREATE TABLE t (x)", []).unwrap();
+            conn.execute("INSERT INTO t VALUES (?1)", [value]).unwrap();
+            assert!(opener.exists(name));
+            assert!(opener.wal_bytes(name).unwrap() > 0);
+        }
+        for (name, expected) in [(a, 1), (b, 2)] {
+            let conn = opener.open(name, "unix").unwrap();
+            let value: i64 = conn.query_row("SELECT x FROM t", [], |r| r.get(0)).unwrap();
+            assert_eq!(value, expected);
         }
     }
 

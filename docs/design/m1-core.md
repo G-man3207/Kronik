@@ -34,7 +34,7 @@ enforcement in CI.
 <data>/code/<blake3-hex>.<engine-version>.cwasm
 <data>/branches/main/log/<start-lsn, 20 digits>.seg
 <data>/branches/main/state.db
-<data>/branches/main/sql/<2 hex of blake3(actor)>/<actor>-<8 hex>.db
+<data>/branches/main/sql/<2 hex of blake3(actor)>/<64 hex of blake3(actor)>.db
 ```
 
 ### Segment

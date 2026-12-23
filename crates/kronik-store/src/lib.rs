@@ -378,6 +378,9 @@ impl Store {
         cow: Option<Arc<sql::CowShare>>,
     ) -> Result<Arc<Store>, StoreError> {
         let db = StateDb::open(state)?;
+        if let Some(root) = sql.opener.root() {
+            snapshot::migrate_sql_files(db.conn(), root)?;
+        }
         let applied = AppliedLsn::default();
         applied.set(db.applied_lsn()?);
         let db = Arc::new(Mutex::new(db));
