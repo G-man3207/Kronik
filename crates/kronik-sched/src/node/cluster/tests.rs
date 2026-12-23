@@ -980,8 +980,9 @@ fn pending(node: &Node) -> i64 {
 
 async fn message_ids(node: &Node, sent: bool) -> Vec<String> {
     let mut ids = Vec::new();
+    let mailbox_lsn = node.store.db().applied_lsn().unwrap();
     node.reader()
-        .read(1, node.applied_lsn(), |c| {
+        .read(1, mailbox_lsn, |c| {
             if let Record::TurnRecord(t) = c.record {
                 if sent {
                     ids.extend(t.messages.into_iter().map(|m| m.message_id));
