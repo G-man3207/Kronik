@@ -1547,7 +1547,7 @@ mod retained_file_tests {
         let held = Arc::downgrade(&snapshot);
         let reader = Arc::new(node.capture_system_export_reader().await.unwrap());
         let held_reader = Arc::downgrade(&reader);
-        let retained = RetainedDisclosure::native(reader, snapshot, publication, original);
+        let retained = RetainedDisclosure::native(reader, snapshot, publication, original.clone());
         let listener = tokio::net::TcpListener::from_std(listener).unwrap();
         let (headers_sent, headers_seen) = tokio::sync::oneshot::channel();
         let (release, released) = tokio::sync::oneshot::channel();
@@ -1598,6 +1598,7 @@ mod retained_file_tests {
             panic!("the caller task must be cancelled");
         };
         assert!(error.is_cancelled());
+        node.refresh_secret_inventory(original).await.unwrap();
         assert!(
             held.upgrade().is_some(),
             "the actual admitted job must own its snapshot through EOF"

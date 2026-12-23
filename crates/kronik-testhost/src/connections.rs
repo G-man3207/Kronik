@@ -595,11 +595,10 @@ mod flow {
         );
     }
 
-    /// #248: the guest, the 101 and turn JSON share one split of
-    /// `Sec-WebSocket-Protocol`. A leading empty piece, surrounding spaces
-    /// and a bearer token must not move the value the actor accepted.
+    /// The handshake returns the protocol the guest chose. Turn JSON keeps
+    /// its index but hides the header and the protocol name (ADR 0230).
     #[tokio::test]
-    async fn offered_subprotocols_agree_in_the_guest_the_101_and_turn_json() {
+    async fn the_selected_subprotocol_keeps_its_index_in_the_redacted_turn() {
         let host = host().await;
         const TOKEN: &str = "bearer.tok-secret";
         let header = format!(" , {TOKEN} ,  room.v1 , ");
@@ -634,10 +633,14 @@ mod flow {
         assert_eq!(res.status, 200, "{}", String::from_utf8_lossy(&res.body));
         let t: serde_json::Value = serde_json::from_slice(&res.body).unwrap();
         assert_eq!(t["output"]["accept"]["subprotocol_index"], 1, "{t}");
-        assert_eq!(t["output"]["accept"]["subprotocol"], "room.v1", "{t}");
-        assert!(
-            t["input"]["request"].to_string().contains(TOKEN),
-            "the token was offered: {t}"
-        );
+        assert!(t["output"]["accept"]["subprotocol"].is_null(), "{t}");
+        let protocols = t["input"]["request"]["headers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["name"] == "sec-websocket-protocol")
+            .unwrap();
+        assert_eq!(protocols["value"]["value"]["text"], "[redacted]");
+        assert!(!t.to_string().contains(TOKEN), "{t}");
     }
 }
