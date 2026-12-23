@@ -1606,6 +1606,45 @@ impl StateDb {
             .optional()?)
     }
 
+    pub fn has_actor_turn_before(&self, before: Lsn) -> Result<bool, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM actors WHERE first_lsn < ?1)",
+            [i(before)],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn collect_pending_roots(
+        &self,
+        roots: &mut std::collections::BTreeSet<String>,
+        pending: impl Fn(&str) -> bool,
+    ) -> Result<(), StoreError> {
+        let mut st = self.conn.prepare(
+            "SELECT causal, message_id FROM mailbox UNION ALL SELECT causal, NULL FROM timers",
+        )?;
+        let mut rows = st.query([])?;
+        while let Some(row) = rows.next()? {
+            if let Some(id) = row
+                .get_ref(1)?
+                .as_str_or_null()
+                .map_err(|e| corrupt(format!("mailbox id in state.db: {e}")))?
+                && !pending(id)
+            {
+                continue;
+            }
+            let bytes = row
+                .get_ref(0)?
+                .as_blob()
+                .map_err(|e| corrupt(format!("pending causal key in state.db: {e}")))?;
+            let key: pb::CausalKey = decode(bytes, "pending causal key")?;
+            if key.root.is_empty() {
+                return Err(corrupt("empty pending causal root"));
+            }
+            roots.insert(key.root);
+        }
+        Ok(())
+    }
+
     /// Every pending message, ordered by the record that released it.
     /// A compensation held for a timed-out call waits until the callee
     /// commits (#30), then follows that turn's own messages (#1745).

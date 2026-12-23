@@ -15,17 +15,21 @@ fn actor(shard: u32) -> ActorRef {
 }
 
 fn log(data: &Path, shard: u32, records: &[Record]) {
-    let mut bytes = kronik_log::segment_header("main", 1);
-    for (i, record) in records.iter().enumerate() {
-        kronik_log::encode_entry(i as u64 + 1, record, &mut bytes);
-    }
     let mut dir = data.to_owned();
     if shard > 0 {
         dir = dir.join("shards").join(shard.to_string());
     }
     let dir = dir.join("branches/main/log");
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join(kronik_log::segment_name(1)), bytes).unwrap();
+    segment(&dir, 1, records);
+}
+
+fn segment(dir: &Path, start: Lsn, records: &[Record]) {
+    let mut bytes = kronik_log::segment_header("main", start);
+    for (i, record) in records.iter().enumerate() {
+        kronik_log::encode_entry(start + i as u64, record, &mut bytes);
+    }
+    std::fs::write(dir.join(kronik_log::segment_name(start)), bytes).unwrap();
 }
 
 fn message() -> pb::Message {
@@ -138,6 +142,30 @@ impl History {
         }
     }
 
+    async fn snapshot(&self, shard: u32) {
+        let history = self.source(&|_| None);
+        let data = history.data_at(shard);
+        let head = self.heads[shard as usize];
+        let index = ProductionIndex::load_from(&history.reader(&data), None, head, head)
+            .await
+            .unwrap();
+        let store = crate::replay::production_store(&index).unwrap();
+        let snap = snapshots::snapshots_dir(&data, "main").join(format!("{head:020}"));
+        replay::publish_snapshot(&snap, store.snapshot_to(&snap).unwrap());
+    }
+
+    async fn recover(&self) -> Result<RecoveryCut, ApiError> {
+        recovery_cut(
+            &self.env,
+            self.data.path(),
+            "three",
+            &self.pins,
+            &self.heads,
+            self.privacy.sealer.clone(),
+        )
+        .await
+    }
+
     async fn capture(&self, start: Start, to: Point) -> ClusterWindow {
         self.source(&|s| self.heads.get(s as usize).copied())
             .capture(start, to)
@@ -187,6 +215,104 @@ async fn both_bounds_close_a_three_shard_chain_despite_overlapping_lsns_and_cloc
 }
 
 #[tokio::test]
+async fn recovery_reads_the_outbox_and_timers_before_a_trimmed_ack_not_from_the_head_snapshot() {
+    let h = History::new([4, 0, 0]);
+    let (a, b) = (actor(0), actor(1));
+    let mut sender = root(&a, 1);
+    child(&mut sender, &b, 2, false);
+    let ack = pb::OutboxDelivered {
+        shard: 1,
+        message_ids: vec![sender.messages[0].message_id.clone()],
+    };
+    let schedule = |time| {
+        let mut t = root(&a, time);
+        t.timers.push(pb::TimerOp {
+            kind: pb::TimerOpKind::Schedule as i32,
+            timer_id: 7,
+            due_ms: time + 10,
+            msg: Some(message()),
+            ordinal: 1,
+        });
+        t
+    };
+    let timer = schedule(2);
+    let expected = BTreeSet::from([sender.execution_id.clone(), timer.execution_id.clone()]);
+    log(
+        h.data.path(),
+        0,
+        &[
+            Record::TurnRecord(sender),
+            Record::TurnRecord(timer),
+            Record::OutboxDelivered(ack),
+            Record::TurnRecord(schedule(3)),
+        ],
+    );
+    log(h.data.path(), 1, &[]);
+    log(h.data.path(), 2, &[]);
+    h.snapshot(0).await;
+
+    let cut = h.recover().await.unwrap();
+    assert_eq!(cut.positions, [2, 0, 0]);
+    assert_eq!(cut.roots, expected);
+}
+
+#[tokio::test]
+async fn recovery_checks_receipts_inside_the_oldest_snapshot_and_refuses_missing_evidence() {
+    let mut h = History::new([1, 2, 1]);
+    let mut send = root(&actor(0), 1);
+    let receive = Record::TurnRecord(child(&mut send, &actor(1), 2, false));
+    let limits = Record::Limits(pb::Limits {
+        epoch: 1,
+        ..Default::default()
+    });
+    for shard in [0, 2] {
+        log(h.data.path(), shard, std::slice::from_ref(&limits));
+    }
+    log(h.data.path(), 1, &[limits.clone(), receive.clone()]);
+    h.snapshot(1).await;
+    let dir = h.source(&|_| None).data_at(1).join("branches/main/log");
+    std::fs::remove_file(dir.join(kronik_log::segment_name(1))).unwrap();
+    segment(&dir, 2, &[receive]);
+    let error = h.recover().await.unwrap_err();
+    assert!(error.message.contains("outside retained"), "{error}");
+
+    log(h.data.path(), 0, &[limits, Record::TurnRecord(send)]);
+    h.heads[0] = 2;
+    let cut = h.recover().await.unwrap();
+    assert_eq!(cut.positions, h.heads);
+    assert!(cut.roots.is_empty());
+
+    std::fs::remove_file(dir.join(kronik_log::segment_name(2))).unwrap();
+    segment(&dir, 3, &[]);
+    let error = h.recover().await.unwrap_err();
+    assert!(error.message.contains("before retained LSN"), "{error}");
+}
+
+#[tokio::test]
+async fn recovery_keeps_the_root_of_a_compensation_still_held_after_a_timeout() {
+    let h = History::new([1, 0, 0]);
+    let (a, b) = (actor(0), actor(1));
+    let mut caller = root(&a, 1);
+    child(&mut caller, &b, 2, true);
+    caller.effects[0].status = pb::EffectStatus::Timeout as i32;
+    caller.effects[0].callee_source = None;
+    caller.outcome.as_mut().unwrap().kind = pb::OutcomeKind::Failed as i32;
+    let key = causal::compensation(caller.causal_key.as_ref().unwrap(), &a, 1, &b);
+    caller.compensations.push(pb::OutboundMessage {
+        ordinal: 1,
+        to: Some(b.to_pb()),
+        msg: Some(message()),
+        message_id: causal::causal_id(&key),
+    });
+    log(h.data.path(), 0, &[Record::TurnRecord(caller)]);
+    log(h.data.path(), 1, &[]);
+    log(h.data.path(), 2, &[]);
+    let cut = h.recover().await.unwrap();
+    assert_eq!(cut.positions, h.heads);
+    assert_eq!(cut.roots, BTreeSet::from([key.root]));
+}
+
+#[tokio::test]
 async fn an_ack_cannot_overtake_a_receipt_and_a_lost_ack_is_not_pending() {
     let mut h = History::new([2, 0, 0]);
     let (a, b) = (actor(0), actor(1));
@@ -221,6 +347,7 @@ async fn an_ack_cannot_overtake_a_receipt_and_a_lost_ack_is_not_pending() {
     let w = h.capture(Start::Window(10), Point::Head).await;
     assert_eq!(w.end.unacknowledged, [(0, id)]);
     assert!(w.end.pending.is_empty());
+    assert!(h.recover().await.unwrap().roots.is_empty());
 }
 
 #[tokio::test]
@@ -262,6 +389,7 @@ async fn a_callee_commit_and_the_callers_reply_cannot_straddle_either_cut() {
         let w = h.capture(Start::Window(60), Point::Head).await;
         assert_eq!(w.end.positions, [1, 1, 0]);
         assert!(w.end.shortened);
+        assert_eq!(h.recover().await.unwrap().positions, [1, 1, 0]);
     }
 }
 
@@ -361,6 +489,60 @@ async fn the_last_common_configuration_applies_even_when_one_copy_is_late() {
     let w = h.capture(Start::Window(0), Point::Head).await;
     assert_eq!(w.end.positions, [2, 1, 1]);
     assert_eq!(w.end.epoch, 1);
+}
+
+#[tokio::test]
+async fn recovery_rebuilds_the_common_barrier_and_routes_at_the_cut() {
+    let h = History::new([2, 2, 1]);
+    let deployment = pb::Deployment {
+        epoch: 1,
+        cause: pb::DeploymentCause::Deploy as i32,
+        ..Default::default()
+    };
+    let first = Record::Deployment(deployment.clone());
+    let later = Record::Deployment(pb::Deployment {
+        epoch: 2,
+        ..deployment.clone()
+    });
+    log(h.data.path(), 0, &[first.clone(), later]);
+    log(
+        h.data.path(),
+        1,
+        &[Record::TurnRecord(root(&actor(1), 1)), first.clone()],
+    );
+    log(h.data.path(), 2, &[first]);
+    let cut = h.recover().await.unwrap();
+    assert_eq!(cut.positions, [1, 2, 1]);
+    assert_eq!(cut.deployments, [(1, deployment)]);
+    assert_eq!(
+        cut.barrier,
+        Some(pb::ClusterBarrier {
+            epoch: 1,
+            source_lsn: 1,
+            lsns: vec![1, 2, 1],
+        })
+    );
+}
+
+#[tokio::test]
+async fn recovery_refuses_to_trim_an_erasure_not_yet_copied_everywhere() {
+    use kronik_privacy::{MasterKey, keystore::Keystore};
+
+    let mut h = History::new([1, 0, 0]);
+    let master = MasterKey::from_bytes([7; 32]).unwrap();
+    let keys = Keystore::open_memory(&master).unwrap();
+    h.privacy.sealer = Arc::new(Sealer::new(Arc::new(keys)));
+    let erase = Record::Erasure(pb::Erasure {
+        epoch: 1,
+        subject: "user:1".into(),
+        key_version: h.privacy.sealer.erase("user:1", 2).unwrap(),
+        ..Default::default()
+    });
+    log(h.data.path(), 0, &[erase]);
+    log(h.data.path(), 1, &[]);
+    log(h.data.path(), 2, &[]);
+    let error = h.recover().await.unwrap_err();
+    assert!(error.message.contains("predates erasure"), "{error}");
 }
 
 #[tokio::test]
