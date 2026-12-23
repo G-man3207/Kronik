@@ -257,6 +257,46 @@ fn the_bulk_catch_up_leaves_records_with_blobs_to_the_applier() {
     );
 }
 
+#[test]
+fn catch_up_unpins_only_the_execution_it_closes() {
+    let (upload, fetched, other) = (blob(1, 10), blob(2, 20), blob(3, 30));
+    let open = [
+        at(1, begin("e1", http(Some(&upload), ""))),
+        at(2, effect("e1", 0, vec![fetched.clone()])),
+        at(3, begin("e10", http(Some(&other), ""))),
+        at(4, effect("e10", 0, vec![other.clone()])),
+    ];
+    let close = [at(5, record("e1", http(None, ""), None))];
+    let mut normal = db();
+    let mut bulk = db();
+    bulk.begin_bulk_replay().unwrap();
+    normal.apply(&open).unwrap();
+    bulk.apply(&open).unwrap();
+    assert!(bulk.unrooted_blobs(5).unwrap().is_empty());
+
+    normal.apply(&close).unwrap();
+    let rows = crate::CatchupRows::of(&close, 4).unwrap().unwrap();
+    bulk.apply_rows(rows).unwrap();
+    bulk.end_bulk_replay().unwrap();
+
+    assert_eq!(bulk.open_turns().unwrap(), normal.open_turns().unwrap());
+    for id in ["e1", "e10"] {
+        assert_eq!(
+            bulk.open_effects(id).unwrap(),
+            normal.open_effects(id).unwrap()
+        );
+    }
+    for hash in [&upload.hash, &fetched.hash, &other.hash] {
+        assert_eq!(
+            bulk.blob_pins(hash).unwrap(),
+            normal.blob_pins(hash).unwrap()
+        );
+    }
+    let unrooted = bulk.unrooted_blobs(5).unwrap();
+    assert_eq!(unrooted, normal.unrooted_blobs(5).unwrap());
+    assert_eq!(unrooted, [upload.hash, fetched.hash]);
+}
+
 fn msg_with(blobs: Vec<pb::BlobRef>) -> pb::Message {
     pb::Message {
         name: "m".into(),

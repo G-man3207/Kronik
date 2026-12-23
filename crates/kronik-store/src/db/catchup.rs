@@ -405,8 +405,11 @@ impl StateDb {
             let mut start = 0;
             for &end in &rows.closing_ends {
                 let id = rows.closing.get(start..end).unwrap_or_default();
-                del_turn.execute([id])?;
-                del_effects.execute([id])?;
+                let turns = del_turn.execute([id])?;
+                let effects = del_effects.execute([id])?;
+                if turns != 0 || effects != 0 {
+                    blobs::unpin_execution(&tx, id)?;
+                }
                 start = end;
             }
         }
