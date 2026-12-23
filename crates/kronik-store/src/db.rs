@@ -3414,10 +3414,6 @@ fn apply_turn_input(
                     lsn as Lsn,
                 )?;
             }
-            // The caller of a failed call got the error; it is no dead letter.
-            if !committed && source != pb::MessageSource::Call {
-                dead_letter_insert(tx, lsn, kind, key, input, outcome)?;
-            }
         }
         Some(pb::input::Kind::Timer(tm)) => {
             // A fire deletes the row only when it is still the schedule that
@@ -3430,9 +3426,6 @@ fn apply_turn_input(
                 .execute(params![kind, key, tm.timer_id as i64, i(tm.due_ms)])?;
             if deleted > 0 {
                 blobs::unpin_timer(tx, kind, key, tm.timer_id as i64, lsn)?;
-            }
-            if !committed {
-                dead_letter_insert(tx, lsn, kind, key, input, outcome)?;
             }
         }
         Some(pb::input::Kind::Http(h)) => {
@@ -3468,6 +3461,9 @@ fn apply_turn_input(
             ])?;
         }
         _ => {}
+    }
+    if let Some((_, failure)) = t.dead_letter_input() {
+        dead_letter_insert(tx, lsn, kind, key, input, failure)?;
     }
     Ok(())
 }
@@ -3856,6 +3852,9 @@ fn dead_letter_insert(
         input_subject(input)
     ])?;
     blobs::pin_dead_letter(tx, lsn, kind, key, input)?;
+    if matches!(input.kind, Some(pb::input::Kind::Connection(_))) {
+        connections::track_dead_letter(tx, lsn)?;
+    }
     Ok(())
 }
 

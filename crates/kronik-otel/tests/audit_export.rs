@@ -338,6 +338,106 @@ fn mapper(node: &Node) -> Arc<Mapper> {
 }
 
 #[test]
+fn dead_letter_events_match_stored_inputs() {
+    use kronik_log::{Committed, Position};
+    use pb::{MessageSource as Source, OutcomeKind, connection_input::Event, input::Kind};
+
+    let data = tempfile::tempdir().unwrap();
+    let (_rt, node) = node_at(data.path());
+    let mapper = mapper(&node);
+    node.stop_native_execution().unwrap();
+    let mut db = node.store().db();
+    let mut source = pb::ActorSource {
+        branch: "main".into(),
+        shard: None,
+        lsn: db.applied_lsn().unwrap(),
+    };
+    let mut check = |kind, outcome, expected: Option<&str>| {
+        source.lsn += 1;
+        let lsn = source.lsn;
+        let record = Record::TurnRecord(pb::TurnRecord {
+            actor: Some(pb::ActorRef {
+                kind: "counter".into(),
+                key: "a".into(),
+            }),
+            causal_key: Some(pb::CausalKey {
+                root: format!("{lsn:032x}"),
+                path: vec![],
+            }),
+            input: Some(pb::Input { kind }),
+            outcome: Some(pb::Outcome {
+                kind: outcome,
+                error_code: "TURN_FAILED".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let lines = mapper
+            .operational_lines_actor_at(&source, &record, &[])
+            .unwrap();
+        let classes: Vec<_> = lines
+            .iter()
+            .filter(|line| line.kind == "deadletter")
+            .map(|line| line.details["input_class"].as_str().unwrap())
+            .collect();
+        assert_eq!(classes, expected.as_slice(), "{record:?}");
+        let entry = Committed {
+            lsn,
+            pos: Position {
+                segment: 1,
+                offset: lsn,
+            },
+            record,
+        };
+        db.apply(std::slice::from_ref(&entry)).unwrap();
+        let stored = db.dead_letter(lsn).unwrap();
+        assert_eq!(stored.is_some(), !classes.is_empty(), "{:?}", entry.record);
+    };
+
+    let failed = OutcomeKind::Failed as i32;
+    let message = |source: i32| {
+        Some(Kind::Message(pb::MessageInput {
+            source,
+            message_id: source.to_string(),
+            ..Default::default()
+        }))
+    };
+    for (source, class) in [
+        (Source::Actor, Some("message.actor")),
+        (Source::Operator, Some("message.operator")),
+        (Source::DeadLetterResend, Some("message.dead_letter_resend")),
+        (Source::Compensation, Some("message.compensation")),
+        (Source::Call, None),
+        (Source::Unspecified, None),
+    ] {
+        check(message(source as i32), failed, class);
+    }
+    check(message(-1), failed, None);
+
+    let connection = |event| {
+        Some(Kind::Connection(pb::ConnectionInput {
+            event,
+            ..Default::default()
+        }))
+    };
+    let open = Event::Open(Default::default());
+    let frame = Event::Frame(Default::default());
+    let close = Event::Close(Default::default());
+    check(connection(Some(open)), failed, None);
+    check(connection(Some(frame)), failed, Some("connection.frame"));
+    check(connection(Some(close)), failed, Some("connection.close"));
+    check(connection(None), failed, None);
+    check(Some(Kind::Http(Default::default())), failed, None);
+    check(Some(Kind::Migrate(Default::default())), failed, None);
+    check(None, failed, None);
+    let timer = || Some(Kind::Timer(Default::default()));
+    check(timer(), failed, Some("timer"));
+    check(timer(), OutcomeKind::Committed as i32, None);
+    check(timer(), OutcomeKind::Unspecified as i32, None);
+    check(timer(), -1, None);
+}
+
+#[test]
 fn retries_keep_the_key_but_an_identical_rewind_reaches_the_receiver_again() {
     let data = tempfile::tempdir().unwrap();
     let (rt, node) = node_at(data.path());
