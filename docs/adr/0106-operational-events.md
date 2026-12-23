@@ -22,6 +22,12 @@ retention and fail-closed disclosure. M23 owns secret identity and HMAC values.
   invented operational events. Reuse the canonical M28 Mapper and Sealable
   visitor; free audit text, arbitrary detail maps, bodies, claims and private
   credentials are not copied into an event payload.
+- The `deadletter` / `created` event and `state.db` use the same rule
+  (#2700). A failed message from an actor or operator, a resend, a
+  compensation, a timer, a connection frame or a close creates a dead
+  letter. A call, HTTP request, connection open or migration does not.
+  An unspecified or unknown message source or outcome never qualifies;
+  the log reader rejects those values as `STORAGE_CORRUPT`.
 - A validated `PrivacyMode.reseal_requested` records
   `privacy.reseal.request`, not completion. Ordinary mode records retain
   `privacy.mode`; only the existing post-success Audit40 is `privacy.reseal`.

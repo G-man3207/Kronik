@@ -442,6 +442,7 @@ fn connection_dead_letters_are_capped() {
     let mut message = turn(
         pb::Input {
             kind: Some(pb::input::Kind::Message(pb::MessageInput {
+                source: pb::MessageSource::Operator as i32,
                 message_id: "m1".into(),
                 ..Default::default()
             })),

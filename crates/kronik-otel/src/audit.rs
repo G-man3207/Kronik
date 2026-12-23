@@ -245,7 +245,7 @@ impl Mapper {
         let Record::TurnRecord(turn) = record else {
             return Ok((out.lines, out.total));
         };
-        let Some((outcome_kind, outcome, input_class)) = dead_letter(turn) else {
+        let Some((input_class, outcome)) = turn.dead_letter_input() else {
             return Ok((out.lines, out.total));
         };
         // Runtime producers use CoreErrorCode; guest rejection text is never projected.
@@ -258,7 +258,7 @@ impl Mapper {
         };
         let mut details = obj(json!({
             "input_class": input_class,
-            "outcome": label(outcome_kind.as_str_name(), "OUTCOME_KIND_"),
+            "outcome": label(outcome.kind().as_str_name(), "OUTCOME_KIND_"),
             "error_code": error_code.as_str(),
         }));
         if let Some(actor) = &turn.actor {
@@ -1616,39 +1616,6 @@ impl Expected {
         }
         true
     }
-}
-
-/// Mirrors Store::apply_turn's message/timer insertion, excluding corrupt inputs.
-fn dead_letter(turn: &pb::TurnRecord) -> Option<(pb::OutcomeKind, &pb::Outcome, &'static str)> {
-    turn.actor.as_ref()?;
-    let outcome = turn.outcome.as_ref()?;
-    let kind = pb::OutcomeKind::try_from(outcome.kind).ok()?;
-    if matches!(
-        kind,
-        pb::OutcomeKind::Committed | pb::OutcomeKind::Unspecified
-    ) {
-        return None;
-    }
-    let input_class = match turn.input.as_ref()?.kind.as_ref()? {
-        pb::input::Kind::Message(message) => {
-            match pb::MessageSource::try_from(message.source).ok()? {
-                pb::MessageSource::Actor => "message.actor",
-                pb::MessageSource::Operator => "message.operator",
-                pb::MessageSource::DeadLetterResend => "message.dead_letter_resend",
-                pb::MessageSource::Compensation => "message.compensation",
-                pb::MessageSource::Call | pb::MessageSource::Unspecified => return None,
-            }
-        }
-        pb::input::Kind::Timer(_) => "timer",
-        // M24: a failed frame or close turn is a dead letter, an open is not.
-        pb::input::Kind::Connection(c) => match c.event.as_ref()? {
-            pb::connection_input::Event::Frame(_) => "connection.frame",
-            pb::connection_input::Event::Close(_) => "connection.close",
-            pb::connection_input::Event::Open(_) => return None,
-        },
-        pb::input::Kind::Http(_) | pb::input::Kind::Migrate(_) => return None,
-    };
-    Some((kind, outcome, input_class))
 }
 
 fn same_namespace(a: &Line, b: &Line) -> bool {

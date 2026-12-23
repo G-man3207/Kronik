@@ -895,6 +895,39 @@ fn input(value: Option<&pb::Input>, what: &'static str) -> Result<(), DecodeErro
     }
 }
 
+impl pb::TurnRecord {
+    /// The input class and failure stored as a dead letter and reported as
+    /// an operational event. Unknown or unspecified sources and outcomes
+    /// never qualify, even before log validation.
+    pub fn dead_letter_input(&self) -> Option<(&'static str, &pb::Outcome)> {
+        use pb::{MessageSource, OutcomeKind, connection_input::Event, input::Kind};
+
+        self.actor.as_ref()?;
+        let outcome = self.outcome.as_ref()?;
+        let kind = OutcomeKind::try_from(outcome.kind).ok()?;
+        if matches!(kind, OutcomeKind::Committed | OutcomeKind::Unspecified) {
+            return None;
+        }
+        let class = match self.input.as_ref()?.kind.as_ref()? {
+            Kind::Message(m) => match MessageSource::try_from(m.source).ok()? {
+                MessageSource::Actor => "message.actor",
+                MessageSource::Operator => "message.operator",
+                MessageSource::DeadLetterResend => "message.dead_letter_resend",
+                MessageSource::Compensation => "message.compensation",
+                MessageSource::Call | MessageSource::Unspecified => return None,
+            },
+            Kind::Timer(_) => "timer",
+            Kind::Connection(c) => match c.event.as_ref()? {
+                Event::Frame(_) => "connection.frame",
+                Event::Close(_) => "connection.close",
+                Event::Open(_) => return None,
+            },
+            Kind::Http(_) | Kind::Migrate(_) => return None,
+        };
+        Some((class, outcome))
+    }
+}
+
 /// The guest-visible call error of a callee that committed but whose answer
 /// belonged to an erased subject (ADR 0123, ADR 0124).
 pub const ERASED_CALL_ERROR: &str =

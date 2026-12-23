@@ -152,7 +152,7 @@
 23 756c8db69f8337a8b337 crates/kronik-log/src/replica/tests.rs
 44 f6e796d2ffb359574587 crates/kronik-log/src/tests.rs
 2 66aacfa1e49e3e9ed105 crates/kronik-otel/build.rs
-28 780c16c286d78d3ec4e1 crates/kronik-otel/src/audit.rs
+27 92e834f185c1fd17013b crates/kronik-otel/src/audit.rs
 5 82dbf14b4c96e45e1e51 crates/kronik-otel/src/audit/tests.rs
 2 83d23091eac653a87b97 crates/kronik-otel/src/cursor.rs
 83 594b1cfbcd103e42fca3 crates/kronik-otel/src/follow.rs
@@ -321,11 +321,11 @@
 14 513e16fefce7f77c7087 crates/kronik-sim/tests/shard_connections.rs
 17 8c8d6721d17f56a61194 crates/kronik-sim/tests/shards.rs
 8 cfd4331434bd3e881581 crates/kronik-sim/tests/start_faults.rs
-133 cd816e5b48b8e62798e8 crates/kronik-store/src/db.rs
+132 604051e4849cb5093fad crates/kronik-store/src/db.rs
 15 44eead77357327071a72 crates/kronik-store/src/db/blobs.rs
 31 7999ac9a1963224c353b crates/kronik-store/src/db/blobs_tests.rs
 7 0787836fdd373c985dad crates/kronik-store/src/db/catchup.rs
-14 d5dc69ae424d987992ff crates/kronik-store/src/db/connections.rs
+10 3f6fac4409f6e59577b9 crates/kronik-store/src/db/connections.rs
 38 66d4239b214409100fae crates/kronik-store/src/lib.rs
 3 d87475037e1b10ddc896 crates/kronik-store/src/rebase/tests.rs
 67 a1a0526540dbb778f337 crates/kronik-store/src/snapshot.rs

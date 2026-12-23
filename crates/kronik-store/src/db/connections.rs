@@ -8,7 +8,7 @@ use kronik_log::Position;
 use kronik_proto::log::v1 as pb;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::{StateDb, blob_source, blobs, corrupt, dead_letter_insert, http_subject, i};
+use super::{StateDb, blob_source, blobs, corrupt, http_subject, i};
 use crate::StoreError;
 
 /// A long-lived connection that its owner accepted (M24,
@@ -116,9 +116,8 @@ impl ConnectionState {
 /// close input closes the row whatever its turn's outcome and moves it to
 /// `connection_history`. Every update names the turn's actor as the owner:
 /// a record cannot move another actor's row (ADR 0114), and an id without
-/// such a live row (an operation's `dropped` targets) is ignored. A failed
-/// frame or close turn is a dead letter, and a resend marks the dead letter
-/// it resends.
+/// such a live row (an operation's `dropped` targets) is ignored. A resend
+/// marks the dead letter it resends.
 ///
 /// A send-now advances by one, never to its recorded seq: its request may
 /// be sealed, and production applies sealed records while a fork applies
@@ -263,31 +262,28 @@ pub(super) fn apply_connections(
             lsn as Lsn,
         )?;
     }
-    // A failed frame or close turn is a dead letter; a failed open is not
-    // (its client got the error). Any client can make its owner fail, so
-    // only the newest MAX_CONNECTION_DEAD_LETTERS of them are kept, node-wide
-    // (review M5); the turns themselves stay in the log and in history.
-    if !committed && matches!(c.event, Some(Event::Frame(_) | Event::Close(_))) {
-        dead_letter_insert(tx, lsn, kind, key, input, outcome)?;
-        tx.prepare_cached("INSERT INTO connection_dead_letters (lsn) VALUES (?1)")?
-            .execute([lsn])?;
-        let held: i64 = tx
-            .prepare_cached("SELECT count(*) FROM connection_dead_letters")?
-            .query_row([], |r| r.get(0))?;
-        let over = held - MAX_CONNECTION_DEAD_LETTERS;
-        if over > 0 {
-            tx.prepare_cached(
-                "DELETE FROM dead_letters WHERE lsn IN \
+    Ok(())
+}
+
+pub(super) fn track_dead_letter(tx: &Connection, lsn: i64) -> Result<(), StoreError> {
+    tx.prepare_cached("INSERT INTO connection_dead_letters (lsn) VALUES (?1)")?
+        .execute([lsn])?;
+    let held: i64 = tx
+        .prepare_cached("SELECT count(*) FROM connection_dead_letters")?
+        .query_row([], |r| r.get(0))?;
+    let over = held - MAX_CONNECTION_DEAD_LETTERS;
+    if over > 0 {
+        tx.prepare_cached(
+            "DELETE FROM dead_letters WHERE lsn IN \
                  (SELECT lsn FROM connection_dead_letters ORDER BY lsn LIMIT ?1)",
-            )?
-            .execute([over])?;
-            tx.prepare_cached(
-                "DELETE FROM connection_dead_letters WHERE lsn IN \
+        )?
+        .execute([over])?;
+        tx.prepare_cached(
+            "DELETE FROM connection_dead_letters WHERE lsn IN \
                  (SELECT lsn FROM connection_dead_letters ORDER BY lsn LIMIT ?1)",
-            )?
-            .execute([over])?;
-            blobs::prune_orphan_pins(tx, blob_source::DEAD_LETTER, Some(lsn as Lsn))?;
-        }
+        )?
+        .execute([over])?;
+        blobs::prune_orphan_pins(tx, blob_source::DEAD_LETTER, Some(lsn as Lsn))?;
     }
     Ok(())
 }
