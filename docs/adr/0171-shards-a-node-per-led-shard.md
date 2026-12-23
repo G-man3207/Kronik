@@ -82,11 +82,12 @@ must hold per shard and across them.
 9. **API.** The API is the leader of shard 0's. Reads of an actor of
    another shard (its state, history and timers) and of a turn of another
    shard go to that shard's leader, scrubbed of shard 0's secrets.
-10. **What a cluster of several shards refuses** with `NOT_IMPLEMENTED`
-    (a `--shards 1` cluster has all of it): secrets, privacy mode, erasure
-    and state rebases. Shards above 0 have no blobs, foreign actors,
-    snapshots or retention, and serve no WebSocket or SSE connections.
-    Each is an issue (#1069–#1078, listed in the design's §9). Secrets
+10. **Initial limits with several shards.** Unlike a `--shards 1` cluster,
+    a cluster with several shards originally returned `NOT_IMPLEMENTED`
+    for secrets, privacy mode, erasure and state rebases. Shards above 0
+    had no blobs, foreign actors, snapshots or retention, and served no
+    WebSocket or SSE connections. Each limit had an issue (#1069–#1078,
+    listed in the design's §9). Secrets
     work since [ADR 0178](0178-secrets-in-a-cluster-of-several-shards.md)
     (#1069), and shards above 0 have snapshots and retention since
     [ADR 0179](0179-a-follower-copies-its-leaders-snapshots.md) (#1072).
@@ -95,8 +96,9 @@ must hold per shard and across them.
     Privacy mode and erasure work since
     [ADR 0181](0181-privacy-mode-and-erasure-in-a-cluster.md) (#1070).
     Shards above 0 have blob stores since
-    [ADR 0175](0175-blobs-and-tokens-reach-a-majority.md) (#1073). Only the
-    state rebase is still refused (amendment 2026-12-04).
+    [ADR 0175](0175-blobs-and-tokens-reach-a-majority.md) (#1073).
+    [ADR 0234](0234-cluster-rebase.md) added state rebases across shards
+    (#1071).
 
 ## Alternatives
 
@@ -128,17 +130,21 @@ must hold per shard and across them.
 - Every member holds every shard's data. Snapshot install and placement on
   fewer members come with M18's work on catch-up (the install exists since
   ADR 0179; the placement is M17's: amendment 2026-12-04).
-- Lists in the API (actors, dead letters, events) show shard 0's, and
-  `kronik propose` replays shard 0's history only. The lists ask every
-  shard since ADR 0176 (#1074).
+- Lists in the API (actors, dead letters, events) and `kronik propose`
+  originally covered only shard 0. ADR 0176 (#1074) extended the lists to
+  every shard and [ADR 0220](0220-cluster-proposals.md) did the same for
+  proposals.
 
-## Amendment (2026-12-04): what a cluster of several shards still refuses
+## Amendment (2026-12-04): remaining limits with several shards
 
-Of what point 10 lists, a cluster of several shards refuses only the state
-rebase: `kronik rollback --by-replay` answers `NOT_IMPLEMENTED`, because
-`Node::sharded_refusal` refuses its `StateRebase` (#1071). The rest works,
-each since the ADR that point 10 names: secrets (ADR 0178), privacy mode
-and erasure (ADR 0181), snapshots and retention on every shard (ADR 0179),
+Of the limits in point 10, only the one on state rebases remained (#1071).
+[ADR 0234](0234-cluster-rebase.md) lifted that restriction:
+`kronik rollback --by-replay` now creates one proposal for all shards.
+On promotion, each shard stages its own state and shard 0 records the
+decision to switch.
+
+The other features already worked: secrets (ADR 0178), privacy mode and
+erasure (ADR 0181), snapshots and retention on every shard (ADR 0179),
 connections and foreign calls (ADR 0180), and blobs on every shard
 ([ADR 0175](0175-blobs-and-tokens-reach-a-majority.md)). Foreign actors
 still run only on the member that leads shard 0, and the other shards'
