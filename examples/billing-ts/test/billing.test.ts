@@ -102,6 +102,36 @@ test("a free line is allowed only on a positive invoice", async (t) => {
   assert.deepEqual(amounts, [1]);
 });
 
+test("finalize rejects non-positive legacy drafts without posting or charging", async (t) => {
+  const host = await billingHost(t, "test/legacy-draft.ts");
+  await customer(host, "acme", "SE");
+  for (const net of [0, -1]) {
+    const draft = {
+      id: `legacy-${net}`,
+      customer: "acme",
+      currency: "EUR",
+      lines: [{ description: "Sample", quantity: 1, unit_price: net }],
+      status: "draft",
+      net,
+      vat_rate_bp: null,
+      vat_rule: null,
+      vat: null,
+      total: null,
+      ledger_entry: null,
+      charge: null,
+      updated_ms: 0,
+    };
+    await host.send("billing/acme", "seed-draft", JSON.stringify(draft));
+    const path = `/billing/acme/invoices/${draft.id}`;
+    const rejected = await host.http("POST", `${path}/finalize`);
+    assert.equal(rejected.status, 400);
+    assert.deepEqual(rejected.json(), { error: "the invoice total must be positive" });
+    assert.deepEqual((await host.http("GET", path)).json(), draft);
+  }
+  assert.deepEqual((await host.http("GET", "/ledger/acme")).json<Ledger>().entries, []);
+  assert.deepEqual(await host.requests(), []);
+});
+
 test("a declined charge fails the turn, and the compensation reverses the posting", async (t) => {
   const host = await billingHost(t);
   await host.stub({ url: CHARGES, status: 402, body: { error: { code: "card_declined" } } });
