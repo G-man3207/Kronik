@@ -1254,6 +1254,61 @@ async fn wait_no_open_turn(node: &Node, what: &str) {
         .unwrap_or_else(|_| panic!("{what}"));
 }
 
+#[test]
+fn a_recorded_reveal_survives_restart_at_a_deployment_only_epoch() {
+    let _serial = TESTS.blocking_lock();
+    let (data, first, at) = run(async {
+        let (data, node) = node().await;
+        let auth = node.local_operator_authority().unwrap();
+        node.secret_set(
+            "token",
+            b"recorded value".to_vec(),
+            &audit(),
+            false,
+            auth.clone(),
+        )
+        .await
+        .unwrap();
+        node.grant(
+            "counter",
+            "secret-reveal:token",
+            None,
+            None,
+            kronik_effects::InForks::Recorded,
+            audit(),
+            false,
+            auth.clone(),
+        )
+        .await
+        .unwrap();
+        let deployed = node
+            .deploy(&std::fs::read(COUNTER).unwrap(), audit(), false, auth)
+            .await
+            .unwrap();
+        let result = send_text(&node, "counter/h", "reveal", "token").await;
+        assert!(result.committed(), "{:?}", result.outcome);
+        let turn = turn_of(&node, &result).await;
+        assert_eq!(turn.config_epoch, deployed.epoch);
+        assert_eq!(turn.effects[0].kind, "secret.reveal");
+        assert_eq!(turn.effects[0].status, pb::EffectStatus::Ok as i32);
+        let at = node.store().db().turn(result.turn_id.lsn).unwrap().unwrap();
+        (data, turn, at.pos)
+    });
+    kill_at(data.path(), &at);
+
+    run(async {
+        let node = crate::start_local(env(), data.path(), config())
+            .await
+            .unwrap();
+        wait_no_open_turn(&node, "the reveal did not finish").await;
+        let second = last_turn_of_h(&node).await;
+        assert_eq!(second.execution_id, first.execution_id);
+        assert_eq!(second.config_epoch, first.config_epoch);
+        assert_eq!(shape(&second), shape(&first));
+        assert_eq!(node.config_at(first.config_epoch).epoch, first.config_epoch);
+    });
+}
+
 /// A node that dies after the error result of an effect and before the turn
 /// record leaves an open turn that holds the recorded error. The start runs it
 /// again while the provider is still down: the guest gets the very error it

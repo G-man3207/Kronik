@@ -141,13 +141,7 @@ impl Base {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
         let db = StateDb::read_only(conn)?;
-        let mut config: Vec<(Lsn, Record)> = db
-            .deployments()?
-            .into_iter()
-            .map(|(lsn, deployment)| (lsn, Record::Deployment(deployment)))
-            .collect();
-        config.extend(db.config_records()?);
-        config.sort_by_key(|(lsn, _)| *lsn);
+        let config = db.config_history()?;
         let open_turns = db
             .open_turns()?
             .into_iter()
