@@ -47,7 +47,7 @@ def projects(hosts: list[str]) -> dict[Path, list[str]]:
         Path("examples"): [*hosts, WASM],
         Path("examples/fake-payments"): hosts,
         Path("examples/foreign-echo"): hosts,
-        Path("examples/foreign-pg"): ["x86_64-unknown-linux-musl"],
+        Path("examples/foreign-pg"): [target for target in hosts if target.endswith("-linux-musl")],
         Path("examples/foreign-probe"): [target for target in hosts if "-linux-" in target],
         Path("tests/guests/leaky"): [WASM],
         Path("tests/guests/media"): [WASM],
