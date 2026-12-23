@@ -28,20 +28,19 @@ fn mark_reupload(
     let dir = reupload_dir(data);
     let path = dir.join(id.file_name());
     Box::pin(async move {
-        let failed = |what: &str, e: std::io::Error| BlobError::Io(format!("{what}: {e}"));
         fs.create_dir_all(dir.clone())
             .await
-            .map_err(|e| failed("creating the reupload directory", e))?;
+            .map_err(|e| BlobError::io("creating the reupload directory", e))?;
         let file = fs
             .open(path, OpenMode::ReadWriteCreate)
             .await
-            .map_err(|e| failed("marking a blob for reupload", e))?;
+            .map_err(|e| BlobError::io("marking a blob for reupload", e))?;
         file.sync_data()
             .await
-            .map_err(|e| failed("marking a blob for reupload", e))?;
+            .map_err(|e| BlobError::io("marking a blob for reupload", e))?;
         fs.sync_dir(dir)
             .await
-            .map_err(|e| failed("syncing the reupload directory", e))
+            .map_err(|e| BlobError::io("syncing the reupload directory", e))
     })
 }
 

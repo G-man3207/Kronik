@@ -126,7 +126,7 @@ pub fn blob_error(e: BlobError) -> ApiError {
     match e {
         BlobError::Authority(error) => error,
         BlobError::Corrupt { .. } => ApiError::new(ErrorCode::StorageCorrupt, e.to_string()),
-        BlobError::StoreFull { .. } => ApiError::new(ErrorCode::BlobStoreFull, e.to_string()),
+        e if e.is_store_full() => ApiError::new(ErrorCode::BlobStoreFull, e.to_string()),
         _ => ApiError::new(ErrorCode::Internal, e.to_string()),
     }
 }
@@ -328,7 +328,7 @@ impl Roots for NodeRoots {
             .store()
             .db()
             .rooted_blobs_in_shard(&hex, self.floor, self.ignored)
-            .map_err(|e| BlobError::Io(e.to_string()))?;
+            .map_err(|e| BlobError::io("reading blob roots", std::io::Error::other(e)))?;
         let mut out: BTreeSet<BlobId> = rooted
             .iter()
             .map(|hash| BlobId::parse(hash))

@@ -372,8 +372,8 @@ pub(crate) enum StreamError {
     TooLarge,
     /// Reading the response failed: a network error is recorded.
     Source(String),
-    /// The blob store is below its reserve: the turn runs again later, as
-    /// after a crash once the request left (M25 §4.7).
+    /// The file system is full or below the store's reserve. The turn runs
+    /// again later, as after a crash once the request left (M25 §4.7).
     StoreFull(String),
     /// The blob store's disk failed: the node stops (M25 §4.7).
     Io(String),
@@ -384,8 +384,8 @@ pub(crate) enum StreamError {
 impl StreamError {
     fn from_blob(error: BlobError) -> StreamError {
         match error {
-            BlobError::StoreFull { .. } => StreamError::StoreFull(error.to_string()),
-            BlobError::Io(message) => StreamError::Io(message),
+            e if e.is_store_full() => StreamError::StoreFull(e.to_string()),
+            BlobError::Io { context, source } => StreamError::Io(format!("{context}: {source}")),
             BlobError::SpaceFull { .. } => StreamError::TooLarge,
             other => StreamError::Store(other.to_string()),
         }
@@ -425,15 +425,13 @@ fn host_error(error: BlobError) -> BlobHostError {
     match error {
         BlobError::Erased => BlobHostError::Erased,
         BlobError::KeyMissing(subject) => BlobHostError::KeyMissing(subject),
-        BlobError::StoreFull { free, reserve } => BlobHostError::StoreFull(format!(
-            "the blob store has {free} bytes free, below its reserve of {reserve}"
-        )),
+        e if e.is_store_full() => BlobHostError::StoreFull(e.to_string()),
         BlobError::TooLarge { .. } | BlobError::SpaceFull { .. } => BlobHostError::TooLarge,
         BlobError::NotFound(id) => {
             kronik_metrics::inc("kronik_blob_missing_total", &[]);
             BlobHostError::Missing(format!("blob {id} is not in the blob store"))
         }
-        BlobError::Io(message) => BlobHostError::Io(message),
+        BlobError::Io { context, source } => BlobHostError::Io(format!("{context}: {source}")),
         other => BlobHostError::Host(other.to_string()),
     }
 }
@@ -839,6 +837,25 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    #[test]
+    fn a_full_disk_is_retryable_but_other_io_failures_are_fatal() {
+        use std::io::{Error, ErrorKind};
+
+        let full = || {
+            BlobError::io(
+                "writing a blob",
+                Error::new(ErrorKind::StorageFull, "disk full"),
+            )
+        };
+        let message = "blob store I/O failed: writing a blob: disk full";
+        assert_eq!(host_error(full()), BlobHostError::StoreFull(message.into()));
+        assert!(
+            matches!(StreamError::from_blob(full()), StreamError::StoreFull(m) if m == message)
+        );
+        let denied = BlobError::io("writing a blob", ErrorKind::PermissionDenied.into());
+        assert!(matches!(host_error(denied), BlobHostError::Io(_)));
+    }
 
     type Secrets = Arc<Mutex<SecretValues>>;
 

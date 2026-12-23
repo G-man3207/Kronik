@@ -4304,6 +4304,11 @@ from 100 ms to 30 s (`kronik_blob_turn_retries_total`).
 `kronik_blob_store_below_reserve` is 1 meanwhile, and `/v1/health` and
 `/healthz` say `"blobs_low_disk": true`. Turns without blobs are not affected.
 
+If the file system fills up between readings, an upload can also get
+`BLOB_STORE_FULL` before the low-disk flag changes. The message names the
+failed operation and the file system error. Free space on the volume that
+holds the blobs; lowering the reserve cannot help a full file system.
+
 If five attempts in a row each start with room above the reserve and
 still fill the store, the worker stops retrying and returns
 `BLOB_STORE_FULL`. No `TurnRecord` is written. A mailbox message or timer

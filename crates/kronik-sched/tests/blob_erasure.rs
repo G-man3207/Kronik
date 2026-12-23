@@ -586,10 +586,10 @@ fn an_erasure_is_pending_until_the_collector_is_done_with_its_subjects_loose_fil
     };
     pass();
     assert_eq!(pending(), 1, "a writer of the subject still writes");
-    assert_eq!(
-        p.rt.block_on(writer.finish()).unwrap_err(),
-        kronik_blob::BlobError::Erased
-    );
+    assert!(matches!(
+        p.rt.block_on(writer.finish()),
+        Err(kronik_blob::BlobError::Erased)
+    ));
     for _ in 0..200 {
         if store.live_writers().is_empty() {
             break;

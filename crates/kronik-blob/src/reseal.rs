@@ -94,7 +94,7 @@ impl BlobStore {
             KeyAnswer::Found(key) => key,
             KeyAnswer::Erased => return Ok(Resealed::Erased),
             KeyAnswer::Missing => return Err(BlobError::KeyMissing(subject)),
-            KeyAnswer::Unavailable(why) => return Err(BlobError::Io(why)),
+            KeyAnswer::Unavailable(why) => return Err(BlobError::key_unavailable(why)),
         };
         let len = source
             .len()
@@ -139,7 +139,7 @@ impl BlobStore {
                 };
                 let mut out = Vec::with_capacity(text.len() + 16);
                 seal_frame(&frame_key, i, i + 1 == frames, &text, &mut out)
-                    .map_err(BlobError::Io)?;
+                    .map_err(BlobError::encoding)?;
                 new_body.update(&out);
                 let n = out.len() as u64;
                 target
@@ -158,7 +158,7 @@ impl BlobStore {
                 tag: [0; 16],
                 ..plain.clone()
             };
-            sealed.seal(&key).map_err(BlobError::Io)?;
+            sealed.seal(&key).map_err(BlobError::encoding)?;
             target
                 .write_at(0, Bytes::copy_from_slice(&sealed.encode()))
                 .await

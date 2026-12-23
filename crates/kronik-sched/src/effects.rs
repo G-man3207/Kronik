@@ -1687,9 +1687,9 @@ impl TurnFx {
             && let Some(blobs) = self.blobs.get()
         {
             blobs.ensure_durable().await.map_err(|e| match e {
-                kronik_blob::BlobError::StoreFull { .. } => GateError::BlobStoreFull(e.to_string()),
-                kronik_blob::BlobError::Io(m) => {
-                    GateError::BlobIo(format!("naming a request body blob: {m}"))
+                e if e.is_store_full() => GateError::BlobStoreFull(e.to_string()),
+                kronik_blob::BlobError::Io { context, source } => {
+                    GateError::BlobIo(format!("naming a request body blob: {context}: {source}"))
                 }
                 other => GateError::Host(format!("naming a request body blob: {other}")),
             })?;

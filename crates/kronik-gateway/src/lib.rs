@@ -1444,9 +1444,7 @@ impl Gateway {
                 too_large(format!("over {upload_bytes} bytes"))
             }
             kronik_blob::BlobError::SpaceFull { limit } => preview_full(limit),
-            kronik_blob::BlobError::StoreFull { .. } => {
-                ApiError::new(ErrorCode::BlobStoreFull, e.to_string())
-            }
+            e if e.is_store_full() => ApiError::new(ErrorCode::BlobStoreFull, e.to_string()),
             kronik_blob::BlobError::Erased => ApiError::new(
                 ErrorCode::SubjectErased,
                 "the request's subject was erased while its body was stored",

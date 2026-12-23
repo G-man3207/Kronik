@@ -3918,7 +3918,7 @@ impl Node {
             && let Err(error) = blobs.ensure_durable().await
         {
             return Err(match error {
-                kronik_blob::BlobError::StoreFull { .. } => {
+                error if error.is_store_full() => {
                     let mut begin = fx.admitted_begin();
                     if begin.input.is_none() {
                         begin.input = record.input.take();
@@ -3928,8 +3928,8 @@ impl Node {
                 }
                 // Naming the blobs failed on disk: the node stops, as for
                 // a failure of its log (M25 §4.7).
-                kronik_blob::BlobError::Io(message) => {
-                    let message = format!("the blob store failed: {message}");
+                kronik_blob::BlobError::Io { context, source } => {
+                    let message = format!("the blob store failed: {context}: {source}");
                     tracing::error!(actor = %actor, "{message}");
                     self.fatal.set(message.clone());
                     ApiError::new(ErrorCode::Unavailable, message)

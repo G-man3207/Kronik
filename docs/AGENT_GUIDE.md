@@ -430,7 +430,7 @@ never “fix” missing key material by making a new seed over existing data.
 | `SECRET_UNAVAILABLE` | A secret's value cannot be read now, often a linked secret whose backend is down. A fork never fetches one: it uses only a value the node already holds for the fork point. Ask the operator; do not retry in a loop. |
 | `BLOB_NOT_HELD` | The code used a blob reference its turn neither holds nor received, such as one rebuilt from a stored hash without a hold. Use the reference the turn got, or retain the blob in the turn that got it. |
 | `BLOB_QUOTA_EXCEEDED` | The actor would keep more blob bytes alive than its kind's quota. Release what it no longer needs, or handle the error in the code; raising the quota (`kronik limits set`) is the operator's. |
-| `BLOB_STORE_FULL` | The node's disk is below the blob store's reserve: uploads that would become blobs are refused, and turns that write blobs wait and run again. Ask the operator; do not retry in a loop. |
+| `BLOB_STORE_FULL` | The blob store is below its disk reserve or its file system is full. Uploads that would become blobs are refused, and turns that write blobs wait and run again. Ask the operator; do not retry in a loop. |
 | `BLOB_MISSING` | A committed blob's bytes are not in the store, which is never expected (a restore without them, or files removed by hand). Hand it to the operator. |
 | `BLOB_NOT_FOUND` | This node knows no such blob (on a cluster, no shard's node does): a mistyped hash, another node's, or one nothing kept and the collector deleted. Check the hash. |
 | `UPLOAD_TOO_SLOW` | An upload arrived slower than the gateway's minimum rate (8 KiB/s, after 30 s), so nothing of it was kept. Send it faster. |

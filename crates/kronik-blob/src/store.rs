@@ -355,10 +355,7 @@ impl BlobStore {
             return Ok(());
         }
         let fs = &self.env.fs;
-        let failed = |what: &str| {
-            let what = what.to_owned();
-            move |e: io::Error| BlobError::io(&what, e)
-        };
+        let failed = |what| move |e| BlobError::io(what, e);
         for dir in shard_dirs(&root).chain([root.join("tmp")]) {
             fs.create_dir_all(dir)
                 .await
@@ -950,7 +947,7 @@ impl BlobWriter {
             None => None,
         };
         match sealed {
-            Some(result) => result.map_err(BlobError::Io)?,
+            Some(result) => result.map_err(BlobError::encoding)?,
             None => format::plain_frame(&self.pending, &mut out),
         }
         self.out = out;
@@ -1044,7 +1041,7 @@ impl BlobWriter {
             tag: [0; 16],
         };
         if let Some(key) = self.keys.as_ref().and_then(|k| k.seal.as_deref()) {
-            header.seal(key).map_err(BlobError::Io)?;
+            header.seal(key).map_err(BlobError::encoding)?;
         }
         let file = self.file().await?;
         file.write_at(0, Bytes::copy_from_slice(&header.encode()))
@@ -1171,9 +1168,7 @@ impl BlobReader {
                 KeyAnswer::Found(key) => key,
                 KeyAnswer::Erased => return Err(BlobError::Erased),
                 KeyAnswer::Missing => return Err(BlobError::KeyMissing(subject)),
-                KeyAnswer::Unavailable(why) => {
-                    return Err(BlobError::Io(format!("reading a blob key: {why}")));
-                }
+                KeyAnswer::Unavailable(why) => return Err(BlobError::key_unavailable(why)),
             };
             header.verify(&key).map_err(corrupt)?;
             Some(key)
@@ -1181,9 +1176,7 @@ impl BlobReader {
             if let Some(subject) = &meta.subject {
                 match keys.identity_key(subject, meta.key_version) {
                     KeyAnswer::Erased => return Err(BlobError::Erased),
-                    KeyAnswer::Unavailable(why) => {
-                        return Err(BlobError::Io(format!("reading a blob key: {why}")));
-                    }
+                    KeyAnswer::Unavailable(why) => return Err(BlobError::key_unavailable(why)),
                     KeyAnswer::Found(_) | KeyAnswer::Missing => {}
                 }
             }
@@ -1334,9 +1327,7 @@ impl BlobReader {
                 KeyAnswer::Found(k) => Some(blake3::Hasher::new_keyed(&k)),
                 KeyAnswer::Erased => return Err(BlobError::Erased),
                 KeyAnswer::Missing => None,
-                KeyAnswer::Unavailable(why) => {
-                    return Err(BlobError::Io(format!("reading a blob key: {why}")));
-                }
+                KeyAnswer::Unavailable(why) => return Err(BlobError::key_unavailable(why)),
             },
             _ => Some(blake3::Hasher::new()),
         };
