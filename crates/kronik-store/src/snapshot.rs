@@ -116,6 +116,43 @@ pub(crate) fn hash_for_test(db: &crate::db::StateDb, tables: &[&str]) -> String 
     h.finalize().to_hex().to_string()
 }
 
+fn hash_query(conn: &Connection, table: &str) -> rusqlite::Result<Option<String>> {
+    let mut info = conn.prepare("SELECT name, pk FROM pragma_table_info(?1) ORDER BY cid")?;
+    let mut rows = info.query([table])?;
+    let mut cols = Vec::new();
+    let mut key = Vec::new();
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(0)?;
+        if row.get::<_, bool>(1)? {
+            key.push(name.clone());
+        }
+        cols.push(name);
+    }
+    if cols.is_empty() {
+        return Ok(None);
+    }
+    if let Some((_, some)) = HASHED_COLUMNS.iter().find(|(name, _)| *name == table) {
+        cols = some.iter().map(|c| (*c).to_owned()).collect();
+    }
+    let order_len = if !key.is_empty() && cols.starts_with(&key) {
+        key.len()
+    } else {
+        cols.len()
+    };
+    let order = (1..=order_len)
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let select = cols
+        .iter()
+        .map(|c| format!("\"{c}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Ok(Some(format!(
+        "SELECT {select} FROM \"{table}\" ORDER BY {order}"
+    )))
+}
+
 fn hash_tables(
     conn: &Connection,
     tables: &[&str],
@@ -126,26 +163,10 @@ fn hash_tables(
         if matches!(scope, HashScope::Replay) && *t == "ingress_keys" {
             continue;
         }
-        let mut cols: Vec<String> = conn
-            .prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")?
-            .query_map([t], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        if cols.is_empty() {
+        let Some(sql) = hash_query(conn, t)? else {
             continue;
-        }
-        if let Some((_, some)) = HASHED_COLUMNS.iter().find(|(name, _)| name == t) {
-            cols = some.iter().map(|c| (*c).to_owned()).collect();
-        }
-        let order = (1..=cols.len())
-            .map(|i| i.to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let select = cols
-            .iter()
-            .map(|c| format!("\"{c}\""))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let mut st = conn.prepare(&format!("SELECT {select} FROM \"{t}\" ORDER BY {order}"))?;
+        };
+        let mut st = conn.prepare(&sql)?;
         let n = st.column_count();
         let mut rows = st.query([])?;
         while let Some(row) = rows.next()? {
@@ -2153,6 +2174,50 @@ mod tests {
     use super::*;
     use crate::sql::TurnOpts;
     use kronik_proto::log::v1 as pb;
+
+    #[test]
+    fn state_hash_scans_in_key_order_without_a_temporary_sort() {
+        let db = crate::StateDb::open(Connection::open_in_memory().unwrap()).unwrap();
+        let conn = db.conn();
+        for table in HASHED_TABLES {
+            let sql = hash_query(conn, table).unwrap().unwrap();
+            let key: String = conn
+                .query_row(
+                    "SELECT group_concat(cid + 1, ', ' ORDER BY pk) \
+                     FROM pragma_table_info(?1) WHERE pk > 0",
+                    [table],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(sql.ends_with(&format!(" ORDER BY {key}")), "{sql}");
+            let mut plan = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            for detail in plan.query_map([], |r| r.get::<_, String>(3)).unwrap() {
+                let detail = detail.unwrap();
+                assert!(!detail.contains("TEMP B-TREE"), "{sql}: {detail}");
+            }
+        }
+    }
+
+    #[test]
+    fn state_hash_matches_the_digest_from_sorting_all_columns() {
+        let db = crate::StateDb::open(Connection::open_in_memory().unwrap()).unwrap();
+        db.conn()
+            .execute_batch(
+                "INSERT INTO mailbox VALUES
+                   ('b', 'worker', 'y', 1, 0, x'01', x'02', NULL, 5),
+                   ('a', 'worker', 'z', 2, 1, x'03', x'04', 's', 6);
+                 INSERT INTO timers VALUES
+                   ('worker', 'z', 10, 1, x'01', x'', 2, NULL),
+                   ('worker', 'z', 2, 10, x'02', x'', 3, 's');
+                 INSERT INTO deliveries VALUES ('a', 2, NULL, 's', 1);
+                 INSERT INTO blob_refs VALUES ('worker', 'z', 'b', 1), ('worker', 'z', 'a', 2);",
+            )
+            .unwrap();
+        assert_eq!(
+            hash_for_test(&db, &[]),
+            "76488aaed9cd8d56f6010755e1341cde298a7b328ef137d5d6be80442a0545e3"
+        );
+    }
 
     /// A follower's state from before an erasure goes whole, also when a
     /// crash cut the removal short (#1070).

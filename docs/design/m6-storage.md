@@ -578,8 +578,11 @@ subjects whose sealed values have no key in the keystore, for a caller with
   `dead_letters` (lsn, input, error), `orphans`, `kinds`, and each actor
   database's canonical SQL hash (ADR 0005). Positions and other derived
   index columns are excluded, so a restored node built from a snapshot plus
-  segments hashes the same as the original. An actor database hashes its
-  committed rows. `GET /v1/integrity` hashes a private copy of those
+  segments hashes the same as the original. Each `state.db` table's hashed
+  columns start with its full primary key. Ordering by that key gives the
+  same row order as sorting on every hashed column, without sorting message
+  bodies. An actor database hashes its committed rows.
+  `GET /v1/integrity` hashes a private copy of those
   databases and does not hold the apply lock across the copy or the hash
   (ADR 0153); a turn's open savepoint is not in the copy. The copy is named
   `.hash-copy-` under `sql/` and deleted after; one a crash left is swept
