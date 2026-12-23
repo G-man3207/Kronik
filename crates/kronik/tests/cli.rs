@@ -204,6 +204,23 @@ fn fork_create_help_explains_when_values_are_masked() {
 }
 
 #[test]
+fn rollback_help_describes_replay_across_shards() {
+    let o: Out = common::command()
+        .args(["rollback", "--help"])
+        .output()
+        .unwrap()
+        .into();
+    assert_eq!(o.code, 0, "{o:?}");
+    let help = o.stdout.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(help.contains("--by-replay"), "{o:?}");
+    assert!(help.contains("replay covers all shards"), "{o:?}");
+    assert!(
+        !help.contains("Not available with more than one shard"),
+        "{o:?}"
+    );
+}
+
+#[test]
 fn version_flag_prints_kronik_wasmtime_and_engine_versions() {
     let output = Command::new(KRONIK).arg("--version").output().unwrap();
     assert!(

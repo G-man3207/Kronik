@@ -368,11 +368,11 @@ pub struct RollbackArgs {
     /// The deployment to undo, by its epoch, which `kronik deploy` and
     /// `kronik promote` print.
     epoch: u64,
-    /// Roll back by replay (M13), also after a schema change: a proposal
-    /// whose fork replays every root input since the deployment through
-    /// the old code; its diff shows the old code's state and the effects
-    /// that cannot be undone. `kronik approve` and `kronik promote` switch.
-    /// Not available with more than one shard.
+    /// Propose rolling back the newest deployment by replay (M13), even
+    /// after a schema change. The fork replays every root input since the
+    /// deployment through the old code. In a cluster, replay covers all
+    /// shards. Review the resulting state and irreversible effects in the
+    /// diff, then run `kronik approve` and `kronik promote` to switch.
     #[arg(long)]
     by_replay: bool,
     /// With --by-replay: `continuous` (default) or `both` (adds isolated

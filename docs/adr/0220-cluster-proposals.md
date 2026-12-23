@@ -54,8 +54,10 @@ whole replay would instead block production on historical work.
 Rebuilding costs more than appending an independent suffix, but the result
 is reproducible after reopening. The catch-up tests compare state hashes
 and canonical diffs with a fresh replay through the same end. Cluster forks
-have no live interactive overlay. The single-shard path and the refusal of
-multi-shard rollback by replay are unchanged.
+have no live interactive overlay. The single-shard path is unchanged.
+[ADR 0234](0234-cluster-rebase.md) extends rollback by replay to multiple
+shards. The operator must approve one diff covering every shard's replay
+window before promotion.
 
 ## Amendment (2026-12-21): catch-up under steady traffic
 
