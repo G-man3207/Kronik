@@ -4,6 +4,8 @@ use crate::diff::ClusterDiff;
 use crate::privacy::ForkPrivacy;
 use crate::replay::cluster::distributed::{Pool, Purpose, RETRY};
 
+mod rebase;
+
 pub(super) fn markdown(mut text: String, d: &diff::Diff, bytes: &[u8]) -> Vec<u8> {
     if d.base.cluster.is_some() {
         text.push_str(&format!("\nDiff hash: `{}`\n", diff::diff_hash(bytes)));
@@ -53,11 +55,16 @@ struct Evidence {
     turns: Vec<crate::ForkTurn>,
     epoch: u64,
     privacy: blake3::Hash,
+    staging: Vec<Vec<pb::state_rebase::Part>>,
+    scratch: Option<rebase::Scratch>,
 }
 
 impl Evidence {
     fn update(&mut self, meta: &mut Proposal) -> Result<(), ApiError> {
         let d = &mut self.report.diff;
+        if let Some(info) = &mut meta.rebase {
+            info.irreversible_effects = d.irreversible.as_ref().map_or(0, |i| i.count);
+        }
         meta.manifest = Some(self.saved.clone());
         meta.cluster = d.base.cluster.clone();
         meta.cluster_sampled = Some(std::mem::take(&mut self.sampled));
@@ -142,13 +149,21 @@ impl Run<'_> {
         let epoch = window.end.epoch;
         let privacy = window.privacy_stamp;
         let kinds = props.overrides(&meta.kind_versions()?)?;
+        let scratch = if meta.rebase.is_some() && node.blob_store().is_some() {
+            Some(rebase::Scratch::new(props)?)
+        } else {
+            None
+        };
         let replay = window
             .into_replay(
                 &meta.id,
                 node.code(),
                 &kinds,
                 node.secrets().cloned(),
-                |_| node.blob_store().cloned(),
+                |shard| match &scratch {
+                    Some(dir) => dir.store(props, shard),
+                    None => node.blob_store().cloned(),
+                },
             )
             .map_err(replay_failure)?;
         let members = &self.topology.members;
@@ -161,19 +176,32 @@ impl Run<'_> {
             current: &|| self.current(),
         };
         let slot = props.replay_pool.lock().await;
-        let results = replay
-            .distributed_job(
-                &pool,
-                node.code(),
-                &meta.options,
-                job.purpose,
-                job.progress,
-                |member, body| self.member.rpc(member, body),
+        let (replay, trees, continuous, staging) = if meta.rebase.is_some() {
+            let replay = replay.for_rebase();
+            let (trees, continuous, staging) = Box::pin(replay.rebase(&meta.options))
+                .await
+                .map_err(replay_failure)?;
+            (replay, trees, continuous, staging)
+        } else {
+            let results = replay
+                .distributed_job(
+                    &pool,
+                    node.code(),
+                    &meta.options,
+                    job.purpose,
+                    job.progress,
+                    |member, body| self.member.rpc(member, body),
+                )
+                .await
+                .map_err(replay_failure)?;
+            (
+                replay,
+                results.isolated.unwrap_or_default(),
+                results.continuous.unwrap_or_default(),
+                Vec::new(),
             )
-            .await
-            .map_err(replay_failure)?;
+        };
         drop(slot);
-        let trees = results.isolated.unwrap_or_default();
         let sampled = trees.iter().map(|tree| tree.anchor).collect();
         let mut turns = Vec::new();
         let report = replay
@@ -181,7 +209,7 @@ impl Run<'_> {
                 meta.options.clone(),
                 &props.rules()?.0,
                 trees,
-                results.continuous.unwrap_or_default(),
+                continuous,
                 |batch| {
                     if !job.dry_run {
                         turns.append(batch);
@@ -196,6 +224,8 @@ impl Run<'_> {
             turns,
             epoch,
             privacy,
+            staging,
+            scratch,
         };
         self.check(&evidence, job.authority)?;
         Ok(evidence)
@@ -500,6 +530,7 @@ impl Proposals {
             }
         }
         let dir = self.dir(&meta.id);
+        std::fs::create_dir_all(&dir).map_err(internal)?;
         turn_index::write_isolated(&dir, &lines.into_iter().collect::<Vec<_>>())?;
         self.save(meta, Some(&evidence.report.bytes))
     }
@@ -616,6 +647,9 @@ impl Proposals {
         }
         authority.check()?;
         let topology = self.coordinator()?.topology()?;
+        if let Some(info) = &meta.rebase {
+            self.check_newest(info.rolled_back_epoch)?;
+        }
         let run = self.cluster_run(&topology, meta.options.no_pii)?;
         let mut refused = None;
         let caught = self
@@ -623,7 +657,7 @@ impl Proposals {
             .env()
             .timeout(
                 self.catch_up_timeout,
-                run.catch_up(&meta, saved, &authority, dry_run, &mut refused),
+                Box::pin(run.catch_up(&meta, saved, &authority, dry_run, &mut refused)),
             )
             .await;
         let (mut evidence, pinned) = caught.map_err(|_| {
@@ -637,27 +671,13 @@ impl Proposals {
         })??;
         run.check(&evidence, &authority)?;
         evidence.update(&mut meta)?;
-        let id = &meta.id;
-        let verdict = match meta.policy["outcome"].as_str() {
-            Some("allow") => Ok(()),
-            Some("require_approval") if self.approved_cluster(&meta, &evidence)? => {
-                meta.status = "approved".into();
-                Ok(())
-            }
-            Some("require_approval") => Err(meta.approval_required(dry_run)),
-            _ => Err(ApiError::new(
-                ErrorCode::PolicyDenied,
-                format!(
-                    "the policy denies proposal {id}: {}",
-                    fired_names(&meta.policy)
-                ),
-            )),
-        };
-        if !dry_run {
-            self.save_cluster(&meta, &evidence).await?;
-            entry.meta = meta.clone();
+        self.judge_cluster(entry, &mut meta, &evidence, dry_run)
+            .await?;
+        if meta.rebase.is_some() {
+            return Box::pin(run.switch_rebase(entry, meta, evidence, audit, dry_run, authority))
+                .await;
         }
-        verdict?;
+        let id = &meta.id;
         run.check(&evidence, &authority)?;
         let kinds = meta.kind_versions()?;
         let verified = meta.verified_through_lsn;
@@ -697,6 +717,36 @@ impl Proposals {
             rebase: None,
         })
     }
+
+    async fn judge_cluster(
+        &self,
+        entry: &mut Entry,
+        meta: &mut Proposal,
+        evidence: &Evidence,
+        dry_run: bool,
+    ) -> Result<(), ApiError> {
+        let verdict = match meta.policy["outcome"].as_str() {
+            Some("allow") if meta.rebase.is_none() => Ok(()),
+            Some("allow" | "require_approval") if self.approved_cluster(meta, evidence)? => {
+                meta.status = "approved".into();
+                Ok(())
+            }
+            Some("allow" | "require_approval") => Err(meta.approval_required(dry_run)),
+            _ => Err(ApiError::new(
+                ErrorCode::PolicyDenied,
+                format!(
+                    "the policy denies proposal {}: {}",
+                    meta.id,
+                    fired_names(&meta.policy)
+                ),
+            )),
+        };
+        if !dry_run {
+            self.save_cluster(meta, evidence).await?;
+            entry.meta = meta.clone();
+        }
+        verdict
+    }
 }
 
 fn trace_root(id: &str) -> Option<Lsn> {
@@ -726,7 +776,8 @@ pub(super) fn covers(
     let Some(current) = &d.base.cluster else {
         return false;
     };
-    a.outcome == "require_approval"
+    (a.outcome == "require_approval"
+        || (meta.rebase.is_some() && a.outcome == "allow" && meta.policy["outcome"] == "allow"))
         && approved.windows.len() == current.windows.len()
         && approved
             .windows

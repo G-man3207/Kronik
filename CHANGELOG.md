@@ -25,6 +25,19 @@ before upgrading, including before a cluster roll
   the other's rows. To go back to v0.7.0 after conversion, restore a
   pre-upgrade backup.
 
+- **Rollback by replay across shards (#1071).** Review one diff covering
+  every shard, approve it and promote to restore the previous code and its
+  replayed state at one epoch. If a switch loses its reply, check the
+  deployment before retrying.
+
+- **Ship and recover every shard of a cluster (#2000).** Use a fresh
+  backup prefix on every member. `cluster status` checks each shard's
+  coverage and `restore --dry-run` verifies a consistent recovery point.
+  Restore into empty storage, then initialize a new cluster with the
+  original shard count. A pending message may have caused an unsafe
+  request in lost history; recovery reports an unknown outcome rather
+  than risk sending it twice.
+
 - **Shipping checks snapshot files before publishing the manifest
   (#2608).** A truncated or corrupt file now stops the upload before
   the bucket loses the previous snapshot and the log it needs for restore.

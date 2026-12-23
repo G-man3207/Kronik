@@ -196,7 +196,10 @@ impl Node {
                 return Err(withheld());
             }
             self.check_running()?;
-            if lock(&self.actors).get(&actor).is_some_and(|s| s.held) {
+            if lock(&self.actors)
+                .get(&actor)
+                .is_some_and(|s| s.held.is_some())
+            {
                 return Err(ApiError::new(
                     ErrorCode::Unavailable,
                     "the actor is waiting for recovery at the next start; no turn was queued",

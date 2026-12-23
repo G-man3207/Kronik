@@ -448,7 +448,16 @@ $ kronik doctor
 
 Restores a data directory from object storage (M6). Offline: the daemon
 must not be running on the directory, and the command does not talk to
-one. It downloads the newest snapshot the bucket's log reaches, every
+one. A `cluster.json` selects [cluster recovery](../guides/operations.md#recovering-a-cluster).
+Use the root of the cluster backup, not an individual shard. Both a dry run
+and a restore require the independent key and verify the whole set. The
+`cluster` report gives the old `cluster_id`, `uncertain_roots` count and
+one row per shard: `shard`, `shipped_lsn`, `age_ms`, `restored_lsn` and
+the number of records `trimmed`. A missing shard or unverifiable cut
+fails the command. Cluster recovery requires empty storage, `main`, and
+no overrides to force replacement or allow missing dependencies.
+
+For a single shard, the command downloads the newest snapshot the bucket's log reaches, every
 remote segment and the deployed components, checks the snapshot against
 its manifest, and installs it. `kronik serve` then applies the log from
 the snapshot's LSN.
@@ -469,7 +478,7 @@ same when a segment does not start right after the one before it, and names
 the LSN it starts at and the one expected. The restored directory is always
 one `kronik serve` starts.
 
-`--dry-run` checks that the bucket can be listed and writes nothing: a
+For a single shard, `--dry-run` checks that the bucket can be listed and writes nothing: a
 `file://` directory that does not exist is refused, not created. It reads no
 manifest, so it does not choose a snapshot; the restore chooses one by the
 rule above.
@@ -899,8 +908,7 @@ with a hyphen or a dot, an IPv4 address, or an IPv6 address in brackets:
 to 4096) is the number of shards, fixed for the cluster's life: actors are
 placed by a hash of `kind/key`, and the actors the node has so far stay on
 shard 0 with their history (ADR 0171). A cluster of more than one shard
-refuses state rebases and deployment watches with `NOT_IMPLEMENTED`;
-`--shards 1` supports both on one replicated log.
+refuses deployment watches with `NOT_IMPLEMENTED`.
 
 `--zone` records this member's failure zone in `labels.zone`. Use 1 to 63
 lowercase ASCII letters, digits or hyphens, with no leading or trailing
@@ -1037,6 +1045,13 @@ same object is one line, and a failure is the error JSON on stdout. Without
 `--json`, a failure is the error text on standard error, with a code and a
 hint. If the daemon is not reachable, that error is `UNAVAILABLE` and names
 the address.
+
+With multi-shard shipping enabled, `backup.shards[]` lists the published
+`term`, first retained `first_lsn`, `shipped_lsn`, age in milliseconds (`age_ms`) and any `error` per
+`shard`. The CLI checks the bucket selected by `--config`; the API checks
+the running member's bucket. `inventory_complete` means the listed objects
+are present, not that they decrypt or that the cut needs no trimming. Run
+`restore --dry-run` with the independent master key to check recovery.
 
 With zone labels, the command warns on stderr if there are fewer than
 three zones or this member cannot yet confirm three voters in three zones
@@ -2980,8 +2995,7 @@ kinds, propose their earlier components together, `kronik propose
 <earlier components> --reason "..."`, and promote that; the added kind
 keeps running, and a later proposal can change its code.
 
-`--by-replay` is refused on a cluster of more than one shard. On one
-shard, `--by-replay` (M13, [design](../design/m13-rebase.md)) rolls back also
+`--by-replay` (M13, [design](../design/m13-rebase.md)) rolls back also
 after a schema change, without losing data: it creates a rebase proposal
 `r-<12 hex>` whose fork starts just before the deployment (before any
 migration) and replays every root input since then through the old code.
@@ -2990,8 +3004,8 @@ Its diff shows the state the old code would have produced
 rolled-back code made that the old code would not have made, which no
 rollback can undo. Nothing changes on main yet: `kronik approve` (always
 required) and `kronik promote` switch main to that state and the old code
-in one `StateRebase` record, holding new requests for at most `[rebase]
-max_pause`. Main's history stays. Creating it needs `propose` and `pii:read` (the
+at one epoch, holding new requests for at most `[rebase] max_pause`.
+Main's history stays. Creating it needs `propose` and `pii:read` (the
 rebase replays on full data), and below `[log] disk_reserve` neither the
 creation nor its promote is allowed (use plain `kronik rollback`). With
 `--mode both`, `--threads` above the room the daemon's instance pool has
@@ -3000,6 +3014,13 @@ newest deployment can be
 rolled back this way, and only when every kind of it existed before;
 `--mode isolated` alone is refused. Needs `propose`; the promote needs
 `promote`.
+
+With several shards, review **every** window in the diff's `base.cluster`.
+The start can move earlier to include both sides of a call; Kronik refuses
+a cut that would lose the previous code, configuration or retained history.
+After `UNAVAILABLE` during a switch, check `kronik proposal status <id>`
+and `kronik deployments list` before retrying. See [cluster
+operations](../guides/operations.md#rebase).
 
 ```text
 $ kronik rollback 4 --by-replay --reason "undo the schema change"
@@ -4439,7 +4460,7 @@ On several shards, read `fork.cluster`, `proposal.cluster`, `base.cluster`
 in the diff, `request.cluster` and `deployment.cluster` for the windows
 on **every** shard. The scalar LSNs and `deployment.unverified_inputs`
 describe shard 0 only. Pass on the reviewed `diff_hash` and the command
-in `request.command`. `rollback` with `by_replay` needs a single shard.
+in `request.command`. This includes `rollback` with `by_replay`.
 
 Tools that change something require `reason`. All of them but
 `send_to_fork` also accept `dry_run`. An argument not listed in the tool's

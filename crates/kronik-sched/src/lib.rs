@@ -33,7 +33,7 @@ pub mod pool;
 mod privacy;
 mod rebase;
 pub mod record_budget;
-pub use rebase::rebase_turn_bytes;
+pub use rebase::{RebaseCommand, RebaseOp, RebaseStage, rebase_turn_bytes};
 mod reseal;
 pub mod scrub;
 mod sealing;
@@ -45,6 +45,7 @@ mod test_support;
 mod timers;
 pub mod upgrade;
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -213,6 +214,7 @@ pub struct NodeConfig {
     /// cluster with more than one (M16): inputs for actors of other shards
     /// go there.
     pub cluster: Option<Cluster>,
+    pub recovery_roots: Arc<BTreeSet<String>>,
     pub blobs: Option<BlobsConfig>,
 }
 
@@ -375,6 +377,7 @@ impl Default for NodeConfig {
             mutation: None,
             replication: None,
             cluster: None,
+            recovery_roots: Arc::default(),
             blobs: None,
         }
     }

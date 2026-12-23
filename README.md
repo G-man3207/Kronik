@@ -149,8 +149,9 @@ servers is a 1.0 goal. The cluster (M16), accepted in `v0.7.0`, replicates
 each shard's log to other members over Raft, fails over to one of them and
 spreads the actors over shards. Placement by load and failure zones (M17),
 cluster forks and promotes (M18) and `kronik upgrade roll` (M19) are in the
-release but not accepted, and a cluster's backup ships shard 0 only
-([#2000](https://github.com/G-man3207/Kronik/issues/2000)). The admin web
+release but not accepted. The release ships shard 0 only; on `main` see
+[recovering a cluster](docs/guides/operations.md#recovering-a-cluster).
+The admin web
 interface (M27) is accepted on a single node; its browser acceptance runs in
 the manual nightly workflow on a single node, up to the cluster gate, which
 needs a cluster of three members. The WASI 0.3 remainder (M22) and the

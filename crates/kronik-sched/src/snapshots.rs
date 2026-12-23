@@ -1320,6 +1320,20 @@ impl Node {
         .await
     }
 
+    pub async fn ensure_shipping_snapshot(&self) -> Result<(), ApiError> {
+        let _one = self.shard_snapshot_permit().await;
+        let held = self.snapshot_lock.clone().lock_owned().await;
+        let (held, empty) = self
+            .snapshot_io(held, |node, storage| {
+                Ok(list(&storage.data_dir, node.branch()).is_empty())
+            })
+            .await?;
+        if empty {
+            self.snapshot_checked(held, "ship").await?;
+        }
+        Ok(())
+    }
+
     /// Fixed configured interval/shutdown path, never an operator fallback.
     async fn snapshot_configured(&self, reason: &str) -> Result<Manifest, ApiError> {
         let held = self.snapshot_lock.clone().lock_owned().await;
@@ -1856,12 +1870,13 @@ impl Node {
         }
     }
 
+    async fn shard_snapshot_permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let cluster = self.cfg.cluster.as_ref().filter(|_| self.cfg.shard > 0)?;
+        cluster.snapshots.clone().acquire_owned().await.ok()
+    }
+
     async fn erasure_snapshot(&self, erasure_lsn: Lsn) -> Result<(), ApiError> {
-        let snapshots = self.cfg.cluster.as_ref().map(|c| c.snapshots.clone());
-        let _one = match snapshots.filter(|_| self.cfg.shard > 0) {
-            Some(s) => s.acquire_owned().await.ok(),
-            None => None,
-        };
+        let _one = self.shard_snapshot_permit().await;
         let manifest = self.take_snapshot("erasure").await?;
         if manifest.lsn < erasure_lsn {
             return Err(ApiError::new(
@@ -2093,6 +2108,9 @@ impl Node {
     /// snapshot per [`thinning_step`] between them ([`retention_plan`]), and
     /// the snapshot a rebase switch still needs.
     fn prune_snapshots(&self, storage: &StorageConfig) {
+        if self.rebase_blocked() {
+            return;
+        }
         let all = list(&storage.data_dir, self.branch());
         let log_first = self.log_first(storage).unwrap_or(1);
         let plan = match self.retention_plan_now(storage, &all, log_first) {
@@ -2285,9 +2303,10 @@ impl Node {
         // A rebuild may still have to cross the newest rebase switch from
         // before its base (ADR 0017): keep everything until a snapshot at or
         // after the switch exists.
-        let rebase_hold = self
-            .last_rebase()?
-            .is_some_and(|(r, _)| newest_snapshot.is_none_or(|n| n < r));
+        let rebase_hold = self.rebase_blocked()
+            || self
+                .last_rebase()?
+                .is_some_and(|(r, _)| newest_snapshot.is_none_or(|n| n < r));
         let (free, now) = (self.measured_disk_free(), self.env.clock.wall_ms());
         let holds = [self.retention_hold(), &**self.ship_hold()]
             .map(|hold| (hold, hold.released(free, now)));

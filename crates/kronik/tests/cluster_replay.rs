@@ -1115,18 +1115,6 @@ fn the_operator_reviews_and_promotes_one_cluster_window() {
         &["promote", &conflicting, "--reason", "outdated"],
         "PROPOSAL_STALE",
     );
-    let epoch = deployment["epoch"].to_string();
-    refused(
-        &socket,
-        &[
-            "rollback",
-            &epoch,
-            "--by-replay",
-            "--reason",
-            "not available",
-        ],
-        "NOT_IMPLEMENTED",
-    );
     members[2].kill();
     refused(
         &socket,
@@ -1147,4 +1135,72 @@ fn the_operator_reviews_and_promotes_one_cluster_window() {
     let heads = leader_heads(&members);
     replicated(&mut members, heads);
     reopen(&mut members, id, &promoted, &diff);
+}
+
+#[test]
+fn rollback_replays_both_shards_and_installs_the_approved_state() {
+    let root = tempfile::Builder::new()
+        .prefix("rebase-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let mut members = three_members(root.path(), "2", "");
+    inputs(&mut members);
+    let socket = members[0].dir.join("api.sock");
+    let update = run(
+        &socket,
+        &["propose", STEP2, "--window", "1h", "--reason", "double"],
+    );
+    let update = &update["proposal"];
+    approve(&socket, update);
+    let deployed = run(
+        &socket,
+        &[
+            "promote",
+            update["id"].as_str().unwrap(),
+            "--reason",
+            "double",
+        ],
+    );
+    let epoch = deployed["deployment"]["epoch"].as_u64().unwrap();
+    let [a, b] = [0, 1].map(|s| counters(s).next().unwrap());
+    for actor in [&a, &b] {
+        assert_eq!(send(&socket, actor, "increment", "")["reply"]["text"], "3");
+    }
+    let heads = leader_heads(&members);
+    replicated(&mut members, heads);
+    let epoch_text = epoch.to_string();
+    let rollback = [
+        "rollback",
+        &epoch_text,
+        "--by-replay",
+        "--reason",
+        "undo double",
+    ];
+    let dry = run(&socket, &[&rollback[..], &["--dry-run"]].concat());
+    assert_eq!(ends(&dry["proposal"]["cluster"], true), heads);
+    assert_eq!(leader_heads(&members), heads);
+    let p = &run(&socket, &rollback)["proposal"];
+    let id = p["id"].as_str().unwrap();
+    assert_eq!(p["summary"]["root_inputs"], 2);
+    assert_eq!(
+        p["cluster"],
+        run(&socket, &["diff", "show", id])["base"]["cluster"]
+    );
+    refused(
+        &socket,
+        &["promote", id, "--reason", "not yet reviewed"],
+        "APPROVAL_REQUIRED",
+    );
+    approve(&socket, &run(&socket, &["proposal", "status", id]));
+    assert_eq!(send(&socket, &b, "increment", "")["reply"]["text"], "5");
+    let promoted = run(&socket, &["promote", id, "--reason", "reviewed"]);
+    let deployment = &promoted["deployment"];
+    assert_eq!(deployment["epoch"], epoch + 1);
+    assert_eq!(promoted["rebase"]["turns"], 3);
+    assert_eq!(
+        deployment["cluster"],
+        run(&socket, &["diff", "show", id])["base"]["cluster"]
+    );
+    assert_eq!(send(&socket, &a, "increment", "")["reply"]["text"], "3");
+    assert_eq!(send(&socket, &b, "increment", "")["reply"]["text"], "4");
 }

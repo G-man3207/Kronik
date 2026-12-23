@@ -76,6 +76,16 @@ impl Shipped {
         })
     }
 
+    pub(super) fn reset(data: &Path) -> Result<(), ShipError> {
+        if Self::path(data).try_exists()? {
+            let shipped = Self::open(data)?;
+            lock(&shipped.conn)
+                .execute_batch("BEGIN IMMEDIATE; DELETE FROM shipped; DELETE FROM missing; COMMIT;")
+                .map_err(sqlite)?;
+        }
+        Ok(())
+    }
+
     fn digest(&self, name: &str) -> Result<Option<Vec<u8>>, ShipError> {
         lock(&self.conn)
             .query_row(

@@ -1174,7 +1174,15 @@ multi-shard replay and dry runs do not call the model.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `max_pause` | `"2s"` | `kronik rollback --by-replay` ([M13](../design/m13-rebase.md)): the longest the switch holds new requests, messages and timers while it waits for running turns and replays the last root inputs. If that does not fit, nothing is switched and promote fails with `PROPOSAL_STALE` (run it again). The last round reloads the index of the whole window, so long windows may need more |
+| `max_pause` | `"2s"` | `kronik rollback --by-replay` ([M13](../design/m13-rebase.md)): how long the switch can hold new requests while it drains running turns and replays the last inputs. Long windows may need more. A known failure to catch up returns `PROPOSAL_STALE` without switching. |
+
+With several shards, a participant that has voted to switch cannot safely
+resume on a timeout. At the deadline it returns `UNAVAILABLE` for requests
+it has not started. It keeps turns, timers and deliveries stopped until it
+learns the decision. Restore quorum and connectivity; check `kronik
+deployments list` and `kronik proposal status <id>` before retrying. An
+abort resumes the original state. A committed switch finishes on all
+shards, even if a leader changed or the client lost the reply.
 
 ### [foreign]
 
@@ -1900,10 +1908,8 @@ turn before it is acknowledged. The member that leads a shard runs its turns. Th
 leaderships spread over the members, and another member takes a shard over
 within a few seconds when its leader fails. Messages between actors of
 different shards arrive once, and a grant's `--rate` holds for the whole
-cluster. A cluster of more than one shard refuses state rebases and
-[deployment watches](#watching-a-deployment) (`NOT_IMPLEMENTED`);
-`--shards 1` supports both on one replicated log, for durability and
-failover without more throughput.
+cluster. A cluster of more than one shard refuses
+[deployment watches](#watching-a-deployment) (`NOT_IMPLEMENTED`).
 
 Budget for one receipt (message ID and turn position) in the receiving
 shard's state and snapshots per cross-shard message. History retention
@@ -2195,7 +2201,11 @@ own verified position and count of root inputs between that position
 and the switch. `Shard 0 gap` (`deployment.unverified_inputs` in JSON)
 is **not** the cluster total. `deployment.cluster.windows` gives all
 verified positions and `deployment.diff_hash` identifies the diff the
-policy checked. `rollback --by-replay` is unavailable with several shards.
+policy checked. For `rollback --by-replay`, approve the full cluster diff,
+including irreversible effects. Its actual starts may precede the deployment
+to include both sides of a call. A switch replaces every shard's state and
+pending messages together. New messages without a matching production turn
+run live after the switch, not during replay.
 
 Saved partial diffs still have `base.shards` (`count`, `replayed`), not
 `base.cluster`. The warning that the replay covers only shard 0 still
@@ -2212,23 +2222,13 @@ when = "has(diff.base.shards)"
 action = "require_approval"
 ```
 
-[Shipping](#shipping-to-object-storage) and `kronik restore` have shard 0
-only (#1185). The member that leads shard 0 uploads shard 0's log,
-snapshots and blobs, with the deployed code; the logs, snapshots, actor
-databases and blobs of the shards above 0 (`<data_dir>/shards/<s>/`) reach
-no bucket. A restore brings back the actors the node had before `cluster
-init` and those placed on shard 0, and none of the others. `ship` in `GET
-/v1/health` and `kronik_ship_behind_seconds` describe shard 0's shipping:
-they stay green while the other shards have no copy off the members. The
-member says so when it starts to ship, with the warning `shipping covers
-only shard 0 of the cluster's 256 shards ...` in its log. `--shards 1` is the
-one cluster whose whole history reaches the bucket. With more shards, the
-other shards' only copies are the members' own disks, so do not let the
-members fail together. Even with `--shards 1`, a failover or planned
-transfer of shard 0's leadership can leave
-[overlapping segments](#missing-or-overlapping-log-segments) in the bucket.
-Once the new leader ships, repeat the [restore drill](https://github.com/G-man3207/Kronik/wiki/Restore)
-in a separate directory and compare `kronik integrity` with the source.
+Replication does not protect against losing every member. Configure
+[shipping](#shipping-to-object-storage) to a common off-host prefix on
+**every** member. With multiple shards each leader ships its own shard.
+See [Recovering a cluster](#recovering-a-cluster) before relying on it.
+`--shards 1` keeps the single-node layout. After a leadership change check for
+[overlapping segments](#missing-or-overlapping-log-segments) in a single-shard
+bucket and repeat the [restore drill](https://github.com/G-man3207/Kronik/wiki/Restore).
 
 A message, a call or a `kronik send` for an actor of another shard goes to
 that shard's leader, which answers once its turn has committed (ADR 0173).
@@ -3744,7 +3744,53 @@ segments through it) and in `kronik doctor`, whose `ship_lag` check warns after
 10 minutes. It is normally below 20 seconds, and more while a round uploads
 large snapshots or blobs; a restart of the daemon starts it at 0. Alert on it:
 what the bucket lacks is lost with the machine. On a cluster of more than one
-shard, all three describe shard 0 only.
+shard, all three describe shard 0 only. Monitor `cluster status` instead.
+
+### Recovering a cluster
+
+This is for the loss of **all** copies of a multi-shard cluster. If a
+majority is still available, [replace the lost disk](#replacing-a-lost-disk)
+instead. Before relying on backups:
+
+1. Use the same new, empty `ship.url` on all members. A legacy bucket
+   contains only shard 0. Keep the master key separately, or keep access
+   to the KMS key. Neither a member disk nor a copy of the bucket alone
+   is a recovery plan.
+2. Check `kronik cluster status --json` for `backup.inventory_complete`
+   and `backup.shards[]`. Check each `shipped_lsn` against that shard's
+   commit index, and alert on its `age_ms` and `error`. A leader change
+   starts another upload. A missing object, a bucket that cannot be
+   checked or a different cluster does not count as complete coverage.
+   If `first_lsn` is above 1, the inventory can be intact but recovery
+   impossible: a snapshot alone cannot prove the other side of a call
+   in expired history. Run a dry run before relying on such a backup.
+3. Drill `kronik restore --from "$BUCKET" --data-dir "$EMPTY" --master-key-file "$KEY" --dry-run --json`.
+   A cluster dry run temporarily downloads and verifies **every** shard;
+   allow room for the entire restore in temporary storage. Check the
+   `cluster.shards` positions. Shipping is asynchronous: acknowledged
+   writes may be lost. There is no global LSN. A receive without its
+   send, an acknowledgement without delivery or an unfinished call
+   can move the recovery point back further. `trimmed` counts the
+   records dropped from that shard's shipped prefix. Missing causal
+   evidence or a cut that would undo an erasure stops recovery.
+
+For a real recovery, fence every old member. Restore without `--dry-run`
+into an empty data directory (only `keys/master.key` may be present).
+Do not pass `--force` or allow missing keys or blobs. If installation
+was interrupted, use another empty directory. Point the replacement's
+configuration at the restored data and key and use a **new** backup
+prefix. Run `kronik cluster init --config "$CONFIG" --shards "$COUNT" --advertise "$ADDRESS" --reason 'recover cluster'`
+with the original shard count, then `kronik serve --config "$CONFIG"`.
+Join fresh members normally. Do not copy back old member credentials,
+reuse votes or start the old cluster. Check actor state, retained histories
+and inter-shard outcomes before admitting traffic.
+
+An unacknowledged message goes out again with its original ID. The
+receiver deduplicates deliveries it remembers. A request may have
+succeeded in history that never reached the bucket. For pending work
+and its descendants, an unsafe effect with no surviving result returns
+`outcome-unknown` instead of sending, even if this would have been the
+first attempt. Reconcile with the external system before retrying.
 
 ### Restoring from the bucket
 
@@ -4704,8 +4750,8 @@ erasure removed the values that v0.6.5 had written for one subject.
   without a leader and no member exited, also when one member started on the
   new binary after the other two led every shard. A cluster cannot go back
   to v0.6.5: a call between shards
-  writes a record that v0.6.5 does not know, and a cluster's backup ships
-  shard 0 only ([#2000](https://github.com/G-man3207/Kronik/issues/2000)).
+  writes a record that v0.6.5 does not know. A backup from v0.7.0 covers
+  shard 0 only; use a new prefix for [cluster recovery](#recovering-a-cluster).
   Try the upgrade on a copy of the members first.
 
 ### Upgrading from v0.5.0

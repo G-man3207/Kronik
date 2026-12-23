@@ -7,6 +7,8 @@ package kronik.log.v1;
 import "kronik/log/v1/common.proto";
 import "kronik/log/v1/config.proto";
 import "kronik/log/v1/turn.proto";
+import "kronik/log/v1/cluster.proto";
+import "kronik/log/v1/input.proto";
 
 // Written in the new branch's log as its first record.
 message BranchCreated {
@@ -50,12 +52,27 @@ message SnapshotMarker {
 // with the state of the fork point plus those turns
 // (docs/design/m13-rebase.md section 3) and switches the code.
 message StateRebase {
-  // The rebase proposal (its fork), `r-<12 hex>`.
   string rebase_id = 1;
   oneof part {
     RebasedTurn turn = 2;
     RebaseSwitch switch = 3;
+    RebaseSwitch prepare = 4;
+    bool abort = 5;
+    RebaseDelivery delivery = 6;
   }
+}
+
+message RebaseDelivery {
+  oneof action {
+    OutboxDelivered ack = 1;
+    RebaseFinish finish = 2;
+  }
+}
+
+message RebaseFinish {
+  MessageInput input = 1;
+  ActorRef actor = 2;
+  bool committed = 3;
 }
 
 // One turn of the rebase fork's continuous history, as the fork recorded it.
@@ -75,11 +92,10 @@ message RebaseSwitch {
   uint64 first_turn_lsn = 4;
   uint64 last_turn_lsn = 5;
   uint64 turns = 6;
-  // The code from the switch on (cause ROLLBACK, rollback_of_epoch,
-  // proposal_id = rebase_id, a new epoch).
   Deployment deployment = 7;
   // The approved diff, and how many irreversible effects it lists.
   string diff_hash = 8;
   uint64 irreversible_effects = 9;
   Audit audit = 10;
+  uint64 deliveries = 11;
 }

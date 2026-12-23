@@ -897,7 +897,7 @@ fn a_first_attempt_left_open_blocks_a_message_and_a_timer_until_restart() {
                 0
             );
             assert_eq!(queued(&node, &actor), ["message@100", "timer@200"]);
-            assert!(super::lock(&node.actors)[&actor].held);
+            assert!(super::lock(&node.actors)[&actor].held.is_some());
             assert!(ran_since(&node, begin.lsn, "a").await.is_empty());
             (begin.lsn, begin.execution_id.clone())
         });

@@ -484,7 +484,7 @@ const SPECS: &[Spec] = &[
             proposal `r-...` whose diff shows the old code's state and the irreversible effects; \
             a human approves it, then `promote` switches main. A switch back requires the \
             `promote` scope. `by_replay` requires the `propose` and `pii:read` scopes instead: it \
-            replays on full data. `by_replay` is unavailable with more than one shard.",
+            replays on full data. With several shards, review every window in `proposal.cluster`.",
         mutates: true,
         dry_run: true,
         destructive: true,

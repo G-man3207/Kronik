@@ -12,6 +12,7 @@ use kronik_store::db::MailboxRow;
 
 use super::*;
 use crate::cluster::{ClusterWindow, Cut};
+use crate::diff::DiffOptions;
 use crate::index::ShardView;
 
 /// The verified window and code shared by both modes. No live dispatch capability.
@@ -212,6 +213,16 @@ struct Tree {
 type Edge = (usize, usize);
 
 impl Shard {
+    fn new(runner: Arc<Runner>) -> Self {
+        Self {
+            last: runner.setup.index.fork_lsn,
+            runner,
+            receipts: VecDeque::new(),
+            assigned: true,
+            journal: None,
+        }
+    }
+
     fn first(&self) -> Lsn {
         let queued = lock(&self.runner.queue)
             .first_key_value()
@@ -275,7 +286,80 @@ fn apply_ack(store: &Store, ack: pb::OutboxDelivered) -> Result<(), ReplayError>
     Ok(())
 }
 
+fn staged_parts(
+    turns: &[ForkTurn],
+    journal: Vec<distributed::Change>,
+) -> Result<Vec<pb::state_rebase::Part>, ReplayError> {
+    use pb::rebase_delivery::Action;
+    use pb::state_rebase::Part;
+
+    let turn = |t: &ForkTurn| {
+        Part::Turn(pb::RebasedTurn {
+            fork_lsn: t.lsn,
+            record: Some(t.record.clone()),
+        })
+    };
+    let mut parts = Vec::with_capacity(turns.len() + journal.len());
+    let mut turns = turns.iter().peekable();
+    for change in journal {
+        let action = match change.action {
+            Some(distributed::Action::Ack(ack)) => Action::Ack(ack),
+            Some(distributed::Action::Finish(f)) => Action::Finish(pb::RebaseFinish {
+                input: Some(f.input),
+                actor: Some(f.actor),
+                committed: f.committed,
+            }),
+            Some(distributed::Action::Erase(_)) => continue,
+            None => return Err(ReplayError::Host("missing replay journal action".into())),
+        };
+        while let Some(t) = turns.next_if(|t| t.lsn <= change.after) {
+            parts.push(turn(t));
+        }
+        parts.push(Part::Delivery(pb::RebaseDelivery {
+            action: Some(action),
+        }));
+    }
+    parts.extend(turns.map(turn));
+    Ok(parts)
+}
+
 impl ClusterReplay {
+    pub(crate) fn for_rebase(mut self) -> Self {
+        for setup in self.setups.iter_mut().filter_map(Arc::get_mut) {
+            setup.rebase = true;
+            setup.simulators = Arc::default();
+        }
+        self
+    }
+
+    /// Keep the scrubbed records for main before comparison masks the diff's copy.
+    pub(crate) async fn rebase(
+        &self,
+        options: &DiffOptions,
+    ) -> Result<
+        (
+            Vec<ClusterTree>,
+            Vec<ShardResult>,
+            Vec<Vec<pb::state_rebase::Part>>,
+        ),
+        ReplayError,
+    > {
+        self.check_cluster_options(options)?;
+        if !options.mode.continuous() || self.setups.iter().any(|s| !s.rebase || s.index.no_pii) {
+            return Err(ReplayError::Host(
+                "rebase requires continuous replay on unmasked histories".into(),
+            ));
+        }
+        let trees = if options.mode.isolated() {
+            self.sampled(options.sample).await?
+        } else {
+            Vec::new()
+        };
+        let mut staged = Vec::with_capacity(self.setups.len());
+        let shards = self.on_coordinator(Some(&mut staged)).await?;
+        Ok((trees, shards, staged))
+    }
+
     fn stores(&self) -> Result<Vec<Arc<Store>>, ReplayError> {
         self.setups
             .iter()
@@ -378,18 +462,15 @@ impl ClusterReplay {
                 receipts.make_contiguous().sort_unstable_by_key(|r| r.lsn);
             }
             shards.push(Shard {
-                runner,
                 receipts,
-                last: index.fork_lsn,
-                assigned: true,
-                journal: None,
+                ..Shard::new(runner)
             });
         }
         shards
     }
 
-    fn prepare(&self, stores: &[Arc<Store>]) -> Result<Vec<Send>, ReplayError> {
-        for (i, store) in stores.iter().enumerate() {
+    fn prepare(&self, shards: &mut [Shard]) -> Result<Vec<Send>, ReplayError> {
+        for (i, shard) in shards.iter_mut().enumerate() {
             let unacked: BTreeSet<_> = self
                 .start
                 .unacknowledged
@@ -398,27 +479,21 @@ impl ClusterReplay {
                 .map(|(_, id)| id.as_str())
                 .collect();
             if !unacked.is_empty() {
-                let mailbox = store.db().mailbox()?;
+                let mailbox = shard.runner.store.db().mailbox()?;
                 for row in mailbox {
                     if unacked.contains(row.message_id.as_str()) {
-                        apply_ack(
-                            store,
-                            pb::OutboxDelivered {
-                                shard: self.routing.owner(&row.to),
-                                message_ids: vec![row.message_id],
-                            },
-                        )?;
+                        shard.ack(self.routing.owner(&row.to), row.message_id)?;
                     }
                 }
             }
         }
-        self.inherited(stores)
+        self.inherited(shards)
     }
 
     async fn cumulative(
         &self,
         shards: &mut [Shard],
-        stores: &[Arc<Store>],
+        mut sends: Vec<Send>,
     ) -> Result<Option<Edge>, ReplayError> {
         for (i, shard) in shards.iter_mut().enumerate() {
             if !shard.assigned {
@@ -432,27 +507,43 @@ impl ClusterReplay {
             }
             shard.runner.queue_pending()?;
         }
-        let mut sends = self.prepare(stores)?;
         sends.retain(|s| shards[s.order.1 as usize].assigned);
         self.run(shards, sends).await
     }
 
     /// Run all roots against cumulative fork state.
     pub async fn continuous(&self) -> Result<Vec<ShardResult>, ReplayError> {
+        self.on_coordinator(None).await
+    }
+
+    async fn on_coordinator(
+        &self,
+        mut staged: Option<&mut Vec<Vec<pb::state_rebase::Part>>>,
+    ) -> Result<Vec<ShardResult>, ReplayError> {
         let stores = self.stores()?;
         let mut shards = self.shards(&stores, None);
-        self.cumulative(&mut shards, &stores).await?;
-        Ok(shards
-            .into_iter()
-            .enumerate()
-            .map(|(i, s)| ShardResult {
+        if staged.is_some() {
+            for shard in &mut shards {
+                shard.journal = Some(Vec::new());
+            }
+        }
+        let sends = self.prepare(&mut shards)?;
+        self.cumulative(&mut shards, sends).await?;
+        let mut results = Vec::with_capacity(shards.len());
+        for (i, s) in shards.into_iter().enumerate() {
+            let turns = std::mem::take(&mut *lock(&s.runner.turns));
+            if let (Some(staged), Some(journal)) = (&mut staged, s.journal) {
+                staged.push(staged_parts(&turns, journal)?);
+            }
+            results.push(ShardResult {
                 shard: i as u32,
                 index: s.runner.setup.index.clone(),
                 store: s.runner.store.clone(),
-                turns: std::mem::take(&mut *lock(&s.runner.turns)),
+                turns,
                 skipped: std::mem::take(&mut *lock(&s.runner.skipped)),
-            })
-            .collect())
+            });
+        }
+        Ok(results)
     }
 
     fn trees(
@@ -468,6 +559,7 @@ impl ClusterReplay {
                 .collect::<BTreeSet<_>>()
         });
         let mut trees = BTreeMap::<(u64, String), Tree>::new();
+        let mut shards = Vec::with_capacity(stores.len());
         for (i, setup) in self.setups.iter().enumerate() {
             let index = &setup.index;
             for r in &index.roots {
@@ -500,8 +592,9 @@ impl ClusterReplay {
                         .push((i, order, p));
                 }
             }
+            shards.push(Shard::new(runner));
         }
-        for send in self.inherited(stores)? {
+        for send in self.inherited(&mut shards)? {
             trees
                 .entry((0, send.pending.key.root.clone()))
                 .or_default()
@@ -601,7 +694,7 @@ impl ClusterReplay {
         let mut steps = 0u8;
         loop {
             steps = steps.wrapping_add(1);
-            if steps == 0 {
+            if steps == 0 || self.setups[0].rebase {
                 tokio::task::yield_now().await;
             }
             for send in sends.drain(..) {
@@ -755,7 +848,7 @@ impl ClusterReplay {
         &self,
         shards: &[Shard],
         from: usize,
-        p: Pending,
+        mut p: Pending,
         [kind, sequence]: [u64; 2],
     ) -> Result<(), ReplayError> {
         let i = self.routing.owner(&p.actor) as usize;
@@ -770,6 +863,9 @@ impl ClusterReplay {
             }
             vec![at]
         } else {
+            if runner.setup.rebase && kind == 1 {
+                return Ok(());
+            }
             let positions = &self.positions[i];
             let at = positions
                 .get(positions.partition_point(|&(t, _)| t <= time))
@@ -782,11 +878,15 @@ impl ClusterReplay {
             vec![at, u64::MAX, time, kind, sequence]
         };
         if i != from
-            && let Some(pb::input::Kind::Message(m)) = &p.input.kind
-            && let Some(msg) = &m.msg
+            && let Some(pb::input::Kind::Message(m)) = &mut p.input.kind
         {
-            for blob in &msg.blobs {
-                self.copy_blob(from, i, blob).await?;
+            if runner.setup.rebase && m.source() == pb::MessageSource::Call {
+                m.remote_call = true;
+            }
+            if let Some(msg) = &m.msg {
+                for blob in &msg.blobs {
+                    self.copy_blob(from, i, blob).await?;
+                }
             }
         }
         runner.push(order, p);

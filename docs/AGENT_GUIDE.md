@@ -323,7 +323,8 @@ gets `SCOPE_MISSING` and a human creates it): a rebase proposal `r-...` whose di
 the effects that cannot be undone; it needs a human's approval, then
 `promote`. `mode` and `threads` are arguments of that replay only: without
 `by_replay: true` they are refused with `BAD_REQUEST`, and nothing switches.
-`by_replay: true` is refused on a cluster of more than one shard.
+On a cluster review all of `proposal.cluster.windows`. After `UNAVAILABLE`
+at the switch, check the deployment before retrying: it may have committed.
 
 ## Large bodies and blobs
 

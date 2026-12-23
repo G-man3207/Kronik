@@ -4,6 +4,7 @@
 
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -118,6 +119,18 @@ impl ClusterLink for Link {
 
     fn barrier_epoch(&self) -> u64 {
         self.barrier.load(Ordering::SeqCst)
+    }
+
+    fn rebase(
+        &self,
+        cmd: kronik_sched::RebaseCommand,
+    ) -> BoxFuture<'static, Result<bool, ApiError>> {
+        let node = self.node(cmd.shard);
+        Box::pin(async move {
+            let node = node?;
+            node.receive_rebase(cmd, node.local_operator_authority()?)
+                .await
+        })
     }
 
     fn run(
@@ -277,7 +290,7 @@ impl Two {
         hold: Option<TestHold>,
         replication: Option<kronik_log::Replicated>,
     ) -> Two {
-        Two::try_start_holding(dir, segment_max_bytes, hold, replication)
+        Two::try_start_holding(dir, segment_max_bytes, hold, replication, Arc::default())
             .await
             .unwrap()
     }
@@ -285,20 +298,22 @@ impl Two {
     /// Both nodes on a directory that has served, or why one did not start:
     /// shard 0's starts first, and stays started only with shard 1's.
     pub async fn try_start(dir: &Path) -> Result<Two, kronik_sched::StartError> {
-        Two::try_start_holding(dir, None, None, None).await
+        Two::try_start_holding(dir, None, None, None, Arc::default()).await
     }
 
-    async fn try_start_holding(
+    pub async fn try_start_holding(
         dir: &Path,
         segment_max_bytes: Option<u64>,
         hold: Option<TestHold>,
         replication: Option<kronik_log::Replicated>,
+        recovery_roots: Arc<BTreeSet<String>>,
     ) -> Result<Two, kronik_sched::StartError> {
         let link = Arc::new(Link::default());
         let keystore = Arc::new(KeystoreSlot::default());
         let config = NodeConfig {
             concurrency: 4,
             segment_max_bytes,
+            recovery_roots,
             cluster: Some(kronik_sched::Cluster {
                 link: link.clone(),
                 code: kronik_sched::shared_code(dir, 4).unwrap(),

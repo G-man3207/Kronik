@@ -14,7 +14,8 @@ use kronik_core::env::{BoxFuture, Env};
 use kronik_core::error::{ApiError, ErrorCode};
 use kronik_core::ids::{ActorRef, Lsn, shard_of};
 use kronik_log::LogReader;
-use kronik_sched::snapshots;
+use kronik_privacy::sealer::Sealer;
+use kronik_proto::{Record, log::v1 as pb};
 use kronik_store::Store;
 use kronik_store::db::MailboxRow;
 use serde::{Deserialize, Serialize};
@@ -23,7 +24,7 @@ use crate::ProductionIndex;
 use crate::privacy::ForkPrivacy;
 use crate::proposal::internal;
 use crate::replay::{advance, cursor};
-use plan::Plan;
+use plan::{Plan, Source};
 
 const FILE: &str = "cluster-window.json";
 const SCHEMA: u32 = 2;
@@ -71,6 +72,8 @@ pub enum Point {
 pub enum Start {
     Window(u64),
     At(Point),
+    /// Just before the local copy of this deployment on every shard.
+    BeforeDeployment(u64),
 }
 
 /// State between turns. Only `pending` should be dispatched; a receiver
@@ -81,6 +84,14 @@ pub struct Cut {
     pub shortened: bool,
     pub pending: Vec<(u32, MailboxRow)>,
     pub unacknowledged: Vec<(u32, String)>,
+}
+
+#[derive(Debug)]
+pub struct RecoveryCut {
+    pub positions: Vec<Lsn>,
+    pub roots: BTreeSet<String>,
+    pub barrier: Option<pb::ClusterBarrier>,
+    pub deployments: Vec<(Lsn, pb::Deployment)>,
 }
 
 #[derive(Clone, Copy)]
@@ -121,6 +132,21 @@ pub struct Saved {
 struct Boundary {
     positions: Vec<Lsn>,
     shortened: bool,
+}
+
+impl Boundary {
+    fn check(&self, shard: usize, store: &Store, epoch: u64) -> Result<(), ApiError> {
+        let db = store.db();
+        if store.applied.get() != self.positions[shard]
+            || db.config_epoch().map_err(internal)? != epoch
+            || !db.open_turns().map_err(internal)?.is_empty()
+        {
+            return Err(unavailable(format!(
+                "shard {shard}: inconsistent replay boundary"
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl Saved {
@@ -172,6 +198,56 @@ impl ClusterWindow {
         let bytes = serde_json::to_vec(&self.saved).map_err(internal)?;
         crate::write_atomic(&dir.join(FILE), &bytes).map_err(internal)
     }
+
+    fn check_deployment(&self, epoch: u64) -> Result<(), ApiError> {
+        let first = &self.shards[0];
+        let before = first.config_records(first.fork_lsn);
+        let deployed = deployment(first, epoch)?;
+        for kind in deployed {
+            if !before.iter().rev().any(|(_, r)| {
+                matches!(r, Record::Deployment(d) if d.kinds.iter().any(|k| k.kind == kind.kind))
+            }) {
+                return Err(invalid(format!(
+                    "kind {:?} did not exist before deployment {epoch}",
+                    kind.kind
+                )));
+            }
+        }
+        for (i, index) in self.shards.iter().enumerate().skip(1) {
+            let config = index.config_records(index.fork_lsn);
+            let same = before.len() == config.len()
+                && before
+                    .iter()
+                    .zip(&config)
+                    .all(|((_, a), (_, b))| match (a, b) {
+                        (Record::Deployment(a), Record::Deployment(b)) => {
+                            a.epoch == b.epoch && a.kinds == b.kinds
+                        }
+                        _ => a == b,
+                    });
+            if !same || deployment(index, epoch)? != deployed {
+                return Err(invalid(format!(
+                    "shard {i}: inconsistent code or configuration at deployment {epoch}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn deployment(
+    index: &ProductionIndex,
+    epoch: u64,
+) -> Result<&[kronik_proto::log::v1::KindVersion], ApiError> {
+    index
+        .records
+        .iter()
+        .rev()
+        .find_map(|c| match &c.record {
+            Record::Deployment(d) if d.epoch == epoch => Some(d.kinds.as_slice()),
+            _ => None,
+        })
+        .ok_or_else(|| invalid(format!("missing deployment {epoch}")))
 }
 
 pub(crate) fn privacy_stamp(privacy: &ForkPrivacy) -> Result<blake3::Hash, ApiError> {
@@ -197,6 +273,76 @@ fn unavailable(message: impl Into<String>) -> ApiError {
 
 fn invalid(message: impl Into<String>) -> ApiError {
     ApiError::new(ErrorCode::BadRequest, message)
+}
+
+pub async fn recovery_cut(
+    env: &Env,
+    data: &Path,
+    cluster_id: &str,
+    pinned: &BTreeSet<ActorRef>,
+    heads: &[Lsn],
+    sealer: Arc<Sealer>,
+) -> Result<RecoveryCut, ApiError> {
+    let history = ClusterHistory {
+        env,
+        data,
+        cluster_id,
+        shards: u32::try_from(heads.len()).map_err(internal)?,
+        pinned,
+        history: Duration::from_millis(u64::MAX),
+        privacy: &ForkPrivacy {
+            sealer,
+            no_pii: false,
+        },
+        committed: &|shard| heads.get(shard as usize).copied(),
+    };
+    let plan = Plan::read(&history, Source::Backup).await?;
+    let end = plan.end(Point::Head)?;
+    let mut epoch = 0;
+    let mut lsns = Vec::new();
+    let mut deployments = Vec::new();
+    let mut roots = BTreeSet::new();
+    for (i, &pos) in end.positions.iter().enumerate() {
+        if pos < plan.erasure(i) {
+            return Err(unavailable(format!(
+                "shard {i}: recovery cut at {pos} predates erasure at {}",
+                plan.erasure(i)
+            )));
+        }
+        let data = history.data_at(i as u32);
+        let index = history.index(&data, i, pos, pos, &plan).await?;
+        let store = cursor(&index).map_err(internal)?;
+        advance(&store, &index, pos).map_err(internal)?;
+        if i == 0 {
+            let db = store.db();
+            epoch = db.config_epoch().map_err(internal)?;
+            deployments = db.deployments().map_err(internal)?;
+        }
+        end.check(i, &store, epoch)?;
+        let db = store.db();
+        if epoch > 0 {
+            let lsn = db
+                .epoch_lsn(epoch)
+                .map_err(internal)?
+                .filter(|&lsn| (1..=pos).contains(&lsn))
+                .ok_or_else(|| {
+                    unavailable(format!("shard {i}: missing configuration epoch {epoch}"))
+                })?;
+            lsns.push(lsn);
+        }
+        db.collect_pending_roots(&mut roots, |id| !plan.consumed(i, id, &end))
+            .map_err(internal)?;
+    }
+    Ok(RecoveryCut {
+        positions: end.positions,
+        roots,
+        barrier: (epoch > 0).then(|| pb::ClusterBarrier {
+            epoch,
+            source_lsn: lsns[0],
+            lsns,
+        }),
+        deployments,
+    })
 }
 
 impl ClusterHistory<'_> {
@@ -230,9 +376,9 @@ impl ClusterHistory<'_> {
     }
 
     /// Sample committed heads once, then close both bounds under dependencies.
-    pub async fn capture(&self, start: Start, to: Point) -> Result<ClusterWindow, ApiError> {
-        let plan = Plan::read(self).await?;
-        let (start, end) = plan.select(start, to)?;
+    pub async fn capture(&self, requested: Start, to: Point) -> Result<ClusterWindow, ApiError> {
+        let plan = Plan::read(self, Source::Member).await?;
+        let (start, end) = plan.select(requested, to)?;
         let saved = Saved {
             schema: SCHEMA,
             cluster_id: self.cluster_id.into(),
@@ -242,7 +388,11 @@ impl ClusterHistory<'_> {
             end,
             history_hash: String::new(),
         };
-        self.load(saved, &plan).await
+        let window = self.load(saved, &plan).await?;
+        if let Start::BeforeDeployment(epoch) = requested {
+            window.check_deployment(epoch)?;
+        }
+        Ok(window)
     }
 
     /// Rebuild exactly the saved interval, even if all leaders and heads moved.
@@ -271,7 +421,7 @@ impl ClusterHistory<'_> {
         {
             return Err(invalid("incompatible cluster replay window"));
         }
-        let plan = Plan::read(self).await?;
+        let plan = Plan::read(self, Source::Member).await?;
         plan.verify(&saved.start, &saved.end)?;
         let window = self.load(saved, &plan).await?;
         let Some(to) = to else { return Ok(window) };
@@ -289,9 +439,35 @@ impl ClusterHistory<'_> {
 
     /// How far the heads are ahead of `saved`'s end, as `Plan::gap` measures it.
     pub(crate) async fn gap(&self, saved: &Saved) -> Result<Option<(u32, u64)>, ApiError> {
-        let plan = Plan::read(self).await?;
+        let plan = Plan::read(self, Source::Member).await?;
         plan.verify(&saved.start, &saved.end)?;
         plan.gap(&saved.end)
+    }
+
+    async fn index(
+        &self,
+        data: &Path,
+        shard: usize,
+        from: Lsn,
+        to: Lsn,
+        plan: &Plan,
+    ) -> Result<ProductionIndex, ApiError> {
+        let base = crate::pick_base(data, "main", from, false, plan.rebase(shard))?;
+        if base.as_ref().is_some_and(|b| b.lsn < plan.erasure(shard)) {
+            return Err(unavailable(format!(
+                "shard {shard}: snapshot predates erasure"
+            )));
+        }
+        let mut index = ProductionIndex::load_from(&self.reader(data), base, from, to)
+            .await
+            .map_err(internal)?;
+        if index.first_lsn() - 1 + index.records.len() as u64 != to {
+            return Err(unavailable(format!(
+                "shard {shard}: log does not reach {to}"
+            )));
+        }
+        index.sealer = self.privacy.sealer.clone();
+        Ok(index)
     }
 
     async fn load(&self, mut saved: Saved, plan: &Plan) -> Result<ClusterWindow, ApiError> {
@@ -306,23 +482,8 @@ impl ClusterHistory<'_> {
             let from = saved.start.positions[i];
             let to = saved.end.positions[i];
             let data = self.data_at(shard);
-            let rebase = snapshots::last_rebase_at(&data, "main").map_err(internal)?;
-            let base = crate::pick_base(&data, "main", from, false, rebase)?;
-            if base.as_ref().is_some_and(|b| b.lsn < plan.erasure(i)) {
-                return Err(unavailable(format!(
-                    "shard {shard}: snapshot predates erasure"
-                )));
-            }
-            let mut index = ProductionIndex::load_from(&self.reader(&data), base, from, to)
-                .await
-                .map_err(internal)?;
-            if index.first_lsn() - 1 + index.records.len() as u64 != to {
-                return Err(unavailable(format!(
-                    "shard {shard}: log does not reach {to}"
-                )));
-            }
+            let mut index = self.index(&data, i, from, to, plan).await?;
             assets::check(self.env, &data, &mut index, self.privacy).await?;
-            index.sealer = self.privacy.sealer.clone();
             let store = cursor(&index).map_err(internal)?;
             advance(&store, &index, from).map_err(internal)?;
             hash.update(saved.state_hash(&store).map_err(internal)?.as_bytes());
@@ -368,14 +529,7 @@ impl ClusterHistory<'_> {
             unacknowledged: Vec::new(),
         };
         for (i, store) in stores.iter().enumerate() {
-            if store.applied.get() != cut.positions[i]
-                || store.db().config_epoch().map_err(internal)? != cut.epoch
-                || !store.db().open_turns().map_err(internal)?.is_empty()
-            {
-                return Err(unavailable(format!(
-                    "shard {i}: inconsistent replay boundary"
-                )));
-            }
+            bound.check(i, store, cut.epoch)?;
             let mailbox = store.db().mailbox().map_err(internal)?;
             for mut row in mailbox {
                 if plan.consumed(i, &row.message_id, bound) {

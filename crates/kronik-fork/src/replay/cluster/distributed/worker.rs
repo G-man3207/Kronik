@@ -194,11 +194,12 @@ impl ClusterReplay {
     async fn execute_shards(&self, assigned: &[u32], reply: &mut Reply) -> Result<(), ReplayError> {
         let stores = self.stores()?;
         let mut shards = self.shards(&stores, None);
+        let sends = self.prepare(&mut shards)?;
         for (i, shard) in shards.iter_mut().enumerate() {
             shard.assigned = assigned.binary_search(&(i as u32)).is_ok();
             shard.journal = shard.assigned.then(Vec::new);
         }
-        if let Some((from, to)) = self.cumulative(&mut shards, &stores).await? {
+        if let Some((from, to)) = self.cumulative(&mut shards, sends).await? {
             reply.dependency = Some(Dependency {
                 from: from as u32,
                 to: to as u32,

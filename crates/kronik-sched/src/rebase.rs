@@ -20,6 +20,10 @@ use crate::erasure::Born;
 use crate::node::Node;
 use crate::node::{internal, store_err};
 
+mod cluster;
+pub(crate) use cluster::{Fence, undecided};
+pub use cluster::{RebaseCommand, RebaseOp, RebaseStage};
+
 /// What staging the fork turn `record` of rebase `id` writes to main's log,
 /// at most (review N13-2): the turn wrapped in its StateRebase
 /// record (the id, the fork LSN and two message headers), the log frame (17
@@ -303,15 +307,11 @@ impl Node {
     async fn import_rebase_blobs(
         &self,
         id: &str,
-        turns: &[(Lsn, pb::TurnRecord, Born)],
+        refs: Vec<&pb::BlobRef>,
     ) -> Result<Option<kronik_blob::Lease>, ApiError> {
         let Some(store) = self.blob_store().cloned() else {
             return Ok(None);
         };
-        let mut refs = Vec::new();
-        for (_, turn, _) in turns {
-            kronik_proto::blobs::turn(turn, &mut refs);
-        }
         if refs.is_empty() {
             return Ok(None);
         }
@@ -380,6 +380,9 @@ impl Node {
         pause: Option<&crate::gate::Drain>,
         authority: AuthLease,
     ) -> Result<(), ApiError> {
+        if self.cluster_shards().is_some() {
+            return Err(stale("local staging cannot replace a cluster's state"));
+        }
         authority.check()?;
         // Under the rebase pause the deploy lock is the pause's.
         let _guard = match pause {
@@ -418,7 +421,11 @@ impl Node {
         // The rebased turns' blobs become main's before any record that
         // references them is appended (M25 §4.3), and stay leased until the
         // records are applied, which the appends below wait for.
-        let _blobs = self.import_rebase_blobs(id, &turns).await?;
+        let mut refs = Vec::new();
+        for (_, turn, _) in &turns {
+            kronik_proto::blobs::turn(turn, &mut refs);
+        }
+        let _blobs = self.import_rebase_blobs(id, refs).await?;
         let records = turns.into_iter().map(|(fork_lsn, record, born)| {
             (
                 Record::StateRebase(pb::StateRebase {
@@ -554,6 +561,9 @@ impl Node {
         audit: pb::Audit,
         authority: AuthLease,
     ) -> Result<(u64, Lsn), ApiError> {
+        if self.cluster_shards().is_some() {
+            return Err(stale("a local switch cannot replace a cluster's state"));
+        }
         authority.check()?;
         // The pause holds the deploy lock (lock order: deploy lock, drain,
         // switch gate).

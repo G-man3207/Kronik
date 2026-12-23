@@ -27,7 +27,7 @@ pub const SHARD_0: GroupId = 0;
 /// The LSN through which `<data>/cluster/members` covers shard 0's log,
 /// kept apart from the book so a commit that does not change the book does
 /// not rewrite it (#1175).
-const COVERAGE_FILE: &str = "members-lsn";
+pub const COVERAGE_FILE: &str = "members-lsn";
 const COVERAGE_MAGIC: [u8; 4] = *b"KMLS";
 const COVERAGE_VERSION: u32 = 1;
 const COVERAGE_LEN: usize = 20;
@@ -63,6 +63,7 @@ pub struct MemberConfig {
     pub dir: PathBuf,
     /// The cluster's number of shards (`ClusterShards`).
     pub shards: u32,
+    pub recovered_through: Option<Lsn>,
     /// One Raft tick. Elections time out after 10 to 20.
     pub tick: Duration,
     /// Shard `s`'s log and prerequisites.
@@ -177,15 +178,11 @@ impl Book {
         if (self.barrier.as_ref()).is_some_and(|old| old.epoch >= barrier.epoch) {
             return;
         }
-        let mut latest = BTreeMap::new();
-        for (lsn, record) in &self.configs {
-            if let Record::Deployment(d) = record {
-                for version in &d.kinds {
-                    latest.insert(version.kind.as_str(), *lsn);
-                }
-            }
-        }
-        let routed: BTreeSet<Lsn> = latest.into_values().collect();
+        let routed = routed_deployments(
+            self.configs
+                .iter()
+                .filter_map(|(&lsn, r)| Some((lsn, deployment(r)?))),
+        );
         self.configs.retain(|lsn, r| {
             routed.contains(lsn) || config_epoch(r).is_some_and(|e| e > barrier.epoch)
         });
@@ -288,10 +285,22 @@ fn record_writes_book(record: &Record) -> bool {
     }
 }
 
+fn deployment(record: &Record) -> Option<&pb::Deployment> {
+    match record {
+        Record::Deployment(d) => Some(d),
+        _ => record
+            .rebase_switch()?
+            .1
+            .deployment
+            .as_ref()
+            .filter(|d| !d.verified_shards.is_empty()),
+    }
+}
+
 /// The epoch of a configuration record the other shards copy from shard 0.
 pub fn config_epoch(record: &Record) -> Option<u64> {
     match record {
-        Record::Deployment(d) => Some(d.epoch),
+        Record::Deployment(_) | Record::StateRebase(_) => deployment(record).map(|d| d.epoch),
         Record::Grant(g) => Some(g.epoch),
         Record::Limits(l) => Some(l.epoch),
         Record::Policy(p) => Some(p.epoch),
@@ -327,11 +336,23 @@ pub fn check_audit(audit: &pb::Audit) -> Result<(), String> {
     Ok(())
 }
 
+fn routed_deployments<'a>(
+    records: impl Iterator<Item = (Lsn, &'a pb::Deployment)>,
+) -> BTreeSet<Lsn> {
+    let mut latest = BTreeMap::new();
+    for (lsn, d) in records {
+        for version in &d.kinds {
+            latest.insert(version.kind.as_str(), lsn);
+        }
+    }
+    latest.into_values().collect()
+}
+
 /// Routes of the latest deployment of each kind, in kind order.
 fn routes_of<'a>(records: impl IntoIterator<Item = &'a Record>) -> Vec<(String, String)> {
     let mut kinds: BTreeMap<&str, &[pb::Route]> = BTreeMap::new();
     for record in records {
-        let Record::Deployment(d) = record else {
+        let Some(d) = deployment(record) else {
             continue;
         };
         for version in &d.kinds {
@@ -447,6 +468,11 @@ impl Member {
         net: Arc<dyn Network>,
     ) -> Result<Arc<Member>, String> {
         let file = load_book(env, &cfg.dir.join("members")).await?;
+        if let Some(through) = cfg.recovered_through
+            && (file.applied < through || file.shards != cfg.shards || file.members.is_empty())
+        {
+            return Err("STORAGE_CORRUPT: missing or stale recovered membership book".into());
+        }
         let covered = covered_through(env, &cfg.dir, file.applied).await?;
         for m in file
             .members
@@ -1701,6 +1727,73 @@ pub fn initial_book(
     .encode_to_vec()
 }
 
+pub fn recovery_book(
+    positions: &[Lsn],
+    pinned: &BTreeSet<ActorRef>,
+    barrier: Option<pb::ClusterBarrier>,
+    deployments: &[(Lsn, pb::Deployment)],
+) -> Result<Vec<u8>, String> {
+    let Some(&applied) = positions.first() else {
+        return Err("recovery needs a shard map".into());
+    };
+    let epoch = barrier.as_ref().map_or(0, |b| b.epoch);
+    for (lsn, deployment) in deployments {
+        if *lsn > applied || deployment.epoch > epoch {
+            return Err("deployment beyond the recovered configuration".into());
+        }
+    }
+    if let Some(b) = &barrier
+        && (b.epoch == 0
+            || b.lsns.len() != positions.len()
+            || b.source_lsn != b.lsns[0]
+            || b.lsns.iter().zip(positions).any(|(l, p)| *l == 0 || l > p))
+    {
+        return Err("barrier beyond the recovered shard positions".into());
+    }
+    let routed = routed_deployments(deployments.iter().map(|(lsn, d)| (*lsn, d)));
+    Ok(BookFile {
+        applied,
+        shards: positions.len() as u32,
+        pinned: pinned.iter().map(ActorRef::to_pb).collect(),
+        barrier,
+        configs: deployments
+            .iter()
+            .filter(|(lsn, _)| routed.contains(lsn))
+            .map(|(lsn, d)| ConfigEntry {
+                lsn: *lsn,
+                kind: u32::from(kronik_proto::kind::DEPLOYMENT),
+                record: if d.cause() == pb::DeploymentCause::Rollback
+                    && !d.verified_shards.is_empty()
+                {
+                    let mut route = d.clone();
+                    route.verified_shards.clear();
+                    route.encode_to_vec()
+                } else {
+                    d.encode_to_vec()
+                },
+            })
+            .collect(),
+        ..Default::default()
+    }
+    .encode_to_vec())
+}
+
+pub fn recovered_members(
+    seed: &[u8],
+    positions: &[Lsn],
+    members: Vec<pb::ClusterMember>,
+) -> Result<Vec<u8>, String> {
+    let mut file = BookFile::decode(seed).map_err(|e| format!("recovery book: {e}"))?;
+    if !file.members.is_empty()
+        || file.shards as usize != positions.len()
+        || positions.first() != Some(&file.applied)
+    {
+        return Err("recovery book does not match the shard map".into());
+    }
+    file.members = members;
+    Ok(file.encode_to_vec())
+}
+
 /// The pinned actors that a `members` file holds, for an offline command
 /// that asks which shard an actor is on.
 pub fn pinned_in(book: &[u8]) -> Result<Vec<pb::ActorRef>, String> {
@@ -2421,6 +2514,7 @@ mod tests {
             id,
             dir: dir.to_owned(),
             shards,
+            recovered_through: None,
             tick,
             shard: Arc::new(move |s| ShardSetup {
                 log: LogConfig::new(
@@ -2514,6 +2608,102 @@ mod tests {
         let commit = member.meta().commit();
         member.read_through(commit).await;
         saved_through(dir, commit).await;
+    }
+
+    #[test]
+    fn a_recovered_route_from_a_rebase_does_not_require_another_switch() {
+        let Record::Deployment(mut d) = deployed(3, "room", &[("GET", "/rooms")]) else {
+            unreachable!()
+        };
+        d.cause = pb::DeploymentCause::Rollback as i32;
+        d.verified_shards = vec![3, 5];
+        d.verified_through_lsn = 3;
+        let barrier = pb::ClusterBarrier {
+            source_lsn: 6,
+            lsns: vec![6, 8],
+            epoch: 3,
+        };
+        let seed = recovery_book(&[6, 8], &BTreeSet::new(), Some(barrier), &[(6, d)]).unwrap();
+        let book = Book::from_file(BookFile::decode(seed.as_slice()).unwrap()).unwrap();
+        assert_eq!(
+            routes_of(book.configs.values()),
+            [("GET".into(), "/rooms".into())]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_recovered_group_never_replays_source_voters_on_a_fresh_learner() {
+        let env = Env::real(tokio::runtime::Handle::current());
+        let one = tempfile::tempdir().unwrap();
+        let two = tempfile::tempdir().unwrap();
+        let tick = Duration::from_millis(20);
+        let mut cfg = member_config(8, one.path(), 2, tick, None);
+        cfg.recovered_through = Some(3);
+        write_states(&env, one.path(), &[8], 2).await;
+        let (mut replica, _) = kronik_log::Replica::open(&env, (cfg.shard)(0).log)
+            .await
+            .unwrap();
+        let Record::Deployment(d) = deployment("room", &[("GET", "/rooms")]) else {
+            unreachable!()
+        };
+        for record in [
+            Record::Deployment(d.clone()),
+            Record::ClusterMeta(pb::ClusterMeta {
+                change: Some(pb::cluster_meta::Change::Member(member(17, false))),
+            }),
+            Record::ClusterConfig(pb::ClusterConfig {
+                voters: vec![17],
+                learners: vec![],
+            }),
+        ] {
+            replica.append_record(&record).await.unwrap();
+        }
+        drop(replica);
+        let positions = [3, 1];
+        let pinned = BTreeSet::from([ActorRef::new("room", "lobby").unwrap()]);
+        let barrier = pb::ClusterBarrier {
+            source_lsn: 1,
+            lsns: vec![1, 1],
+            epoch: 1,
+        };
+        let seed = recovery_book(&positions, &pinned, Some(barrier.clone()), &[(1, d)]).unwrap();
+        let install = |dir: &std::path::Path, ids: &[NodeId]| {
+            let members = ids.iter().map(|&id| member(id, false)).collect();
+            let bytes = recovered_members(&seed, &positions, members).unwrap();
+            std::fs::write(dir.join("members"), bytes).unwrap();
+        };
+        install(one.path(), &[8]);
+        let (out, back) = (Link::new(8), Link::new(9));
+        let leader = Member::start(&env, cfg, out.clone()).await.unwrap();
+        leader.meta().wait_for(|s| s.ready).await;
+        assert_eq!(
+            leader.add("nine:7480".into(), String::new(), None).await,
+            Ok(9)
+        );
+        let mut cfg = member_config(9, two.path(), 2, tick, None);
+        cfg.recovered_through = Some(3);
+        install(two.path(), &[8, 9]);
+        let learner = Member::start(&env, cfg, back.clone()).await.unwrap();
+        back.connect(&leader);
+        out.connect(&learner);
+        env.timeout(Duration::from_secs(5), async {
+            learner
+                .meta()
+                .wait_for(|s| {
+                    s.membership == Membership::voters([8, 9]) && s.commit >= s.membership_index
+                })
+                .await;
+            settled(&leader, one.path()).await;
+            settled(&learner, two.path()).await;
+        })
+        .await
+        .unwrap();
+        for m in [leader, learner] {
+            assert_eq!(m.members().into_keys().collect::<Vec<_>>(), [8, 9]);
+            assert_eq!(m.barrier(), Some(barrier.clone()));
+            assert_eq!(m.routes(), vec![("GET".into(), "/rooms".into())]);
+            assert_eq!(current_book(&m.book).pinned, pinned);
+        }
     }
 
     /// A member that installs a snapshot of shard 0 takes the leader's book
