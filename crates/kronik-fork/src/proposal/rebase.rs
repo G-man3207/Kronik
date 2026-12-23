@@ -250,7 +250,7 @@ impl Proposals {
 
     /// Writes the fork's continuous turns not yet in main's log, each after
     /// it is in the fork's own log (a resume compares against that, H3).
-    async fn stage(
+    pub(super) async fn stage(
         &self,
         id: &str,
         live: &mut Live,
@@ -261,25 +261,26 @@ impl Proposals {
     ) -> Result<(), ApiError> {
         self.write_log(id, live).await?;
         self.check_newest(rolled_back_epoch)?;
-        let staged = self.node.rebase_staged_to(id).unwrap_or(0);
-        let turns: Vec<(Lsn, pb::TurnRecord, Born)> = live
-            .continuous
-            .as_ref()
-            .map(Continuous::turns)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|t| t.lsn > staged)
-            .map(|t| {
-                let born = self.fork_born(&t);
-                (t.lsn, t.record, born)
-            })
-            .collect();
-        for batch in turns.chunks(512) {
+        let Some(c) = &live.continuous else {
+            return Ok(());
+        };
+        let mut staged = self.node.rebase_staged_to(id).unwrap_or(0);
+        loop {
+            let batch = c.with_turns_after(staged, |turns| {
+                turns
+                    .iter()
+                    .take(512)
+                    .map(|t| (t.lsn, t.record.clone(), self.fork_born(t)))
+                    .collect::<Vec<_>>()
+            });
+            let Some((last, ..)) = batch.last() else {
+                return Ok(());
+            };
+            staged = *last;
             self.node
-                .rebase_stage(id, batch.to_vec(), not_after, pause, authority.clone())
+                .rebase_stage(id, batch, not_after, pause, authority.clone())
                 .await?;
         }
-        Ok(())
     }
 
     /// The highest fork LSN of rebase `id`'s turns in main's log (0: none).
@@ -325,6 +326,39 @@ impl Proposals {
             .await
             .map_err(internal)?;
         Ok(out)
+    }
+
+    pub(super) fn matches_staged(
+        &self,
+        live: &Live,
+        staged: Lsn,
+        logged: Vec<(Lsn, pb::TurnRecord)>,
+    ) -> bool {
+        let Some(c) = &live.continuous else {
+            return logged.is_empty();
+        };
+        let same_lsns = c.with_turns(|turns| {
+            turns
+                .iter()
+                .take_while(|t| t.lsn <= staged)
+                .map(|t| t.lsn)
+                .eq(logged.iter().map(|(lsn, _)| *lsn))
+        });
+        if !same_lsns {
+            return false;
+        }
+        for (i, (_, before)) in logged.into_iter().enumerate() {
+            let fresh = c.with_turns(|turns| {
+                let t = &turns[i];
+                (t.sql || t.record != before).then(|| (self.fork_born(t), shown_record(t)))
+            });
+            if let Some((born, record)) = fresh
+                && logged_hash(&self.node, born, record) != logged_hash(&self.node, born, before)
+            {
+                return false;
+            }
+        }
+        true
     }
 
     /// `kronik promote` of a rebase proposal (m13-rebase §4): catch-up, an
@@ -473,52 +507,17 @@ impl Proposals {
         }
         // A fresh replay (a restart, a failed round) must give exactly the
         // turns already staged into main's log, or none may be added (H3).
-        if let Some(logged) = logged {
+        if let Some(mut logged) = logged {
             let staged = self.staged_in_log(id, fork_lsn).await?;
-            let turns = live
-                .continuous
-                .as_ref()
-                .map(Continuous::turns)
-                .unwrap_or_default();
-            // A logged turn is hashed with the provenance of its fresh
-            // counterpart, so a copied production turn compares by its
-            // production LSN on both sides (a fork-computed turn by now).
-            let births: BTreeMap<Lsn, Born> = turns
-                .iter()
-                .filter(|t| t.lsn <= staged)
-                .map(|t| (t.lsn, self.fork_born(t)))
-                .collect();
-            let fresh: Vec<(Lsn, blake3::Hash)> = turns
-                .iter()
-                .filter(|t| t.lsn <= staged)
-                // As the fork log holds it (`write_log`), before sealing; an
-                // erased subject's values as their tombstones, as there.
-                .map(|t| {
-                    (
-                        t.lsn,
-                        logged_hash(&self.node, self.fork_born(t), super::shown_record(t)),
-                    )
-                })
-                .collect();
-            let before: Vec<_> = logged
-                .into_iter()
-                .filter(|(l, _)| *l <= staged)
-                .map(|(l, t)| {
-                    let born = births
-                        .get(&l)
-                        .copied()
-                        .unwrap_or_else(|| self.node.born_now());
-                    (l, logged_hash(&self.node, born, t))
-                })
-                .collect();
-            if fresh != before {
+            logged.truncate(logged.partition_point(|(lsn, _)| *lsn <= staged));
+            let count = logged.len();
+            if !self.matches_staged(live, staged, logged) {
                 *consistent = false;
                 return Err(ApiError::new(
                     ErrorCode::ProposalStale,
                     format!(
-                        "the replay of {id} differs from the {} turn(s) it already wrote into \
-                         main's log; they stay inert",
-                        before.len()
+                        "the replay of {id} differs from the {count} turn(s) it already wrote into \
+                         main's log; they stay inert"
                     ),
                 )
                 .with_hint(format!(
@@ -534,10 +533,6 @@ impl Proposals {
         // approval for it.
         let (d, bytes, policy) = self.judge(id, live, &options, meta, dry_run, true).await?;
         let irreversible = d.irreversible.as_ref().map_or(0, |i| i.count);
-        let turns = live
-            .continuous
-            .as_ref()
-            .map_or(0, |c| c.turns().len() as u64);
         if dry_run {
             return Ok(PromoteResult {
                 cluster: None,
@@ -551,7 +546,7 @@ impl Proposals {
                 rebase: Some(RebaseDone {
                     lsn: 0,
                     base_lsn: fork_lsn,
-                    turns,
+                    turns: live.turn_count(),
                     irreversible_effects: irreversible,
                 }),
                 // The switch closes the rebased kinds' connections itself.
@@ -565,16 +560,7 @@ impl Proposals {
         // Staging appends up to a window of turns to main's log: not on a
         // disk below `[log] disk_reserve`, and not more than the room above
         // it (N13-2). `kronik rollback` (code only) stays the incident action.
-        let staged_bytes: u64 = live
-            .continuous
-            .as_ref()
-            .map(|c| {
-                c.turns()
-                    .iter()
-                    .map(|t| kronik_sched::rebase_turn_bytes(id, &t.record))
-                    .sum()
-            })
-            .unwrap_or(0);
+        let staged_bytes = live.staging_bytes(id);
         if self.node.disk_below_reserve().is_some()
             || self
                 .node
@@ -680,10 +666,6 @@ impl Proposals {
         // 4. The saved diff covers main's turns up to the switch.
         self.write_log(id, live).await?;
         let (mut d, bytes, hash) = self.build(id, live, &options)?;
-        let turns = live
-            .continuous
-            .as_ref()
-            .map_or(0, |c| c.turns().len() as u64);
         let irreversible = d.irreversible.as_ref().map_or(0, |i| i.count);
         let verified = live.index.to_lsn;
         meta.verified_through_lsn = verified;
@@ -713,11 +695,28 @@ impl Proposals {
             rebase: Some(RebaseDone {
                 lsn,
                 base_lsn: fork_lsn,
-                turns,
+                turns: live.turn_count(),
                 irreversible_effects: irreversible,
             }),
             // The switch closed the rebased kinds' connections (M24 §7.7).
             warnings: Vec::new(),
+        })
+    }
+}
+
+impl Live {
+    fn turn_count(&self) -> u64 {
+        self.continuous.as_ref().map_or(0, Continuous::turn_count) as u64
+    }
+
+    pub(super) fn staging_bytes(&self, id: &str) -> u64 {
+        self.continuous.as_ref().map_or(0, |c| {
+            c.with_turns(|turns| {
+                turns
+                    .iter()
+                    .map(|t| kronik_sched::rebase_turn_bytes(id, &t.record))
+                    .sum()
+            })
         })
     }
 }

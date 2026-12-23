@@ -33,6 +33,10 @@ until the v1.0 compatibility promise takes effect.
   `STORAGE_CORRUPT` and leaves the segment unchanged, including when a
   member reopens a shard after losing leadership.
 
+- **Rollback staging on a single node (#2678).** A rollback by replay
+  now copies only new turns for staging. When the replay is caught up,
+  staging no longer copies old inputs during the switch pause.
+
 - **Rollback by replay keeps writes that depend on an open call (#2668).**
   On a single node, a rollback created while a caller was still waiting to
   finish could replay a later input without the write it had read from the

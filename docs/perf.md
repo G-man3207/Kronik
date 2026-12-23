@@ -2944,6 +2944,21 @@ of the retained turns is the positive control. The test also reads the
 log back and compares every record and LSN. This measures copies from
 memory, not the cost of reopening the segment or building a diff.
 
+## Staging a rollback by replay (issue #2678)
+
+On a single node, staging looks up the last staged fork LSN and copies
+at most 512 new records at a time. It releases the turn list before
+writing each batch. The disk estimate still covers the whole replay,
+but reads the records in place.
+
+`proposal::log_tests::staging_copies_no_staged_inputs` stages 513 messages
+across a batch boundary. Copying the retained turns allocates 4,196,672
+bytes for the 64 large inputs. The test counts zero such bytes when
+staging no new turns or one small turn, estimating space or comparing a
+matching plaintext prefix. It writes the fork log before measuring the
+one-turn case to exclude reopening that log. These are allocation counts,
+not timings of the switch.
+
 ## M32 benchmark and regression contract
 
 The M32 targets are unchanged:
