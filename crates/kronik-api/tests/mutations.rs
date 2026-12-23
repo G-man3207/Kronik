@@ -892,6 +892,36 @@ async fn a_deploy_over_a_kind_with_history_answers_verify_required() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn linking_to_an_unconfigured_secret_backend_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = start_node(dir.path()).await;
+    let api = Api::new(node.clone());
+    let link = json!({"backend": "vault", "ref": "secret/db"});
+    let before = node.committed_head();
+    for dry_run in [true, false] {
+        let body = with_reason(&link, "link db", dry_run);
+        let (status, v) = call(&api, "PUT", "/v1/secrets/db/link", body).await;
+        assert_eq!(
+            (status, v["error"]["code"].as_str()),
+            (400, Some("SECRET_BACKEND_UNKNOWN")),
+            "dry_run={dry_run}: {v}"
+        );
+        assert!(
+            v["error"]["hint"]
+                .as_str()
+                .unwrap()
+                .contains("kronik secret backends"),
+            "dry_run={dry_run}: {v}"
+        );
+        assert_eq!(
+            node.committed_head(),
+            before,
+            "dry_run={dry_run} wrote to the log"
+        );
+    }
+}
+
 /// The relative paths and bytes under `dir`, recursively, so a rejected or
 /// dry-run call can be proven to have written nothing.
 fn tree_snapshot(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
@@ -1006,6 +1036,8 @@ fn audited(record: &Record) -> Option<String> {
             "StateRebase".into()
         }
         Record::AuditEvent(e) => e.action.clone(),
+        Record::SecretLink(link) if link.backend.is_empty() => "secret.unlink".into(),
+        Record::SecretLink(_) => "secret.link".into(),
         // The secret ledger's rows export as the mapper's `secret.version*`
         // actions (crates/kronik-otel/src/audit.rs); each ledger row is one
         // audited fact in commit order.
@@ -1055,20 +1087,22 @@ async fn audited_since(node: &kronik_sched::Node, after: u64) -> Vec<String> {
 // event feed; a secret restore needs a node that lacks a recorded version's
 // value (crates/kronik/tests/master_key.rs restores one). Each is refused
 // before it writes.
-const UNDRIVEN: &[(&str, &str)] = &[
-    ("POST", "/v1/foreign"),
-    ("DELETE", "/v1/foreign/{name}"),
-    ("POST", "/v1/keys/rewrap"),
-    ("PUT", "/v1/secrets/{name}/link"),
-    ("DELETE", "/v1/secrets/{name}/link"),
-    ("POST", "/v1/secrets/{name}/refresh"),
-    ("POST", "/v1/secrets/{name}/restore"),
-    ("POST", "/v1/fleet/enroll"),
-    ("POST", "/v1/fleet/revoke"),
-    ("POST", "/v1/events/webhooks/{name}/replay"),
-    // No connection is open here: tests/connections.rs closes a real one.
-    ("POST", "/v1/connections/{id}/close"),
-];
+fn expected_refusal(method: &str, template: &str) -> Option<(u16, &'static str)> {
+    Some(match (method, template) {
+        ("POST", "/v1/foreign") => (503, "FOREIGN_UNAVAILABLE"),
+        ("DELETE", "/v1/foreign/{name}") => (404, "FOREIGN_NOT_FOUND"),
+        ("POST", "/v1/keys/rewrap") => (400, "BAD_REQUEST"),
+        ("PUT", "/v1/secrets/{name}/link") => (400, "SECRET_BACKEND_UNKNOWN"),
+        ("DELETE", "/v1/secrets/{name}/link") => (404, "SECRET_NOT_FOUND"),
+        ("POST", "/v1/secrets/{name}/refresh") => (404, "SECRET_NOT_FOUND"),
+        ("POST", "/v1/secrets/{name}/restore") => (400, "BAD_REQUEST"),
+        ("POST", "/v1/fleet/enroll" | "/v1/fleet/revoke") => (503, "UNAVAILABLE"),
+        ("POST", "/v1/events/webhooks/{name}/replay") => (503, "UNAVAILABLE"),
+        // No connection is open here: tests/connections.rs closes a real one.
+        ("POST", "/v1/connections/{id}/close") => (404, "CONNECTION_NOT_FOUND"),
+        _ => return None,
+    })
+}
 
 /// Every mutating route, run once for real, writes exactly the audited
 /// records its `writes` column names in main's log (M28 §4.2), and neither
@@ -1398,8 +1432,12 @@ async fn every_mutation_writes_its_audited_record() {
         )
         .await;
         let got = audited_since(&node, before).await;
-        if UNDRIVEN.contains(&(method, template)) {
-            assert_ne!(status, 200, "{method} {path}: {v}");
+        if let Some((expected_status, code)) = expected_refusal(method, template) {
+            assert_eq!(
+                (status, v["error"]["code"].as_str()),
+                (expected_status, Some(code)),
+                "{method} {path}: {v}"
+            );
             assert_eq!(got, Vec::<String>::new(), "a failed {method} {path} wrote");
             continue;
         }
