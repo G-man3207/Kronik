@@ -245,8 +245,9 @@ before anything moves into place.
   A replacement is published under `.replacement/` before the old manifest
   is removed. The shipper publishes the normal files and manifest again,
   then removes obsolete objects before recording the new digest (#2609).
-  A segment that retention deletes after the listing does not fail the
-  round. The active segment is uploaded again
+  A segment removed after the listing can be skipped on an initial upload.
+  If skipping it could disconnect the next upload from an existing log,
+  the round stops and retries from a fresh listing. The active segment is uploaded again
   whenever it grew since the last round (the object is replaced; a torn
   tail at its end is cut off on open like a local one), so an idle node's
   last records leave within one round without rolling the log: data loss
@@ -257,6 +258,13 @@ before anything moves into place.
   taken after the read cannot displace the bucket's last usable one.
   Before pruning, a kept snapshot must have its manifest in the bucket
   and cover at least the LSN before the first retained segment (#2256).
+  When a single-shard log has no segment left in common with the backup,
+  the shipper pins the old segment range in `main/segment-window.json`
+  before uploading the new one. It checks the active segment again even
+  on a retry, verifies the retained segment listing and switches the range
+  in one PUT only after the log reaches a covering snapshot. It removes
+  the window after pruning the old segments
+  ([ADR 0235](../adr/0235-publish-a-compacted-log.md)).
   The shipper deletes expired snapshots, then segments oldest first, so
   an interruption leaves a continuous log. This includes a partial upload
   of an active segment that expired locally before it shipped as closed.
@@ -407,8 +415,11 @@ before anything moves into place.
 DIR]` (offline: the daemon must not run on `DIR`; an existing `state.db`
 is refused unless `--force`):
 
-1. Download every remote segment of the branch into the staged log for
-   `DIR/branches/main/log/`. The remote keeps the retention window, so
+1. Download every published segment of the branch into the staged log for
+   `DIR/branches/main/log/`. During single-shard catch-up, version 1 of
+   `segment-window.json` selects an inclusive range of segment starts.
+   Both endpoints must exist. Without it, use all segments as before.
+   The remote keeps the retention window, so
    history within it comes back. Measure the highest record LSN in those
    segments, or 0 if there are none
    ([ADR 0146](../adr/0146-restore-installs-the-newest-snapshot-its-log-reaches.md)).

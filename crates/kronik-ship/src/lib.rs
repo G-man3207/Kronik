@@ -993,9 +993,76 @@ impl BlobRound<'_> {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SegmentWindow {
+    version: u8,
+    first: Lsn,
+    last: Lsn,
+}
+
+impl SegmentWindow {
+    fn select(&self, starts: &mut Vec<Lsn>) -> Result<(), ShipError> {
+        starts.retain(|s| (self.first..=self.last).contains(s));
+        if starts.first() != Some(&self.first) || starts.last() != Some(&self.last) {
+            return Err(ShipError::LogShort(
+                "the published segment window is incomplete".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Remote {
+    async fn segment_starts(&self, branch: &str) -> Result<Vec<Lsn>, ShipError> {
+        let (names, _) = self.list(&format!("{branch}/segments")).await?;
+        let mut starts = Vec::new();
+        for name in names {
+            if let Some(seg) = name.strip_suffix(".zst") {
+                starts.push(names::segment_start(seg)?);
+            }
+        }
+        starts.sort_unstable();
+        Ok(starts)
+    }
+
+    async fn segment_window(&self, key: &str) -> Result<Option<SegmentWindow>, ShipError> {
+        let Some(bytes) = Bucket::Remote(self).get(key, 128).await? else {
+            return Ok(None);
+        };
+        let invalid = || ShipError::Damaged("invalid segment-window.json".into());
+        let window: SegmentWindow = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        if window.version != 1 || window.first == 0 || window.first > window.last {
+            return Err(invalid());
+        }
+        Ok(Some(window))
+    }
+
+    async fn publish_window(
+        &self,
+        key: &str,
+        starts: &[Lsn],
+        report: &mut ShipReport,
+    ) -> Result<(), ShipError> {
+        let (Some(&first), Some(&last)) = (starts.first(), starts.last()) else {
+            return Err(ShipError::LogShort("no retained segment to publish".into()));
+        };
+        let window = SegmentWindow {
+            version: 1,
+            first,
+            last,
+        };
+        let bytes = serde_json::to_vec(&window).map_err(std::io::Error::from)?;
+        report.objects += 1;
+        report.bytes += bytes.len() as u64;
+        self.put(key, bytes).await
+    }
+}
+
 /// A segment the round will upload and the blobs and code its records need.
 struct PreparedSegment {
     size: u64,
+    next: Lsn,
     dirty: bool,
     ids: Vec<kronik_blob::BlobId>,
     code: BTreeSet<String>,
@@ -1013,8 +1080,8 @@ enum SegmentToUpload {
 
 /// Reads `path` off a runtime worker. A missing file is
 /// [`SegmentToUpload::Missing`]: retention can delete a listed segment
-/// before this read, and that does not fail the round (#1188). Decoding
-/// and compression happen here, only for a segment the round will upload.
+/// before this read (#1188). Decoding and compression happen here, only
+/// for a segment the round will upload.
 fn read_segment_for_upload(
     path: &Path,
     data: &Path,
@@ -1064,6 +1131,7 @@ fn read_segment_for_upload(
     }
     Ok(SegmentToUpload::Upload(PreparedSegment {
         size,
+        next,
         dirty,
         ids: ids.into_iter().collect(),
         code,
@@ -1248,8 +1316,8 @@ impl Remote {
 /// snapshot covers it, then removes obsolete blobs.
 ///
 /// A closed segment `state` already lists is not opened unless a reseal mark
-/// names it, and the active segment is not opened when its length is the one
-/// `state` recorded. The reads, the record scan and compression run on
+/// names it. Outside a log replacement, an active segment of the recorded
+/// length is not opened. The reads, the record scan and compression run on
 /// `env`'s blocking pool (ADR 0122 §3).
 pub async fn ship_once(
     env: &Env,
@@ -1355,6 +1423,22 @@ async fn ship_round(
     let starts = kronik_log::segment_starts(&log_dir)?;
     let seg_rel = |s: Lsn| format!("{branch}/segments/{}.zst", kronik_log::segment_name(s));
     let first = starts.first().copied().unwrap_or(1);
+    let window = format!("{branch}/segment-window.json");
+    let mut replacing = false;
+    if matches!(source, Source::Single(_)) && first > 1 {
+        replacing = remote.segment_window(&window).await?.is_some();
+        if !replacing
+            && !state.segments.contains(&first)
+            && state.active.map(|a| a.0) != Some(first)
+        {
+            let stored = remote.segment_starts(branch).await?;
+            if stored.last().is_some_and(|&last| last < first) {
+                remote.publish_window(&window, &stored, &mut report).await?;
+                replacing = true;
+            }
+        }
+    }
+    let mut reached = through;
     if let Some((stale, _)) = state.active
         && stale < first
     {
@@ -1373,21 +1457,13 @@ async fn ship_round(
         if closed && already && !kronik_sched::reupload_marked(data, start) {
             continue;
         }
-        if !closed {
+        if !closed && !replacing {
             match std::fs::metadata(&path) {
                 Ok(meta) if state.active == Some((start, meta.len())) => continue,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    if matches!(source, Source::Cluster(_)) {
-                        return Err(error.into());
-                    }
-                    tracing::warn!(
-                        start,
-                        "a segment listed for this round is gone before it was read; the round continues"
-                    );
-                    continue;
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error.into());
                 }
-                Ok(_) => {}
-                Err(error) => return Err(error.into()),
+                _ => {}
             }
         }
         fault("segment-read")?;
@@ -1396,7 +1472,7 @@ async fn ship_round(
         } else {
             through
         };
-        let active = state.active;
+        let active = state.active.filter(|_| !replacing);
         let read = blocking_ship(env, "ship-segment", {
             let path = path.clone();
             let data = data.to_path_buf();
@@ -1408,7 +1484,10 @@ async fn ship_round(
         .await?;
         let prepared = match read {
             SegmentToUpload::Missing => {
-                if matches!(source, Source::Cluster(_)) {
+                if matches!(source, Source::Cluster(_))
+                    || replacing
+                    || (!already && !remote.segment_starts(branch).await?.is_empty())
+                {
                     return Err(ShipError::LogShort(
                         "a committed segment disappeared during shipping".into(),
                     ));
@@ -1422,6 +1501,18 @@ async fn ship_round(
             SegmentToUpload::Current => continue,
             SegmentToUpload::Upload(prepared) => prepared,
         };
+        if replacing {
+            if closed {
+                if prepared.next != starts[i + 1] {
+                    return Err(ShipError::LogShort(format!(
+                        "segment {start} does not meet the next segment at lsn {}",
+                        starts[i + 1]
+                    )));
+                }
+            } else {
+                reached = prepared.next.saturating_sub(1);
+            }
+        }
         for hash in prepared.code {
             state
                 .ship_component(
@@ -1459,7 +1550,7 @@ async fn ship_round(
     for (dir, m) in &local {
         let ids = snapshot_roots(dir, m)?;
         roots.extend(ids.iter().copied());
-        let covers = m.lsn >= first.saturating_sub(1);
+        let covers = m.lsn >= first.saturating_sub(1) && m.lsn <= reached;
         let hash = manifest_hash(m)?;
         if state.has_manifest(m.lsn, hash) {
             covered |= covers;
@@ -1542,11 +1633,26 @@ async fn ship_round(
     }
     let kept: BTreeSet<Lsn> = local.iter().map(|(_, m)| m.lsn).collect();
     let pruned: Vec<Lsn> = state.snapshots.difference(&kept).copied().collect();
-    if !covered && (!pruned.is_empty() || state.segments.first().is_some_and(|&s| s < first)) {
+    if !covered
+        && (replacing || !pruned.is_empty() || state.segments.first().is_some_and(|&s| s < first))
+    {
         return Err(std::io::Error::other(format!(
             "no published snapshot covers retention up to the log starting at lsn {first}"
         ))
         .into());
+    }
+    if replacing {
+        let stored = remote.segment_starts(branch).await?;
+        let (expired, retained) = stored.split_at(stored.partition_point(|&s| s < first));
+        if reached < first || retained != &starts[..starts.partition_point(|&s| s <= through)] {
+            return Err(ShipError::LogShort(
+                "the replacement log is incomplete".into(),
+            ));
+        }
+        remote
+            .publish_window(&window, retained, &mut report)
+            .await?;
+        state.segments.extend(expired);
     }
     for lsn in pruned {
         // Manifest first, so a half-deleted snapshot is never complete; one
@@ -1577,6 +1683,10 @@ async fn ship_round(
         report.deleted += 1;
         state.save(data)?;
         fault("segment-delete")?;
+    }
+    if replacing {
+        remote.delete_object(&window).await?;
+        report.deleted += 1;
     }
     // Older rounds forgot a snapshot after deleting only its top-level
     // objects. Look only under snapshot names this branch no longer keeps.
@@ -2580,7 +2690,6 @@ async fn stage_after_keys(
     } else {
         None
     };
-    // 1. Every remote segment, and the subject keys its sealed values need.
     let mut needed = kronik_store::db::SubjectKeys::new();
     let mut erasures: Vec<(String, u32, u64)> = Vec::new();
     // The components the segments' deployment records name (m6-storage §6
@@ -2588,26 +2697,23 @@ async fn stage_after_keys(
     let mut deployed: BTreeSet<String> = BTreeSet::new();
     let log = stage.join("log");
     std::fs::create_dir_all(&log)?;
-    let (names, _) = remote.list(&format!("{branch}/segments")).await?;
     let mut segments = Vec::new();
     // The last LSN the staged log reaches; a snapshot past it is unusable.
     let mut through_lsn: Lsn = 0;
     // Every blob the staged log references (ADR 0122 §5).
     let mut blob_refs: BTreeMap<String, kronik_proto::log::v1::BlobRef> = BTreeMap::new();
-    let mut objects = Vec::new();
-    for n in &names {
-        let Some(seg) = n.strip_suffix(".zst") else {
-            continue;
-        };
-        // Every name is checked before any segment is scanned, so a refused
-        // one never moves `through_lsn` (#1635).
-        objects.push((n, seg, names::segment_start(seg)?));
+    let mut objects = remote.segment_starts(branch).await?;
+    if shard_head.is_none()
+        && let Some(window) = remote
+            .segment_window(&format!("{branch}/segment-window.json"))
+            .await?
+    {
+        window.select(&mut objects)?;
     }
-    objects.sort_unstable_by_key(|&(_, _, start)| start);
     // Only the highest segment is the active one, whose torn tail `kronik
     // serve` truncates. Bytes after the last record of any earlier, closed
     // segment are damage: startup would refuse the log (#1531).
-    let active = objects.iter().map(|&(_, _, start)| start).max();
+    let active = objects.last().copied();
     if let (Some(head), Some(start)) = (shard_head, active)
         && start > head
     {
@@ -2615,14 +2721,15 @@ async fn stage_after_keys(
             "segment {start} starts beyond published lsn {head}"
         )));
     }
-    for (n, seg, start) in objects {
+    for start in objects {
         if !segments.is_empty() && start != through_lsn + 1 {
             return Err(ShipError::LogShort(format!(
                 "the bucket's log is not continuous: a segment starts at lsn {start}, expected {}",
                 through_lsn + 1
             )));
         }
-        let rel = format!("{branch}/segments/{n}");
+        let seg = kronik_log::segment_name(start);
+        let rel = format!("{branch}/segments/{seg}.zst");
         // Held whole for the scan below, so it is bounded (#1631).
         let bytes = get_decoded(remote, &rel, segment_max_bytes(), Vec::new())
             .await?
@@ -2659,8 +2766,8 @@ async fn stage_after_keys(
                 "published position {through_lsn} predates erasure at lsn {lsn}"
             )));
         }
-        std::fs::write(log.join(seg), &bytes[..published_len])?;
-        segments.push(seg.to_owned());
+        std::fs::write(log.join(&seg), &bytes[..published_len])?;
+        segments.push(seg);
     }
     // 2. Only now do we know which snapshot directories the log reaches.
     let local = kronik_log::segment_starts(&log)?;

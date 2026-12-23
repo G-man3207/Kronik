@@ -883,6 +883,98 @@ fn ship_destroy_and_restore_from_s3() {
     ship_and_restore(&remote);
 }
 
+fn interrupt_compacted_log(remote: &Remote) {
+    let src = tempdir("ship-gap-");
+    let p = start(src.path(), Some(Duration::ZERO));
+    p.deploy("counter");
+    let old = p.snapshot();
+    turns(&p, 30);
+    p.ship(remote, src.path());
+    let before = state(&p);
+    let starts = bucket_starts(&p.rt, remote);
+    let key = std::fs::read(src.path().join("keys/master.key")).unwrap();
+    let check_restore = |snapshot, expected: &(u64, String)| {
+        let dst = destination("ship-gap-dst-", &key);
+        let report = restore_main(remote, dst.path()).unwrap();
+        assert_eq!(report.snapshot_lsn, snapshot);
+        assert_eq!(report.log_last_lsn, expected.0);
+        assert_eq!(&state(&start(dst.path(), None)), expected);
+    };
+    check_restore(old.lsn, &before);
+
+    turns(&p, 60);
+    let new = p.snapshot();
+    p.age_and_compact();
+    assert!(log_first(&p) > before.0 + 1);
+    let after = state(&p);
+    let interrupt = |stop| {
+        let result = p.rt.block_on(kronik_ship::ship_once_with_fault(
+            &Env::real(p.rt.handle().clone()),
+            remote,
+            src.path(),
+            "main",
+            &mut ShipState::load(src.path()).unwrap(),
+            &|step| {
+                if step == stop {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                Ok(())
+            },
+        ));
+        assert!(
+            matches!(result, Err(ShipError::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted)
+        );
+    };
+    interrupt("segment");
+    check_restore(old.lsn, &before);
+
+    assert!(starts.len() >= 3);
+    for start in starts {
+        let name = format!("main/segments/{}.zst", kronik_log::segment_name(start));
+        let saved = p.rt.block_on(remote.get(&name)).unwrap();
+        p.rt.block_on(remote.delete_object(&name)).unwrap();
+        let dst = destination("ship-gap-hole-", &key);
+        assert!(matches!(
+            restore_main(remote, dst.path()),
+            Err(ShipError::LogShort(_))
+        ));
+        p.rt.block_on(remote.put(&name, saved)).unwrap();
+    }
+
+    interrupt("snapshot");
+    check_restore(old.lsn, &before);
+    interrupt("segment-delete");
+    check_restore(new.lsn, &after);
+    p.ship(remote, src.path());
+    let local = kronik_log::segment_starts(&src.path().join("branches/main/log")).unwrap();
+    assert_eq!(bucket_starts(&p.rt, remote), local);
+    let (files, _) = p.rt.block_on(remote.list("main")).unwrap();
+    assert!(!files.iter().any(|f| f == "segment-window.json"));
+    assert_eq!(
+        p.ship(remote, src.path()),
+        kronik_ship::ShipReport::default()
+    );
+    check_restore(new.lsn, &after);
+}
+
+#[test]
+fn interrupted_catchup_after_compaction_keeps_a_working_backup() {
+    let bucket = tempdir("ship-gap-bucket-");
+    let remote = Remote::open(&format!("file://{}", bucket.path().display()), None).unwrap();
+    interrupt_compacted_log(&remote);
+}
+
+#[test]
+fn interrupted_catchup_after_compaction_keeps_a_working_backup_on_s3() {
+    let Some(url) = s3_url() else {
+        return;
+    };
+    let url = format!("{}/gap-{}", url.trim_end_matches('/'), std::process::id());
+    let endpoint = std::env::var("KRONIK_TEST_S3_ENDPOINT").ok();
+    let remote = Remote::open(&url, endpoint.as_deref()).unwrap();
+    interrupt_compacted_log(&remote);
+}
+
 #[test]
 fn a_failed_manifest_put_and_each_interrupted_prefix_delete_leave_a_restorable_bucket() {
     let src = tempdir("ship-prefix-");

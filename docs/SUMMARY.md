@@ -235,3 +235,4 @@
 - [ADR 0232: Republish a snapshot replaced at the same LSN](adr/0232-republish-replaced-snapshots.md)
 - [ADR 0233: Restore every shard from off-host storage](adr/0233-off-host-cluster-recovery.md)
 - [ADR 0234: A durable decision for rollback by replay across shards](adr/0234-cluster-rebase.md)
+- [ADR 0235: Publish a compacted log without losing the previous backup](adr/0235-publish-a-compacted-log.md)

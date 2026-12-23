@@ -247,3 +247,30 @@ fn a_remote_keystore_backup_or_wrapped_key_over_its_cap_fails_the_restore() {
         "{refused:?}"
     );
 }
+
+#[test]
+fn a_v1_segment_window_selects_only_the_published_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = remote(dir.path());
+    let rt = runtime();
+    let key = "main/segment-window.json";
+    let fixture = include_bytes!("../tests/fixtures/segment-window-v1.json");
+    rt.block_on(remote.put(key, fixture.to_vec())).unwrap();
+    let window = rt.block_on(remote.segment_window(key)).unwrap().unwrap();
+    let mut starts = vec![1, 17, 26, 35, 44];
+    window.select(&mut starts).unwrap();
+    assert_eq!(starts, [17, 26, 35]);
+
+    for bad in [
+        r#"{"version":2,"first":17,"last":35}"#,
+        r#"{"version":1,"first":35,"last":17}"#,
+        r#"{"version":1,"first":0,"last":17}"#,
+        "{}",
+    ] {
+        rt.block_on(remote.put(key, bad.into())).unwrap();
+        assert!(matches!(
+            rt.block_on(remote.segment_window(key)),
+            Err(ShipError::Damaged(_))
+        ));
+    }
+}
