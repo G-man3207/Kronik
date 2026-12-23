@@ -7,6 +7,9 @@ use std::process::ExitCode;
 
 use kronik_keyhelper_protocol::{Error, Response, write};
 
+#[cfg(test)]
+const ENROLL: &[u8] = include_bytes!("../../kronik-keyhelper-protocol/fixtures/enroll-v1.json");
+
 fn run() -> Result<(), Error> {
     platform::protect()?;
     let output = platform::private_output()?;

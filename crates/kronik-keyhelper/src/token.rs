@@ -5,6 +5,7 @@ use cryptoki::context::{CInitializeArgs, CInitializeFlags, Pkcs11};
 use cryptoki::mechanism::{Mechanism, MechanismType, aead::GcmParams};
 use cryptoki::object::{Attribute, AttributeType, KeyType, ObjectClass, ObjectHandle};
 use cryptoki::session::{Session, UserType};
+use cryptoki::slot::Slot;
 use cryptoki::types::RawAuthPin;
 use kronik_keyhelper_protocol::{Error, PROBE_PLAINTEXT, Request};
 use zeroize::{Zeroize, Zeroizing};
@@ -34,27 +35,41 @@ pub fn execute(request: &Request<'_>, pin: Zeroizing<Vec<u8>>) -> Result<ResultB
     }
 }
 
+fn matches_token(request: &Request<'_>, manufacturer: &str, model: &str, serial: &str) -> bool {
+    manufacturer == request.manufacturer && model == request.model && serial == request.serial
+}
+
+fn select_token(
+    slots: Vec<Slot>,
+    matches: impl Fn(Slot) -> Result<bool, Error>,
+) -> Result<Slot, Error> {
+    if slots.len() > 256 {
+        return Err(Error::Token);
+    }
+    let mut selected = None;
+    for slot in slots {
+        if matches(slot)? && selected.replace(slot).is_some() {
+            return Err(Error::Token);
+        }
+    }
+    selected.ok_or(Error::Token)
+}
+
 fn with_context(
     context: &Pkcs11,
     request: &Request<'_>,
     mut pin: Zeroizing<Vec<u8>>,
 ) -> Result<ResultBytes, Error> {
-    let mut selected = None;
     let slots = context.get_slots_with_token().map_err(|_| Error::Token)?;
-    if slots.len() > 256 {
-        return Err(Error::Token);
-    }
-    for slot in slots {
+    let slot = select_token(slots, |slot| {
         let info = context.get_token_info(slot).map_err(|_| Error::Token)?;
-        if info.manufacturer_id() == request.manufacturer.as_ref()
-            && info.model() == request.model.as_ref()
-            && info.serial_number() == request.serial.as_ref()
-            && selected.replace(slot).is_some()
-        {
-            return Err(Error::Token);
-        }
-    }
-    let slot = selected.ok_or(Error::Token)?;
+        Ok(matches_token(
+            request,
+            info.manufacturer_id(),
+            info.model(),
+            info.serial_number(),
+        ))
+    })?;
     let mechanism = context
         .get_mechanism_info(slot, MechanismType::AES_GCM)
         .map_err(|_| Error::Attributes)?;
@@ -76,6 +91,16 @@ fn with_context(
     }
 }
 
+fn unique_key<T>(
+    mut objects: impl Iterator<Item = cryptoki::error::Result<T>>,
+) -> Result<T, Error> {
+    let key = objects.next().ok_or(Error::Key)?.map_err(|_| Error::Key)?;
+    if objects.next().is_some() {
+        return Err(Error::Key);
+    }
+    Ok(key)
+}
+
 fn find_key(session: &Session, request: &Request<'_>) -> Result<ObjectHandle, Error> {
     let mut id = protocol::decode(request.key_id)?;
     let template = [
@@ -83,17 +108,8 @@ fn find_key(session: &Session, request: &Request<'_>) -> Result<ObjectHandle, Er
         Attribute::KeyType(KeyType::AES),
         Attribute::Id(std::mem::take(&mut *id)),
     ];
-    let mut objects = session.iter_objects(&template).map_err(|_| Error::Key)?;
-    let key = objects.next().ok_or(Error::Key)?.map_err(|_| Error::Key)?;
-    if objects
-        .next()
-        .transpose()
-        .map_err(|_| Error::Key)?
-        .is_some()
-    {
-        return Err(Error::Key);
-    }
-    drop(objects);
+    let objects = session.iter_objects(&template).map_err(|_| Error::Key)?;
+    let key = unique_key(objects)?;
     let attributes = session
         .get_attributes(
             key,
