@@ -1,4 +1,3 @@
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,7 +6,7 @@ use kronik_sched::Node;
 use kronik_ship::{Remote, cluster};
 use serde_json::{Value, json};
 
-use super::{Config, replay_pinned, unix_ms};
+use super::{Config, Ctx, unix_ms};
 
 pub(super) struct Backup {
     remote: Remote,
@@ -31,37 +30,31 @@ impl Backup {
         }))
     }
 
-    pub(super) fn start(&self, data: &Path, node: &Arc<Node>, term: u64) -> anyhow::Result<()> {
+    pub(super) fn start(&self, ctx: &Ctx, node: &Arc<Node>, term: u64) {
         let shard = node.shard();
-        let pinned = if shard == 0 {
-            replay_pinned(data)?
-                .into_iter()
-                .map(|actor| actor.to_string())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let manifest = cluster::Manifest {
+        let member = ctx.member.clone();
+        let data = ctx.data.clone();
+        let remote = self.remote.clone();
+        let mut manifest = cluster::Manifest {
             version: 1,
             cluster_id: self.cluster_id.clone(),
             shards: self.shards,
-            pinned,
+            pinned: Vec::new(),
         };
         node.ship_hold().configure(self.release, Duration::ZERO);
         node.ship_hold().set(0, node.env().clock.wall_ms());
-        drop(node.env().spawn(
-            "ship",
-            cluster::ship_loop(
-                node.env().clone(),
-                self.remote.clone(),
-                data.to_owned(),
-                manifest,
-                shard,
-                term,
-                Arc::downgrade(node),
-            ),
-        ));
-        Ok(())
+        let env = node.env().clone();
+        let weak = Arc::downgrade(node);
+        drop(node.env().spawn("ship", async move {
+            if shard == 0 {
+                manifest.pinned = member.committed_pins().await;
+                let status = member.status();
+                if !status.leads() || status.term != term {
+                    return;
+                }
+            }
+            cluster::ship_loop(env, remote, data, manifest, shard, term, weak).await;
+        }));
     }
 
     pub(super) async fn report(&self, status: &mut Value) {

@@ -5242,7 +5242,7 @@ impl Cluster {
     pub fn start_backup(&self, node: &Arc<kronik_sched::Node>) -> anyhow::Result<()> {
         if let Some(backup) = &self.ctx.backup {
             let term = led_term(&self.member).context("lost shard 0 leadership before shipping")?;
-            backup.start(&self.ctx.data, node, term)?;
+            backup.start(&self.ctx, node, term);
         }
         Ok(())
     }
@@ -5447,10 +5447,8 @@ impl Ctx {
             declined = None;
             self.member.decline_transfers(s, false);
             node.on_segment_rewritten(on_rewritten_segment(self.member.clone(), s));
-            if let Some(backup) = &self.backup
-                && let Err(error) = backup.start(&self.data, &node, status.term)
-            {
-                tracing::error!(shard = s, %error, "could not start shard backup");
+            if let Some(backup) = &self.backup {
+                backup.start(&self, &node, status.term);
             }
             let _ = slot.set(node.clone());
             let gateway = Arc::new(Gateway::new(node.clone(), self.gateway.clone()));

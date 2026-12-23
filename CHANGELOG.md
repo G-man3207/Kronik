@@ -30,6 +30,10 @@ until the v1.0 compatibility promise takes effect.
   request in lost history; recovery reports an unknown outcome rather
   than risk sending it twice.
 
+- **The first cluster backup keeps actors pinned to shard 0 (#2673).**
+  When `cluster init` converts a populated node, the backup now records
+  its actors even if saving the local membership file fails.
+
 ## v0.7.1 — 2026-12-23
 
 This patch release fixes cluster shutdown, replay, backups and the admin
