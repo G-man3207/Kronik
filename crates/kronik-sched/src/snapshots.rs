@@ -2093,6 +2093,9 @@ impl Node {
     /// snapshot per [`thinning_step`] between them ([`retention_plan`]), and
     /// the snapshot a rebase switch still needs.
     fn prune_snapshots(&self, storage: &StorageConfig) {
+        if self.rebase_blocked() {
+            return;
+        }
         let all = list(&storage.data_dir, self.branch());
         let log_first = self.log_first(storage).unwrap_or(1);
         let plan = match self.retention_plan_now(storage, &all, log_first) {
@@ -2285,9 +2288,10 @@ impl Node {
         // A rebuild may still have to cross the newest rebase switch from
         // before its base (ADR 0017): keep everything until a snapshot at or
         // after the switch exists.
-        let rebase_hold = self
-            .last_rebase()?
-            .is_some_and(|(r, _)| newest_snapshot.is_none_or(|n| n < r));
+        let rebase_hold = self.rebase_blocked()
+            || self
+                .last_rebase()?
+                .is_some_and(|(r, _)| newest_snapshot.is_none_or(|n| n < r));
         let (free, now) = (self.measured_disk_free(), self.env.clock.wall_ms());
         let holds = [self.retention_hold(), &**self.ship_hold()]
             .map(|hold| (hold, hold.released(free, now)));

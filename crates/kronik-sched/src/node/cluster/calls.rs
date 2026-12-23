@@ -6,6 +6,7 @@ use pb::call_receipt::State;
 
 pub(in crate::node) struct CallProbe {
     id: String,
+    epoch: u64,
     reply: oneshot::Sender<RemoteDone>,
 }
 
@@ -23,11 +24,12 @@ struct Pending {
 }
 
 impl Pending {
-    fn job(&self) -> RemoteJob {
+    fn job(&self, rebase_epoch: u64) -> RemoteJob {
         RemoteJob {
             to: Some(self.callee.to_pb()),
             probe_call: self.id.clone(),
             probe_compensation: self.compensation.clone(),
+            rebase_epoch,
             ..Default::default()
         }
     }
@@ -87,7 +89,11 @@ impl Node {
         self.enqueue_local(
             actor,
             Job {
-                probe: Some(CallProbe { id, reply }),
+                probe: Some(CallProbe {
+                    id,
+                    epoch: self.delivery_epoch(),
+                    reply,
+                }),
                 input: Default::default(),
                 causal_key: Default::default(),
                 parent_time: 0,
@@ -104,6 +110,7 @@ impl Node {
     pub(in crate::node) async fn answer_call_probe(&self, actor: &ActorRef, probe: CallProbe) {
         let result = async {
             self.check_alive()?;
+            let _guard = self.incoming_delivery(probe.epoch)?;
             let answer = self.probe_result(actor, &probe.id, "")?;
             if answer.receipt.is_some() {
                 return Ok(answer);
@@ -142,6 +149,7 @@ impl Node {
             let (tx, mut rx) = mpsc::channel(1);
             let weak = self.me.clone();
             let clock = self.env.clock.clone();
+            let epoch = self.delivery_epoch();
             self.env.spawn("call-recovery", async move {
                 let initial = Duration::from_millis(50);
                 let mut delay = initial;
@@ -153,7 +161,8 @@ impl Node {
                     let pending = tokio::select! {
                         biased;
                         _ = node.fatal.wait() => return,
-                        result = node.reconcile_calls(&link, &mut recovery) => match result {
+                        () = node.outboxes.replaced(epoch) => return,
+                        result = node.reconcile_calls(&link, &mut recovery, epoch) => match result {
                             Ok(pending) => pending,
                             Err(e) => {
                                 node.stop(format!("reading pending calls: {e}"));
@@ -183,7 +192,11 @@ impl Node {
         &self,
         link: &Arc<dyn ClusterLink>,
         recovery: &mut Recovery,
+        epoch: u64,
     ) -> Result<bool, StoreError> {
+        let Some(scan) = self.delivery(epoch).await else {
+            return Ok(false);
+        };
         let pending = &mut recovery.pending;
         let waiting = self.store.db().waiting_timed_out_calls()?;
         for call in waiting {
@@ -221,14 +234,17 @@ impl Node {
                 }
             },
         )?;
+        drop(scan);
         let mut retry = false;
         for (&shard, calls) in pending.iter_mut() {
             for batch in calls.chunks_mut(BATCH) {
-                let jobs = batch.iter().map(Pending::job).collect();
-                let Ok(Ok(answers)) = self
-                    .env
-                    .timeout(Duration::from_secs(5), link.run(shard, jobs))
-                    .await
+                let Some(guard) = self.delivery(epoch).await else {
+                    return Ok(false);
+                };
+                let jobs = batch.iter().map(|call| call.job(epoch)).collect();
+                let request = link.run(shard, jobs);
+                drop(guard);
+                let Ok(Ok(answers)) = self.env.timeout(Duration::from_secs(5), request).await
                 else {
                     retry = true;
                     continue;
@@ -238,6 +254,9 @@ impl Node {
                     let Some(r) = done.receipt.filter(|r| call.accepts(shard, r)) else {
                         retry = true;
                         continue;
+                    };
+                    let Some(_guard) = self.delivery(epoch).await else {
+                        return Ok(false);
                     };
                     let state = r.state();
                     let lsn = r.lsn;

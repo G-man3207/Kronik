@@ -6,6 +6,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
 
 mod common;
+#[path = "common/shards.rs"]
+mod shards;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -113,6 +115,119 @@ async fn prepare_rebase(
         ..Default::default()
     };
     (sw, before, node.applied_lsn())
+}
+
+/// The same participant log and no coordinator reply. Only the durable
+/// decision, not a local timeout or a change of leaders, separates the cases.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_prepared_leader_recovers_commit_or_abort_from_the_log() {
+    use kronik_sched::{RebaseCommand, RebaseOp};
+    for commit in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let two = shards::Two::start(dir.path()).await;
+        for name in ["counter", "counter-step2"] {
+            two.zero
+                .deploy(&guest(name), audit(), false, owner(&two.zero))
+                .await
+                .unwrap();
+            two.copy().await;
+        }
+        let heads = [two.zero.applied_lsn(), two.one.applied_lsn()];
+        let attempt = "attempt";
+        let command = |shard: u32, op: RebaseOp| {
+            let through = heads[shard as usize];
+            let mut sw = pb::RebaseSwitch {
+                rolled_back_epoch: 2,
+                base_lsn: through - 1,
+                verified_through_lsn: through,
+                diff_hash: "b3:reviewed".into(),
+                audit: Some(audit()),
+                ..Default::default()
+            };
+            sw.deployment = Some(pb::Deployment {
+                epoch: 3,
+                verified_shards: heads.to_vec(),
+                verified_through_lsn: through,
+                kinds: two.zero.store().db().deployments().unwrap()[0]
+                    .1
+                    .kinds
+                    .clone(),
+                proposal_id: "r-test".into(),
+                rollback_of_epoch: 2,
+                cause: pb::DeploymentCause::Rollback as i32,
+                audit: Some(audit()),
+                ..Default::default()
+            });
+            RebaseCommand {
+                shard,
+                op: op as i32,
+                attempt: attempt.into(),
+                proposal: "r-test".into(),
+                epoch: 2,
+                remaining_ms: 1000,
+                switch: Some(sw),
+                ..Default::default()
+            }
+        };
+        let pause = two
+            .zero
+            .begin_cluster_rebase(attempt.into(), Duration::from_secs(5), owner(&two.zero))
+            .await
+            .unwrap();
+        for op in [RebaseOp::Freeze, RebaseOp::Prepare] {
+            two.zero
+                .send_rebase(command(1, op), owner(&two.zero))
+                .await
+                .unwrap();
+        }
+        let request = |one: Arc<Node>| async move {
+            one.send(
+                ActorRef::new("counter", "one").unwrap(),
+                common::msg("increment", ""),
+                audit(),
+                false,
+                owner(&one),
+            )
+            .await
+        };
+        let err = tokio::time::timeout(Duration::from_secs(5), request(two.one.clone()))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unavailable);
+        if commit {
+            pause
+                .decide(command(0, RebaseOp::Prepare), owner(&two.zero))
+                .await
+                .unwrap();
+        } else {
+            drop(pause);
+        }
+        let expected = two.zero.deployed("counter").unwrap().code_hash;
+        let weak = [Arc::downgrade(&two.zero), Arc::downgrade(&two.one)];
+        two.zero.halt("leadership lost".into());
+        two.one.halt("leadership lost".into());
+        drop(two);
+        wait_until("both leaders stopped", || {
+            weak.iter().all(|w| w.upgrade().is_none())
+        })
+        .await;
+        kronik_sched::snapshots::discard_state(&dir.path().join("shards/1"), "main").unwrap();
+        let two = shards::Two::start(dir.path()).await;
+        assert_eq!(
+            request(two.one.clone()).await.unwrap_err().code,
+            ErrorCode::Unavailable
+        );
+        two.one.resolve_prepared().await.unwrap();
+        assert_eq!(
+            two.one.store().db().prepared_rebase().unwrap().is_some(),
+            commit
+        );
+        two.copy().await;
+        assert_eq!(deployed_hash(&two.one), expected);
+        assert_eq!(two.one.epoch(), if commit { 3 } else { 2 });
+        assert!(two.one.store().db().prepared_rebase().unwrap().is_none());
+    }
 }
 
 /// Prepares and pauses the rebase `id` of `epoch`, starts a resend of

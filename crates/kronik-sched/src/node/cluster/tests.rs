@@ -1045,7 +1045,7 @@ fn a_slow_local_actor_keeps_payloads_in_the_mailbox_across_restart_and_rebase() 
         )
         .await
         .unwrap();
-        node.hold_actor(&sink);
+        node.hold_actor(&sink, ActorHold::Delivery);
         for _ in 0..8 {
             send_batch(&node).await;
         }
@@ -1247,7 +1247,7 @@ async fn a_burst_for_another_shard_goes_in_batches_the_port_takes() {
 
     let port = Port::default();
     let mut cursor = MailboxCursor::default();
-    let outbox = node.outbox(&port, 1, &mut cursor);
+    let outbox = node.outbox(&port, 1, &mut cursor, node.delivery_epoch());
     env.timeout(Duration::from_secs(30), outbox)
         .await
         .expect("the outbox stalled")
@@ -1267,6 +1267,197 @@ async fn a_burst_for_another_shard_goes_in_batches_the_port_takes() {
     read.await.unwrap();
     sent.retain(|id| id != "huge");
     assert_eq!(delivered, sent);
+}
+
+/// Install the replacement under the same gates as a drained participant.
+async fn replace_mailbox(
+    node: &Node,
+    base_lsn: Lsn,
+    through: [Lsn; 2],
+    staged: Option<pb::TurnRecord>,
+) {
+    use pb::state_rebase::Part;
+
+    let record = |part| {
+        Record::StateRebase(pb::StateRebase {
+            rebase_id: "delivery-switch".into(),
+            part: Some(part),
+        })
+    };
+    let lsn = match staged {
+        Some(turn) => node
+            .commit(record(Part::Turn(pb::RebasedTurn {
+                fork_lsn: 1,
+                record: Some(turn),
+            })))
+            .await
+            .unwrap(),
+        None => 0,
+    };
+    let _delivery = node.delivery_gate.write().await;
+    let _switch = node.gate.switch().await;
+    let verified = through[node.shard() as usize];
+    node.commit(record(Part::Switch(pb::RebaseSwitch {
+        base_lsn,
+        rolled_back_epoch: 1,
+        verified_through_lsn: verified,
+        first_turn_lsn: lsn,
+        last_turn_lsn: lsn,
+        turns: u64::from(lsn != 0),
+        deployment: Some(pb::Deployment {
+            epoch: 2,
+            cause: pb::DeploymentCause::Rollback as i32,
+            rollback_of_epoch: 1,
+            proposal_id: "r-delivery".into(),
+            verified_shards: through.to_vec(),
+            verified_through_lsn: verified,
+            ..Default::default()
+        }),
+        ..Default::default()
+    })))
+    .await
+    .unwrap();
+    node.install_code(Vec::new(), 2);
+    node.reload_after_rebase().unwrap();
+}
+
+/// #1071: the old send reached `old` and its reply is still on the wire.
+/// The fork sends to `sink` at the very same ordinal; no turn took that send.
+#[tokio::test]
+async fn a_delayed_delivery_and_ack_cannot_consume_the_replacement_send() {
+    let dir = tempfile::tempdir().unwrap();
+    let one = start_local(
+        env(),
+        &dir.path().join("receiver"),
+        NodeConfig {
+            shard: 1,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    one.deploy(
+        &std::fs::read(COUNTER).unwrap(),
+        audit(),
+        false,
+        one.local_operator_authority().unwrap(),
+    )
+    .await
+    .unwrap();
+    let (sent, held) = oneshot::channel();
+    let (release, wait) = oneshot::channel();
+    let port = Arc::new(Port {
+        receiver: Some(one.clone()),
+        lose_reply: Mutex::new(Some(sent)),
+        release_reply: Mutex::new(Some(wait)),
+        ..Port::default()
+    });
+    let zero = start_local(env(), dir.path(), sender_config(dir.path(), port.clone()))
+        .await
+        .unwrap();
+    let base = [zero.applied_lsn(), one.applied_lsn()];
+    let key = causal::root("outbox".into());
+    let id = causal::message_id(&key, 0);
+    let sink = ActorRef::parse("counter/sink").unwrap();
+    let mut turn = pb::TurnRecord {
+        actor: Some(ActorRef::parse("counter/sender").unwrap().to_pb()),
+        execution_id: "send".into(),
+        causal_key: Some(key),
+        input: Some(operator_message("send", "")),
+        outcome: Some(pb::Outcome {
+            kind: pb::OutcomeKind::Committed as i32,
+            ..Default::default()
+        }),
+        messages: vec![pb::OutboundMessage {
+            to: Some(ActorRef::parse("counter/old").unwrap().to_pb()),
+            msg: Some(pb::Message {
+                name: "increment".into(),
+                body: Some(pb::Sealable::new_plain(None, "")),
+                ..Default::default()
+            }),
+            message_id: id.clone(),
+            ordinal: 0,
+        }],
+        ..Default::default()
+    };
+    zero.commit(Record::TurnRecord(turn.clone())).await.unwrap();
+    let row = zero.store.db().mailbox_message(&id).unwrap();
+    let delayed = zero.outbox_job(row, zero.delivery_epoch()).1;
+    let mut cursor = MailboxCursor::default();
+    let old = zero.outbox(&*port, 1, &mut cursor, zero.delivery_epoch());
+    tokio::pin!(old);
+    tokio::select! {
+        biased;
+        result = &mut old => panic!("delivery ended before its reply: {result:?}"),
+        result = answer(held) => { result.unwrap(); }
+    }
+    assert!(one.store.db().delivery(&id).unwrap().is_some());
+
+    let receiver = one.drain(Duration::from_secs(5)).await.unwrap();
+    one.hold_actor(&sink, ActorHold::Delivery);
+    let sender = zero.drain(Duration::from_secs(5)).await.unwrap();
+    let through = [zero.applied_lsn(), one.applied_lsn()];
+    replace_mailbox(&one, base[1], through, None).await;
+    turn.messages[0].to = Some(sink.to_pb());
+    replace_mailbox(&zero, base[0], through, Some(turn)).await;
+    port.barrier.store(2, Ordering::SeqCst);
+    drop(sender);
+    assert!(one.store.db().delivery(&id).unwrap().is_none());
+    let refused = answer(one.run_remote(vec![delayed])).await.remove(0);
+    assert!(refused.not_queued && refused.error_code == "UNAVAILABLE");
+    release.send(()).unwrap();
+    answer(old).await.unwrap();
+    until(|| one.queued_jobs(&sink) == 1).await;
+    assert_eq!(zero.store.db().mailbox_message(&id).unwrap().to, sink);
+    drop(receiver);
+    until(|| pending(&zero) == 0).await;
+    let db = one.store.db();
+    assert_eq!(db.kv_get("counter", "sink", "n").unwrap().unwrap(), b"1");
+    assert!(db.actor("counter", "old").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn queued_and_delayed_calls_and_probes_cannot_fence_the_new_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = start_local(env(), dir.path(), NodeConfig::default())
+        .await
+        .unwrap();
+    let actor = ActorRef::parse("counter/callee").unwrap();
+    let probe = RemoteJob {
+        to: Some(actor.to_pb()),
+        probe_call: "probe".into(),
+        ..Default::default()
+    };
+    let call = RemoteJob {
+        to: Some(actor.to_pb()),
+        causal_key: Some(causal::root("call".into())),
+        input: Some(pb::Input {
+            kind: Some(pb::input::Kind::Message(pb::MessageInput {
+                source: pb::MessageSource::Call as i32,
+                message_id: "call".into(),
+                sender: Some(ActorRef::parse("counter/sender").unwrap().to_pb()),
+                msg: Some(pb::Message {
+                    name: "increment".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+        }),
+        ..Default::default()
+    };
+    let pause = node.drain(Duration::from_secs(5)).await.unwrap();
+    drop(node.start_remote(call.clone()).unwrap());
+    drop(node.start_remote(probe.clone()).unwrap());
+    assert_eq!(node.queued_jobs(&actor), 2);
+    replace_mailbox(&node, 0, [node.applied_lsn(), 0], None).await;
+    drop(pause);
+    for done in answer(node.run_remote(vec![probe, call])).await {
+        assert!(done.not_queued && done.error_code == "UNAVAILABLE");
+    }
+    until(|| node.actors_idle()).await;
+    let db = node.store.db();
+    assert!(db.probe_call("probe", "").unwrap().is_none());
+    assert!(db.probe_call("call", "").unwrap().is_none());
 }
 
 #[test]

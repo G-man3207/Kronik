@@ -179,7 +179,7 @@ impl Book {
         }
         let mut latest = BTreeMap::new();
         for (lsn, record) in &self.configs {
-            if let Record::Deployment(d) = record {
+            if let Some(d) = deployment(record) {
                 for version in &d.kinds {
                     latest.insert(version.kind.as_str(), *lsn);
                 }
@@ -288,10 +288,22 @@ fn record_writes_book(record: &Record) -> bool {
     }
 }
 
+fn deployment(record: &Record) -> Option<&pb::Deployment> {
+    match record {
+        Record::Deployment(d) => Some(d),
+        _ => record
+            .rebase_switch()?
+            .1
+            .deployment
+            .as_ref()
+            .filter(|d| !d.verified_shards.is_empty()),
+    }
+}
+
 /// The epoch of a configuration record the other shards copy from shard 0.
 pub fn config_epoch(record: &Record) -> Option<u64> {
     match record {
-        Record::Deployment(d) => Some(d.epoch),
+        Record::Deployment(_) | Record::StateRebase(_) => deployment(record).map(|d| d.epoch),
         Record::Grant(g) => Some(g.epoch),
         Record::Limits(l) => Some(l.epoch),
         Record::Policy(p) => Some(p.epoch),
@@ -331,7 +343,7 @@ pub fn check_audit(audit: &pb::Audit) -> Result<(), String> {
 fn routes_of<'a>(records: impl IntoIterator<Item = &'a Record>) -> Vec<(String, String)> {
     let mut kinds: BTreeMap<&str, &[pb::Route]> = BTreeMap::new();
     for record in records {
-        let Record::Deployment(d) = record else {
+        let Some(d) = deployment(record) else {
             continue;
         };
         for version in &d.kinds {

@@ -2711,6 +2711,7 @@ impl TurnFx {
             parent_time: self.spec.time,
             subject,
             erasures,
+            rebase_epoch: self.node.delivery_epoch(),
             ..Default::default()
         };
         let env = self.node.env.clone();

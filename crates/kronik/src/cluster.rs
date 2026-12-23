@@ -48,6 +48,7 @@ use crate::config::Config;
 mod blobs;
 mod coordinator;
 pub(crate) mod drain;
+mod rebase;
 mod replay;
 pub(crate) mod roll;
 mod snapshots;
@@ -2471,6 +2472,13 @@ impl kronik_sched::ClusterLink for Link {
         self.member.barrier_epoch()
     }
 
+    fn rebase(
+        &self,
+        cmd: kronik_sched::RebaseCommand,
+    ) -> BoxFuture<'static, Result<bool, ApiError>> {
+        rebase::send(self, cmd)
+    }
+
     fn run(
         &self,
         shard: u32,
@@ -3577,6 +3585,12 @@ impl Handler for MemberHandler {
                 ("/foreign", Some(_)) => serve_foreign(&running, body).await,
                 ("/tokens", Some(_)) => export_tokens(&data),
                 (p, Some(_)) if p.starts_with("/blob/") => blobs::serve(&data, &p[6..], &body),
+                (rebase::PATH, Some(from)) => {
+                    let sender = links
+                        .address(from)
+                        .map(|a| blob_from(a, links.client_config()));
+                    rebase::serve(&member, &running, &tokens, &data, from, sender, body).await
+                }
                 (p, Some(_)) if p.starts_with("/snapshots/") => {
                     let retention = ctx.as_ref().and_then(|c| c.template.storage.as_ref());
                     snapshots::serve_list(&member, &running, &windows, &data, retention, &p[11..])
@@ -4755,6 +4769,19 @@ fn before_write(p: Arc<Prerequisites>, shard: u32) -> BeforeWrite {
                             code.extend(d.kinds.iter().map(|k| hex(&k.code_hash)));
                         }
                     }
+                    kronik_proto::kind::STATE_REBASE => {
+                        use pb::state_rebase::Part;
+                        let record = Record::decode(kind, payload).map_err(|e| e.to_string())?;
+                        if let Record::StateRebase(pb::StateRebase {
+                            part: Some(Part::Prepare(sw) | Part::Switch(sw)),
+                            ..
+                        }) = &record
+                            && let Some(d) = &sw.deployment
+                        {
+                            code.extend(d.kinds.iter().map(|k| hex(&k.code_hash)));
+                        }
+                        referenced.extend(blobs::metas(kronik_proto::blobs::refs(&record)));
+                    }
                     // A blob reference's text (`b3:` or `b3s:`) is in the
                     // record's bytes as it is: most turns have none and are
                     // not decoded.
@@ -5424,6 +5451,12 @@ impl Ctx {
                 return;
             }
         };
+        if !records.iter().any(|r| r.rebase_switch().is_some())
+            && let Err(e) = node.resolve_prepared().await
+        {
+            tracing::warn!(shard = s, error = %e.message, "waiting for rebase decision");
+            return;
+        }
         for record in records {
             if let Err(e) = node.copy_config(record).await {
                 tracing::warn!(shard = s, error = %e.message, "copying configuration failed");

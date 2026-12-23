@@ -26,6 +26,7 @@ use crate::privacy::shard::{PrivacyAnswer, PrivacyQuery};
 use kronik_core::authority::Principal;
 use kronik_core::env::BoxFuture;
 use kronik_store::db::{MailboxCursor, MailboxRow};
+use tokio::sync::RwLockReadGuard;
 
 mod calls;
 pub(super) use calls::CallProbe;
@@ -85,6 +86,14 @@ pub trait ClusterLink: Send + Sync + 'static {
     /// it holds. `NOT_LEADER`: the call did not get there; after any other
     /// error it may have.
     fn gateway(&self, call: GatewayCall) -> BoxFuture<'static, Result<GatewayAnswer, ApiError>>;
+    fn rebase(&self, _: crate::RebaseCommand) -> BoxFuture<'static, Result<bool, ApiError>> {
+        Box::pin(async {
+            Err(ApiError::new(
+                ErrorCode::Unavailable,
+                "this link cannot coordinate a state rebase",
+            ))
+        })
+    }
     /// The authority of an operator's send or resend that shard 0's API
     /// forwarded for the API token `token` (#1717): the token as this
     /// member's copy of the token store has it, under `execution`, this
@@ -151,6 +160,9 @@ pub struct RemoteJob {
     pub probe_call: String,
     #[prost(string, tag = "10")]
     pub probe_compensation: String,
+    /// Generation of a message, call or probe. Root inputs survive a rebase.
+    #[prost(uint64, tag = "11")]
+    pub rebase_epoch: u64,
 }
 
 /// What an operator's send or resend carries to another shard for its
@@ -327,11 +339,41 @@ struct ConnectionQueue {
 
 /// The outboxes of a node: one per shard it sends messages to, and one per
 /// connection whose owner is on another shard.
-#[derive(Default)]
 pub(crate) struct Outboxes {
+    epoch: AtomicU64,
+    replaced: tokio::sync::Notify,
     calls: Mutex<Option<mpsc::Sender<()>>>,
     to: std::sync::Mutex<HashMap<u32, mpsc::Sender<()>>>,
     connections: std::sync::Mutex<HashMap<String, ConnectionQueue>>,
+}
+
+impl Outboxes {
+    pub(super) fn new(epoch: u64) -> Self {
+        Self {
+            epoch: AtomicU64::new(epoch),
+            replaced: tokio::sync::Notify::new(),
+            calls: Mutex::default(),
+            to: Mutex::default(),
+            connections: Mutex::default(),
+        }
+    }
+
+    /// Discard cursors, retries and pending probes, even if a reply never arrives.
+    pub(super) fn replace(&self, epoch: u64) {
+        let mut to = lock(&self.to);
+        let mut calls = lock(&self.calls);
+        to.clear();
+        calls.take();
+        self.epoch.store(epoch, Ordering::Release);
+        self.replaced.notify_waiters();
+    }
+
+    async fn replaced(&self, epoch: u64) {
+        let notified = self.replaced.notified();
+        if self.epoch.load(Ordering::Acquire) == epoch {
+            notified.await;
+        }
+    }
 }
 
 /// The epoch of a configuration record that shard 0 copies to the other
@@ -340,6 +382,13 @@ pub(crate) struct Outboxes {
 pub fn copied_epoch(record: &Record) -> Option<u64> {
     match record {
         Record::Deployment(d) => Some(d.epoch),
+        Record::StateRebase(_) => record
+            .rebase_switch()?
+            .1
+            .deployment
+            .as_ref()
+            .filter(|d| !d.verified_shards.is_empty())
+            .map(|d| d.epoch),
         Record::Grant(g) => Some(g.epoch),
         Record::Limits(l) => Some(l.epoch),
         Record::Policy(p) => Some(p.epoch),
@@ -372,27 +421,6 @@ impl Node {
     /// then has one shard's history, not the cluster's.
     pub fn cluster_shards(&self) -> Option<u32> {
         self.sharded().map(|link| link.shards())
-    }
-
-    /// Refuses a state rebase on a cluster of more than one shard.
-    pub(crate) fn sharded_refusal(&self, record: &Record) -> Result<(), ApiError> {
-        match record {
-            Record::StateRebase(_) => self.check_rebase_shards(),
-            _ => Ok(()),
-        }
-    }
-
-    /// NOT_IMPLEMENTED for a rollback via replay on a cluster of more than
-    /// one shard (#1071).
-    pub fn check_rebase_shards(&self) -> Result<(), ApiError> {
-        if self.sharded().is_none() {
-            return Ok(());
-        }
-        Err(ApiError::new(
-            ErrorCode::NotImplemented,
-            "a rollback via replay is not available in a cluster of more than one shard \
-             in this version; a cluster made with `kronik cluster init --shards 1` has it",
-        ))
     }
 
     /// With more than one shard, waits until the barrier of this node's
@@ -446,6 +474,15 @@ impl Node {
         let current = self.epoch.load(Ordering::Acquire);
         if epoch <= current {
             return Ok(None);
+        }
+        if let Some((id, sw)) = record.rebase_switch() {
+            return self.install_prepared(id, sw, deploy).await.map(Some);
+        }
+        if self.rebase_blocked() {
+            return Err(ApiError::new(
+                ErrorCode::Unavailable,
+                "waiting for a rebase decision",
+            ));
         }
         if let Record::Deployment(mut d) = record {
             if !d.verified_shards.is_empty() {
@@ -670,6 +707,7 @@ impl Node {
             subject: job.subject,
             gateway,
             erasures,
+            rebase_epoch: self.delivery_epoch(),
             token,
             ..RemoteJob::default()
         };
@@ -757,12 +795,53 @@ impl Node {
         }));
     }
 
+    pub(crate) fn delivery_epoch(&self) -> u64 {
+        self.outboxes.epoch.load(Ordering::Acquire)
+    }
+
+    /// A prepared receiver cannot answer even from dedup: its receipts may change.
+    fn incoming_delivery(&self, epoch: u64) -> Result<RwLockReadGuard<'_, ()>, ApiError> {
+        self.delivery_gate
+            .try_read()
+            .ok()
+            .filter(|_| epoch == self.delivery_epoch() && !self.rebase_blocked())
+            .ok_or_else(|| {
+                ApiError::new(ErrorCode::Unavailable, "delivery crosses a rebase switch")
+            })
+    }
+
+    /// An abort resumes this worker. A switch starts another from the new mailbox.
+    async fn delivery(&self, epoch: u64) -> Option<RwLockReadGuard<'_, ()>> {
+        loop {
+            let guard = self.delivery_gate.read().await;
+            if epoch != self.delivery_epoch() {
+                return None;
+            }
+            let changed = self.gate.changed.notified();
+            if !self.rebase_blocked() {
+                return Some(guard);
+            }
+            drop(guard);
+            changed.await;
+        }
+    }
+
+    pub(super) fn start_outboxes(&self, remote: BTreeSet<u32>) {
+        if let Some(cluster) = &self.cfg.cluster {
+            self.wake_call_recovery();
+            for shard in remote {
+                self.wake_outbox(cluster.link.clone(), shard);
+            }
+        }
+    }
+
     /// One wakeup covers all sends committed before the next mailbox scan.
     pub(super) fn wake_outbox(&self, link: Arc<dyn ClusterLink>, shard: u32) {
         let mut outboxes = lock(&self.outboxes.to);
         let tx = outboxes.entry(shard).or_insert_with(|| {
             let (tx, mut rx) = mpsc::channel(1);
             let weak = self.me.clone();
+            let epoch = self.delivery_epoch();
             self.env.spawn("outbox", async move {
                 let mut cursor = MailboxCursor::default();
                 while rx.recv().await.is_some() {
@@ -770,7 +849,8 @@ impl Node {
                     tokio::select! {
                         biased;
                         _ = node.fatal.wait() => return,
-                        result = node.outbox(&*link, shard, &mut cursor) => {
+                        () = node.outboxes.replaced(epoch) => return,
+                        result = node.outbox(&*link, shard, &mut cursor, epoch) => {
                             if let Err(e) = result {
                                 node.stop(format!("reading the outbox for shard {shard}: {e}"));
                                 return;
@@ -784,7 +864,7 @@ impl Node {
         let _ = tx.try_send(());
     }
 
-    fn outbox_job(&self, mut row: MailboxRow) -> (String, RemoteJob) {
+    fn outbox_job(&self, mut row: MailboxRow, rebase_epoch: u64) -> (String, RemoteJob) {
         let (parent_time, subject) = Self::mailbox_metadata(&row.input);
         let erasures = self.leaves_shard(&mut row.input, Born::Lsn(row.lsn));
         let job = RemoteJob {
@@ -794,6 +874,7 @@ impl Node {
             parent_time,
             subject,
             erasures,
+            rebase_epoch,
             ..RemoteJob::default()
         };
         (row.message_id, job)
@@ -806,10 +887,14 @@ impl Node {
         link: &dyn ClusterLink,
         shard: u32,
         cursor: &mut MailboxCursor,
+        epoch: u64,
     ) -> Result<(), StoreError> {
         let mut wait = Duration::from_millis(20);
         let mut ids = Vec::new();
         loop {
+            let Some(guard) = self.delivery(epoch).await else {
+                return Ok(());
+            };
             let mut jobs = Vec::new();
             if ids.is_empty() {
                 let mut bytes = 0;
@@ -818,7 +903,7 @@ impl Node {
                     BATCH,
                     |to| link.shard_of(to) == shard,
                     |row| {
-                        let (id, job) = self.outbox_job(row);
+                        let (id, job) = self.outbox_job(row, epoch);
                         bytes += job.encoded_len();
                         if bytes > BATCH_BYTES && !jobs.is_empty() {
                             return false;
@@ -837,10 +922,12 @@ impl Node {
             } else {
                 let db = self.store.db();
                 for id in &ids {
-                    jobs.push(self.outbox_job(db.mailbox_message(id)?).1);
+                    jobs.push(self.outbox_job(db.mailbox_message(id)?, epoch).1);
                 }
             }
-            let answers = match link.run(shard, jobs).await {
+            let request = link.run(shard, jobs);
+            drop(guard);
+            let answers = match request.await {
                 Ok(a) if a.len() == ids.len() => a,
                 Ok(_) => {
                     tracing::warn!(
@@ -876,6 +963,9 @@ impl Node {
                 }
             }
             if !delivered.is_empty() {
+                let Some(_guard) = self.delivery(epoch).await else {
+                    return Ok(());
+                };
                 let record = Record::OutboxDelivered(pb::OutboxDelivered {
                     shard,
                     message_ids: delivered,
@@ -1098,18 +1188,29 @@ impl Node {
             ));
         }
         if !job.probe_call.is_empty() && job.input.is_none() {
+            let _guard = self.incoming_delivery(job.rebase_epoch)?;
             return self.start_call_probe(to, job.probe_call, job.probe_compensation);
         }
         let mut input = job.input.ok_or_else(|| bad("an input"))?;
+        let mut _delivery = None;
         if let Some(pb::input::Kind::Message(m)) = &mut input.kind {
             m.remote_call = m.source() == pb::MessageSource::Call;
+            if matches!(
+                m.source(),
+                pb::MessageSource::Actor
+                    | pb::MessageSource::Compensation
+                    | pb::MessageSource::Call
+            ) {
+                _delivery = Some(self.incoming_delivery(job.rebase_epoch)?);
+            }
         }
         let causal_key = job.causal_key.ok_or_else(|| bad("a causal key"))?;
         let db = self.store.db();
         let check = match &input.kind {
             Some(pb::input::Kind::Message(m)) => {
                 let source = pb::MessageSource::try_from(m.source).ok();
-                if mailbox_message(&input).is_some()
+                let message_id = mailbox_message(&input);
+                if message_id.is_some()
                     && let Some(lsn) = db.delivery(&m.message_id).map_err(store_err)?
                 {
                     return Ok(Started::Done(RemoteDone {
@@ -1126,7 +1227,7 @@ impl Node {
                 });
                 drop(db);
                 Check {
-                    message_id: mailbox_message(&input),
+                    message_id: message_id.map(|id| (id, job.rebase_epoch)),
                     call,
                     connection: None,
                 }
@@ -1222,11 +1323,10 @@ impl Node {
             }
             // The same message, queued twice, ran once: the second found it
             // delivered.
-            Err(e) => match check
-                .message_id
-                .as_ref()
-                .and_then(|id| self.store.db().delivery(id).ok().flatten())
-            {
+            Err(e) => match check.message_id.as_ref().and_then(|(id, epoch)| {
+                let _guard = self.incoming_delivery(*epoch).ok()?;
+                self.store.db().delivery(id).ok().flatten()
+            }) {
                 Some(lsn) => RemoteDone {
                     delivered: true,
                     turn_id: self.turn_id(lsn).to_string(),
@@ -1265,7 +1365,7 @@ enum Started {
 
 #[derive(Default)]
 struct Check {
-    message_id: Option<String>,
+    message_id: Option<(String, u64)>,
     call: Option<CallCheck>,
     connection: Option<(String, ConnectionEvent)>,
 }
