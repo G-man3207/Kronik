@@ -62,13 +62,21 @@ struct Transit {
 type Messages = HashMap<(usize, usize, String), Transit>;
 type HeldCompensations = HashMap<(usize, String), String>;
 
+pub(super) enum Source {
+    Member,
+    Backup,
+}
+
 pub(super) struct Plan {
     lines: Vec<Timeline>,
     timeouts: Vec<((usize, Lsn), super::Timeout)>,
 }
 
 impl Plan {
-    pub(super) async fn read(history: &ClusterHistory<'_>) -> Result<Self, ApiError> {
+    pub(super) async fn read(
+        history: &ClusterHistory<'_>,
+        source: Source,
+    ) -> Result<Self, ApiError> {
         if !(2..=kronik_proto::MAX_SHARD_COUNT).contains(&history.shards)
             || history.cluster_id.is_empty()
         {
@@ -99,6 +107,7 @@ impl Plan {
                 kronik_sched::snapshots::last_rebase_at(&data, "main").map_err(internal)?;
             let base = crate::pick_base(&data, "main", line.head, true, rebase)?;
             let mut open = HashMap::new();
+            let mut last = 0;
             snapshots.push(if let Some(base) = base {
                 let conn = rusqlite::Connection::open_with_flags(
                     base.dir.join("state.db"),
@@ -117,18 +126,32 @@ impl Plan {
                 for t in db.open_turns().map_err(internal)? {
                     open.insert(t.execution_id, t.lsn);
                 }
-                for row in db.mailbox().map_err(internal)? {
-                    let to = history.owner(&row.to) as usize;
-                    if to != i {
-                        messages.entry((i, to, row.message_id)).or_default().sent = Some(row.lsn);
+                match source {
+                    Source::Backup => {
+                        if db.has_actor_turn_before(starts[0]).map_err(internal)? {
+                            return Err(unavailable(format!(
+                                "shard {i}: cannot verify cross-shard dependencies of turns before retained LSN {}",
+                                starts[0]
+                            )));
+                        }
+                        last = starts[0] - 1;
+                        None
+                    }
+                    Source::Member => {
+                        last = line.base;
+                        for row in db.mailbox().map_err(internal)? {
+                            let to = history.owner(&row.to) as usize;
+                            if to != i {
+                                messages.entry((i, to, row.message_id)).or_default().sent = Some(row.lsn);
+                            }
+                        }
+                        Some(db)
                     }
                 }
-                Some(db)
             } else {
                 None
             });
             let mut held = HeldCompensations::new();
-            let mut last = line.base;
             reader
                 .read_buffered_while(&starts, last + 1, None, line.head, |c| {
                     if c.lsn != last + 1 {
@@ -137,7 +160,9 @@ impl Plan {
                         )));
                     }
                     last = c.lsn;
-                    if let Some(epoch) = kronik_sched::copied_epoch(&c.record) {
+                    if last > line.base
+                        && let Some(epoch) = kronik_sched::copied_epoch(&c.record)
+                    {
                         line.epochs.push((last, epoch));
                     }
                     match c.record {
@@ -263,7 +288,7 @@ impl Plan {
                 }
             }
             if let Some(lsn) = received {
-                if message.sent.is_none() && !message.held && lines[from].base > 0 {
+                if message.sent.is_none() && !message.held && snapshots[from].is_some() {
                     return Err(unavailable(format!(
                         "shard {from}: missing retained sender history"
                     )));

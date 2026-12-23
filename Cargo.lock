@@ -2384,6 +2384,7 @@ name = "kronik-ship"
 version = "0.8.0-dev"
 dependencies = [
  "blake3",
+ "futures-util",
  "kronik-blob",
  "kronik-core",
  "kronik-log",

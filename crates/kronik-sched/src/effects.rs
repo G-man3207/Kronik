@@ -1194,6 +1194,27 @@ impl TurnFx {
         self.spec.recorded.is_some()
     }
 
+    fn unsafe_may_have_run(&self) -> bool {
+        self.rerun()
+            || self
+                .node
+                .cfg
+                .recovery_roots
+                .contains(&self.spec.causal_key.root)
+    }
+
+    async fn record_unknown(&self, mut rec: pb::EffectRecord) -> Result<(), GateError> {
+        self.begin().await?;
+        rec.status = pb::EffectStatus::OutcomeUnknown as i32;
+        rec.error = if self.rerun() {
+            "outcome unknown: the daemon stopped before the result was recorded"
+        } else {
+            "outcome unknown: the request may have run after the last backup"
+        }
+        .into();
+        self.record(rec).await
+    }
+
     fn recorded(&self, req: &EffectRequest) -> Result<Option<pb::EffectRecord>, GateError> {
         let Some(recorded) = &self.spec.recorded else {
             return Ok(None);
@@ -1514,7 +1535,7 @@ impl TurnFx {
             .delivery
             .unwrap_or_else(|| Delivery::default_for(&req.method));
         let unsafe_unrecorded =
-            self.rerun() && delivery == Delivery::Unsafe && self.recorded_raw(ordinal).is_none();
+            delivery == Delivery::Unsafe && recorded_req.is_none() && self.unsafe_may_have_run();
         let FetchHeaders {
             headers,
             wire_secrets,
@@ -1685,12 +1706,8 @@ impl TurnFx {
                 FetchOutcome::Network(error)
             });
         }
-        if self.rerun() && delivery == Delivery::Unsafe {
-            // I17: an unsafe effect without a recorded result is not
-            // performed again.
-            rec.status = pb::EffectStatus::OutcomeUnknown as i32;
-            rec.error = "outcome unknown: the daemon stopped before the result was recorded".into();
-            self.record(rec).await?;
+        if unsafe_unrecorded {
+            self.record_unknown(rec).await?;
             return Ok(FetchOutcome::OutcomeUnknown);
         }
         self.begin().await?;
@@ -3114,13 +3131,9 @@ impl TurnFx {
         }
         let mut rec = self.base(ordinal, KIND, target, fp);
         rec.delivery = Delivery::Unsafe.as_str().into();
-        if self.rerun() {
-            // I17: a send-now without a recorded result is not sent again.
-            rec.status = pb::EffectStatus::OutcomeUnknown as i32;
-            rec.error = "outcome unknown: the daemon stopped before the result was recorded".into();
-            // The seq it may have been sent with (§4.5).
+        if self.unsafe_may_have_run() {
             rec.request = request(req.seq);
-            self.record(rec).await?;
+            self.record_unknown(rec).await?;
             send_now_metric(self.kind(), pb::EffectStatus::OutcomeUnknown);
             return Ok(SendNowOutcome::OutcomeUnknown);
         }

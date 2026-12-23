@@ -27,10 +27,12 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 mod names;
+pub mod recovery;
 
 mod blobs;
 #[cfg(test)]
 mod bucket_tests;
+pub mod cluster;
 #[cfg(test)]
 mod compress_tests;
 #[cfg(test)]
@@ -566,7 +568,7 @@ impl Remote {
     }
 
     /// Remove the whole snapshot once its manifest is gone (#1728).
-    async fn delete_snapshot_files(&self, env: &Env, base: &str) -> Result<(), ShipError> {
+    async fn delete_tree(&self, env: &Env, base: &str) -> Result<(), ShipError> {
         if let Some(root) = &self.local {
             // A file bucket lists even empty directories. Remove the tree
             // without following links inside it and sync its parent before
@@ -776,6 +778,8 @@ pub struct ShipState {
     /// clock; its name can be larger (see [`ship_keystore`]).
     #[serde(default)]
     pub keystore_backup_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keystore_name: Option<u64>,
     /// Unknown for legacy weak stamps, which must force a new semantic backup.
     #[serde(default)]
     pub keystore_revision: Option<KeystoreRevision>,
@@ -836,13 +840,14 @@ impl ShipState {
         env: &Env,
         remote: &Remote,
         data: &Path,
+        code: &Path,
         name: &str,
         report: &mut ShipReport,
     ) -> Result<(), ShipError> {
         if self.code.contains(name) {
             return Ok(());
         }
-        let path = data.join("code").join(name);
+        let path = code.join(name);
         report.bytes +=
             put_compressed(env, remote, &format!("code/{name}.zst"), path, None).await?;
         report.objects += 1;
@@ -916,6 +921,7 @@ struct BlobRound<'a> {
     shipped: Option<blobs::Shipped>,
     index: Option<blobs::Index>,
     branch: &'a str,
+    require_blobs: bool,
 }
 
 impl BlobRound<'_> {
@@ -973,9 +979,12 @@ impl BlobRound<'_> {
                     if first {
                         tracing::error!(
                             blob = %id,
-                            "a referenced blob's file is missing (BLOB_MISSING); its reference ships without it"
+                            "a referenced blob's file is missing (BLOB_MISSING)"
                         );
                         kronik_metrics::inc("kronik_blob_missing_total", &[]);
+                    }
+                    if self.require_blobs {
+                        return Err(ShipError::BlobMissing(id.to_string()));
                     }
                 }
             }
@@ -1042,7 +1051,7 @@ fn read_segment_for_upload(
     let image = if through == Lsn::MAX {
         &bytes[..]
     } else {
-        if !closed && next <= through {
+        if next <= through {
             return Err(ShipError::Restore(format!(
                 "segment {start} ends before committed lsn {through}"
             )));
@@ -1270,7 +1279,22 @@ pub async fn ship_once_with_fault(
     state: &mut ShipState,
     fault: &(dyn Fn(&str) -> std::io::Result<()> + Sync),
 ) -> Result<ShipReport, ShipError> {
-    ship_round(env, remote, data, branch, state, None, fault).await
+    cluster::require_single(remote).await?;
+    ship_round(
+        env,
+        remote,
+        data,
+        branch,
+        state,
+        Source::Single(None),
+        fault,
+    )
+    .await
+}
+
+enum Source<'a> {
+    Single(Option<&'a Weak<kronik_sched::Node>>),
+    Cluster(&'a cluster::Leader),
 }
 
 async fn ship_round(
@@ -1279,18 +1303,25 @@ async fn ship_round(
     data: &Path,
     branch: &str,
     state: &mut ShipState,
-    node: Option<&Weak<kronik_sched::Node>>,
+    source: Source<'_>,
     fault: &(dyn Fn(&str) -> std::io::Result<()> + Sync),
 ) -> Result<ShipReport, ShipError> {
     let mut report = ShipReport::default();
-    for entry in std::fs::read_dir(data.join("code"))? {
-        let file = entry?.file_name();
-        if let Some(name) = file.to_str()
-            && name.ends_with(".wasm")
-        {
-            state
-                .ship_component(env, remote, data, name, &mut report)
-                .await?;
+    let code = match source {
+        Source::Single(_) => data,
+        Source::Cluster(leader) => &leader.member,
+    }
+    .join("code");
+    if matches!(source, Source::Single(_)) {
+        for entry in std::fs::read_dir(&code)? {
+            let file = entry?.file_name();
+            if let Some(name) = file.to_str()
+                && name.ends_with(".wasm")
+            {
+                state
+                    .ship_component(env, remote, data, &code, name, &mut report)
+                    .await?;
+            }
         }
     }
     let mut round = BlobRound {
@@ -1298,6 +1329,7 @@ async fn ship_round(
         shipped: None,
         index: None,
         branch,
+        require_blobs: matches!(source, Source::Cluster(_)),
     };
     // Blobs resealed in place replace their plain objects first (M26 §9.4).
     if kronik_store::ship_blobs::reupload_dir(data).exists() {
@@ -1309,13 +1341,15 @@ async fn ship_round(
         }
     }
     let local = snapshots::try_list(data, branch, state.snapshots.is_empty());
-    let through = match node {
-        Some(node) => node
+    let sampled_ms = env.clock.wall_ms();
+    let through = match source {
+        Source::Cluster(leader) => leader.live()?.committed_head(),
+        Source::Single(Some(node)) => node
             .upgrade()
             .ok_or_else(|| std::io::Error::other("shipping node stopped"))?
             .replicated_head()
             .unwrap_or(Lsn::MAX),
-        None => Lsn::MAX,
+        Source::Single(None) => Lsn::MAX,
     };
     let log_dir = data.join("branches").join(branch).join("log");
     let starts = kronik_log::segment_starts(&log_dir)?;
@@ -1343,6 +1377,9 @@ async fn ship_round(
             match std::fs::metadata(&path) {
                 Ok(meta) if state.active == Some((start, meta.len())) => continue,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if matches!(source, Source::Cluster(_)) {
+                        return Err(error.into());
+                    }
                     tracing::warn!(
                         start,
                         "a segment listed for this round is gone before it was read; the round continues"
@@ -1354,26 +1391,28 @@ async fn ship_round(
             }
         }
         fault("segment-read")?;
+        let end = if closed && through != Lsn::MAX {
+            starts[i + 1].saturating_sub(1)
+        } else {
+            through
+        };
         let active = state.active;
         let read = blocking_ship(env, "ship-segment", {
             let path = path.clone();
             let data = data.to_path_buf();
             let branch = branch.to_owned();
             move || {
-                read_segment_for_upload(
-                    &path,
-                    &data,
-                    &branch,
-                    start..=through,
-                    closed,
-                    already,
-                    active,
-                )
+                read_segment_for_upload(&path, &data, &branch, start..=end, closed, already, active)
             }
         })
         .await?;
         let prepared = match read {
             SegmentToUpload::Missing => {
+                if matches!(source, Source::Cluster(_)) {
+                    return Err(ShipError::LogShort(
+                        "a committed segment disappeared during shipping".into(),
+                    ));
+                }
                 tracing::warn!(
                     start,
                     "a segment listed for this round is gone before it was read; the round continues"
@@ -1385,7 +1424,14 @@ async fn ship_round(
         };
         for hash in prepared.code {
             state
-                .ship_component(env, remote, data, &format!("{hash}.wasm"), &mut report)
+                .ship_component(
+                    env,
+                    remote,
+                    data,
+                    &code,
+                    &format!("{hash}.wasm"),
+                    &mut report,
+                )
                 .await?;
         }
         // The blobs its records reference go first (ADR 0122 §3, step 1).
@@ -1430,14 +1476,21 @@ async fn ship_round(
                 continue;
             }
         };
-        let code = blocking_ship(env, "ship-snapshot-code", {
+        let deployments = blocking_ship(env, "ship-snapshot-code", {
             let dir = dir.clone();
             move || snapshot_code_hashes(&dir)
         })
         .await?;
-        for hash in code {
+        for hash in deployments {
             state
-                .ship_component(env, remote, data, &format!("{hash}.wasm"), &mut report)
+                .ship_component(
+                    env,
+                    remote,
+                    data,
+                    &code,
+                    &format!("{hash}.wasm"),
+                    &mut report,
+                )
                 .await?;
         }
         // The blobs its state roots go first (step 1).
@@ -1510,7 +1563,7 @@ async fn ship_round(
             .delete_object(&format!("{base}/manifest.json"))
             .await?;
         fault("snapshot-manifest-delete")?;
-        remote.delete_snapshot_files(env, &base).await?;
+        remote.delete_tree(env, &base).await?;
         state.snapshots.remove(&lsn);
         report.deleted += 1;
         state.save(data)?;
@@ -1543,7 +1596,7 @@ async fn ship_round(
                 .exists(&format!("{base}/.replacement/manifest.json"))
                 .await?
         {
-            remote.delete_snapshot_files(env, &base).await?;
+            remote.delete_tree(env, &base).await?;
             report.deleted += 1;
         }
     }
@@ -1567,6 +1620,11 @@ async fn ship_round(
             );
         }
     }
+    if let Source::Cluster(leader) = source {
+        leader
+            .publish(state, &local, &starts, through, sampled_ms)
+            .await?;
+    }
     Ok(report)
 }
 /// At most one backup a minute after a keystore change, and one a day
@@ -1588,6 +1646,25 @@ pub const KEYSTORE_BACKUP_DAILY: Duration = Duration::from_secs(86_400);
 // Keep the loaded source and keystore explicit; no per-backup key loader.
 #[allow(clippy::too_many_arguments)]
 pub async fn ship_keystore(
+    env: &Env,
+    remote: &Remote,
+    data: &Path,
+    state: &mut ShipState,
+    wall_ms: u64,
+    retention: Duration,
+    nonce: [u8; 24],
+    source: &KeySource,
+    keystore: &Arc<kronik_privacy::keystore::Keystore>,
+) -> Result<ShipReport, ShipError> {
+    cluster::require_single(remote).await?;
+    backup_keystore(
+        env, remote, data, state, wall_ms, retention, nonce, source, keystore,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn backup_keystore(
     env: &Env,
     remote: &Remote,
     data: &Path,
@@ -1624,7 +1701,10 @@ pub async fn ship_keystore(
     let interval_ok = state.keystore_revision.is_none()
         || since.is_none_or(|s| s >= KEYSTORE_BACKUP_MIN_INTERVAL.as_millis() as u64);
     let daily_due = since.is_some_and(|s| s >= KEYSTORE_BACKUP_DAILY.as_millis() as u64);
-    if (changed && interval_ok) || daily_due {
+    let missing = state
+        .keystore_name
+        .is_some_and(|last| !names.contains(&last));
+    if (changed && interval_ok) || daily_due || missing {
         let name = names
             .iter()
             .max()
@@ -1652,6 +1732,7 @@ pub async fn ship_keystore(
         remote.put(&format!("keystore/{name}.bin"), blob).await?;
         names.push(name);
         state.keystore_backup_ms = Some(wall_ms);
+        state.keystore_name = Some(name);
         state.keystore_revision = Some(revision);
         state.save(data)?;
         tracing::info!(wall_ms, backup = name, "shipped a keystore backup");
@@ -1704,6 +1785,14 @@ pub async fn ship_loop(
     node: Weak<kronik_sched::Node>,
 ) {
     loop {
+        if let Err(error) = cluster::require_single(&remote).await {
+            tracing::warn!(
+                code = error.code(),
+                "cannot verify single-shard ship target"
+            );
+            env.clock.sleep(interval).await;
+            continue;
+        }
         let mut state = match ShipState::load(&data) {
             Ok(state) => state,
             Err(error) => {
@@ -1723,7 +1812,7 @@ pub async fn ship_loop(
             &data,
             &branch,
             &mut state,
-            Some(&node),
+            Source::Single(Some(&node)),
             &|_| Ok(()),
         )
         .await
@@ -1790,7 +1879,7 @@ pub async fn ship_loop(
             }
         };
         let retention = Duration::from_millis(kronik_sched::keystore_retention_ms(&data));
-        match ship_keystore(
+        match backup_keystore(
             &env,
             &remote,
             &data,
@@ -1877,7 +1966,7 @@ pub enum KeystoreMode {
 }
 
 /// The directory that `held` locks must still be the one `data` names.
-fn directory_identity(
+pub fn directory_identity(
     data: &Path,
     held: &kronik_privacy::key_source::DataOwnership,
 ) -> Result<(), ShipError> {
@@ -1994,7 +2083,8 @@ pub struct RootPhase {
     /// could not be read is kept as it is for the moment it is needed.
     master: Option<Result<kronik_privacy::MasterKey, KeySourceError>>,
     wrapped: Option<(PathBuf, Vec<u8>)>,
-    keystore: Result<KeystoreBackup, &'static str>,
+    keystore: Result<Arc<KeystoreBackup>, &'static str>,
+    snapshot_limit: Lsn,
     mode: KeystoreMode,
     /// The stores of the data directory are checked against the key before
     /// anything is downloaded (a KMS source, or a backup to install), not once
@@ -2232,6 +2322,7 @@ pub async fn root_phase_from(
         mode,
         check_stores_first,
         allow_missing_blobs: false,
+        snapshot_limit: Lsn::MAX,
     })
 }
 
@@ -2422,7 +2513,7 @@ struct Staged {
 
 /// What the keystore step needs from the staged log and snapshot.
 struct KeystoreStep {
-    backup: Result<KeystoreBackup, &'static str>,
+    backup: Result<Arc<KeystoreBackup>, &'static str>,
     needed: kronik_store::db::SubjectKeys,
     erasures: Vec<(String, u32, u64)>,
     allow: bool,
@@ -2462,6 +2553,7 @@ async fn stage_after_keys(
         mode,
         check_stores_first,
         allow_missing_blobs,
+        snapshot_limit,
     } = phase;
     let (master, deferred) = match master {
         Some(Ok(master)) => (Some(master), None),
@@ -2552,7 +2644,14 @@ async fn stage_after_keys(
         newest: (base, m),
         older,
         skipped,
-    } = restore_snapshots(remote, branch, &log, &local, through_lsn).await?;
+    } = restore_snapshots(
+        remote,
+        branch,
+        &log,
+        &local,
+        through_lsn.min(snapshot_limit),
+    )
+    .await?;
     if !skipped.is_empty() {
         tracing::warn!(
             taking = m.lsn,
@@ -3401,7 +3500,7 @@ async fn check_keystore_backup(
     bucket: &Bucket<'_>,
     master: Option<&kronik_privacy::MasterKey>,
     without: bool,
-) -> Result<Result<KeystoreBackup, &'static str>, ShipError> {
+) -> Result<Result<Arc<KeystoreBackup>, &'static str>, ShipError> {
     let names = bucket.list("keystore").await?;
     // The newest backup, not the newest before the snapshot: keys are only
     // ever added, a backup shipped after the snapshot holds the keys of its
@@ -3435,12 +3534,12 @@ async fn check_keystore_backup(
         .await?
         .ok_or_else(|| ShipError::Restore(format!("keystore backup {wall} vanished")))?;
     match kronik_privacy::keystore::Keystore::read_backup(master, &blob) {
-        Ok(_) => Ok(Ok(KeystoreBackup {
+        Ok(_) => Ok(Ok(Arc::new(KeystoreBackup {
             wall,
             blob,
             master: master.clone(),
             smaller: walls.split_off(1),
-        })),
+        }))),
         Err(kronik_privacy::PrivacyError::Decrypt(_)) => Err(ShipError::Key(
             kronik_privacy::PrivacyError::KeyMismatch(format!(
                 "the keystore backup {wall} does not decrypt with this master key \

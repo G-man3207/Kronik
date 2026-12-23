@@ -76,11 +76,35 @@
         "ready":{"type":"boolean","description":"`live`, and the member is not removed."}
       }
     },
+    "ClusterBackup": {
+      "description":"Off-host object coverage on a multi-shard cluster with shipping enabled. A complete inventory does not imply a verified restore or zero data loss.",
+      "type":"object","additionalProperties":false,
+      "required":["version","inventory_complete","shards"],
+      "properties":{
+        "version":{"const":1},
+        "inventory_complete":{"type":"boolean"},
+        "error":{"type":"string"},
+        "warning":{"type":"string"},
+        "shards":{"type":"array","items":{
+          "type":"object","additionalProperties":false,
+          "required":["shard","term","first_lsn","shipped_lsn","age_ms","error"],
+          "properties":{
+            "shard":{"type":"integer","minimum":0},
+            "term":{"type":"integer","minimum":0},
+            "first_lsn":{"type":"integer","minimum":0},
+            "shipped_lsn":{"type":"integer","minimum":0},
+            "age_ms":{"type":"integer","minimum":0},
+            "error":{"type":["string","null"]}
+          }
+        }}
+      }
+    },
     "ClusterMemberStatusResponse": {
       "type":"object","additionalProperties":false,
       "required":["member","cluster_id","local_member_id","metadata_durable_index","configuration_epoch","active_barrier","observation_timeout_ms","metadata","shards","members"],
       "properties":{
         "member":{"const":true},
+        "backup":{"$ref":"#/$defs/ClusterBackup"},
         "cluster_id":{"type":"string"},
         "local_member_id":{"type":"integer","minimum":1},
         "metadata_durable_index":{"type":"integer","minimum":0,"description":"Metadata Raft index, never an actor LSN or public SourcePos."},
