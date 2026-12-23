@@ -452,12 +452,12 @@ fn render_added(r: &ForeignAddResponse, rerun: &str) -> String {
     for w in &r.warnings {
         let _ = writeln!(out, "Warning: {w}");
     }
+    let name = shell_quote(&f.name);
     out.push_str(&next(&[
         format!(
-            "kronik grant <kind> foreign:{} --reason \"...\"   (then call foreign://{}/... from the kind)",
-            f.name, f.name
+            "kronik grant <kind> foreign:{name} --reason \"...\"   (then call foreign://{name}/... from the kind)"
         ),
-        format!("kronik foreign logs {}", shell_quote(&f.name)),
+        format!("kronik foreign logs {name}"),
     ]));
     out
 }

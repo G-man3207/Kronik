@@ -717,8 +717,9 @@ pub fn diff(ctx: &Ctx, c: DiffCommand) -> Result<ExitCode, Error> {
         let mut nexts = vec![format!("kronik diff show {} --md", shell_quote(&name))];
         if let Some(hash) = &hash {
             nexts.push(format!(
-                "kronik approve {} --diff-hash {hash} --reason \"...\"",
-                shell_quote(&name)
+                "kronik approve {} --diff-hash {} --reason \"...\"",
+                shell_quote(&name),
+                shell_quote(hash)
             ));
         }
         out.push_str(&next(&nexts));
@@ -1673,7 +1674,7 @@ pub fn approve(ctx: &Ctx, a: ApproveArgs) -> Result<ExitCode, Error> {
             // is refused if the diff changes before it runs.
             out.push_str(&next(&[format!(
                 "kronik approve {id} --diff-hash {} --reason {}",
-                ap.diff_hash,
+                shell_quote(&ap.diff_hash),
                 shell_quote(reason)
             )]));
         } else {
@@ -1758,7 +1759,7 @@ pub fn promote(ctx: &Ctx, a: ProposalArgs) -> Result<ExitCode, Error> {
                 "",
             );
             out.push_str(&next(&[
-                format!("kronik diff show {} --md", a.proposal),
+                format!("kronik diff show {} --md", shell_quote(&a.proposal)),
                 "kronik actors list".to_owned(),
             ]));
             return out;
@@ -1827,7 +1828,7 @@ fn rollback_by_replay(ctx: &Ctx, a: &RollbackArgs) -> Result<ExitCode, Error> {
     if r.dry_run {
         let mut rerun = format!("kronik rollback {} --by-replay", a.epoch);
         if let Some(m) = &a.mode {
-            let _ = write!(rerun, " --mode {m}");
+            let _ = write!(rerun, " --mode {}", shell_quote(m));
         }
         let _ = write!(rerun, " --reason {}", shell_quote(reason));
         let _ = writeln!(
@@ -1984,7 +1985,7 @@ pub fn watch(ctx: &Ctx, a: WatchArgs) -> Result<ExitCode, Error> {
                     "Watching epoch {} as {} in the daemon\n{}",
                     w.epoch,
                     w.id,
-                    next(&[format!("kronik watches show {}", w.id)])
+                    next(&[format!("kronik watches show {}", shell_quote(&w.id))])
                 )
             }
         });
@@ -2166,7 +2167,11 @@ pub fn watches(ctx: &Ctx, c: WatchesCommand) -> Result<ExitCode, Error> {
                     dry_run: mutation.dry_run,
                 },
             )?;
-            let rerun = format!("kronik watches stop {id} --reason {}", shell_quote(reason));
+            let rerun = format!(
+                "kronik watches stop {} --reason {}",
+                shell_quote(&id),
+                shell_quote(reason)
+            );
             ctx.show(&body, |r: WatchResponse| {
                 if r.dry_run {
                     format!(
@@ -2254,7 +2259,7 @@ fn watch_report(w: &WatchInfo) -> String {
         );
     }
     let cmd = match w.status.as_str() {
-        "watching" => format!("kronik watches show {}", w.id),
+        "watching" => format!("kronik watches show {}", shell_quote(&w.id)),
         _ => "kronik deployments list".to_owned(),
     };
     out.push_str(&next(&[cmd]));
