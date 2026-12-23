@@ -31,7 +31,7 @@ use kronik_cluster::wire::WireMessage;
 use kronik_core::env::real::{RealClock, create_private_file, write_private_file as write_private};
 use kronik_core::env::{BoxFuture, Env, HttpRequest, HttpResponse, NetError};
 use kronik_core::error::{ApiError, ErrorCode};
-use kronik_core::ids::Lsn;
+use kronik_core::ids::{Lsn, hex};
 use kronik_effects::foreign::{ForeignHost, ForeignSlot};
 use kronik_gateway::Gateway;
 use kronik_gateway::server::GracefulShutdown;
@@ -456,20 +456,20 @@ fn random32() -> anyhow::Result<[u8; 32]> {
     Ok(b)
 }
 
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
 fn unhex(s: &str) -> anyhow::Result<Vec<u8>> {
+    if let Some(bytes) = kronik_core::ids::unhex(s) {
+        return Ok(bytes);
+    }
     if !s.len().is_multiple_of(2) {
         bail!("odd hex");
     }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| {
-            u8::from_str_radix(s.get(i..i + 2).unwrap_or("zz"), 16).map_err(|e| anyhow!("hex: {e}"))
-        })
-        .collect()
+    if s.contains('+')
+        && s.match_indices('+').all(|(i, _)| i.is_multiple_of(2))
+        && let Some(bytes) = kronik_core::ids::unhex(&s.replace('+', "0"))
+    {
+        return Ok(bytes);
+    }
+    bail!("hex: invalid digit found in string")
 }
 
 fn unix_ms() -> u64 {
@@ -7626,6 +7626,32 @@ mod tests {
         let joined: JoinResponse = serde_json::from_value(response.clone()).unwrap();
         assert!(joined.zones.is_empty());
         assert_eq!(serde_json::to_value(joined).unwrap(), response);
+    }
+
+    #[test]
+    fn cluster_key_keeps_accepted_hex_pairs_and_diagnostics() {
+        let dir = tempfile::tempdir().unwrap();
+        let load = |text: &str| {
+            write_private(&dir.path().join("cluster.key"), text.as_bytes()).unwrap();
+            cluster_key(dir.path())
+        };
+        for pairs in ["abcd0e0f", "ABCD0E0F", "abCD+e+F"] {
+            let key = load(&pairs.repeat(8)).unwrap();
+            assert_eq!(hex(&key), "abcd0e0f".repeat(8));
+        }
+        let invalid = "hex: invalid digit found in string";
+        for (text, message) in [
+            ("00", "cluster.key is not 32 bytes"),
+            ("abc", "odd hex"),
+            ("0g", invalid),
+            ("a+", invalid),
+            ("++", invalid),
+            ("0é0", invalid),
+        ] {
+            let error = cluster_error(load(text).unwrap_err());
+            assert_eq!(error.code, ErrorCode::BadRequest);
+            assert_eq!(error.message, message, "{text}");
+        }
     }
 
     /// #1955: `--ttl-minutes` takes 1 to 525600, a year. 0 printed a token
