@@ -78,6 +78,30 @@ test("the domestic rate on every invoice; the total is posted, then charged", as
   ]);
 });
 
+test("a free line is allowed only on a positive invoice", async (t) => {
+  const host = await billingHost(t);
+  await customer(host, "acme", "SE");
+  const path = "/billing/acme/invoices/sample";
+  const sample = { description: "Sample", quantity: 1, unit_price: 0 };
+  const rejected = await host.http("POST", path, { body: { currency: "EUR", lines: [sample] } });
+  assert.equal(rejected.status, 400);
+  assert.deepEqual(rejected.json(), { error: "the invoice total must be positive" });
+  assert.equal((await host.http("POST", `${path}/finalize`)).status, 404);
+  assert.deepEqual((await host.http("GET", "/ledger/acme")).json<Ledger>().entries, []);
+  assert.deepEqual(await host.requests(), []);
+
+  const lines = [sample, { description: "Postage", quantity: 1, unit_price: 1 }];
+  const draft = await host.http("POST", path, { body: { currency: "EUR", lines } });
+  assert.equal(draft.status, 201);
+  assert.equal(draft.json<Invoice>().net, 1);
+  const paid = await host.http("POST", `${path}/finalize`);
+  assert.equal(paid.status, 200);
+  assert.equal(paid.json<Invoice>().total, 1);
+  assert.deepEqual((await host.http("GET", "/ledger/acme")).json<Ledger>().balance, { EUR: 1 });
+  const amounts = (await host.requests()).map((r) => JSON.parse(new TextDecoder().decode(r.body)).amount);
+  assert.deepEqual(amounts, [1]);
+});
+
 test("a declined charge fails the turn, and the compensation reverses the posting", async (t) => {
   const host = await billingHost(t);
   await host.stub({ url: CHARGES, status: 402, body: { error: { code: "card_declined" } } });
