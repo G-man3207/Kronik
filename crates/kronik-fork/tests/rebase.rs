@@ -251,6 +251,53 @@ fn rollback_by_replay_after_a_migration_restores_the_old_state() {
     assert_eq!(err.code, ErrorCode::BadRequest, "{err}");
 }
 
+#[test]
+fn a_rebase_counts_irreversible_effects_in_the_saved_catch_up_diff() {
+    let dir = tempdir();
+    let s = setup(dir.path(), Duration::from_secs(2));
+    let p = &s.p;
+    let r = rebase(&s);
+    let check = |props: &Proposals, count: u64| {
+        let diff = diff_json(p, props, &r.id);
+        assert_eq!(diff["irreversible"]["count"], count);
+        let proposal = p.rt.block_on(props.get(&r.id)).unwrap();
+        assert_eq!(proposal.rebase.unwrap().irreversible_effects, count);
+    };
+    check(&s.props, 1);
+
+    let (addr, _) = server();
+    p.http(
+        "pay",
+        "fetch-ok",
+        &format!("POST http://{addr}/v1/charges/2\n\namount=1"),
+    );
+    p.settle();
+    for (dry_run, count) in [(true, 1), (false, 2)] {
+        let err =
+            p.rt.block_on(s.props.promote(&r.id, audit(), dry_run, p.owner()))
+                .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ApprovalRequired, "{err}");
+        check(&s.props, count);
+    }
+    drop(s.props);
+    let props = Proposals::open(p.node.clone(), dir.path().to_path_buf()).unwrap();
+    check(&props, 2);
+}
+
+#[test]
+fn adopting_a_diff_without_irreversible_effects_clears_the_rebase_count() {
+    let dir = tempdir();
+    let s = setup(dir.path(), Duration::from_secs(2));
+    let r = rebase(&s);
+    assert_eq!(r.rebase.unwrap().irreversible_effects, 1);
+    let mut diff = diff_json(&s.p, &s.props, &r.id);
+    diff.as_object_mut().unwrap().remove("irreversible");
+    let path = dir.path().join("branches").join(&r.id).join("diff.json");
+    std::fs::write(path, serde_json::to_vec(&diff).unwrap()).unwrap();
+    let proposal = s.p.rt.block_on(s.props.get(&r.id)).unwrap();
+    assert_eq!(proposal.rebase.unwrap().irreversible_effects, 0);
+}
+
 /// M13 (2): the state after a switch survives a restart, and a rebuild
 /// from a snapshot before the switch (crossing it, from the log alone)
 /// gives the same state.

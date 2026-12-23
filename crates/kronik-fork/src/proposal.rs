@@ -259,6 +259,12 @@ impl Proposal {
         out
     }
 
+    fn update_rebase_effects(&mut self, d: &diff::Diff) {
+        if let Some(info) = &mut self.rebase {
+            info.irreversible_effects = d.irreversible.as_ref().map_or(0, |i| i.count);
+        }
+    }
+
     /// Points the record at `diff`, the bytes of its `diff.json`, when it
     /// describes another diff (#1708). `save` replaces `diff.json`, then
     /// `proposal.json`, so a process that stops between the two, or a diff
@@ -284,6 +290,7 @@ impl Proposal {
         self.diff_hash = hash;
         self.summary = summary;
         self.verified_through_lsn = d.summary.verified_through_lsn;
+        self.update_rebase_effects(&d);
         self.sampled = None;
         self.cluster_sampled = None;
         self.additional_effect_targets.clear();
@@ -2164,6 +2171,7 @@ impl Proposals {
         meta.diff_hash = hash.clone();
         meta.policy = policy.clone();
         meta.summary = serde_json::to_value(&d.summary).map_err(internal)?;
+        meta.update_rebase_effects(&d);
         meta.sampled = Some(sampled.clone());
         meta.additional_effect_targets = std::mem::take(&mut d.effects.additional_targets);
         meta.shards = Some(ShardCoverage::of(&self.node));

@@ -228,8 +228,13 @@ make that same request, so the world saw something the rebased state does
 not account for, and someone may have to compensate. Effects the old code
 also made (exact matches) are not listed: they happened once and the
 rebased state includes their recorded results. Items are capped at 200;
-`count` covers all. The diff is rebuilt once after the switch, so the
-saved diff covers main's turns up to `R` (the root inputs of the last
+`count` covers all. Proposal status reports that total in
+`rebase.irreversible_effects`. When catch-up saves a new diff, the count
+changes with it even if policy denies promotion or approval is missing.
+A dry run leaves both unchanged.
+
+The diff is rebuilt once after the switch, so the saved diff covers
+main's turns up to `R` (the root inputs of the last
 round, at most `promote.max_gap` of traffic, are added after the approval).
 A process that stops after the switch and before that rebuild keeps the
 diff saved before the pause: the proposal comes back promoted with the
