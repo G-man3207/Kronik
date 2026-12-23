@@ -195,7 +195,7 @@ pub fn changeset_rows(cs: &[u8]) -> Result<Vec<RowChange>, String> {
 /// that cap with the actors opened (ADR 0156). A miss opens outside this
 /// mutex: one actor's `open` does not stall another's `get`.
 pub struct SqlPool {
-    opener: Arc<dyn SqliteOpener>,
+    pub(super) opener: Arc<dyn SqliteOpener>,
     inner: Arc<Mutex<PoolInner>>,
     /// Wakes a `get` waiting on another thread's open of the same actor.
     cv: Condvar,

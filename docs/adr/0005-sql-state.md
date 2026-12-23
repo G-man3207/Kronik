@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-10-25
-- **Updated:** 2026-12-14 (order SQL erasures across a failed delete)
+- **Updated:** 2026-12-23 (SQL actor file identity)
 
 ## Current decision
 
@@ -55,7 +55,7 @@
   anywhere; and old rows in tables without `_subject`, or with a NULL
   `_subject`, belong to nobody and survive erasure (§6).
 - Each actor's SQL state is one SQLite file at
-  `branches/<b>/sql/<first 2 hex of blake3(actor)>/<actor>-<8 hex>.db`, which
+  `branches/<b>/sql/<first 2 hex of blake3(actor)>/<64 hex>.db`, which
   is derived (I4) and must stay consistent, but not durable, after power loss:
   `_kronik_meta.applied_lsn` sits in the same transaction as the changes, and
   recovery re-applies the log from there (§7).
@@ -381,8 +381,9 @@ Limits:
 
 ### 7. Storage: one SQLite file per actor
 
-- **Path:** `branches/<b>/sql/<first 2 hex of blake3(actor)>/<actor>-<8
-  hex>.db`. Shard directories keep directory sizes bounded.
+- **Path:** `branches/<b>/sql/<first 2 hex of blake3(actor)>/<64 hex>.db`.
+  The file name uses the full hash of `kind/key`. Shard directories keep
+  directory sizes bounded.
 - **Pragmas:** `journal_mode=WAL`, `locking_mode=EXCLUSIVE` (no `-shm`
   file), `synchronous=NORMAL`, `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE`.
   - The SQL databases are derived (I4). They must stay *consistent* after
@@ -888,3 +889,22 @@ would wait for the reader while holding the writer's mutex. It runs
 instead when the reader closes, even if the backup failed. Snapshot
 workers keep the node's snapshot lock through their file operations even
 if their caller stops waiting.
+
+## Amendment (2026-12-23): identify actor files by the full hash
+
+The old readable name replaced punctuation and non-ASCII characters
+with `~` and usually kept only eight hex digits of the hash (#2606).
+Neither the spelling nor that prefix identifies an actor. A digest alone
+fits even with SQLite's journal suffix and cannot be an old name, which
+always contains a hyphen.
+
+Only the SQL actors indexed in the same `state.db` can claim old files.
+Before opening any live actor, check for shared files, checkpoint each
+old WAL, rename the database in its directory and sync that directory.
+Record `sql_file_version = 2` in `meta` only after all renames. A retry
+can pick up a partly renamed tree. The live opener never falls back to
+an old name, even for an actor first seen during recovery.
+
+Older snapshots keep their names and manifest hashes. Replay and
+upgrade checks read them in place; a restore converts the staged copy.
+File names and the layout marker are not part of the state hash.

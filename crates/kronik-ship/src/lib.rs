@@ -2558,10 +2558,8 @@ async fn stage_after_keys(
     }
     // 5. The state and actor databases, copied now so that moving the
     //    restore into place is only renames.
-    let state = stage.join("branch");
-    std::fs::create_dir_all(state.join("sql"))?;
-    std::fs::copy(snap.join("state.db"), state.join("state.db"))?;
-    kronik_store::snapshot::copy_tree(&snap.join("sql"), &state.join("sql"))?;
+    kronik_store::snapshot::stage_state(&snap, &stage.join("branch"))
+        .map_err(|e| ShipError::Restore(format!("staging the snapshot's state: {e}")))?;
     if snap.join("secrets.db").exists() {
         std::fs::copy(snap.join("secrets.db"), stage.join("secrets.db"))?;
     }

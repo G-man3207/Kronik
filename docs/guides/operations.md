@@ -4587,6 +4587,19 @@ v0.3.0 or older](#upgrading-from-v030-or-older)). A restore from a bucket that
 an older binary shipped also needs the check before the restored directory's
 first start.
 
+### SQL actor files from v0.7.0 and earlier
+
+The first start automatically moves each SQL actor's database to a file
+named by the full hash of `kind/key`. Allow time for a checkpoint of each
+old database. Do not rename the files by hand: committed rows may still
+be in their write-ahead logs. An interrupted migration resumes on restart.
+Existing snapshots and backups remain readable without conversion.
+
+If two actors already share a file, Kronik stops rather than give either
+actor the other's rows. Restore a backup from before they shared it.
+An older binary does not know the new names. To go back, use the backup
+taken before the upgrade, not the converted data directory.
+
 ### Upgrading from v0.6.5
 
 v0.7.0 changes the engine from `kronik-0.6.5+wasmtime-50.0.3` to

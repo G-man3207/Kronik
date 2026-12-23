@@ -402,9 +402,98 @@ fn open_hash_db(path: &Path) -> rusqlite::Result<Connection> {
     Ok(conn)
 }
 
+fn legacy_actor_file(root: &Path, actor: &str) -> PathBuf {
+    let h = blake3::hash(actor.as_bytes()).to_hex();
+    let safe: String = actor
+        .chars()
+        .map(|c| match c {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' => c,
+            _ => '~',
+        })
+        .collect();
+    let dir = root.join(&h[..2]);
+    if safe.len() > 235 {
+        dir.join(format!("{}-{h}.db", &safe[..100]))
+    } else {
+        dir.join(format!("{safe}-{}.db", &h[..8]))
+    }
+}
+
+fn legacy_sql_files(
+    state: &Connection,
+    root: &Path,
+) -> Result<Option<BTreeMap<String, PathBuf>>, StoreError> {
+    use std::os::unix::fs::MetadataExt;
+
+    let version: i64 = state.query_row(
+        "SELECT coalesce((SELECT v FROM meta WHERE k = 'sql_file_version'), 1)",
+        [],
+        |r| r.get(0),
+    )?;
+    match version {
+        2 => return Ok(None),
+        1 => {}
+        _ => {
+            return Err(StoreError::Corrupt(format!(
+                "unknown SQL file version {version}"
+            )));
+        }
+    }
+    let mut files = BTreeMap::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut st = state.prepare("SELECT kind || '/' || key FROM actors WHERE sql = 1")?;
+    for row in st.query_map([], |r| r.get::<_, String>(0))? {
+        let name = row?;
+        let old = legacy_actor_file(root, &name);
+        let metadata = match std::fs::metadata(&old) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(io(e)),
+        };
+        if !seen.insert((metadata.dev(), metadata.ino())) {
+            return Err(StoreError::Corrupt(
+                "multiple SQL actors share a legacy database; restore an earlier backup".into(),
+            ));
+        }
+        if actor_file(root, &name).try_exists().map_err(io)? {
+            return Err(StoreError::Corrupt(
+                "an SQL actor has both a legacy and a current database".into(),
+            ));
+        }
+        files.insert(name, old);
+    }
+    Ok(Some(files))
+}
+
+pub(crate) fn migrate_sql_files(state: &Connection, root: &Path) -> Result<(), StoreError> {
+    let Some(files) = legacy_sql_files(state, root)? else {
+        return Ok(());
+    };
+    for (name, old) in files {
+        let conn = Connection::open_with_flags(&old, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        conn.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        checkpoint_actor(&conn, &old)?;
+        drop(conn);
+        let new = actor_file(root, &name);
+        std::fs::rename(&old, &new).map_err(io)?;
+        if let Some(dir) = new.parent() {
+            sync_path(dir)?;
+        }
+    }
+    state.execute(
+        "INSERT OR REPLACE INTO meta (k, v) VALUES ('sql_file_version', 2)",
+        [],
+    )?;
+    Ok(())
+}
+
 /// SQL actors from a `state.db` copy.
 fn sql_actors_at(state: &Path) -> Result<Vec<String>, StoreError> {
-    let conn = open_hash_db(state)?;
+    actor_names(&open_hash_db(state)?)
+}
+
+fn actor_names(conn: &Connection) -> Result<Vec<String>, StoreError> {
     let mut st = conn
         .prepare("SELECT kind, key FROM actors WHERE sql = 1 ORDER BY kind, key")
         .map_err(sqlite)?;
@@ -925,13 +1014,17 @@ impl Store {
             None::<fn(rusqlite::backup::Progress)>,
         )
         .map_err(sqlite)?;
+        let root = dir.join("sql");
+        let mut legacy = legacy_sql_files(&conn, &root)?.unwrap_or_default();
         let store = Store::open(
             conn,
             crate::sql::SqlPool::new(std::sync::Arc::new(crate::sql::MemOpener), usize::MAX),
         )?;
         let actors = store.db().sql_actors()?;
         for name in actors {
-            let file = actor_file(&dir.join("sql"), &name);
+            let file = legacy
+                .remove(&name)
+                .unwrap_or_else(|| actor_file(&root, &name));
             let db = store.sql.get(&name)?;
             lock(&db).restore_from(&file)?;
         }
@@ -956,11 +1049,19 @@ impl SnapshotImage {
     /// A consistent image of `dir`, including a WAL a raw file read would miss.
     pub fn load(dir: &Path) -> Result<SnapshotImage, StoreError> {
         let state = std::sync::Arc::<[u8]>::from(consistent_image(&dir.join("state.db"))?);
-        let names = actor_names(&dir.join("state.db"))?;
+        let root = dir.join("sql");
+        let conn = Connection::open_with_flags(
+            dir.join("state.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let names = actor_names(&conn)?;
+        let mut legacy = legacy_sql_files(&conn, &root)?.unwrap_or_default();
         let mut actors = Vec::with_capacity(names.len());
         let mut image_bytes = state.len() as u64;
         for name in names {
-            let file = actor_file(&dir.join("sql"), &name);
+            let file = legacy
+                .remove(&name)
+                .unwrap_or_else(|| actor_file(&root, &name));
             let bytes = std::sync::Arc::<[u8]>::from(consistent_image(&file)?);
             image_bytes += bytes.len() as u64;
             actors.push((name, bytes));
@@ -1067,24 +1168,6 @@ fn consistent_image(path: &Path) -> Result<Vec<u8>, StoreError> {
     mem.serialize(MAIN_DB)
         .map_err(sqlite)
         .map(|data| data.to_vec())
-}
-
-fn actor_names(state_db: &Path) -> Result<Vec<String>, StoreError> {
-    let conn = Connection::open_with_flags(state_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(sqlite)?;
-    let mut st = conn
-        .prepare("SELECT kind, key FROM actors WHERE sql = 1 ORDER BY kind, key")
-        .map_err(sqlite)?;
-    let rows = st
-        .query_map([], |r| {
-            Ok(format!(
-                "{}/{}",
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?
-            ))
-        })
-        .map_err(sqlite)?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(sqlite)
 }
 
 #[cfg(test)]
@@ -1258,10 +1341,16 @@ pub fn holds_erased_sql(snapshot: &Path) -> Result<bool, StoreError> {
         return Ok(false);
     }
     let root = snapshot.join("sql");
+    let legacy = legacy_sql_files(&state, &root)?.unwrap_or_default();
     let mut pending = std::collections::BTreeMap::new();
     for (name, subject, _) in crate::db::unfulfilled_sql_erasures(&state)? {
         pending
-            .entry(actor_file(&root, &name))
+            .entry(
+                legacy
+                    .get(&name)
+                    .cloned()
+                    .unwrap_or_else(|| actor_file(&root, &name)),
+            )
             .or_insert_with(std::collections::BTreeSet::new)
             .insert(subject);
     }
@@ -1356,6 +1445,17 @@ pub fn deployment_code_hashes(
     Ok(out)
 }
 
+/// Copies a snapshot's state into an empty staging directory in the live file layout.
+pub fn stage_state(snapshot: &Path, stage: &Path) -> Result<(), StoreError> {
+    let root = stage.join("sql");
+    std::fs::create_dir_all(&root).map_err(io)?;
+    let state = stage.join("state.db");
+    std::fs::copy(snapshot.join("state.db"), &state).map_err(io)?;
+    copy_tree(&snapshot.join("sql"), &root).map_err(io)?;
+    let conn = Connection::open_with_flags(state, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    migrate_sql_files(&conn, &root)
+}
+
 /// Installs a snapshot directory as a branch's state: `state.db` and the
 /// actor databases are copied into `branch_dir` (`state.db`, `sql/`),
 /// replacing what is there. The daemon must not run on it. A snapshot whose
@@ -1376,9 +1476,7 @@ pub fn install(snapshot: &Path, branch_dir: &Path) -> Result<(), StoreError> {
     #[cfg(test)]
     INSTALL_SYNCS.with(|s| s.borrow_mut().clear());
     let staged = (|| {
-        std::fs::create_dir_all(stage.join("sql")).map_err(io)?;
-        std::fs::copy(snapshot.join("state.db"), stage.join("state.db")).map_err(io)?;
-        copy_tree(&snapshot.join("sql"), &stage.join("sql")).map_err(io)?;
+        stage_state(snapshot, &stage)?;
         stamp_installed(snapshot, &stage.join("sql"))?;
         for path in sync_order(&stage).map_err(io)? {
             sync_path(&path)?;
@@ -1567,17 +1665,19 @@ fn stamp_installed(snapshot: &Path, sql: &Path) -> Result<(), StoreError> {
         .map_err(sqlite)?;
         // The stamp is a WAL frame until it is checkpointed. The file
         // `install` fsyncs has to hold the cut: a power loss drops the WAL.
-        let busy: i64 = conn
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
-            .map_err(sqlite)?;
-        if busy != 0 {
-            return Err(StoreError::Corrupt(format!(
-                "snapshot install: checkpoint of {} was busy",
-                path.display()
-            )));
-        }
-        Ok(())
+        checkpoint_actor(&conn, path)
     })
+}
+
+fn checkpoint_actor(conn: &Connection, path: &Path) -> Result<(), StoreError> {
+    let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+    if busy != 0 {
+        return Err(StoreError::Corrupt(format!(
+            "checkpoint of {} was busy",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 /// The applied LSN of a snapshot's `state.db`: the LSN of its cut.
@@ -1691,9 +1791,15 @@ pub fn read_markers(
         lowest: state,
         unread: 0,
     };
+    if actors.is_empty() {
+        return Ok(Some(out));
+    }
     let root = branch_dir.join("sql");
+    let mut legacy = legacy_sql_files(&conn, &root)?.unwrap_or_default();
     for name in actors {
-        let file = crate::sql::actor_file(&root, &name);
+        let file = legacy
+            .remove(&name)
+            .unwrap_or_else(|| actor_file(&root, &name));
         if !file.exists() {
             out.lowest = 0;
             continue;
@@ -2123,6 +2229,88 @@ mod tests {
                 |r| r.get::<_, i64>(0),
             )
             .unwrap() as u64
+    }
+
+    #[test]
+    fn a_released_snapshot_replays_and_installs_without_renaming_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap = dir.path().join("snap");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/compatibility/v0.7.0/data/snapshots/main/00000000000000000065");
+        std::fs::create_dir(&snap).unwrap();
+        copy_tree(&fixture, &snap).unwrap();
+        let old = snap.join("sql/df/notes~a-df924404.db");
+        let bytes = std::fs::read(&old).unwrap();
+        let expected = "b3:ae4f6f299a2bafebb6b256a9d157b2b54aa3ed60012c86a04747b66c9dbc71db";
+        let memory = Store::open_snapshot_in_memory(&snap).unwrap();
+        let cursor = SnapshotImage::load(&snap).unwrap().open().unwrap();
+        let branch = dir.path().join("branch");
+        install(&snap, &branch).unwrap();
+        assert_eq!(marker_of(&actor_file(&branch.join("sql"), "notes/a")), 65);
+        assert!(!branch.join("sql/df/notes~a-df924404.db").exists());
+        let live = crate::file_store(&branch, 4);
+        for store in [memory, cursor, live] {
+            assert_eq!(store.state_hash().unwrap(), expected);
+        }
+        assert_eq!(std::fs::read(old).unwrap(), bytes);
+    }
+
+    #[test]
+    fn migration_keeps_committed_wal_rows_and_resumes_after_a_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sql");
+        let long = format!("notes/{}", "k".repeat(256));
+        let actors = [("notes/n0", 5), (long.as_str(), 90), ("a/done", 7)];
+        let store = store_with(dir.path(), 100, &actors);
+        store
+            .db()
+            .conn()
+            .execute("DELETE FROM meta WHERE k = 'sql_file_version'", [])
+            .unwrap();
+        drop(store);
+        for name in ["notes/n0", &long] {
+            let new = actor_file(&root, name);
+            let old = legacy_actor_file(&root, name);
+            for suffix in ["", "-wal"] {
+                std::fs::rename(with_suffix(&new, suffix), with_suffix(&old, suffix)).unwrap();
+            }
+        }
+        let old = root.join("ec/notes~n0-ec100964.db");
+        assert!(with_suffix(&old, "-wal").metadata().unwrap().len() > 0);
+        let seen = read_markers(dir.path(), true, Some(4)).unwrap().unwrap();
+        assert_eq!((seen.lowest, seen.unread), (5, 0));
+        assert!(old.is_file());
+        for _ in 0..2 {
+            let store = crate::file_store(dir.path(), 4);
+            assert_eq!(store.replay_from().unwrap(), 5);
+            drop(store);
+            for (name, lsn) in actors {
+                assert_eq!(marker_of(&actor_file(&root, name)), lsn);
+                assert!(!legacy_actor_file(&root, name).exists());
+            }
+        }
+    }
+
+    #[test]
+    fn ambiguous_legacy_ownership_is_rejected_before_any_file_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sql");
+        let store = store_with(dir.path(), 10, &[("notes/a.b", 1), ("notes/aéb", 2)]);
+        store
+            .db()
+            .conn()
+            .execute("DELETE FROM meta WHERE k = 'sql_file_version'", [])
+            .unwrap();
+        drop(store);
+        let a = legacy_actor_file(&root, "notes/a.b");
+        let b = legacy_actor_file(&root, "notes/aéb");
+        std::fs::rename(actor_file(&root, "notes/a.b"), &a).unwrap();
+        std::fs::remove_file(actor_file(&root, "notes/aéb")).unwrap();
+        std::fs::hard_link(&a, &b).unwrap();
+        let state = Connection::open(dir.path().join("state.db")).unwrap();
+        let err = migrate_sql_files(&state, &root).unwrap_err();
+        assert!(err.to_string().contains("share a legacy database"), "{err}");
+        assert!(a.is_file() && b.is_file());
     }
 
     fn opts() -> TurnOpts {

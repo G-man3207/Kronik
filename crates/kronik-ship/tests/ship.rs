@@ -28,6 +28,8 @@ fn ship_and_restore(remote: &Remote) {
         p.send(&format!("counter/c{}", i % 4), "increment", "");
         p.send(&format!("notes/n{}", i % 3), "add", &format!("note {i}"));
     }
+    p.send("notes/a.b", "add", "first actor");
+    p.send("notes/aéb", "add", "second actor");
     let m = p.snapshot();
     let first = p.ship(remote, src.path());
     assert!(first.objects > 3, "{first:?}");
@@ -58,6 +60,10 @@ fn ship_and_restore(remote: &Remote) {
     assert_eq!(q.node.store().state_hash().unwrap(), hash);
     // c0 had 8 + 3 increments; the restored node continues from there.
     assert_eq!(q.send("counter/c0", "increment", ""), "12");
+    let first = q.send("notes/a.b", "list", "");
+    let second = q.send("notes/aéb", "list", "");
+    assert!(first.contains("first actor") && !first.contains("second actor"));
+    assert!(second.contains("second actor") && !second.contains("first actor"));
 }
 
 #[test]
