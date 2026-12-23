@@ -16,6 +16,8 @@ use serde::Serialize;
 use crate::cli::{self, field, next, shell_quote};
 use crate::config;
 
+mod cluster;
+
 #[derive(Debug, Args)]
 pub struct RestoreArgs {
     /// The bucket: `s3://bucket/prefix` or `file:///path`.
@@ -62,7 +64,7 @@ pub struct RestoreArgs {
     /// holds state is refused.
     #[arg(long)]
     force: bool,
-    /// Print the plan and write nothing.
+    /// Check without installing. A cluster check stages every shard in temporary storage.
     #[arg(long)]
     dry_run: bool,
 }
@@ -77,7 +79,10 @@ pub(crate) struct RestoreOutput {
     endpoint: Option<String>,
     data_dir: String,
     branch: String,
-    /// Set after a restore. A dry run does not download, so these are absent.
+    /// The verified cluster cut, including on a dry run. No global LSN.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cluster: Option<cluster::ClusterRestore>,
+    /// Set after a single-shard restore.
     #[serde(skip_serializing_if = "Option::is_none")]
     snapshot_lsn: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -181,52 +186,70 @@ fn execute(args: RestoreArgs) -> Result<(String, RestoreOutput), ApiError> {
         kronik_ship::KeystoreMode::Require
     };
     let destination = crate::cli::userns::data_dir_owner(&data)?;
-    let report = if let Some((uid, gid)) = destination.filter(|_| !dry_run) {
-        // The runtime that was made above is not used: the steps below make
-        // and drop their own, on either side of the drop of privileges.
-        drop(rt);
-        let job = Job {
-            from: &from,
-            endpoint: endpoint.as_deref(),
-            data: &data,
-            branch: &branch,
-            force,
-            mode,
-            keys: &keys,
-            allow_missing_blobs: args.allow_missing_blobs,
+    let job = Job {
+        from: &from,
+        endpoint: endpoint.as_deref(),
+        data: &data,
+        branch: &branch,
+        force,
+        mode,
+        keys: &keys,
+        allow_missing_blobs: args.allow_missing_blobs,
+    };
+    let result =
+        if dry_run && !rt.block_on(check_bucket(&from, job.endpoint, destination.is_some()))? {
+            None
+        } else if let Some((uid, gid)) = destination {
+            // The runtime that was made above is not used: the steps below make
+            // and drop their own, on either side of the drop of privileges.
+            drop(rt);
+            let mut hooks = Hooks {
+                drop_to: &crate::cli::userns::become_owner,
+                seen: &mut |_| {},
+                credentials: &remotes_credentials,
+                threads: &process_threads,
+                single: 1,
+                thread_name: "kronik",
+            };
+            Some(restore_dropping(&job, (uid, gid), &mut hooks, dry_run)?)
+        } else {
+            rt.block_on(async {
+                let remote = Remote::open_existing(&from, job.endpoint).map_err(ship_error)?;
+                let env = kronik_core::env::Env::real(tokio::runtime::Handle::current());
+                if let Some(set) = kronik_ship::cluster::inspect(&remote, env.clock.wall_ms())
+                    .await
+                    .map_err(ship_error)?
+                {
+                    let phase = kronik_ship::root_phase(&remote, &data, &env, &keys, mode)
+                        .await
+                        .map_err(ship_error)?;
+                    let report =
+                        cluster::restore(&job, &remote, &env, &phase, set, None, dry_run).await?;
+                    return Ok(Some(Report::Cluster(report)));
+                }
+                if dry_run {
+                    return Err(cluster::incomplete());
+                }
+                let report = kronik_ship::restore(
+                    &remote,
+                    &data,
+                    &branch,
+                    force,
+                    &env,
+                    &keys,
+                    mode,
+                    args.allow_missing_blobs,
+                    &|_| Ok(()),
+                )
+                .await
+                .map_err(ship_error)?;
+                Ok::<_, ApiError>(Some(Report::Single(report)))
+            })?
         };
-        let mut hooks = Hooks {
-            drop_to: &crate::cli::userns::become_owner,
-            seen: &mut |_| {},
-            credentials: &remotes_credentials,
-            threads: &process_threads,
-            single: 1,
-            thread_name: "kronik",
-        };
-        Some(restore_dropping(&job, (uid, gid), &mut hooks)?)
-    } else {
-        rt.block_on(async {
-            if dry_run {
-                check_bucket(&from, endpoint.as_deref(), destination.is_some()).await?;
-                return Ok(None);
-            }
-            let remote = Remote::open(&from, endpoint.as_deref()).map_err(ship_error)?;
-            let env = kronik_core::env::Env::real(tokio::runtime::Handle::current());
-            let report = kronik_ship::restore(
-                &remote,
-                &data,
-                &branch,
-                force,
-                &env,
-                &keys,
-                mode,
-                args.allow_missing_blobs,
-                &|_| Ok(()),
-            )
-            .await
-            .map_err(ship_error)?;
-            Ok::<_, ApiError>(Some(report))
-        })?
+    let (report, cluster) = match result {
+        Some(Report::Cluster(set)) => (None, Some(set)),
+        Some(Report::Single(report)) => (Some(report), None),
+        None => (None, None),
     };
     if let Some(archive) = report.as_ref().and_then(|r| r.fork_archive.as_ref()) {
         eprintln!(
@@ -235,6 +258,7 @@ fn execute(args: RestoreArgs) -> Result<(String, RestoreOutput), ApiError> {
         );
     }
     let output = RestoreOutput {
+        cluster,
         dry_run,
         from: from.clone(),
         endpoint: endpoint.clone(),
@@ -269,25 +293,34 @@ fn execute(args: RestoreArgs) -> Result<(String, RestoreOutput), ApiError> {
     ))
 }
 
-/// What `--dry-run` asks of the bucket: that it can be listed. It creates
-/// nothing, so a `file://` directory that does not exist is refused, not made
-/// as the caller (root, often). As root against another user's directory
+/// Detect a cluster from directory entries only. Never create a missing
+/// `file://` directory as the caller. As root against another user's directory
 /// (`as_root_of_another`), a `file://` bucket is opened by descriptor, as the
 /// real restore's root phase opens it: no link followed, nothing created.
 async fn check_bucket(
     from: &str,
     endpoint: Option<&str>,
     as_root_of_another: bool,
-) -> Result<(), ApiError> {
+) -> Result<bool, ApiError> {
     if as_root_of_another && let Some(directory) = from.strip_prefix("file://") {
         let bucket = kronik_ship::Bucket::local(Path::new(directory)).map_err(ship_error)?;
-        return bucket.check().await.map_err(ship_error);
+        let kronik_ship::Bucket::Local(root) = bucket else {
+            unreachable!()
+        };
+        let entries = root.entries().map_err(|e| ship_error(ShipError::Io(e)))?;
+        return Ok(entries.iter().any(|(name, _)| {
+            name == "cluster.json"
+                || name == "shards"
+                || name == "head.json"
+                || name == "shard.json"
+        }));
     }
-    Remote::open_existing(from, endpoint)
-        .map_err(ship_error)?
-        .check()
-        .await
-        .map_err(ship_error)
+    let remote = Remote::open_existing(from, endpoint).map_err(ship_error)?;
+    let (files, dirs) = remote.list("").await.map_err(ship_error)?;
+    Ok(files
+        .iter()
+        .any(|n| matches!(n.as_str(), "cluster.json" | "head.json" | "shard.json"))
+        || dirs.iter().any(|n| n == "shards"))
 }
 
 /// What a restore needs to know, apart from the process it runs in.
@@ -300,6 +333,11 @@ struct Job<'a> {
     mode: kronik_ship::KeystoreMode,
     keys: &'a kronik_privacy::key_source::Keys,
     allow_missing_blobs: bool,
+}
+
+enum Report {
+    Single(kronik_ship::RestoreReport),
+    Cluster(cluster::ClusterRestore),
 }
 
 /// The steps of [`restore_dropping`], in the order they happen. The tests pin
@@ -415,7 +453,8 @@ fn restore_dropping(
     job: &Job<'_>,
     expected: (u32, u32),
     hooks: &mut Hooks<'_>,
-) -> Result<kronik_ship::RestoreReport, ApiError> {
+    dry_run: bool,
+) -> Result<Report, ApiError> {
     // Before any secret is read: no core dump, and nothing for another
     // process of the same user to attach to. (Taking another identity resets
     // this on some hosts, so the drop sets it again right after.)
@@ -502,11 +541,26 @@ fn restore_dropping(
     (hooks.seen)(Step::Reopened);
     // 7.
     let env = kronik_core::env::Env::real(owner_runtime.handle().clone());
-    let report = owner_runtime
-        .block_on(kronik_ship::restore_as_owner(
+    let report = owner_runtime.block_on(async {
+        if let Some(set) = kronik_ship::cluster::inspect(&remote, env.clock.wall_ms())
+            .await
+            .map_err(ship_error)?
+        {
+            let report =
+                cluster::restore(job, &remote, &env, &phase, set, Some(&ownership), dry_run)
+                    .await?;
+            return Ok(Report::Cluster(report));
+        }
+        if dry_run {
+            return Err(cluster::incomplete());
+        }
+        kronik_ship::restore_as_owner(
             &remote, job.data, job.branch, job.force, &env, phase, &ownership,
-        ))
-        .map_err(ship_error)?;
+        )
+        .await
+        .map(Report::Single)
+        .map_err(ship_error)
+    })?;
     (hooks.seen)(Step::Installed);
     Ok(report)
 }
@@ -556,6 +610,9 @@ fn render(
     let force = args.force;
     let dir = shell_quote(&data.display().to_string());
     let mut out = String::new();
+    if let Some(cluster) = &o.cluster {
+        return cluster.render(o.dry_run);
+    }
     if o.dry_run {
         let _ = writeln!(
             out,

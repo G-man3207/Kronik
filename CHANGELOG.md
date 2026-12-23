@@ -6,6 +6,14 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Ship and recover every shard of a cluster (#2000).** Use a fresh
+  backup prefix on every member. `cluster status` checks each shard's
+  coverage and `restore --dry-run` verifies a consistent recovery point.
+  Restore into empty storage, then initialize a new cluster with the
+  original shard count. A pending message may have caused an unsafe
+  request in lost history; recovery reports an unknown outcome rather
+  than risk sending it twice.
+
 - **Shipping checks snapshot files before publishing the manifest
   (#2608).** A truncated or corrupt file now stops the upload before
   the bucket loses the previous snapshot and the log it needs for restore.

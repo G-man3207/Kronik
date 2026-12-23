@@ -448,7 +448,16 @@ $ kronik doctor
 
 Restores a data directory from object storage (M6). Offline: the daemon
 must not be running on the directory, and the command does not talk to
-one. It downloads the newest snapshot the bucket's log reaches, every
+one. A `cluster.json` selects [cluster recovery](../guides/operations.md#recovering-a-cluster).
+Use the root of the cluster backup, not an individual shard. Both a dry run
+and a restore require the independent key and verify the whole set. The
+`cluster` report gives the old `cluster_id`, `uncertain_roots` count and
+one row per shard: `shard`, `shipped_lsn`, `age_ms`, `restored_lsn` and
+the number of records `trimmed`. A missing shard or unverifiable cut
+fails the command. Cluster recovery requires empty storage, `main`, and
+no overrides to force replacement or allow missing dependencies.
+
+For a single shard, the command downloads the newest snapshot the bucket's log reaches, every
 remote segment and the deployed components, checks the snapshot against
 its manifest, and installs it. `kronik serve` then applies the log from
 the snapshot's LSN.
@@ -469,7 +478,7 @@ same when a segment does not start right after the one before it, and names
 the LSN it starts at and the one expected. The restored directory is always
 one `kronik serve` starts.
 
-`--dry-run` checks that the bucket can be listed and writes nothing: a
+For a single shard, `--dry-run` checks that the bucket can be listed and writes nothing: a
 `file://` directory that does not exist is refused, not created. It reads no
 manifest, so it does not choose a snapshot; the restore chooses one by the
 rule above.
@@ -1037,6 +1046,13 @@ same object is one line, and a failure is the error JSON on stdout. Without
 `--json`, a failure is the error text on standard error, with a code and a
 hint. If the daemon is not reachable, that error is `UNAVAILABLE` and names
 the address.
+
+With multi-shard shipping enabled, `backup.shards[]` lists the published
+`term`, first retained `first_lsn`, `shipped_lsn`, age in milliseconds (`age_ms`) and any `error` per
+`shard`. The CLI checks the bucket selected by `--config`; the API checks
+the running member's bucket. `inventory_complete` means the listed objects
+are present, not that they decrypt or that the cut needs no trimming. Run
+`restore --dry-run` with the independent master key to check recovery.
 
 With zone labels, the command warns on stderr if there are fewer than
 three zones or this member cannot yet confirm three voters in three zones

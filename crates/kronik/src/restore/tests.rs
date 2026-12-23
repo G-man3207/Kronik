@@ -153,7 +153,10 @@ fn run_with(
         single: 0,
         thread_name: name,
     };
-    let result = restore_dropping(job, expected, &mut hooks);
+    let result = restore_dropping(job, expected, &mut hooks, false).map(|report| match report {
+        Report::Single(report) => report,
+        Report::Cluster(_) => panic!("a single-shard bucket returned a cluster cut"),
+    });
     Run {
         result,
         steps: steps.into_inner(),

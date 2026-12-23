@@ -1259,6 +1259,78 @@ below it was is unknown, and `frames_written` is null.
 }
 ```
 
+### ClusterBackup
+
+```json
+{
+  "additionalProperties": false,
+  "description": "Off-host object coverage on a multi-shard cluster with shipping enabled. A complete inventory does not imply a verified restore or zero data loss.",
+  "properties": {
+    "error": {
+      "type": "string"
+    },
+    "inventory_complete": {
+      "type": "boolean"
+    },
+    "shards": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "age_ms": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "first_lsn": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "shard": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "shipped_lsn": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "term": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "shard",
+          "term",
+          "first_lsn",
+          "shipped_lsn",
+          "age_ms",
+          "error"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "version": {
+      "const": 1
+    },
+    "warning": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "version",
+    "inventory_complete",
+    "shards"
+  ],
+  "type": "object"
+}
+```
+
 ### ClusterGroupObservation
 
 ```json
@@ -1580,6 +1652,9 @@ below it was is unknown, and `frames_written` is null.
         }
       ]
     },
+    "backup": {
+      "$ref": "#/components/schemas/ClusterBackup"
+    },
     "cluster_id": {
       "type": "string"
     },
@@ -1669,6 +1744,41 @@ below it was is unknown, and `frames_written` is null.
     "integer",
     "null"
   ]
+}
+```
+
+### ClusterRestore
+
+```json
+{
+  "properties": {
+    "cluster_id": {
+      "type": "string"
+    },
+    "shards": {
+      "items": {
+        "$ref": "#/components/schemas/ShardRestore"
+      },
+      "type": "array"
+    },
+    "uncertain_roots": {
+      "format": "uint",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "version": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "version",
+    "cluster_id",
+    "shards",
+    "uncertain_roots"
+  ],
+  "type": "object"
 }
 ```
 
@@ -8321,6 +8431,17 @@ below it was is unknown, and `frames_written` is null.
     "branch": {
       "type": "string"
     },
+    "cluster": {
+      "anyOf": [
+        {
+          "$ref": "#/components/schemas/ClusterRestore"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The verified cluster cut, including on a dry run. No global LSN."
+    },
     "components": {
       "format": "uint64",
       "minimum": 0,
@@ -8391,7 +8512,7 @@ below it was is unknown, and `frames_written` is null.
       ]
     },
     "snapshot_lsn": {
-      "description": "Set after a restore. A dry run does not download, so these are absent.",
+      "description": "Set after a single-shard restore.",
       "format": "uint64",
       "minimum": 0,
       "type": [
@@ -9371,6 +9492,48 @@ below it was is unknown, and `frames_written` is null.
     "unverifiable",
     "diff_hash",
     "passed"
+  ],
+  "type": "object"
+}
+```
+
+### ShardRestore
+
+```json
+{
+  "properties": {
+    "age_ms": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "restored_lsn": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "shard": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "shipped_lsn": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "trimmed": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "shard",
+    "shipped_lsn",
+    "age_ms",
+    "restored_lsn",
+    "trimmed"
   ],
   "type": "object"
 }
