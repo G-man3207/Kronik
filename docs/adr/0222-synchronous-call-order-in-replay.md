@@ -36,6 +36,12 @@ compare later inputs without the writes they saw. An asynchronous send
 needs no such cut: keep it in the fork's mailbox until its delivery is
 recorded, unless only the fork sent it.
 
+A rollback by replay takes the same cut in every round (#2668). Its turns
+become main's state, so an input replayed without the callee's write would
+lose its own write on main. Refuse the switch unless the round under the
+pause reaches main's head: a turn that an error or a restart left open is
+not running, so the drain does not wait for it.
+
 ## Alternatives
 
 Serving production's reply would hide a change to the callee. Running the

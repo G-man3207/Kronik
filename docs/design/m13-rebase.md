@@ -133,7 +133,10 @@ fork's log (a timer input's `scheduled_by`) are kept as recorded.
 `kronik promote r-...`:
 
 1. **Catch-up** as promote (m3-fork §8): continuous replay continues to
-   HEAD in rounds until the gap is at most `promote.max_gap`. The policy is
+   HEAD in rounds until the gap is at most `promote.max_gap`. As there, a
+   round, also the first one that creates the proposal, ends before the
+   first committed callee of a call whose caller has not finished: later
+   inputs may have read what that callee wrote (ADR 0222). The policy is
    evaluated again; an approval must hold for the diff (same hash, or not
    stricter with no new changed targets).
 2. **Staging**: every fork turn not yet in main's log is appended as a
@@ -158,6 +161,10 @@ fork's log (a timer input's `scheduled_by`) are kept as recorded.
    main's records after the previous round are read) and their fork turns
    staged, under the pause's deadline. The replay yields before each turn,
    so the deadline also passes in a round of turns that wait for nothing.
+   The round must reach main's head as the pause found it. It cannot when a
+   caller is open but not running (an error stopped it, or it waits to run
+   again after a restart): promote then fails with `PROPOSAL_STALE`,
+   nothing is switched, and the staged turns are reused once it finished.
 5. **Switch**: erasures since `base_lsn` are applied to the shadow and the
    `StateRebase` switch is committed; the applier transplants the shadow,
    and refuses one that has not applied the turns the switch names.
@@ -317,6 +324,7 @@ No new error codes: refusals are `BAD_REQUEST`, `PROPOSAL_STALE`,
 | No root input is lost or duplicated during the switch | `kronik-fork` `no_root_input_is_lost_or_duplicated_during_the_switch` (requests with idempotency keys sent from threads during promote: each key in exactly one root turn of main's effective history, the counter equals the number of answered requests), and `a_switch_that_cannot_pause_in_time_writes_nothing` (a turn hanging on an effect: `PROPOSAL_STALE`, no switch record, held requests answered). |
 | Hardening | `kronik-fork` `tests/rebase.rs`: `a_deployment_after_the_rebase_makes_its_promote_stale`, `a_proposal_from_before_a_rebase_switch_is_stale` (§1, §6); `a_timer_fired_during_catch_up_is_replayed_in_its_place`, `a_resume_that_cannot_prove_its_staged_turns_is_refused` (§4 step 2); `consequences_in_flight_at_the_pause_run_on_main_after_the_switch` (§4); `the_pause_holds_requests_at_most_max_pause`, `the_pause_is_bounded_over_many_short_turns`, `tests/replay.rs`: `a_deadline_stops_a_rebase_replay_between_turns` (step 6, #1992); `tests/rebase.rs`: `a_rebase_scrubs_revealed_secrets_like_production`, `a_rebase_uses_recordings_only_and_its_dry_run_writes_nothing` (§8, I8, I12); `a_message_pending_at_the_fork_point_is_replayed`, `a_resend_of_a_message_the_old_code_ran_is_skipped` (§4); `a_rebase_replaces_and_clears_sql_actor_databases` (§3, SQL actors); `a_rebase_stopped_after_its_switch_says_its_saved_diff_is_older` (§5, #1608); `kronik-sched` `node::timer_replace::a_rebase_reload_queues_an_overdue_timer_where_it_was_due` (§4 step 5, #1654). |
 | Waiting HTTP requests keep their place among restored messages | `kronik-sched` `node::timer_replace::a_rebase_reload_keeps_roots_in_order_with_mailbox_messages` (§4 step 5, #1749). |
+| An input that read a callee's write keeps its own, whenever the caller finishes (#2668) | `kronik-fork` `tests/rebase.rs`: `a_rebase_keeps_a_write_that_depends_on_an_open_call` (§4 step 1), `a_switch_is_refused_while_a_caller_is_open_but_not_running` (§4 step 4). |
 | A failed shadow feed is retried, and a switch does not install turns the shadow has not applied | `kronik-store` `a_failed_feed_keeps_the_records_and_a_retry_installs_them`, `a_switch_refuses_a_shadow_whose_actor_database_lacks_the_turn` (#1279). |
 
 Plus `kronik-proto` compatibility fixtures for both parts of

@@ -2495,3 +2495,195 @@ fn a_rebase_switch_closes_the_connections_of_the_rebased_kind() {
     wait_until("the welcome", || tc.recording().frames.len() == 1);
     assert!(p.node.hub().live() >= 1);
 }
+
+/// Main with a deployment to roll back, on which counter/b ran the `allow`
+/// that counter/a called and then an input of its own that fails without
+/// it, while counter/a still waits to write its record. With `spans`,
+/// counter/a began before the snapshot and the deployment.
+fn open_call(dir: &std::path::Path, spans: bool) -> (Setup, Arc<SwitchHold>) {
+    let hold = Arc::new(SwitchHold::default());
+    hold.release.add_permits(64);
+    let p = Proc::start_with(
+        dir,
+        NodeConfig {
+            concurrency: 8,
+            test_hold_switch: Some(hold.clone()),
+            ..NodeConfig::default()
+        },
+    );
+    p.grant("http:127.0.0.1");
+    p.rt.block_on(p.node.set_policy(QUIET, audit(), false, p.owner()))
+        .unwrap();
+    p.http("b", "increment", "");
+    let begun = |n| {
+        wait_until("the turn to begin", || {
+            p.node.store().db().open_turns().unwrap().len() == n
+        });
+    };
+    let (slow, release) = hanging();
+    let call = || p.http_detached("a", "call", "counter/b allow");
+    if spans {
+        p.http_detached("b", "fetch-ok", &format!("GET http://{slow}/busy\n\n"));
+        begun(1);
+        call();
+        begun(2);
+    }
+    p.rt.block_on(p.node.snapshot("before the deployment", p.owner()))
+        .unwrap();
+    let props = Arc::new(Proposals::open(p.node.clone(), dir.to_path_buf()).unwrap());
+    let new = propose(&p, &props, "counter-fetch-extra");
+    let epoch =
+        p.rt.block_on(props.promote(&new.id, audit(), false, p.owner()))
+            .unwrap()
+            .epoch;
+    hold.park_turn_commit.store(true, Ordering::SeqCst);
+    if !spans {
+        call();
+    }
+    release.store(true, Ordering::SeqCst);
+    let before_caller = 1 + usize::from(spans);
+    hold.turn_commit_release.add_permits(before_caller);
+    wait_until("the caller to park after the callee committed", || {
+        hold.turn_commit_parked.load(Ordering::SeqCst) == before_caller + 1
+    });
+    hold.park_turn_commit.store(false, Ordering::SeqCst);
+    assert_eq!(reply(&p.send("counter/b", "flaky", "").outcome), "2");
+    let s = Setup {
+        p,
+        props,
+        epoch,
+        hits_after_promote: 0,
+        hits: Arc::default(),
+    };
+    (s, hold)
+}
+
+fn wait_closed(p: &Proc) {
+    wait_until("the caller to finish", || {
+        p.node.store().db().open_turns().unwrap().is_empty()
+    });
+}
+
+fn rollback_over_an_open_call(spans: bool, finish_first: bool) {
+    let dir = tempdir();
+    let (s, hold) = open_call(dir.path(), spans);
+    let finish = || {
+        hold.turn_commit_release.add_permits(1);
+        wait_closed(&s.p);
+    };
+    if finish_first {
+        finish();
+    }
+    let r = rebase(&s);
+    if !finish_first {
+        finish();
+    }
+    let err =
+        s.p.rt
+            .block_on(s.props.promote(&r.id, audit(), false, s.p.owner()))
+            .unwrap_err();
+    assert_eq!(err.code, ErrorCode::ApprovalRequired, "{err}");
+    switch(&s, &r.id);
+    let what = format!("spans {spans}, finished first {finish_first}");
+    assert_eq!(kv(&s.p, "b", "n").as_deref(), Some("2"), "{what}");
+    s.p.settle();
+    let state = s.p.node.store().state_hash().unwrap();
+    drop(s);
+    let p = Proc::reopen(dir.path());
+    assert_eq!(p.node.store().state_hash().unwrap(), state, "{what}");
+    assert_eq!(kv(&p, "b", "n").as_deref(), Some("2"), "{what}");
+}
+
+/// #2668: an input that read a callee's write keeps it, whether the caller
+/// finished before the rollback was created or after.
+#[test]
+fn a_rebase_keeps_a_write_that_depends_on_an_open_call() {
+    rollback_over_an_open_call(false, true);
+    rollback_over_an_open_call(false, false);
+}
+
+/// Holds every actor worker back until it is released.
+struct HeldWorkers {
+    inner: Arc<dyn Spawner>,
+    release: Arc<tokio::sync::Semaphore>,
+}
+
+impl Spawner for HeldWorkers {
+    fn spawn(&self, name: &'static str, fut: BoxFuture<'static, ()>) {
+        if name != "actor" {
+            return self.inner.spawn(name, fut);
+        }
+        let release = self.release.clone();
+        self.inner.spawn(
+            name,
+            Box::pin(async move {
+                let _released = release.acquire().await;
+                fut.await;
+            }),
+        );
+    }
+
+    fn spawn_blocking(&self, name: &'static str, f: Box<dyn FnOnce() + Send + 'static>) {
+        self.inner.spawn_blocking(name, f);
+    }
+}
+
+/// #2668: the pause finds no turn running while a turn that a restart left
+/// open still waits to run again. The switch would drop what depends on its
+/// call, so it is refused, and goes through once the turn has finished.
+#[test]
+fn a_switch_is_refused_while_a_caller_is_open_but_not_running() {
+    let dir = tempdir();
+    let (s, _hold) = open_call(dir.path(), false);
+    let epoch = s.epoch;
+    drop(s);
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let gate = release.clone();
+    let p = Proc::open_env(dir.path(), NodeConfig::default(), move |env| {
+        env.spawner = Arc::new(HeldWorkers {
+            inner: env.spawner.clone(),
+            release: gate,
+        });
+    });
+    let max_pause = Duration::from_secs(5);
+    let s = Setup {
+        props: Arc::new(
+            Proposals::open(p.node.clone(), dir.path().to_path_buf())
+                .unwrap()
+                .with_rebase(max_pause)
+                .with_promote(
+                    Duration::from_secs(u32::MAX.into()),
+                    Duration::from_secs(60),
+                ),
+        ),
+        p,
+        epoch,
+        hits_after_promote: 0,
+        hits: Arc::default(),
+    };
+    let promote = |id: &str| {
+        s.p.rt
+            .block_on(s.props.promote(id, audit(), false, s.p.owner()))
+    };
+    let r = rebase(&s);
+    s.p.rt
+        .block_on(
+            s.props
+                .approve(&r.id, audit(), false, None, None, s.p.owner()),
+        )
+        .unwrap();
+    for _ in 0..2 {
+        let err = promote(&r.id).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ProposalStale, "{err}");
+        assert!(err.message.contains("has not finished"), "{err}");
+        assert_eq!(s.p.node.last_rebase().unwrap(), None);
+        assert_eq!(s.p.node.epoch(), epoch);
+        assert_eq!(kv(&s.p, "b", "n").as_deref(), Some("2"));
+    }
+
+    release.add_permits(64);
+    wait_closed(&s.p);
+    let done = promote(&r.id).unwrap().rebase.unwrap();
+    assert_eq!(done.turns, 3);
+    assert_eq!(kv(&s.p, "b", "n").as_deref(), Some("2"));
+}

@@ -892,16 +892,13 @@ impl Proposals {
         fork_lsn: Lsn,
         to: Lsn,
         no_pii: bool,
-        rebase: bool,
     ) -> Result<ProductionIndex, ApiError> {
-        let last_rebase = self.node.last_rebase()?;
-        let base = crate::pick_base(&self.data, self.node.branch(), fork_lsn, false, last_rebase)?;
+        let rebase = self.node.last_rebase()?;
+        let base = crate::pick_base(&self.data, self.node.branch(), fork_lsn, false, rebase)?;
         let mut index = ProductionIndex::load_from(self.node.reader(), base, fork_lsn, to)
             .await
             .map_err(internal)?;
-        if !rebase {
-            index.close_calls();
-        }
+        index.close_calls();
         index.reveal(&self.privacy(no_pii));
         Ok(index)
     }
@@ -1231,7 +1228,7 @@ impl Proposals {
         authority: AuthLease,
     ) -> Result<Live, ApiError> {
         crate::ensure_fork_retained(&self.node, &self.data, fork_lsn).await?;
-        let index = Arc::new(self.index(fork_lsn, to, options.no_pii, rebase).await?);
+        let index = Arc::new(self.index(fork_lsn, to, options.no_pii).await?);
         let code = self.node.code();
         let new = self.overrides(kinds)?;
         let fc = fork_kinds(
@@ -2556,11 +2553,9 @@ impl Proposals {
             .extended(self.node.reader(), head, &self.privacy(options.no_pii))
             .await
             .map_err(internal)?;
-        if !live.rebase {
-            index.close_calls();
-            if index.to_lsn == live.index.to_lsn {
-                return Ok(());
-            }
+        index.close_calls();
+        if index.to_lsn == live.index.to_lsn {
+            return Ok(());
         }
         let index = Arc::new(index);
         let setup = self.setup(
