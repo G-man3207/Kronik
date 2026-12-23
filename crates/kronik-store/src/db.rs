@@ -11,6 +11,7 @@ use kronik_privacy::sealer::Sealer;
 use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
 use pb::call_receipt::State as CallState;
+use pb::state_rebase::Part as RebasePart;
 use prost::Message as _;
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -341,9 +342,9 @@ pub struct StateDb {
     /// buffered `turn_index` load commits, so a crash replays.
     catchup_lsn: Option<Lsn>,
     overlay: std::cell::Cell<bool>,
-    /// A rebase shadow (ADR 0017) applies main's records with gaps: only
-    /// one rebase's turns and the erasures.
-    allow_gaps: bool,
+    /// Only a rebase shadow applies staged deliveries and skips LSNs.
+    /// Count them with their effects, not when they are read from the log.
+    shadow_deliveries: Option<u64>,
     /// (subject, actor, LSN) of deferred deletes that committed before this
     /// database applied the erasure at that LSN: the erasure drops the
     /// actor from `sql_subjects` instead of keeping it (#1562).
@@ -553,7 +554,7 @@ impl StateDb {
             trees_pending: Vec::new(),
             catchup_lsn: None,
             overlay: std::cell::Cell::new(false),
-            allow_gaps: false,
+            shadow_deliveries: None,
             erased_early: Vec::new(),
         };
         if !db.file_path().is_empty() {
@@ -606,7 +607,7 @@ impl StateDb {
             trees_pending: Vec::new(),
             catchup_lsn: None,
             overlay: std::cell::Cell::new(false),
-            allow_gaps: false,
+            shadow_deliveries: None,
             erased_early: Vec::new(),
         })
     }
@@ -933,6 +934,7 @@ impl StateDb {
         let mut hwm = self.time_hwm()?;
         let epoch_before = self.config_epoch()?;
         let mut epoch = epoch_before;
+        let mut shadow_deliveries = self.shadow_deliveries;
         let tx = CachedSavepoint::begin(&self.conn)?;
         // Per segment: the last LSN and logical time applied (retention).
         let mut segments: std::collections::BTreeMap<u64, (Lsn, u64)> = Default::default();
@@ -967,7 +969,7 @@ impl StateDb {
             if c.lsn <= applied {
                 continue;
             }
-            if c.lsn != applied + 1 && !self.allow_gaps {
+            if c.lsn != applied + 1 && shadow_deliveries.is_none() {
                 return Err(corrupt(format!(
                     "applier expected lsn {}, got {}",
                     applied + 1,
@@ -1138,26 +1140,41 @@ impl StateDb {
                 | Record::ClusterConfig(_)
                 | Record::ClusterMeta(_) => {}
                 Record::CallReceipt(r) => apply_call_receipt(&tx, i(c.lsn), r)?,
-                // A leader of another shard took these messages (M16): their
-                // rows leave this shard's mailbox, as a delivery here does,
-                // and the pin's charge lasts until the sender's next turn.
-                Record::OutboxDelivered(o) => {
-                    let mut del = tx.prepare_cached("DELETE FROM mailbox WHERE message_id = ?1")?;
-                    for id in &o.message_ids {
-                        del.execute(params![id])?;
-                        blobs::unpin(&tx, blob_source::MAILBOX, id, c.lsn)?;
+                Record::OutboxDelivered(o) => ack_outbox(&tx, c.lsn, o)?,
+                Record::StateRebase(r) => match &r.part {
+                    Some(RebasePart::Turn(_)) => {}
+                    Some(RebasePart::Delivery(d)) => {
+                        if let Some(count) = &mut shadow_deliveries {
+                            apply_rebase_delivery(&tx, c.lsn, d)?;
+                            *count += 1;
+                        }
                     }
-                }
-                // A rebased turn changes nothing until its switch (ADR 0017),
-                // which `Store::apply_with` applies with its shadow.
-                Record::StateRebase(r) => {
-                    if !matches!(r.part, Some(pb::state_rebase::Part::Turn(_))) {
+                    Some(RebasePart::Prepare(_)) => {
+                        c.record.validate().map_err(|e| corrupt(e.to_string()))?;
+                        if let Some(vote) = self.prepared_rebase()? {
+                            if vote != *r {
+                                return Err(corrupt("conflicting rebase prepare"));
+                            }
+                        } else {
+                            tx.execute(
+                                "INSERT INTO meta (k, v) VALUES ('prepared_rebase', ?1)",
+                                [r.encode_to_vec()],
+                            )?;
+                        }
+                    }
+                    Some(RebasePart::Abort(true)) => {
+                        if self.prepared_rebase()?.is_some_and(|p| p.rebase_id == r.rebase_id) {
+                            tx.execute("DELETE FROM meta WHERE k = 'prepared_rebase'", [])?;
+                        }
+                    }
+                    Some(RebasePart::Switch(_)) => {
                         return Err(corrupt(format!(
                             "the StateRebase switch at lsn {} needs its shadow",
                             c.lsn
                         )));
                     }
-                }
+                    _ => return Err(corrupt("invalid StateRebase part")),
+                },
             }
             applied = c.lsn;
             segments.insert(c.pos.segment, (c.lsn, hwm));
@@ -1183,6 +1200,7 @@ impl StateDb {
                 .execute([e])?;
         }
         tx.commit()?;
+        self.shadow_deliveries = shadow_deliveries;
         self.erased_early.retain(|(_, _, lsn)| *lsn > applied);
         if self.bulk {
             // A bulk window mixes this path with the counter-style
@@ -1226,9 +1244,40 @@ impl StateDb {
         Ok(v.map(|v| v as Lsn))
     }
 
-    /// A rebase shadow: records may skip LSNs (ADR 0017).
-    pub fn set_allow_gaps(&mut self) {
-        self.allow_gaps = true;
+    /// A rebase shadow applies only its turns, deliveries and erasures.
+    pub(crate) fn begin_rebase_shadow(&mut self) {
+        self.shadow_deliveries = Some(0);
+    }
+
+    /// The local vote, until a matching abort or switch is applied.
+    pub fn prepared_rebase(&self) -> Result<Option<pb::StateRebase>, StoreError> {
+        let mut st = self
+            .conn
+            .prepare_cached("SELECT v FROM meta WHERE k = 'prepared_rebase'")?;
+        let mut rows = st.query([])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let bytes = row
+            .get_ref(0)?
+            .as_blob()
+            .map_err(|e| corrupt(format!("prepared rebase in state.db: {e}")))?;
+        let vote: pb::StateRebase = decode(bytes, "prepared rebase")?;
+        if !matches!(vote.part, Some(RebasePart::Prepare(_))) {
+            return Err(corrupt("invalid prepared rebase in state.db"));
+        }
+        Ok(Some(vote))
+    }
+
+    /// Only a cluster switch fences deliveries. A pre-cluster switch on
+    /// shard zero must not make it disagree with the other senders.
+    pub fn rebase_epoch(&self) -> Result<u64, StoreError> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT v FROM meta WHERE k = 'rebase_epoch'")?
+            .query_row([], |r| r.get::<_, i64>(0))
+            .optional()?
+            .unwrap_or(0) as u64)
     }
 
     /// The newest StateRebase switch: (its LSN, its base LSN).
@@ -1281,6 +1330,26 @@ impl StateDb {
         Ok(out.into_iter().collect())
     }
 
+    pub(crate) fn check_switch(
+        &self,
+        c: &Committed,
+        sw: &pb::RebaseSwitch,
+        shadow: &StateDb,
+    ) -> Result<(), StoreError> {
+        if shadow.shadow_deliveries.unwrap_or(0) != sw.deliveries {
+            return Err(corrupt(
+                "the rebase shadow has not applied the named deliveries",
+            ));
+        }
+        if let Some(vote) = self.prepared_rebase()?
+            && (c.record.rebase_switch().map(|(id, _)| id) != Some(vote.rebase_id.as_str())
+                || !matches!(&vote.part, Some(RebasePart::Prepare(p)) if p == sw))
+        {
+            return Err(corrupt("rebase switch does not match the prepared vote"));
+        }
+        Ok(())
+    }
+
     /// Applies a StateRebase switch at `c` with `shadow` (ADR 0017): the
     /// affected actors' rows (with their connections), the mailbox,
     /// deliveries, dead letters and
@@ -1305,6 +1374,7 @@ impl StateDb {
                 c.lsn
             )));
         }
+        self.check_switch(c, sw, shadow)?;
         let deployment = sw
             .deployment
             .as_ref()
@@ -1312,6 +1382,7 @@ impl StateDb {
         let hwm = self.time_hwm()?.max(shadow.time_hwm()?);
         let base = i(sw.base_lsn);
         let tx = self.conn.savepoint()?;
+        tx.execute("DELETE FROM meta WHERE k = 'prepared_rebase'", [])?;
         for (kind, key) in actors {
             // M24: the connections the rebased actors hold, and held, are
             // the shadow's.
@@ -1369,6 +1440,9 @@ impl StateDb {
             st.execute(params!["config_epoch", i(deployment.epoch)])?;
             st.execute(params!["rebase_lsn", i(c.lsn)])?;
             st.execute(params!["rebase_base", base])?;
+            if !deployment.verified_shards.is_empty() {
+                st.execute(params!["rebase_epoch", i(deployment.epoch)])?;
+            }
         }
         tx.prepare_cached(
             "INSERT INTO segments (start, last_lsn, last_time_ms) VALUES (?1, ?2, ?3) \
@@ -1754,19 +1828,7 @@ impl StateDb {
     ) -> Result<(), StoreError> {
         let lsn = i(self.applied_lsn()?);
         let tx = self.conn.savepoint()?;
-        if input.source() == pb::MessageSource::Call {
-            resolve_timed_out_call(
-                &tx,
-                &input.message_id,
-                &actor.kind,
-                &actor.key,
-                lsn,
-                committed,
-                0,
-            )?;
-        } else {
-            finish_compensation(&tx, input, lsn, committed)?;
-        }
+        finish_fork_call(&tx, lsn, input, actor, committed)?;
         tx.commit()?;
         Ok(())
     }
@@ -3521,6 +3583,62 @@ fn timed_out_call_insert(
     Ok(())
 }
 
+/// An acknowledgement removes the sender's mailbox rows and pins, with
+/// charges lasting until its next turn, just like local delivery.
+fn ack_outbox(tx: &Connection, lsn: Lsn, ack: &pb::OutboxDelivered) -> Result<(), StoreError> {
+    let mut del = tx.prepare_cached("DELETE FROM mailbox WHERE message_id = ?1")?;
+    for id in &ack.message_ids {
+        del.execute(params![id])?;
+        blobs::unpin(tx, blob_source::MAILBOX, id, lsn)?;
+    }
+    Ok(())
+}
+
+fn apply_rebase_delivery(
+    tx: &Connection,
+    lsn: Lsn,
+    delivery: &pb::RebaseDelivery,
+) -> Result<(), StoreError> {
+    use pb::rebase_delivery::Action;
+    match &delivery.action {
+        Some(Action::Ack(ack)) => ack_outbox(tx, lsn, ack),
+        Some(Action::Finish(f)) => finish_fork_call(
+            tx,
+            i(lsn),
+            f.input
+                .as_ref()
+                .ok_or_else(|| corrupt("missing rebase call input"))?,
+            f.actor
+                .as_ref()
+                .ok_or_else(|| corrupt("missing rebase callee"))?,
+            f.committed,
+        ),
+        None => Err(corrupt("missing rebase delivery action")),
+    }
+}
+
+fn finish_fork_call(
+    tx: &Connection,
+    lsn: i64,
+    input: &pb::MessageInput,
+    actor: &pb::ActorRef,
+    committed: bool,
+) -> Result<(), StoreError> {
+    if input.source() == pb::MessageSource::Call {
+        resolve_timed_out_call(
+            tx,
+            &input.message_id,
+            &actor.kind,
+            &actor.key,
+            lsn,
+            committed,
+            0,
+        )
+    } else {
+        finish_compensation(tx, input, lsn, committed)
+    }
+}
+
 fn save_remote_outcome(
     tx: &Connection,
     id: &str,
@@ -4572,6 +4690,72 @@ mod tests {
             assert_eq!(sender.orphans(false).unwrap().len(), expected);
             assert_eq!(sender.mailbox().unwrap().len(), expected);
         }
+    }
+
+    #[test]
+    fn a_rebased_remote_call_releases_its_compensation_at_the_local_finish() {
+        let (caller, id, callee) = timed_out_caller("remote-ok", true);
+        let actor = callee.turn().unwrap().actor.clone();
+        let receipt = Record::CallReceipt(pb::CallReceipt {
+            call_message_id: id.clone(),
+            callee: actor.clone(),
+            shard: 1,
+            lsn: 92,
+            state: CallState::Failed as i32,
+        });
+        let finish = pb::RebaseFinish {
+            input: Some(pb::MessageInput {
+                source: pb::MessageSource::Call as i32,
+                message_id: id.clone(),
+                ..Default::default()
+            }),
+            actor,
+            committed: true,
+        };
+        let rebase = |part| {
+            Record::StateRebase(pb::StateRebase {
+                rebase_id: "r-1".into(),
+                part: Some(part),
+            })
+        };
+        let records = [
+            committed(1, caller),
+            committed(2, receipt),
+            committed(
+                3,
+                rebase(RebasePart::Delivery(pb::RebaseDelivery {
+                    action: Some(pb::rebase_delivery::Action::Finish(finish)),
+                })),
+            ),
+            committed(
+                4,
+                rebase(RebasePart::Switch(pb::RebaseSwitch {
+                    base_lsn: 1,
+                    deliveries: 1,
+                    deployment: Some(pb::Deployment {
+                        epoch: 2,
+                        cause: pb::DeploymentCause::Rollback as i32,
+                        verified_shards: vec![2, 92],
+                        verified_through_lsn: 2,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })),
+            ),
+        ];
+        let main = crate::Store::memory().unwrap();
+        main.apply(&records[..3]).unwrap();
+        assert!(main.db().mailbox().unwrap().is_empty());
+        main.apply_with(&records[3..], &mut |c| {
+            let (id, sw) = c.record.rebase_switch().unwrap();
+            crate::rebase::shadow_for(id, sw, c.lsn, None, &records, main.sealer_arc())
+        })
+        .unwrap();
+        let db = main.db();
+        assert!(db.waiting_timed_out_calls().unwrap().is_empty());
+        let released = db.released_compensation(&id, 3).unwrap().unwrap();
+        assert_eq!(db.mailbox().unwrap(), [released]);
+        assert_eq!(db.orphans(false).unwrap()[0].call_message_id, id);
     }
 
     #[test]

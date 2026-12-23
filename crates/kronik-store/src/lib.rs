@@ -619,6 +619,9 @@ impl Store {
             let _apply = self.apply_lock_for(actors.iter().map(|(k, a)| format!("{k}/{a}")));
             // shortcut: one applier, so this list cannot change before the
             // lock; re-read if apply becomes concurrent
+            if !pinned.is_empty() {
+                self.db().check_switch(c, sw, &shadow.db())?;
+            }
             self.copy_actors(c.lsn, &actors, shadow)?;
             self.db().apply_switch(c, sw, &shadow.db(), &actors)?;
             self.applied.set(self.applied.get().max(c.lsn));

@@ -321,7 +321,7 @@
 14 513e16fefce7f77c7087 crates/kronik-sim/tests/shard_connections.rs
 17 8c8d6721d17f56a61194 crates/kronik-sim/tests/shards.rs
 8 cfd4331434bd3e881581 crates/kronik-sim/tests/start_faults.rs
-138 352a8d4aa5b2b5783024 crates/kronik-store/src/db.rs
+133 cd816e5b48b8e62798e8 crates/kronik-store/src/db.rs
 15 44eead77357327071a72 crates/kronik-store/src/db/blobs.rs
 31 7999ac9a1963224c353b crates/kronik-store/src/db/blobs_tests.rs
 7 0787836fdd373c985dad crates/kronik-store/src/db/catchup.rs
@@ -473,7 +473,7 @@
 1 40610b812196227b549b examples/webhook-relay-go/test/relay_test.go
 48 07c33961306e945c9152 examples/webhook-relay-py/src/actor.py
 45 739c5d49b7d68064a35f examples/webhook-relay-ts/src/actor.ts
-30 04c74474cb5990616c83 proto/kronik/log/v1/branch.proto
+27 4e0d412cb3e34f911248 proto/kronik/log/v1/branch.proto
 50 5eda330d30bc10287251 proto/kronik/log/v1/cluster.proto
 54 4a94062ae319d7c117d6 proto/kronik/log/v1/common.proto
 106 bb6312046820e37adf05 proto/kronik/log/v1/config.proto

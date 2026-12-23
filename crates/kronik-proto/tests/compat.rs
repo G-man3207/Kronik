@@ -225,6 +225,7 @@ fn state_rebase_switch(epoch: u64) -> Record {
             first_turn_lsn: 41,
             last_turn_lsn: 70,
             turns: 30,
+            deliveries: 0,
             deployment: Some(pb::Deployment {
                 epoch,
                 kinds: vec![pb::KindVersion {
@@ -261,6 +262,33 @@ fn state_rebase_switch_v1() {
         decoded.rebase_switch().map(|(id, s)| (id, s.turns)),
         Some(("r-0123456789ab", 30))
     );
+}
+
+#[test]
+fn cluster_rebase_v1() {
+    use pb::state_rebase::Part;
+    let record = state_rebase_switch(5);
+    let mut sw = record.rebase_switch().unwrap().1.clone();
+    sw.deployment.as_mut().unwrap().verified_shards = vec![40, 55];
+    sw.deployment.as_mut().unwrap().verified_through_lsn = 40;
+    sw.deliveries = 1;
+    let ack = pb::RebaseDelivery {
+        action: Some(pb::rebase_delivery::Action::Ack(pb::OutboxDelivered {
+            shard: 1,
+            message_ids: vec!["sent".into()],
+        })),
+    };
+    for (name, part) in [
+        ("state-rebase-prepare-v1", Part::Prepare(sw)),
+        ("state-rebase-abort-v1", Part::Abort(true)),
+        ("state-rebase-delivery-v1", Part::Delivery(ack)),
+    ] {
+        let record = Record::StateRebase(pb::StateRebase {
+            rebase_id: "attempt".into(),
+            part: Some(part),
+        });
+        assert!(decoded(name, &record).rebase_switch().is_none());
+    }
 }
 
 /// `HttpInput.idempotency_header` (field 12, #1658). The earlier writer

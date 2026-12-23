@@ -2,7 +2,7 @@
 //! state a `StateRebase` switch installs, built from main's log alone. The
 //! state at the switch's `base_lsn` (a snapshot at or before it plus main's
 //! records), then main's records after it in LSN order, of which only this
-//! rebase's turns and the erasures apply.
+//! rebase's turns, deliveries and the erasures apply.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -30,6 +30,8 @@ pub struct Shadow {
     pub first_turn: Lsn,
     pub last_turn: Lsn,
     pub turns: u64,
+    /// Staged cross-shard delivery records applied in turn order.
+    pub deliveries: u64,
     /// The fork LSN of the last of this rebase's turns fed.
     pub staged_fork_lsn: Lsn,
     /// The subjects erased after the base, with their erased key version,
@@ -76,7 +78,7 @@ impl Shadow {
                 store.applied.get()
             )));
         }
-        store.db().set_allow_gaps();
+        store.db().begin_rebase_shadow();
         Ok(Shadow {
             store,
             rebase_id: rebase_id.to_owned(),
@@ -85,13 +87,14 @@ impl Shadow {
             first_turn: 0,
             last_turn: 0,
             turns: 0,
+            deliveries: 0,
             staged_fork_lsn: 0,
             erased: Vec::new(),
         })
     }
 
     /// Feeds main's records after the base, in LSN order: this rebase's
-    /// turns are applied as turn records at their own LSN and position,
+    /// turns and deliveries are applied at their own LSN and position,
     /// erasures as erasures; everything else changes nothing here.
     ///
     /// Counters move only after the apply of those records returns, so a
@@ -104,6 +107,7 @@ impl Shadow {
         let mut first_turn = self.first_turn;
         let mut last_turn = self.last_turn;
         let mut turns = self.turns;
+        let mut deliveries = self.deliveries;
         let mut staged_fork_lsn = self.staged_fork_lsn;
         let mut erased = Vec::new();
         for c in records {
@@ -129,6 +133,9 @@ impl Shadow {
                             pos: c.pos,
                             record: Record::TurnRecord(record),
                         });
+                    } else if matches!(r.part, Some(pb::state_rebase::Part::Delivery(_))) {
+                        apply.push(c.clone());
+                        deliveries += 1;
                     }
                 }
                 Record::Erasure(e) => {
@@ -145,6 +152,7 @@ impl Shadow {
         self.first_turn = first_turn;
         self.last_turn = last_turn;
         self.turns = turns;
+        self.deliveries = deliveries;
         self.staged_fork_lsn = staged_fork_lsn;
         self.erased.extend(erased);
         Ok(())
@@ -165,6 +173,12 @@ impl Shadow {
                 self.first_turn,
                 self.last_turn,
                 self.turns
+            )));
+        }
+        if self.deliveries != sw.deliveries {
+            return Err(corrupt(format!(
+                "the rebase {} switch names {} deliveries, the log holds {}",
+                self.rebase_id, sw.deliveries, self.deliveries
             )));
         }
         applied_turns_cover(&self.store, self.first_turn, self.last_turn, self.turns)

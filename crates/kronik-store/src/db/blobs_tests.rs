@@ -548,7 +548,7 @@ fn a_rebase_switch_takes_the_shadows_holds_and_pins() {
     let mut main = db();
     let mut shadow = db();
     // A shadow applies main's records with gaps (ADR 0017).
-    shadow.set_allow_gaps();
+    shadow.begin_rebase_shadow();
     let (old, new, other) = (blob(0x31, 1), blob(0x32, 2), blob(0x33, 3));
     main.apply(&[at(
         1,

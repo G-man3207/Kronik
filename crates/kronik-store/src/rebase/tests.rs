@@ -1,5 +1,6 @@
 use super::*;
 use crate::committed as at;
+use pb::state_rebase::Part;
 
 fn set(kind: &str, key: &str, root: &str, k: &str, v: &str) -> pb::TurnRecord {
     pb::TurnRecord {
@@ -138,6 +139,7 @@ fn a_switch_installs_the_rebased_state_and_rebuilds_the_same() {
     assert_eq!(kv(&main, "c", "n").as_deref(), Some("1"));
     assert_eq!(main.db().config_epoch().unwrap(), 2);
     assert_eq!(main.db().last_rebase().unwrap(), Some((8, 2)));
+    assert_eq!(main.db().rebase_epoch().unwrap(), 0);
     assert!(main.db().turn(6).unwrap().is_some());
     assert!(main.db().turn(4).unwrap().is_some());
 
@@ -154,6 +156,142 @@ fn a_switch_installs_the_rebased_state_and_rebuilds_the_same() {
         })
         .unwrap_err();
     assert!(err.to_string().contains("names turns"), "{err}");
+}
+
+fn attempt(id: &str, part: Part) -> Record {
+    Record::StateRebase(pb::StateRebase {
+        rebase_id: id.into(),
+        part: Some(part),
+    })
+}
+
+fn cluster_deployment() -> pb::Deployment {
+    pb::Deployment {
+        cause: pb::DeploymentCause::Rollback as i32,
+        proposal_id: "r-proposal".into(),
+        rollback_of_epoch: 3,
+        verified_shards: vec![4, 6],
+        verified_through_lsn: 6,
+        ..deployment(4)
+    }
+}
+
+#[test]
+fn a_prepared_participant_restarts_fenced_until_its_own_abort_or_switch() {
+    let mut records = sql_log();
+    let switch = records.pop().unwrap();
+    let mut sw = switch.record.rebase_switch().unwrap().1.clone();
+    sw.deployment = Some(cluster_deployment());
+    let vote = pb::StateRebase {
+        rebase_id: "r-1".into(),
+        part: Some(Part::Prepare(sw.clone())),
+    };
+    records.push(at(7, Record::StateRebase(vote.clone())));
+    records.push(at(8, attempt("another", Part::Abort(true))));
+    let dir = tempfile::tempdir().unwrap();
+    let snapshot = tempfile::tempdir().unwrap();
+    let main = crate::file_store(dir.path(), 2);
+    main.apply(&records).unwrap();
+    main.snapshot_to(snapshot.path()).unwrap();
+    drop(main);
+
+    let aborted = Store::open_snapshot_in_memory(snapshot.path()).unwrap();
+    assert_eq!(
+        aborted.db().prepared_rebase().unwrap().as_ref(),
+        Some(&vote)
+    );
+    aborted
+        .apply(&[at(9, attempt("r-1", Part::Abort(true)))])
+        .unwrap();
+    assert_eq!(aborted.db().prepared_rebase().unwrap(), None);
+    assert_eq!(aborted.db().rebase_epoch().unwrap(), 0);
+    assert_eq!(tables(&aborted), ["t1", "t2"]);
+
+    let main = crate::file_store(dir.path(), 2);
+    let mut wrong = sw.clone();
+    wrong.diff_hash = "different".into();
+    records.push(at(9, attempt("r-1", Part::Switch(wrong))));
+    assert!(apply_log(&main, &records).is_err());
+    assert_eq!(tables(&main), ["t1", "t2"]);
+    assert_eq!(main.db().prepared_rebase().unwrap(), Some(vote));
+    records[8] = at(9, attempt("r-1", Part::Switch(sw)));
+    apply_log(&main, &records).unwrap();
+    assert_eq!(tables(&main), ["t1", "t3"]);
+    assert_eq!(main.db().prepared_rebase().unwrap(), None);
+    assert_eq!(main.db().rebase_epoch().unwrap(), 4);
+    assert_eq!(
+        main.state_hash().unwrap(),
+        rebuild(&records).state_hash().unwrap()
+    );
+}
+
+#[test]
+fn only_the_forks_acks_consume_its_messages_and_the_forks_call_receipt_survives() {
+    let mut send = set("counter", "a", "root", "n", "1");
+    send.input = Some(pb::Input {
+        kind: Some(pb::input::Kind::Message(pb::MessageInput {
+            source: pb::MessageSource::Call as i32,
+            message_id: "call".into(),
+            remote_call: true,
+            ..Default::default()
+        })),
+    });
+    for (ordinal, id) in [(1, "same"), (2, "taken")] {
+        send.messages.push(pb::OutboundMessage {
+            to: Some(pb::ActorRef {
+                kind: "counter".into(),
+                key: "b".into(),
+            }),
+            ordinal,
+            message_id: id.into(),
+            msg: Some(pb::Message::default()),
+        });
+    }
+    let ack = |id: &str| pb::OutboxDelivered {
+        shard: 1,
+        message_ids: vec![id.to_owned()],
+    };
+    let staged = |id: &str| {
+        Part::Delivery(pb::RebaseDelivery {
+            action: Some(pb::rebase_delivery::Action::Ack(ack(id))),
+        })
+    };
+    let records = [
+        at(1, Record::TurnRecord(send.clone())),
+        at(2, rebased(1, send)),
+        at(3, attempt("r-1", staged("taken"))),
+        at(4, attempt("another", staged("same"))),
+        at(5, Record::OutboxDelivered(ack("same"))),
+    ];
+    let main = Store::memory().unwrap();
+    main.apply(&records).unwrap();
+    assert_eq!(main.db().mailbox().unwrap()[0].message_id, "taken");
+    assert_eq!(main.db().delivery("call").unwrap(), Some(1));
+    let mut shadow = Shadow::at_base("r-1", 0, None, &[], main.sealer_arc()).unwrap();
+    shadow.feed(&records).unwrap();
+    let mut sw = pb::RebaseSwitch {
+        first_turn_lsn: 2,
+        last_turn_lsn: 2,
+        turns: 1,
+        deployment: Some(cluster_deployment()),
+        ..Default::default()
+    };
+    assert!(shadow.check(&sw).is_err());
+    sw.deliveries = 1;
+    shadow.finish(&sw).unwrap();
+    let switch = at(6, attempt("r-1", Part::Switch(sw)));
+    main.apply_with(&[switch], &mut |_| Ok(shadow.store.clone()))
+        .unwrap();
+    let mut db = main.db();
+    let mailbox = db.mailbox().unwrap();
+    assert_eq!(mailbox.len(), 1);
+    assert_eq!((&*mailbox[0].message_id, mailbox[0].lsn), ("same", 2));
+    assert_eq!(db.delivery("call").unwrap(), Some(2));
+    db.compact(3, 0).unwrap();
+    assert_eq!(
+        db.probe_call("call", "").unwrap(),
+        Some((2, pb::call_receipt::State::Committed))
+    );
 }
 
 fn ddl(key: &str, root: &str, statement: &str) -> pb::TurnRecord {
