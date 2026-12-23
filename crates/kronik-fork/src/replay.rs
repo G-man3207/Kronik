@@ -4758,11 +4758,16 @@ impl Continuous {
         lock(&self.runner.turns).clone()
     }
 
+    pub(crate) fn with_turns<T>(&self, f: impl FnOnce(&[ForkTurn]) -> T) -> T {
+        f(&lock(&self.runner.turns))
+    }
+
     /// Borrows the retained turns strictly after `lsn` in fork log order.
-    pub(crate) fn with_turns_after(&self, lsn: Lsn, f: impl FnOnce(&[ForkTurn])) {
-        let turns = lock(&self.runner.turns);
-        let start = turns.partition_point(|t| t.lsn <= lsn);
-        f(&turns[start..]);
+    pub(crate) fn with_turns_after<T>(&self, lsn: Lsn, f: impl FnOnce(&[ForkTurn]) -> T) -> T {
+        self.with_turns(|turns| {
+            let start = turns.partition_point(|t| t.lsn <= lsn);
+            f(&turns[start..])
+        })
     }
 
     /// The production LSNs of the connection inputs the fork did not run,

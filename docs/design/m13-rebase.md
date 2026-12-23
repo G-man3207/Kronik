@@ -144,11 +144,13 @@ fork's log (a timer input's `scheduled_by`) are kept as recorded.
    builds the shadow in memory from main's log (the state at `base_lsn`)
    and applies each staged record to it. The shadow's counters move only
    after that apply returns, so an abort feeds those records again.
-   Staging resumes where it stopped after an abort. A round that failed
-   or was cancelled drops the replay state; the replay that replaces it
-   (also after a restart) must give exactly the turns already staged,
-   compared by fork LSN and record hash with the fork's log, else promote
-   refuses with `PROPOSAL_STALE` and a hint to create the rebase again
+   Staging resumes after the last staged fork LSN. A round that failed
+   or was cancelled drops the replay state. The replacement replay (also
+   after a restart) must match the staged prefix of the fork's log in
+   order, by fork LSN and record. Identical plaintext records match
+   directly. For concealed SQL turns or differing records, compare hashes
+   after applying the fork's concealment and erasure rules. A mismatch
+   gives `PROPOSAL_STALE` and a hint to create the rebase again
    (the staged turns stay inert). Each
    round also queues the fork store's pending timers and messages that
    main has run since the previous round.
