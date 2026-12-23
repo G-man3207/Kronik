@@ -502,6 +502,11 @@ implementation specifics:
 - `kronik_blob_ship_pending` (gauge): referenced blobs not yet uploaded.
 - `restore` (ADR 0122 §5) adds `--allow-missing-blobs`; `RestoreReport`
   gains `blobs: {restored, bytes, erased, missing}`; the CLI prints them.
+  Restore stages up to four blobs at once. Each `HEAD` checks the stored
+  size against the reference before creating a file. Up to two 8 MiB ranges
+  per blob download concurrently, so at most 64 MiB of range data is in
+  flight across the four blobs. Results stay in reference order even if a
+  later download finishes first.
 - A fault test stops a round after each of the six steps and checks that the
   bucket never has a segment or manifest whose blobs are missing.
 

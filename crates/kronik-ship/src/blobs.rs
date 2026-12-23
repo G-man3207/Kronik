@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
 
+use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 use kronik_blob::format::{self, FrameKey, HEADER_LEN, Header};
 use kronik_blob::{BlobId, BlobMeta, KeyAccess, KeyAnswer};
 use kronik_core::sync::lock;
@@ -31,6 +32,8 @@ use crate::{Remote, ShipError};
 /// Uploads larger than this are multipart uploads of parts this large, read
 /// from the local file (ADR 0122 §1): the shipper's memory stays bounded.
 pub(crate) const PART_BYTES: u64 = 8 << 20;
+const RESTORE_BLOBS: usize = 4;
+const RANGES_PER_BLOB: usize = 2;
 
 /// The object of a blob, below the remote's prefix.
 pub(crate) fn remote_name(id: &BlobId) -> String {
@@ -564,66 +567,76 @@ pub(crate) async fn stage(
         }
     }
     let mut keyed = Vec::new();
-    for (hash, r) in wanted {
-        let meta = match BlobMeta::from_pb(&r) {
-            Ok(meta) => meta,
-            Err(e) => {
-                staged.failed.push((hash, e.to_string()));
-                continue;
+    let mut downloads = stream::iter(wanted.into_values())
+        .map(|r| stage_blob(remote, stage, &erased_through, r))
+        .buffered(RESTORE_BLOBS);
+    while let Some(blob) = downloads.try_next().await? {
+        match blob {
+            StagedBlob::Restored(meta, path) => {
+                staged.restored += 1;
+                staged.bytes += meta.size;
+                if meta.subject.is_some() {
+                    keyed.push((meta, path));
+                }
             }
-        };
-        if let Some(subject) = &meta.subject
-            && erased_through
-                .get(subject)
-                .is_some_and(|v| *v >= meta.key_version)
-        {
-            staged.erased += 1;
-            continue;
-        }
-        // A reseal can change the stored length without changing the
-        // reference. The sealed file is the larger of the two (#1730).
-        let Some(max) = format::checked_file_len(meta.size, true) else {
-            staged
-                .failed
-                .push((hash, "its stored length overflows".into()));
-            continue;
-        };
-        let key = remote.key(&remote_name(&meta.id));
-        let Some(len) = remote.object_size(&key).await? else {
-            staged.failed.push((hash, "it is not in the bucket".into()));
-            continue;
-        };
-        if len > max {
-            staged.failed.push((
-                hash,
-                format!(
-                    "its {len}-byte object is larger than the {max} bytes its reference allows"
-                ),
-            ));
-            continue;
-        }
-        let path = local_path(stage, &meta.id);
-        remote.get_to_file(&key, &path, len).await?;
-        match check_file(&path, &meta, &kronik_blob::NoKeys) {
-            Ok(()) => {}
-            Err(None) => {
-                std::fs::remove_file(&path)?;
-                staged.erased += 1;
-                continue;
-            }
-            Err(Some(why)) => {
-                std::fs::remove_file(&path)?;
-                staged.failed.push((hash, why));
-                continue;
-            }
-        }
-        staged.restored += 1;
-        staged.bytes += meta.size;
-        if meta.subject.is_some() {
-            keyed.push((meta, path));
+            StagedBlob::Erased => staged.erased += 1,
+            StagedBlob::Failed(hash, why) => staged.failed.push((hash, why)),
         }
     }
     Ok((staged, keyed))
+}
+
+enum StagedBlob {
+    Restored(BlobMeta, PathBuf),
+    Erased,
+    Failed(String, String),
+}
+
+async fn stage_blob(
+    remote: &Remote,
+    stage: &Path,
+    erased_through: &BTreeMap<String, u32>,
+    r: pb::BlobRef,
+) -> Result<StagedBlob, ShipError> {
+    let meta = match BlobMeta::from_pb(&r) {
+        Ok(meta) => meta,
+        Err(e) => return Ok(StagedBlob::Failed(r.hash, e.to_string())),
+    };
+    if let Some(subject) = &meta.subject
+        && erased_through
+            .get(subject)
+            .is_some_and(|v| *v >= meta.key_version)
+    {
+        return Ok(StagedBlob::Erased);
+    }
+    // A reseal can change the stored length without changing the
+    // reference. The sealed file is the larger of the two (#1730).
+    let Some(max) = format::checked_file_len(meta.size, true) else {
+        return Ok(StagedBlob::Failed(
+            r.hash,
+            "its stored length overflows".into(),
+        ));
+    };
+    let key = remote.key(&remote_name(&meta.id));
+    let Some(len) = remote.object_size(&key).await? else {
+        return Ok(StagedBlob::Failed(r.hash, "it is not in the bucket".into()));
+    };
+    if len > max {
+        return Ok(StagedBlob::Failed(
+            r.hash,
+            format!("its {len}-byte object is larger than the {max} bytes its reference allows"),
+        ));
+    }
+    let path = local_path(stage, &meta.id);
+    remote.get_to_file(&key, &path, len).await?;
+    if let Err(reason) = check_file(&path, &meta, &kronik_blob::NoKeys) {
+        std::fs::remove_file(&path)?;
+        return Ok(match reason {
+            Some(why) => StagedBlob::Failed(r.hash, why),
+            None => StagedBlob::Erased,
+        });
+    }
+    Ok(StagedBlob::Restored(meta, path))
 }
 
 /// What a restore reports about blobs; without `allow_missing`, a blob that
@@ -872,23 +885,20 @@ impl Remote {
     /// Downloads the checked length of the object into a new file at
     /// `path`, in ranges of [`PART_BYTES`].
     async fn get_to_file(&self, key: &crate::Key, path: &Path, len: u64) -> Result<(), ShipError> {
+        use std::io::Write as _;
+
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)?;
-        let mut offset = 0u64;
-        while offset < len {
-            let end = len.min(offset.saturating_add(PART_BYTES));
-            let bytes = self
-                .store
-                .get_range(key, offset..end)
-                .await
-                .map_err(|e| self.store_error(e))?;
-            file.write_all_at(&bytes, offset)?;
-            offset = end;
+        let mut file = std::fs::File::create_new(path)?;
+        let mut ranges = stream::iter((0..len).step_by(PART_BYTES as usize))
+            .map(|offset| {
+                let end = len.min(offset.saturating_add(PART_BYTES));
+                self.store.get_range(key, offset..end)
+            })
+            .buffered(RANGES_PER_BLOB);
+        while let Some(bytes) = ranges.try_next().await.map_err(|e| self.store_error(e))? {
+            file.write_all(&bytes)?;
         }
         file.sync_all()?;
         Ok(())
@@ -900,6 +910,101 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    fn delayed_remote() -> Remote {
+        use object_store::memory::InMemory;
+        use object_store::throttle::{ThrottleConfig, ThrottledStore};
+        use std::time::Duration;
+
+        Remote {
+            store: std::sync::Arc::new(ThrottledStore::new(
+                InMemory::new(),
+                ThrottleConfig {
+                    wait_get_per_call: Duration::from_secs(1),
+                    ..Default::default()
+                },
+            )),
+            prefix: String::new(),
+            local: None,
+            credentials: None,
+            stale_hint: false,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restore_overlaps_a_bounded_number_of_blobs_and_ranges() {
+        use kronik_blob::{BlobStore, Space};
+        use tokio::time::Instant;
+
+        let remote = delayed_remote();
+        let source = tempfile::tempdir().unwrap();
+        let env = kronik_core::env::Env::real(tokio::runtime::Handle::current());
+        let store = BlobStore::open(env, source.path(), Default::default())
+            .await
+            .unwrap();
+        for (count, size, round_trips) in [
+            (1, 1, 2),
+            (4, 1, 2),
+            (9, 1, 6),
+            (1, 2 * PART_BYTES as usize + 1, 3),
+        ] {
+            let mut refs = BTreeMap::new();
+            for byte in 0..count {
+                let mut writer = store
+                    .writer(Space::Main, None, u64::MAX, store.leases().take("restore"))
+                    .await
+                    .unwrap();
+                writer.write(&vec![byte; size]).await.unwrap();
+                let meta = writer.finish().await.unwrap();
+                let bytes = std::fs::read(local_path(source.path(), &meta.id)).unwrap();
+                remote.put(&remote_name(&meta.id), bytes).await.unwrap();
+                refs.insert(meta.id.to_string(), meta.to_pb());
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let start = Instant::now();
+            let (staged, _) = stage(&remote, dir.path(), dir.path(), vec![], &refs, &[])
+                .await
+                .unwrap();
+            let report = finish(staged, false).unwrap();
+            assert_eq!(report.restored, u64::from(count));
+            assert_eq!(report.bytes, u64::from(count) * size as u64);
+            assert_eq!(
+                start.elapsed().as_secs(),
+                round_trips,
+                "{count} blobs of {size} bytes"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restore_removes_bad_downloads_and_reports_failures_in_reference_order() {
+        let remote = delayed_remote();
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = include_bytes!("../../kronik-blob/tests/fixtures/plain-v1.blob");
+        let header = Header::decode(&bytes[..HEADER_LEN]).unwrap();
+        let ids = [BlobId::plain(header.identity), BlobId::plain([0xff; 32])];
+        let mut refs = BTreeMap::new();
+        for id in ids {
+            let r = pb::BlobRef {
+                hash: id.to_string(),
+                size: header.size,
+                ..Default::default()
+            };
+            refs.insert(r.hash.clone(), r);
+        }
+        let mut corrupt = bytes.to_vec();
+        corrupt[HEADER_LEN] ^= 1;
+        for bad in [corrupt, bytes[..bytes.len() - 1].to_vec()] {
+            remote.put(&remote_name(&ids[0]), bad).await.unwrap();
+            let (staged, _) = stage(&remote, dir.path(), dir.path(), vec![], &refs, &[])
+                .await
+                .unwrap();
+            let report = finish(staged, true).unwrap();
+            assert_eq!(report.missing, ids.map(|id| id.to_string()));
+            assert_eq!(report.restored, 0);
+            assert!(!local_path(dir.path(), &ids[0]).try_exists().unwrap());
+        }
+    }
 
     #[tokio::test]
     async fn restore_refuses_an_oversized_blob_before_creating_its_file() {

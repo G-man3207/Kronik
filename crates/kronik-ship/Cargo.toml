@@ -32,7 +32,7 @@ zstd = { workspace = true }
 [dev-dependencies]
 kronik-core = { workspace = true, features = ["real"] }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "test-util"] }
 
 [lints]
 workspace = true
