@@ -57,7 +57,7 @@ pub struct RestoreArgs {
     /// the node reads them as BLOB_MISSING.
     #[arg(long)]
     allow_missing_blobs: bool,
-    /// The branch to restore.
+    /// The branch to restore: a single directory name, not `.` or `..`.
     #[arg(long, default_value = "main")]
     branch: String,
     /// Replace an existing state.db. Without this, a directory that already
@@ -143,12 +143,7 @@ fn execute(args: RestoreArgs) -> Result<(String, RestoreOutput), ApiError> {
             "--from is empty: give s3://bucket/prefix or file:///path",
         ));
     }
-    if args.branch.is_empty() || args.branch.contains('/') || args.branch.contains('\0') {
-        return Err(ApiError::new(
-            ErrorCode::BadRequest,
-            format!("--branch {:?} is not a branch name", args.branch),
-        ));
-    }
+    kronik_ship::validate_restore_branch(&args.branch).map_err(ship_error)?;
     let (configuration, selected_config) =
         key_config(args.config.as_deref(), args.master_key_file.clone())?;
     let data = args

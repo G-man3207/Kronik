@@ -66,6 +66,17 @@ fn path_fault(path: &str) -> Option<&'static str> {
     }
 }
 
+/// A restore uses the branch as one directory name under both `branches` and `snapshots`.
+pub fn validate_restore_branch(branch: &str) -> Result<(), ShipError> {
+    if branch.contains('/') || path_fault(branch).is_some() {
+        return Err(ShipError::Restore(format!(
+            "--branch {} is not a branch name",
+            shown(branch)
+        )));
+    }
+    Ok(())
+}
+
 /// Where the files of a manifest go below `dir`, in the manifest's order.
 ///
 /// Refuses the whole manifest unless every path is a plain relative path,
@@ -196,6 +207,13 @@ mod tests {
         match snapshot_destinations(Path::new("/stage/snapshot"), &files(paths)) {
             Err(ShipError::Damaged(message)) => message,
             other => panic!("{paths:?} was not refused: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_restore_branch_can_contain_dots() {
+        for branch in [".archive", "v1.2", "..."] {
+            validate_restore_branch(branch).unwrap();
         }
     }
 

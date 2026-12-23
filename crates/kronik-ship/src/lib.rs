@@ -41,7 +41,7 @@ mod credential_tests;
 mod install_tests;
 
 pub use blobs::{BlobRestore, check_file, missing_blob_names, shipped_blob_names};
-pub use names::snapshot_destinations;
+pub use names::{snapshot_destinations, validate_restore_branch};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ShipError {
@@ -2116,6 +2116,7 @@ pub async fn restore(
     allow_missing_blobs: bool,
     fault: &dyn Fn(&str) -> std::io::Result<()>,
 ) -> Result<RestoreReport, ShipError> {
+    validate_restore_branch(branch)?;
     restore_inner(
         remote,
         data,
@@ -2452,6 +2453,7 @@ pub async fn restore_as_owner(
     phase: RootPhase,
     ownership: &kronik_privacy::key_source::DataOwnership,
 ) -> Result<RestoreReport, ShipError> {
+    validate_restore_branch(branch)?;
     directory_identity(data, ownership)?;
     // Only `keys` can be new: the directory itself was locked, so it was there.
     let created: Vec<PathBuf> = std::iter::once(data.join("keys"))
