@@ -252,7 +252,7 @@
 32 99b485512610c04d2342 crates/kronik-sched/src/scrub.rs
 6 5c236dc864af8243a6e0 crates/kronik-sched/src/scrub/tests.rs
 4 fbf96e242a449d6d6bb0 crates/kronik-sched/src/sealing.rs
-212 62197835819fe44e3ed8 crates/kronik-sched/src/secrets.rs
+204 7cd0f17c85c407db81e4 crates/kronik-sched/src/secrets.rs
 30 9b19efa59aa86262ded8 crates/kronik-sched/src/secrets/certification_tests.rs
 52 d525ab6d64b8bc02d0df crates/kronik-sched/src/secrets/erasure_tests.rs
 21 402d2f5812b15e25da05 crates/kronik-sched/src/secrets/file_data.rs

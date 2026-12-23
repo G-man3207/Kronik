@@ -747,10 +747,10 @@ fn a_send_now_frame_is_scrubbed_like_a_buffered_send() {
 #[test]
 fn a_kept_matcher_is_rebuilt_only_for_another_coverage() {
     let snapshot = |fingerprint: u8, value: &[u8]| crate::secrets::CertifiedSecretSnapshot {
-        values: vec![(
+        values: Arc::from([(
             "needle".to_owned(),
             Arc::new(zeroize::Zeroizing::new(value.to_vec())),
-        )],
+        )]),
         fingerprint: [fingerprint; 32],
         references: None,
     };

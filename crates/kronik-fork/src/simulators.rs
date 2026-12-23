@@ -1923,7 +1923,7 @@ mod tests {
         let cache = Arc::new(ModelCache::memory());
         let snapshot = Arc::new(Mutex::new(Arc::new(
             kronik_sched::secrets::CertifiedSecretSnapshot {
-                values: Vec::new(),
+                values: Arc::from([]),
                 references: Some(Arc::from([])),
                 fingerprint: [3; 32],
             },
@@ -1959,7 +1959,7 @@ mod tests {
         assert_eq!(access.cached_answer("http:h", &[1]).unwrap(), Some(None));
         assert!(access.has_cached_answer("http:h", &[1]).unwrap());
         *lock(&snapshot) = Arc::new(kronik_sched::secrets::CertifiedSecretSnapshot {
-            values: Vec::new(),
+            values: Arc::from([]),
             references: Some(Arc::from([])),
             fingerprint: [4; 32],
         });
@@ -2296,7 +2296,7 @@ mod tests {
         };
         let scope: Arc<[pb::SecretRef]> = Arc::from([reference]);
         let snapshot = kronik_sched::secrets::CertifiedSecretSnapshot {
-            values: vec![("upper".into(), value)],
+            values: Arc::from([("upper".into(), value)]),
             references: Some(scope.clone()),
             fingerprint: [1; 32],
         };
@@ -2379,10 +2379,10 @@ mod tests {
         )
         .unwrap();
         let snapshot = kronik_sched::secrets::CertifiedSecretSnapshot {
-            values: vec![
+            values: Arc::from([
                 ("old".into(), Arc::new(Zeroizing::new(b"a".to_vec()))),
                 ("new".into(), Arc::new(Zeroizing::new(b"secret".to_vec()))),
-            ],
+            ]),
             references: Some(Arc::from([old, new])),
             fingerprint: [2; 32],
         };
@@ -2443,7 +2443,7 @@ mod tests {
             ..Default::default()
         };
         let snapshot = kronik_sched::secrets::CertifiedSecretSnapshot {
-            values: vec![("key".into(), Arc::new(Zeroizing::new(b"secret".to_vec())))],
+            values: Arc::from([("key".into(), Arc::new(Zeroizing::new(b"secret".to_vec())))]),
             references: Some(Arc::from([reference(2)])),
             fingerprint: [1; 32],
         };

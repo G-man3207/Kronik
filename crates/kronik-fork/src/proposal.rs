@@ -1084,7 +1084,6 @@ impl Proposals {
                 })?;
                 if dry_run {
                     node.native_secret_snapshot()
-                        .map(Arc::new)
                         .map(crate::simulators::ModelSecretSnapshot::Recorded)
                 } else {
                     node.native_secret_snapshot_with_publication()

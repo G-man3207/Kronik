@@ -2246,10 +2246,10 @@ async fn a_rebuild_in_flight_keeps_the_certificate_in_use() {
         .await
         .unwrap();
     let runtime = node.runtime().unwrap();
-    let names = |values: Vec<(String, Arc<Zeroizing<Vec<u8>>>)>| {
+    let names = |values: SecretInventory| {
         values
-            .into_iter()
-            .map(|(name, value)| (name, value.to_vec()))
+            .iter()
+            .map(|(name, value)| (name.clone(), value.to_vec()))
             .collect::<Vec<_>>()
     };
     let before = names(node.secret_values().unwrap());
@@ -2984,7 +2984,7 @@ async fn settle_failing_catalogue_attempt(node: &Arc<Node>) {
 /// The background refresh can retire coverage between an explicit refresh's
 /// capture and its final check. Retry the explicit call until it certifies a
 /// complete inventory; the caller still proves the resulting contents.
-async fn values_until_complete(node: &Arc<Node>) -> Vec<(String, Arc<Zeroizing<Vec<u8>>>)> {
+async fn values_until_complete(node: &Arc<Node>) -> SecretInventory {
     node.env
         .timeout(Duration::from_secs(5), async {
             loop {
@@ -3706,6 +3706,73 @@ async fn two_builtin_secrets() -> (tempfile::TempDir, Arc<Node>) {
         .await
         .expect("the inventory was not certified");
     (data, node)
+}
+
+#[tokio::test]
+async fn certified_reads_share_one_snapshot_until_the_publication_changes() {
+    let (_data, node) = two_builtin_secrets().await;
+    let (snapshot, held) = node.native_secret_snapshot_with_publication().unwrap();
+    assert!(Arc::ptr_eq(
+        &snapshot,
+        &node.native_secret_snapshot().unwrap()
+    ));
+    assert!(Arc::ptr_eq(
+        &snapshot.values,
+        &node.secret_values().unwrap()
+    ));
+    node.refresh_secret_inventory(revocable::lease())
+        .await
+        .unwrap();
+    let next = node.native_secret_snapshot().unwrap();
+    assert!(!Arc::ptr_eq(&snapshot, &next));
+    assert_eq!(snapshot.fingerprint, next.fingerprint);
+    assert!(held.check_current().is_err());
+}
+
+#[tokio::test]
+async fn a_warm_publication_rejects_one_damaged_deleted_row() {
+    let (data, node) = two_builtin_secrets().await;
+    node.secret_delete("beta", &audit(), false, revocable::lease())
+        .await
+        .unwrap();
+    let held = settled_publication(&node).await;
+    assert_eq!(
+        node.secret_scrubber().unwrap().text("beta-secret-value"),
+        "[secret:beta]"
+    );
+    let db = rusqlite::Connection::open(data.path().join("keys/secrets.db")).unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE secrets SET ciphertext = x'00' WHERE name = 'beta' AND deleted_wall_ms IS NOT NULL",
+            [],
+        )
+        .unwrap(),
+        1
+    );
+    assert!(matches!(
+        node.native_secret_snapshot_with_publication(),
+        Err(error) if error.code == ErrorCode::SecretUnavailable
+    ));
+    assert!(held.check_current().is_err());
+    assert_eq!(
+        node.secret_values().unwrap_err().code,
+        ErrorCode::SecretUnavailable
+    );
+}
+
+#[tokio::test]
+async fn a_warm_snapshot_rejects_a_replaced_store() {
+    let (data, node) = two_builtin_secrets().await;
+    let held = settled_publication(&node).await;
+    let path = data.path().join("keys/secrets.db");
+    let copy = data.path().join("keys/replacement.db");
+    std::fs::copy(&path, &copy).unwrap();
+    std::fs::rename(copy, path).unwrap();
+    assert_eq!(
+        node.secret_values().unwrap_err().code,
+        ErrorCode::SecretUnavailable
+    );
+    assert!(held.check_current().is_err());
 }
 
 async fn scrubs(node: &Node, name: &str, value: &[u8]) -> bool {

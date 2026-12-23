@@ -547,7 +547,7 @@ mod content {
             }
             let matcher = api
                 .node
-                .certified_scrubber(&api.node.native_secret_snapshot()?)
+                .certified_scrubber(api.node.native_secret_snapshot()?.as_ref())
                 .map_err(crate::output_scrub::scrub_error)?;
             let mut kept = Some(Vec::new());
             let counted =

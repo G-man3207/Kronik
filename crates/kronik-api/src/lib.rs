@@ -169,8 +169,7 @@ pub trait ApiShards: Send + Sync + 'static {
     ) -> kronik_core::env::BoxFuture<'static, Result<(BlobRow, BlobReader)>>;
 }
 
-/// Secret names and values, to scrub output of.
-pub type SecretInventory = Vec<(String, Arc<zeroize::Zeroizing<Vec<u8>>>)>;
+pub use kronik_privacy::SecretInventory;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResendStatus {
@@ -1418,7 +1417,9 @@ impl Api {
     fn ok_scrubbed<T: ScrubbedOutput>(&self, mut value: T) -> Result<ApiResponse> {
         match &self.inventory {
             Some(secrets) => value.scrub_certified(self.node.sent_scrubber(secrets))?,
-            None => self.scrub_certified(&self.node.native_secret_snapshot()?, &mut value)?,
+            None => {
+                self.scrub_certified(self.node.native_secret_snapshot()?.as_ref(), &mut value)?
+            }
         }
         ok(&value)
     }

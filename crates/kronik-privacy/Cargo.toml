@@ -30,6 +30,7 @@ tempfile = { workspace = true }
 
 [dev-dependencies]
 kronik-core = { workspace = true, features = ["real", "test-util"] }
+rusqlite = { workspace = true, features = ["trace"] }
 tokio = { workspace = true, features = ["rt", "macros", "time"] }
 
 [lints]
