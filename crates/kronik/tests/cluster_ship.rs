@@ -463,6 +463,15 @@ fn a_two_shard_backup_survives_member_loss_but_not_a_missing_shard() {
         assert!(!data.join("cluster-recovery.json").exists());
     }
     fs::rename(receiver, incomplete.join("shards/1")).unwrap();
+    let earlier = &early["backup"]["shards"][1];
+    let term = earlier["term"].as_u64().unwrap();
+    assert_eq!(shards[1]["term"], term);
+    assert!(shipped[1] > earlier["shipped_lsn"].as_u64().unwrap());
+    let segment = format!(
+        "shards/1/{term}/main/segments/{}.zst",
+        kronik_log::segment_name(1)
+    );
+    fs::copy(bucket.join(&segment), incomplete.join(&segment)).unwrap();
     let lagged = root.join("lagged");
     let lagged_data = lagged.join("data");
     for dry in [true, false] {
@@ -471,10 +480,9 @@ fn a_two_shard_backup_survives_member_loss_but_not_a_missing_shard() {
         let report = out.json();
         let cut = &report["cluster"]["shards"];
         assert!(cut[0]["trimmed"].as_u64().unwrap() > 0, "{report}");
-        assert_eq!(
-            cut[1]["restored_lsn"],
-            early["backup"]["shards"][1]["shipped_lsn"]
-        );
+        assert_eq!(cut[1]["shipped_lsn"], earlier["shipped_lsn"]);
+        assert_eq!(cut[1]["restored_lsn"], earlier["shipped_lsn"]);
+        assert_eq!(cut[1]["trimmed"], 0);
         assert_eq!(report["cluster"]["uncertain_roots"], 1, "{report}");
         if dry {
             assert!(!lagged_data.exists());
