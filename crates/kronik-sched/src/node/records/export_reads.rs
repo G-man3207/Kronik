@@ -1,7 +1,7 @@
 //! Issue #243: an export page deep in a segment must not CRC-walk the prefix.
 use super::*;
-use kronik_core::env::Env;
 use kronik_core::env::test_fs::{FsCall, Then, hooked};
+use kronik_core::env::{BoxFuture, Env, Spawner};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -278,6 +278,37 @@ async fn a_page_before_the_resume_reads_and_opens_only_its_segment() {
     }
 }
 
+struct CaptureIo {
+    real: Arc<dyn Spawner>,
+    node: OnceLock<Weak<Node>>,
+    roots: AtomicU64,
+    listings: AtomicU64,
+}
+
+impl CaptureIo {
+    fn assert_unlocked(&self) {
+        let node = self.node.get().unwrap().upgrade().unwrap();
+        assert!(node.deploy_lock.try_lock().is_ok());
+        assert!(node.snapshot_lock.try_lock().is_ok());
+    }
+}
+
+impl Spawner for CaptureIo {
+    fn spawn(&self, name: &'static str, task: BoxFuture<'static, ()>) {
+        self.real.spawn(name, task);
+    }
+
+    fn spawn_blocking(&self, name: &'static str, job: Box<dyn FnOnce() + Send + 'static>) {
+        if name == "native-record-reader-roots" {
+            self.roots.fetch_add(1, Ordering::SeqCst);
+        }
+        if matches!(name, "native-record-reader-roots" | "export-prefix") {
+            self.assert_unlocked();
+        }
+        self.real.spawn_blocking(name, job);
+    }
+}
+
 /// #2064: a capture opens only the head's segment, and a page opens only the
 /// segments of its own records. Catching up from an old cursor across
 /// hundreds of segments, a reader per page as a follower takes, opens each
@@ -290,15 +321,29 @@ async fn a_catch_up_opens_each_segment_only_in_the_pages_that_read_it() {
     let real = Env::real(tokio::runtime::Handle::current());
     let armed = Arc::new(AtomicBool::new(false));
     let opens = Arc::new(Mutex::new(Vec::new()));
+    let io = Arc::new(CaptureIo {
+        real: real.spawner.clone(),
+        node: OnceLock::new(),
+        roots: AtomicU64::new(0),
+        listings: AtomicU64::new(0),
+    });
     let env = Env {
+        spawner: io.clone(),
         fs: hooked(real.fs.clone(), {
-            let (armed, opens) = (armed.clone(), opens.clone());
+            let (armed, opens, io) = (armed.clone(), opens.clone(), io.clone());
             move |call| {
-                if armed.load(Ordering::SeqCst)
-                    && let FsCall::Open(path, _) = call
-                    && let Some(start) = segment_start(path)
-                {
-                    opens.lock().unwrap().push(start);
+                if armed.load(Ordering::SeqCst) {
+                    io.assert_unlocked();
+                    if let FsCall::ReadDir(dir) = call
+                        && dir.ends_with("log")
+                    {
+                        io.listings.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if let FsCall::Open(path, _) = call
+                        && let Some(start) = segment_start(path)
+                    {
+                        opens.lock().unwrap().push(start);
+                    }
                 }
                 Then::Forward
             }
@@ -316,6 +361,7 @@ async fn a_catch_up_opens_each_segment_only_in_the_pages_that_read_it() {
     )
     .await
     .unwrap();
+    io.node.set(Arc::downgrade(&node)).unwrap();
     for _ in 0..300 {
         append_n(&node, 3).await;
     }
@@ -368,4 +414,27 @@ async fn a_catch_up_opens_each_segment_only_in_the_pages_that_read_it() {
         "{pages} pages over {} segments opened {opened}",
         starts.len()
     );
+    assert_eq!(io.listings.load(Ordering::SeqCst), 1);
+
+    append_n(&node, 1).await;
+    armed.store(true, Ordering::SeqCst);
+    let (a, b) = tokio::join!(
+        node.capture_export_reader(resume),
+        node.capture_system_export_reader()
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_eq!(a.point(), b.point());
+    let next = a.local_export_page(cursor, PAGE, 4 << 20).await.unwrap();
+    assert_eq!(next.records[0].1.lsn, cursor + 1);
+    assert!(next.records[0].1.pos.segment > head);
+    assert_eq!(io.listings.load(Ordering::SeqCst), 2);
+
+    kronik_log::delete_segment(node.reader().dir(), starts[0]).unwrap();
+    let retained = node.capture_system_export_reader().await.unwrap();
+    assert_eq!(retained.point().retained_from, starts[1]);
+    let page = retained.page(0, 1, 4 << 20).await.unwrap();
+    assert_eq!(page.retention_gap, Some((1, starts[1] - 1)));
+    assert_eq!(page.records[0].1.lsn, starts[1]);
+    assert_eq!(io.listings.load(Ordering::SeqCst), 3);
+    assert_eq!(io.roots.load(Ordering::SeqCst), 1);
 }

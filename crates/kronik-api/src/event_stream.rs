@@ -1931,11 +1931,9 @@ mod tests {
         assert_eq!(retained.events[0].source, native(1025));
     }
 
-    /// #1908: a page of the native source at the head opens only the head's
-    /// segment and lists the log directory once, where every page opened
-    /// every retained segment and listed the directory twice.
+    /// An empty poll still checks the head, without relisting retained history.
     #[tokio::test]
-    async fn a_page_at_the_head_opens_one_segment_and_lists_the_log_once() {
+    async fn a_page_at_the_head_opens_one_segment_without_relisting_the_log() {
         const SEGMENTS: u32 = 200;
         let real = kronik_core::env::Env::real(tokio::runtime::Handle::current());
         let io = std::sync::Arc::new(LogIo::default());
@@ -1969,7 +1967,7 @@ mod tests {
             "{page:?}"
         );
         assert_eq!(opens, vec![*starts.last().unwrap()]);
-        assert_eq!(listings, 1);
+        assert_eq!(listings, 0);
     }
 
     /// #1908: a page reads on from the cursor's LSN with a reader that holds
@@ -2008,7 +2006,7 @@ mod tests {
             opens.iter().all(|start| *start >= from),
             "{opens:?} from lsn {from}"
         );
-        assert_eq!(listings, 1);
+        assert_eq!(listings, 0);
     }
 
     /// #1908: a cursor behind retention still gets its gap, from a reader
@@ -2266,9 +2264,7 @@ mod tests {
     #[tokio::test]
     async fn a_stream_that_reads_records_keeps_the_idle_tick() {
         let real = kronik_core::env::Env::real(tokio::runtime::Handle::current());
-        let io = std::sync::Arc::new(LogIo::default());
-        let (_data, node, feed, authority) = segmented_feed(io.env(real), 1).await;
-        io.dir.set(node.reader().dir().to_path_buf()).unwrap();
+        let (_data, node, feed, authority) = segmented_feed(real, 1).await;
         let env = node.env().clone();
         let cursor = ResumeCursor::new(feed.identity.clone());
         let (first, disclosure) = page_after_publication(&node, &feed, &cursor, &authority, None)
@@ -2293,7 +2289,6 @@ mod tests {
 
         // Thirty records, one every 40 ms: a page a tick reads them.
         let original = node.local_operator_authority().unwrap();
-        io.arm();
         let started = env.clock.monotonic();
         for _ in 0..30 {
             node.record_audit_event_authorized(
@@ -2309,8 +2304,9 @@ mod tests {
         }
         env.clock.sleep(super::IDLE * 2).await;
         let ticks = (env.clock.monotonic().saturating_sub(started).as_millis() / 100) as usize;
-        while receive.try_recv().is_ok() {}
-        let (_opens, captures) = io.disarm();
+        let captures = std::iter::from_fn(|| receive.try_recv().ok())
+            .filter(|(bytes, _)| bytes.split(|&b| b == b'\n').nth(1) == Some(b"event: cursor"))
+            .count();
         assert!(captures >= 2, "the stream read {captures} pages");
         assert!(
             captures <= ticks + 3,

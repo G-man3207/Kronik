@@ -30,7 +30,7 @@ pub struct ShardRecordPage {
 /// a complete census.
 pub struct ShardReader {
     /// The segment listing that gave `point.retained_from`, ascending.
-    starts: Vec<Lsn>,
+    starts: Arc<Vec<Lsn>>,
     log: kronik_log::LogReader,
     execution: Arc<crate::native_execution::NativeExecution>,
     epoch: Arc<AtomicU64>,
@@ -40,6 +40,12 @@ pub struct ShardReader {
     /// starts there does not CRC-walk the segment prefix.
     resume: Option<ExportResume>,
     event_offsets: Arc<Mutex<EventOffsets>>,
+    rewrites: u64,
+}
+
+#[derive(Default)]
+pub(super) struct ExportSegments {
+    starts: Arc<Vec<Lsn>>,
     rewrites: u64,
 }
 
@@ -408,6 +414,33 @@ impl ShardReader {
 }
 
 impl Node {
+    async fn export_starts(
+        self: &Arc<Self>,
+        head: Option<Lsn>,
+        rewrites: u64,
+    ) -> Result<Arc<Vec<Lsn>>, ApiError> {
+        let first = self.export_segments.lock().await.starts.first().copied();
+        let retained = self.export_prefix_retained(first).await?;
+        let mut cached = self.export_segments.lock().await;
+        if let Some(head) = head
+            && (cached.starts.last() < Some(&head)
+                || cached.rewrites < rewrites
+                || (!retained && cached.starts.first().copied() == first))
+        {
+            let mut starts = self.reader.starts().await.map_err(source_error)?;
+            let Ok(last) = starts.binary_search(&head) else {
+                return Err(ApiError::new(
+                    ErrorCode::Unavailable,
+                    "the applied head segment is no longer retained",
+                ));
+            };
+            starts.truncate(last + 1);
+            cached.starts = Arc::new(starts);
+            cached.rewrites = rewrites;
+        }
+        Ok(cached.starts.clone())
+    }
+
     /// Capture the actual ACTIVE original native role before constructing the
     /// future. This fixed configured source grants no operator mutation scope.
     pub fn capture_system_export_reader(
@@ -417,9 +450,8 @@ impl Node {
     }
 
     /// As [`Self::capture_system_export_reader`], resuming at `resume` when
-    /// the caller has the next record's file offset. The capture lists the
-    /// log once and reads the applied head with one `read_at`; it opens no
-    /// other segment. The snapshot lock is not held across either read.
+    /// the caller has the next record's file offset. Readers share a segment
+    /// listing, not a head or authority. Neither node lock covers log I/O.
     pub fn capture_export_reader(
         self: &Arc<Self>,
         resume: Option<ExportResume>,
@@ -437,14 +469,14 @@ impl Node {
         async move {
             let (node, execution, epoch, expected_epoch) = captured?;
             let original: AuthLease = execution.clone();
-            let _deploy = node.lock_deploy_authorized(&original).await?;
-            let (through, head) = {
-                let _snapshot = tokio::select! {
-                    biased;
-                    () = original.cancelled() => return Err(ApiError::new(ErrorCode::Unavailable,
-                        "the original native source ended before retention capture")),
-                    held = node.snapshot_lock.clone().lock_owned() => held,
-                };
+            tokio::select! {
+                biased;
+                () = original.cancelled() => return Err(ApiError::new(ErrorCode::Unavailable,
+                    "the original native source ended before retention capture")),
+                () = node.snapshots_idle() => {}
+            }
+            let (head, rewrites) = {
+                let _deploy = node.lock_deploy_authorized(&original).await?;
                 original.check()?;
                 if epoch.load(Ordering::Acquire) != expected_epoch {
                     return Err(ApiError::new(
@@ -452,23 +484,7 @@ impl Node {
                         "the original native source configuration changed before capture",
                     ));
                 }
-                // The directory of a shard above 0 is inside the one that the
-                // cluster member owns.
-                if node.cfg.storage.is_some() && node.cfg.shard == 0 {
-                    let owner = node.clone();
-                    node.env
-                        .blocking("native-record-reader-roots", move || {
-                            owner.check_native_source_directory()
-                        })
-                        .await
-                        .ok_or_else(|| {
-                            ApiError::new(
-                                ErrorCode::Unavailable,
-                                "the original native source root capture was interrupted",
-                            )
-                        })??;
-                }
-                let applied = node.store.db().applied_lsn().map_err(store_err)?;
+                let applied = node.applied_lsn();
                 let head = node.applied_cut.frame(applied);
                 if applied > 0 && head.is_none() {
                     return Err(ApiError::new(
@@ -476,18 +492,12 @@ impl Node {
                         "the applied head position is not published yet",
                     ));
                 }
-                let through = head.map(|(lsn, _)| lsn).unwrap_or(0);
-                (through, head)
+                (head, node.segments_rewritten())
             };
-            let (branch, retained_from, starts) = if through == 0 {
-                (node.reader.branch().to_owned(), 0, Vec::new())
-            } else {
-                let (_, pos) = head.ok_or_else(|| {
-                    ApiError::new(
-                        ErrorCode::StorageCorrupt,
-                        "the native applied source has no published head position",
-                    )
-                })?;
+            let starts = node
+                .export_starts(head.map(|(_, pos)| pos.segment), rewrites)
+                .await?;
+            let (branch, through, retained_from) = if let Some((through, pos)) = head {
                 let (branch, committed) = node
                     .reader
                     .read_at_with_namespace(pos)
@@ -507,14 +517,15 @@ impl Node {
                 actual
                     .validate()
                     .map_err(|error| ApiError::new(ErrorCode::StorageCorrupt, error.to_string()))?;
-                let starts = node.reader.starts().await.map_err(source_error)?;
                 let retained_from = starts.first().copied().ok_or_else(|| {
                     ApiError::new(
                         ErrorCode::StorageCorrupt,
                         "the native applied source has no retained segment",
                     )
                 })?;
-                (branch, retained_from, starts)
+                (branch, through, retained_from)
+            } else {
+                (node.reader.branch().to_owned(), 0, 0)
             };
             let reader = ShardReader {
                 starts,
@@ -524,7 +535,7 @@ impl Node {
                 expected_epoch,
                 resume,
                 event_offsets: node.event_offsets.clone(),
-                rewrites: node.segments_rewritten(),
+                rewrites,
                 point: ShardReadPoint {
                     branch,
                     source: SourcePos::Actor {
