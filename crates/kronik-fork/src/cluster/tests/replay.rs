@@ -49,7 +49,7 @@ fn input(actor: &ActorRef, time: u64, op: &str, body: &str) -> pb::TurnRecord {
     t
 }
 
-fn publish_snapshot(snap: &Path, copy: kronik_store::snapshot::SnapshotCopy) {
+pub(super) fn publish_snapshot(snap: &Path, copy: kronik_store::snapshot::SnapshotCopy) {
     let manifest = snapshots::Manifest {
         format: 1,
         id: format!("main-{:020}", copy.lsn),

@@ -188,7 +188,8 @@ pub struct ApiResponse {
 }
 
 /// A cluster member's `GET /v1/cluster/status` report.
-pub type ClusterStatus = Arc<dyn Fn() -> serde_json::Value + Send + Sync>;
+pub type ClusterStatus =
+    Arc<dyn Fn() -> kronik_core::env::BoxFuture<'static, serde_json::Value> + Send + Sync>;
 
 pub struct Api {
     /// The cluster member this node belongs to, if any (M16).
@@ -1698,7 +1699,7 @@ impl Api {
             ("GET", ["v1", "health"]) => self.health(),
             ("GET", ["v1", "openapi.json"]) => self.openapi(),
             ("GET", ["v1", "cluster", "status"]) => match &self.cluster {
-                Some(status) => ok(&status()),
+                Some(status) => ok(&status().await),
                 None => ok(&serde_json::json!({"member": false})),
             },
             ("GET", ["v1", "auth", "config"]) => self.auth_config_status(req),

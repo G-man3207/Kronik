@@ -7,8 +7,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
 
 mod common;
+#[path = "common/shards.rs"]
+mod shards;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::net::TcpStream;
 use std::path::Path;
@@ -831,6 +833,87 @@ fn unsafe_effect_is_not_retried_and_dead_letters_with_outcome_unknown() {
     assert_eq!(e.status, pb::EffectStatus::OutcomeUnknown as i32);
     assert_eq!(e.delivery, "unsafe");
     assert!(e.request.is_some());
+}
+
+#[test]
+fn cluster_recovery_withholds_unsafe_requests_with_or_without_a_lost_attempt() {
+    let start = |dir: &Path, roots| {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let two = rt
+            .block_on(shards::Two::try_start_holding(dir, None, None, None, roots))
+            .unwrap();
+        let node = two.zero.clone();
+        (Proc { rt, node }, two)
+    };
+    let server = Server::start();
+    let cut = tempfile::tempdir().unwrap();
+    let roots: Arc<BTreeSet<String>> = {
+        let (p, two) = start(cut.path(), Arc::default());
+        p.rt.block_on(
+            p.node
+                .deploy(&common::guest("counter-relay"), audit(), false, p.owner()),
+        )
+        .unwrap();
+        p.grant("http:127.0.0.1", None, None);
+        p.rt.block_on(two.copy());
+        two.link
+            .one_down
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let sends = format!(
+            "counter/one fetch GET {}\ncounter/one fetch POST {}\n\
+             counter/one-relay relay counter/child fetch POST {}",
+            server.url("/safe"),
+            server.url("/hang"),
+            server.url("/child"),
+        );
+        assert!(p.send("counter/sender", msg("relay", sends)).committed());
+        let pending = p.node.store().db().mailbox().unwrap();
+        assert_eq!(pending.len(), 3);
+        Arc::new(pending.into_iter().map(|m| m.causal_key.root).collect())
+    };
+    for accepted in [0, 1] {
+        let restored = tempfile::tempdir().unwrap();
+        copy_dir(cut.path(), restored.path());
+        if accepted == 1 {
+            let lost = start(cut.path(), Arc::default());
+            server.wait_for("/hang", 1);
+            server.wait_for("/child", 1);
+            drop(lost);
+            server.release();
+        }
+        let (p, two) = start(restored.path(), roots.clone());
+        p.wait_until("both outboxes to drain", |_| {
+            [&two.zero, &two.one]
+                .iter()
+                .all(|node| node.store().db().mailbox().unwrap().is_empty())
+        });
+        for (node, key) in [(&two.one, "one"), (&two.zero, "child")] {
+            let dead = node.store().db().dead_letters(0, 2).unwrap();
+            assert_eq!(dead.len(), 1);
+            assert_eq!(dead[0].actor.key, key);
+            assert_eq!(dead[0].error_code, "EFFECT_OUTCOME_UNKNOWN");
+        }
+        let records = p.records();
+        assert!(records.iter().any(|r| matches!(r, Record::TurnBegin(b)
+            if b.causal_key.as_ref().unwrap().path.len() == 2)));
+        assert!(records.iter().any(|r| matches!(r, Record::EffectResult(e)
+            if e.effect.as_ref().unwrap().status() == pb::EffectStatus::OutcomeUnknown)));
+        assert_eq!(server.seen("/hang").len(), accepted);
+        assert_eq!(server.seen("/child").len(), accepted);
+        let fresh = msg("fetch", format!("POST {}", server.url("/fresh")));
+        assert!(p.send("counter/child", fresh).committed());
+    }
+    let safe = server.seen("/safe");
+    assert_eq!(safe.len(), 3);
+    assert!(
+        safe.iter()
+            .all(|r| r.headers["idempotency-key"] == safe[0].headers["idempotency-key"])
+    );
+    assert_eq!(server.seen("/fresh").len(), 2);
 }
 
 #[test]

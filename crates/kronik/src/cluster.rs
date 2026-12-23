@@ -45,13 +45,17 @@ use tokio::sync::broadcast;
 use crate::cli::Mutation;
 use crate::config::Config;
 
+mod backup;
 mod blobs;
 mod coordinator;
 pub(crate) mod drain;
 mod rebase;
+mod recovery;
 mod replay;
 pub(crate) mod roll;
 mod snapshots;
+
+pub(crate) use recovery::write_recovery;
 
 const DIR: &str = "cluster";
 const DEFAULT_LISTEN: &str = "0.0.0.0:7480";
@@ -190,6 +194,8 @@ struct MemberFile {
     /// one.
     #[serde(default = "one")]
     shards: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery: Option<String>,
 }
 
 fn one() -> u32 {
@@ -791,10 +797,20 @@ fn init(args: InitArgs) -> anyhow::Result<()> {
         return Err(already_member(&config.server.data_dir));
     }
     let gateway = gateway_of(&config, &args.advertise, args.gateway);
-    // The actors the node has so far, which stay on shard 0 with their
-    // history: committed records of the log's term 0.
-    let pinned = runtime()?.block_on(pinned_actors(&config, args.shards, dry_run))?;
+    let restored = recovery::plan(&config.server.data_dir, args.shards)?;
+    let pinned = if restored.is_some() {
+        Vec::new()
+    } else {
+        runtime()?.block_on(pinned_actors(&config, args.shards, dry_run))?
+    };
     if dry_run {
+        if let Some(plan) = restored {
+            return plan.dry_run(
+                &config.server.data_dir,
+                [&args.advertise, &args.listen, &gateway],
+                args.zone.as_deref(),
+            );
+        }
         print!(
             "{}",
             init_plan(
@@ -808,15 +824,25 @@ fn init(args: InitArgs) -> anyhow::Result<()> {
         return Ok(());
     }
     let cluster_id = hex(&random32()?[..8]);
+    let node = if restored.is_some() {
+        let id = u64::from_le_bytes(random32()?[..8].try_into()?);
+        (id & ((1 << 51) - 1)) | (1 << 51)
+    } else {
+        1
+    };
     let (ca, ca_key) = new_ca(&cluster_id)?;
-    let (cert, key) = issue(&cluster_id, &ca_key, 1)?;
+    let (cert, key) = issue(&cluster_id, &ca_key, node)?;
     let member = MemberFile {
         cluster_id: cluster_id.clone(),
-        node: 1,
+        node,
         listen: args.listen,
         gateway,
         advertise: args.advertise,
         shards: args.shards,
+        recovery: restored
+            .as_ref()
+            .map(recovery::Plan::identity)
+            .transpose()?,
     };
     let first = pb::ClusterMember {
         labels: zone_labels(args.zone),
@@ -825,28 +851,31 @@ fn init(args: InitArgs) -> anyhow::Result<()> {
     };
     // Refuse an insecure key path before recording the new membership.
     write_member_keys(&dir, &ca, &ca_key, &cert, &key, &hex(&random32()?))?;
-    runtime()?.block_on(append_records(&config, args.shards, &pinned, first.clone()))?;
-    // The first member is shard 0's only voter; its log so far is the
-    // committed history of term 0.
+    if let Some(plan) = &restored {
+        plan.prepare(&dir, first)?;
+    } else {
+        runtime()?.block_on(append_records(&config, args.shards, &pinned, first.clone()))?;
+        write_book(&dir, &[first], member.shards)?;
+    }
     let state = kronik_cluster::raft::Persistent {
-        configs: vec![(0, kronik_cluster::raft::Membership::voters([1]))],
+        configs: vec![(0, kronik_cluster::raft::Membership::voters([node]))],
         ..Default::default()
     };
     // Every shard's group, shard 0's with the node's log, starts with this
     // member as its one voter.
+    let state = kronik_cluster::wire::encode_state(&state);
     for shard in 0..args.shards {
-        write_private(
-            &kronik_cluster::member::state_file(&dir, shard),
-            &kronik_cluster::wire::encode_state(&state),
-        )?;
+        write_private(&kronik_cluster::member::state_file(&dir, shard), &state)?;
     }
-    write_book(&dir, &[first], member.shards)?;
     write_private(
         &dir.join("member.json"),
         &serde_json::to_vec_pretty(&member)?,
     )?;
+    if let Some(plan) = restored {
+        runtime()?.block_on(plan.finish(&config, member.node))?;
+    }
     println!(
-        "cluster {cluster_id} initialised with {} shard{}; this node is member 1{}",
+        "cluster {cluster_id} initialised with {} shard{}; this node is member {node}{}",
         args.shards,
         if args.shards == 1 { "" } else { "s" },
         if pinned.is_empty() {
@@ -1077,6 +1106,8 @@ struct JoinRequest {
     /// of an earlier version sends none.
     #[serde(default)]
     audit: Option<JoinAudit>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    accepts_recovery: bool,
 }
 
 /// [`pb::Audit`] in a [`JoinRequest`].
@@ -1122,6 +1153,8 @@ struct JoinResponse {
     zones: BTreeMap<NodeId, String>,
     #[serde(default = "one")]
     shards: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery: Option<recovery::Plan>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1150,6 +1183,7 @@ fn join(args: JoinArgs) -> anyhow::Result<()> {
     if dir.join("member.json").exists() {
         return Err(already_member(&config.server.data_dir));
     }
+    recovery::require_empty(&config.server.data_dir)?;
     let log = config.server.data_dir.join("branches/main/log");
     if std::fs::read_dir(&log).is_ok_and(|mut d| d.next().is_some()) {
         return Err(coded(
@@ -1206,6 +1240,7 @@ fn join(args: JoinArgs) -> anyhow::Result<()> {
         gateway: gateway.clone(),
         zone: args.zone.clone(),
         audit: Some(audit.into()),
+        accepts_recovery: true,
     })?);
     // The runtime, and every thread it had, is gone before root is given up.
     let mut res = runtime()?.block_on(ask_to_join(t.address.clone(), tls, body))?;
@@ -1268,6 +1303,11 @@ fn join(args: JoinArgs) -> anyhow::Result<()> {
         advertise: args.advertise,
         gateway,
         shards: res.shards,
+        recovery: res
+            .recovery
+            .as_ref()
+            .map(recovery::Plan::identity)
+            .transpose()?,
     };
     let mut book: Vec<pb::ClusterMember> = res
         .members
@@ -1284,7 +1324,11 @@ fn join(args: JoinArgs) -> anyhow::Result<()> {
         labels: zone_labels(res.zones.remove(&member.node)),
         ..record_of(&member)
     });
-    write_book(&dir, &book, member.shards)?;
+    if let Some(plan) = res.recovery {
+        plan.join(&config.server.data_dir, member.shards, book)?;
+    } else {
+        write_book(&dir, &book, member.shards)?;
+    }
     write_private(
         &dir.join("member.json"),
         &serde_json::to_vec_pretty(&member)?,
@@ -1436,7 +1480,22 @@ async fn status(args: ConfigArg, json: bool) -> anyhow::Result<()> {
     let dir = cluster_dir(&config);
     let member = require_member(&dir)?;
     let tls = transport::client_config(&identity(&dir)?)?;
-    let v = member_status(&loopback(&member.listen), tls).await?;
+    let mut v = member_status(&loopback(&member.listen), tls).await?;
+    if config.ship.enabled && member.shards > 1 {
+        let url = config
+            .ship
+            .url
+            .as_deref()
+            .context("[ship] enabled needs url")?;
+        let remote = kronik_ship::Remote::open_existing(url, config.ship.endpoint.as_deref());
+        backup::report(
+            &mut v,
+            remote.as_ref().ok(),
+            &member.cluster_id,
+            member.shards,
+        )
+        .await;
+    }
     let text = if json {
         serde_json::to_string(&v)?
     } else {
@@ -1763,6 +1822,7 @@ pub struct Cluster {
 
 /// What the member's shard nodes share.
 struct Ctx {
+    backup: Option<backup::Backup>,
     env: Env,
     member: Arc<Member>,
     links: Arc<Links>,
@@ -3680,6 +3740,13 @@ async fn handle_join(
     if advertised_host(&req.advertise).is_none() {
         return Ok((400, Bytes::from_static(ADVERTISE.as_bytes())));
     }
+    let recovery = recovery::for_member(dir, &load_member(dir)?)?;
+    if recovery.is_some() && !req.accepts_recovery {
+        return Ok((
+            400,
+            Bytes::from_static(b"this cluster needs a joiner that supports off-host recovery"),
+        ));
+    }
     // The id is chosen where it is recorded, one join at a time (#1172).
     let node = match member
         .add_labeled(
@@ -3737,6 +3804,7 @@ async fn handle_join(
             .map(|m| (m.node, m.address.clone(), m.gateway.clone()))
             .collect(),
         shards: member.shards(),
+        recovery,
     };
     Ok((200, Bytes::from(serde_json::to_vec(&res)?)))
 }
@@ -4838,7 +4906,7 @@ impl Cluster {
     pub async fn open(
         env: &Env,
         config: &Config,
-        template: &kronik_sched::NodeConfig,
+        template: &mut kronik_sched::NodeConfig,
         gateway: kronik_gateway::GatewayConfig,
         cluster_connections: Option<usize>,
         held: &mut Option<kronik_privacy::key_source::DataOwnership>,
@@ -4854,6 +4922,8 @@ impl Cluster {
             Some(lock) => lock,
             None => kronik_privacy::key_source::lock_data(&data).map_err(|e| anyhow!("{e}"))?,
         };
+        let positions = recovery::configure(config, &file, template).await?;
+        let recovered_through = positions.first().copied();
         let ownership: Ownership = Arc::new(std::sync::Mutex::new(Some(lock)));
         let links = Links::new(transport::client_config(&id)?);
         let code = data.join("code");
@@ -4946,7 +5016,7 @@ impl Cluster {
             log.segment_max_age = segment_age;
             kronik_cluster::member::ShardSetup {
                 log,
-                committed: 0,
+                committed: positions.get(s as usize).copied().unwrap_or(0),
                 before_write: Some(before_write(prerequisites.clone(), s)),
                 follower_log: Some(prerequisites.followers[s as usize].clone()),
             }
@@ -4957,6 +5027,7 @@ impl Cluster {
                 id: file.node,
                 dir: dir.clone(),
                 shards: file.shards,
+                recovered_through,
                 tick: Duration::from_millis(100),
                 shard: setup,
             },
@@ -4987,6 +5058,7 @@ impl Cluster {
             prerequisites: opened.clone(),
         });
         let ctx = Arc::new(Ctx {
+            backup: backup::Backup::open(config, &file.cluster_id, file.shards)?,
             env: env.clone(),
             member: member.clone(),
             links,
@@ -5167,6 +5239,14 @@ impl Cluster {
         }
     }
 
+    pub fn start_backup(&self, node: &Arc<kronik_sched::Node>) -> anyhow::Result<()> {
+        if let Some(backup) = &self.ctx.backup {
+            let term = led_term(&self.member).context("lost shard 0 leadership before shipping")?;
+            backup.start(&self.ctx.data, node, term)?;
+        }
+        Ok(())
+    }
+
     pub fn set_node(&self, node: Arc<kronik_sched::Node>) {
         node.on_segment_rewritten(on_rewritten_segment(self.member.clone(), 0));
         let _ = self.node.set(node.clone());
@@ -5208,9 +5288,16 @@ impl Cluster {
         let member = self.member.clone();
         let cluster = self.file.cluster_id.clone();
         let me = self.file.node;
-        let data = self.ctx.data.clone();
+        let ctx = self.ctx.clone();
         let started = std::time::Instant::now();
-        Arc::new(move || status_json(&member, &cluster, me, &data, started.elapsed()))
+        Arc::new(move || {
+            let mut status = status_json(&member, &cluster, me, &ctx.data, started.elapsed());
+            let ctx = ctx.clone();
+            Box::pin(async move {
+                ctx.report_backup(&mut status).await;
+                status
+            })
+        })
     }
 }
 
@@ -5220,6 +5307,12 @@ fn shard_dir(data: &Path, s: u32) -> PathBuf {
 }
 
 impl Ctx {
+    async fn report_backup(&self, status: &mut serde_json::Value) {
+        if let Some(backup) = &self.backup {
+            backup.report(status).await;
+        }
+    }
+
     /// Runs shard `s`'s node while this member leads it: the group hands
     /// the log to the node's writer, the node copies shard 0's
     /// configuration and reports its epochs, and when the leadership goes
@@ -5354,6 +5447,11 @@ impl Ctx {
             declined = None;
             self.member.decline_transfers(s, false);
             node.on_segment_rewritten(on_rewritten_segment(self.member.clone(), s));
+            if let Some(backup) = &self.backup
+                && let Err(error) = backup.start(&self.data, &node, status.term)
+            {
+                tracing::error!(shard = s, %error, "could not start shard backup");
+            }
             let _ = slot.set(node.clone());
             let gateway = Arc::new(Gateway::new(node.clone(), self.gateway.clone()));
             self.running.set(s, node.clone(), Some(gateway));
@@ -7109,6 +7207,7 @@ mod tests {
             advertise: addr.clone(),
             gateway: "127.0.0.1:80".to_owned(),
             shards: 1,
+            recovery: None,
         };
         let (ca, ca_key) = new_ca(&file.cluster_id).unwrap();
         let (cert, key) = issue(&file.cluster_id, &ca_key, file.node).unwrap();
@@ -7179,11 +7278,17 @@ mod tests {
             advertise: "one.test:7480".to_owned(),
             gateway: "one.test:80".to_owned(),
             shards: 1,
+            recovery: None,
         };
         let (ca, ca_key) = new_ca(&file.cluster_id).unwrap();
         write_private(&dir.join("ca.pem"), ca.as_bytes()).unwrap();
         write_private(&dir.join("ca.key"), ca_key.as_bytes()).unwrap();
         write_private(&dir.join("cluster.key"), hex(&[7; 32]).as_bytes()).unwrap();
+        write_private(
+            &dir.join("member.json"),
+            &serde_json::to_vec(&file).unwrap(),
+        )
+        .unwrap();
         let state = kronik_cluster::raft::Persistent {
             configs: vec![(0, kronik_cluster::raft::Membership::voters([1]))],
             ..Default::default()
@@ -7199,6 +7304,7 @@ mod tests {
             id: 1,
             dir: dir.to_owned(),
             shards: 1,
+            recovered_through: None,
             tick: Duration::from_millis(10),
             shard: Arc::new(move |_| kronik_cluster::member::ShardSetup {
                 log: kronik_log::LogConfig::new(log.clone(), "main".to_owned()),
@@ -7225,6 +7331,7 @@ mod tests {
             advertise: advertise.to_owned(),
             gateway: advertise.replace(":7480", ":80"),
             zone: None,
+            accepts_recovery: true,
             audit: Some(JoinAudit {
                 token_id: "unix:uid=0".into(),
                 reason: format!("join {advertise}"),
@@ -7570,6 +7677,7 @@ mod tests {
             advertise: "one.test:7480".into(),
             gateway: "one.test:80".into(),
             shards: 1,
+            recovery: None,
         };
         let (ca, _) = new_ca(&file.cluster_id).unwrap();
         write_private(&dir.path().join("ca.pem"), ca.as_bytes()).unwrap();
@@ -7724,6 +7832,7 @@ mod tests {
                 advertise: "two.test:7480".into(),
                 gateway: "two.test:80".into(),
                 zone: None,
+                accepts_recovery: true,
                 audit: Some(JoinAudit {
                     token_id: token_id.into(),
                     reason: reason.into(),
@@ -7878,6 +7987,114 @@ mod tests {
                 .unwrap();
             out
         })
+    }
+
+    #[test]
+    fn cluster_recovery_checks_the_cut_and_bootstraps_fresh_groups() {
+        use prost::Message as _;
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let dir = data.join(DIR);
+        let config = config_at(root.path(), &data, "");
+        let source = "0123456789abcdef";
+        let root_id = "ab".repeat(16);
+        let cut = kronik_fork::cluster::RecoveryCut {
+            positions: vec![1, 1],
+            roots: BTreeSet::from([root_id]),
+            barrier: None,
+            deployments: Vec::new(),
+        };
+        let pinned = BTreeSet::from([kronik_core::ids::ActorRef::new("room", "lobby").unwrap()]);
+        let mut image = kronik_log::segment_header("main", 1);
+        kronik_log::encode_entry(
+            1,
+            &Record::ClusterTerm(pb::ClusterTerm {
+                term: 38,
+                leader: 1,
+                wall_time_ms: 0,
+            }),
+            &mut image,
+        );
+        let segment = |s| {
+            shard_data(&data, s)
+                .join("branches/main/log")
+                .join(kronik_log::segment_name(1))
+        };
+        for s in 0..2 {
+            std::fs::create_dir_all(segment(s).parent().unwrap()).unwrap();
+            std::fs::write(segment(s), &image).unwrap();
+        }
+        write_recovery(&data, source, &pinned, &cut).unwrap();
+        let run = |shards, dry_run| {
+            init(init_args(
+                &config,
+                shards,
+                Mutation {
+                    dry_run,
+                    ..reasoned()
+                },
+            ))
+        };
+        assert!(run(1, false).is_err());
+        std::fs::write(data.join(".cluster-installing"), []).unwrap();
+        assert!(run(2, true).is_err());
+        std::fs::remove_file(data.join(".cluster-installing")).unwrap();
+        std::fs::remove_file(segment(1)).unwrap();
+        assert!(run(2, false).is_err());
+        std::fs::write(segment(1), &image[..image.len() - 1]).unwrap();
+        assert!(run(2, true).is_err());
+        std::fs::write(segment(1), &image).unwrap();
+        run(2, true).unwrap();
+        assert!(!dir.exists());
+        assert_eq!(std::fs::read(segment(0)).unwrap(), image);
+        run(2, false).unwrap();
+        let member = load_member(&dir).unwrap();
+        assert_ne!(member.cluster_id, source);
+        assert_ne!(member.node, 1);
+        assert_eq!(member_pinned(&data).unwrap(), pinned);
+        for s in 0..2 {
+            let path = kronik_cluster::member::state_file(&dir, s);
+            let state = kronik_cluster::wire::decode_state(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(
+                state.configs,
+                vec![(0, kronik_cluster::raft::Membership::voters([member.node]))]
+            );
+            assert_eq!(state.vote, None);
+        }
+        let records = log_records(&data);
+        let Record::ClusterMeta(pb::ClusterMeta {
+            change: Some(pb::cluster_meta::Change::Member(first)),
+        }) = &records[1]
+        else {
+            panic!("{records:?}")
+        };
+        assert_eq!(first.node, member.node);
+        assert_eq!(first.audit.as_ref().unwrap().reason, "test");
+        write_private(&dir.join("first-member"), &first.encode_to_vec()).unwrap();
+        let config = load_config(&config).unwrap();
+        let mut template = kronik_sched::NodeConfig::default();
+        let rt = runtime().unwrap();
+        rt.block_on(recovery::configure(&config, &member, &mut template))
+            .unwrap();
+        assert_eq!(log_records(&data), records);
+        assert_eq!(*template.recovery_roots, cut.roots);
+        let joined = root.path().join("joined");
+        let plan = recovery::for_member(&dir, &member).unwrap().unwrap();
+        plan.join(&joined, 2, vec![first.clone()]).unwrap();
+        let mut next = config;
+        next.server.data_dir = joined;
+        let mut template = kronik_sched::NodeConfig::default();
+        assert_eq!(
+            rt.block_on(recovery::configure(&next, &member, &mut template))
+                .unwrap(),
+            cut.positions
+        );
+        assert_eq!(*template.recovery_roots, cut.roots);
+        std::fs::remove_file(next.server.data_dir.join("cluster-recovery.json")).unwrap();
+        assert!(
+            rt.block_on(recovery::configure(&next, &member, &mut template))
+                .is_err()
+        );
     }
 
     /// #1196: `init` appends member 1's record, with the command's audit,
@@ -8120,6 +8337,7 @@ mod tests {
             advertise: "two.test:7480".into(),
             gateway: "two.test:80".into(),
             shards: 6,
+            recovery: None,
         };
         let plan = leave_plan(&status, &file);
         assert!(
@@ -8251,6 +8469,7 @@ mod tests {
             id: me,
             dir: dir.to_owned(),
             shards: 2,
+            recovered_through: None,
             tick: Duration::from_millis(10),
             shard: Arc::new(move |s| kronik_cluster::member::ShardSetup {
                 log: kronik_log::LogConfig::new(log.join(s.to_string()), "main".to_owned()),
@@ -8448,6 +8667,7 @@ mod tests {
             advertise: addr.clone(),
             gateway: "127.0.0.1:80".into(),
             shards: 1,
+            recovery: None,
         };
         let (ca, ca_key) = new_ca(&file.cluster_id).unwrap();
         let (cert, key) = issue(&file.cluster_id, &ca_key, 1).unwrap();

@@ -960,6 +960,73 @@
         ],
         "type": "object"
       },
+      "ClusterBackup": {
+        "additionalProperties": false,
+        "description": "Off-host object coverage on a multi-shard cluster with shipping enabled. A complete inventory does not imply a verified restore or zero data loss.",
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "inventory_complete": {
+            "type": "boolean"
+          },
+          "shards": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "age_ms": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "error": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "first_lsn": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "shard": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "shipped_lsn": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "term": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "shard",
+                "term",
+                "first_lsn",
+                "shipped_lsn",
+                "age_ms",
+                "error"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "version": {
+            "const": 1
+          },
+          "warning": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "inventory_complete",
+          "shards"
+        ],
+        "type": "object"
+      },
       "ClusterGroupObservation": {
         "additionalProperties": false,
         "properties": {
@@ -1257,6 +1324,9 @@
                 "type": "object"
               }
             ]
+          },
+          "backup": {
+            "$ref": "#/components/schemas/ClusterBackup"
           },
           "cluster_id": {
             "type": "string"

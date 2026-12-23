@@ -726,6 +726,23 @@ ADR 0171 records the decisions; this is how they run.
     its recorded answer, and nothing is delivered to another shard, whose
     own check replays it.
 
+### Off-host recovery after loss of every member disk
+
+With multiple shards, `[ship]` must name the same fresh prefix on every
+member. Each shard's leader ships its committed prefix and dependencies,
+and its successor publishes in a separate term directory. `cluster status`
+reports off-host coverage by shard. The scalar `ship` in `GET /v1/health`
+and `kronik_ship_behind_seconds` on shard 0 are not cluster coverage.
+
+`restore` uses the independently kept master key and the bucket, never a
+member directory. It closes the shipped positions under the dependencies
+of ADR 0217. An unreceived message goes again from its sender; an unsafe
+request in its causal tree with no surviving result gets `outcome-unknown`
+even if this would have been the first attempt. A cut before a required
+base or erasure is not a recovery point. Bootstrap a new cluster over the
+restored histories with `cluster init`, not a restart of any lost voter.
+See [ADR 0233](../adr/0233-off-host-cluster-recovery.md).
+
 ## 9. Not covered yet
 
 - `cluster init --shards N` with N above 1 refuses a node whose retention
@@ -764,13 +781,9 @@ ADR 0171 records the decisions; this is how they run.
   shard 0 is idle. See [ADR 0220](../adr/0220-cluster-proposals.md).
   Saved shard-0-only proposals keep their warnings and cannot switch a
   cluster. Rollback by replay stages the replayed state on each shard and
-  records the decision on shard 0 ([ADR 0233](../adr/0233-cluster-rebase.md)).
-- With more than one shard, `[ship]` uploads shard 0 only and `kronik
-  restore` brings back shard 0's actors only (#1185): one shipper runs, on
-  the member that leads shard 0, over `branches/main`, and nothing uploads
-  `shards/<s>/`. `ship` in `GET /v1/health` and `kronik_ship_behind_seconds`
-  describe shard 0. The member logs a warning when it starts to ship.
-  `--shards 1` ships the whole cluster.
+  records the decision on shard 0 ([ADR 0234](../adr/0234-cluster-rebase.md)).
+- An older multi-shard installation's `[ship]` covered shard 0 alone
+  (#1185). A legacy bucket without the other shards cannot restore them.
 - Clients of WebSocket and SSE connections connect to the member that leads
   shard 0: a follower's gateway forwards neither upgrades nor streams, and a
   change of that leader closes every connection. A foreign actor's `/data`

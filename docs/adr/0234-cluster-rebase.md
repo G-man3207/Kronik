@@ -1,4 +1,4 @@
-# 0233. A durable decision for rollback by replay across shards
+# 0234. A durable decision for rollback by replay across shards
 
 - **Status:** Accepted
 - **Date:** 2026-12-23

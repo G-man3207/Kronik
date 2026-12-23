@@ -1,4 +1,4 @@
-//! A reviewed M18 window, installed as one M13 state replacement (ADR 0233).
+//! A reviewed M18 window, installed as one M13 state replacement (ADR 0234).
 use super::*;
 use kronik_blob::{BlobMeta, BlobStore, Space, StoreConfig};
 use kronik_core::authority::Principal;

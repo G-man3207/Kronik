@@ -716,15 +716,6 @@ fn start_shipping(
             .context("[ship] enabled needs url = \"s3://bucket/prefix\"")?;
         let remote = kronik_ship::Remote::open(url, config.ship.endpoint.as_deref())?;
         tracing::info!(url, "shipping to object storage");
-        // One shipper, over shard 0's log (#1185, m16-cluster §9).
-        if let Some(shards) = node.cluster_shards() {
-            tracing::warn!(
-                shards,
-                "shipping covers only shard 0 of the cluster's {shards} shards: the bucket \
-                 gets none of the other shards' logs, snapshots or blobs, and kronik restore \
-                 brings back shard 0's actors only; --shards 1 ships the whole cluster"
-            );
-        }
         node.ship_hold().configure(
             config.ship.hold_release_bytes(config.log.disk_reserve.0),
             Duration::ZERO,
@@ -846,6 +837,15 @@ async fn serve(args: ServeArgs, config: Config, mut early: Early) -> anyhow::Res
     if early.ownership.is_none() {
         restrict_data_dir(&data_dir, &config.server.api_socket)?;
     }
+    if data_dir.join(".cluster-installing").try_exists()? {
+        anyhow::bail!("interrupted cluster restore: restore again into an empty directory");
+    }
+    if !crate::cluster::is_member(&config)
+        && (data_dir.join("cluster-recovery.json").try_exists()?
+            || data_dir.join("shards").try_exists()?)
+    {
+        anyhow::bail!("run `kronik cluster init` with the restored shard count before serving");
+    }
     // Foreign actors (M7): the node starts them after recovering the log and
     // before re-running open turns; they stop when the daemon stops.
     let mut foreign_config = foreign_config(
@@ -886,7 +886,7 @@ async fn serve(args: ServeArgs, config: Config, mut early: Early) -> anyhow::Res
     let cluster = crate::cluster::Cluster::open(
         &env,
         &config,
-        &node_config,
+        &mut node_config,
         gateway_config(&config),
         cluster_connections,
         &mut early.ownership,
@@ -1033,7 +1033,11 @@ async fn serve(args: ServeArgs, config: Config, mut early: Early) -> anyhow::Res
         .await?,
         audit,
     ];
-    start_shipping(&config, &env, &data_dir, &node)?;
+    if let Some(cluster) = cluster.as_ref().filter(|c| c.member.shards() > 1) {
+        cluster.start_backup(&node)?;
+    } else {
+        start_shipping(&config, &env, &data_dir, &node)?;
+    }
     let proposals = open_proposals(
         &env,
         &node,
