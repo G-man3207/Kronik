@@ -601,6 +601,146 @@ mod tests {
         assert!(require_single(&remote).await.is_err());
     }
 
+    async fn publish(env: &Env, remote: &Remote, member: &Path, shard: u32) -> (Arc<Node>, Leader) {
+        let data = if shard == 0 {
+            member.to_owned()
+        } else {
+            member.join("shards").join(shard.to_string())
+        };
+        let node = kronik_sched::start_local(env.clone(), &data, Default::default())
+            .await
+            .unwrap();
+        let target = shard_remote(remote, shard, 2);
+        let hash = begin(remote, &target, &data, &manifest(), shard)
+            .await
+            .unwrap();
+        let mut leader = Leader {
+            env: env.clone(),
+            remote: remote.clone(),
+            target,
+            member: member.to_owned(),
+            data,
+            manifest: hash,
+            shard,
+            term: 2,
+            node: Arc::downgrade(&node),
+            published: false,
+        };
+        leader.round().await.unwrap();
+        (node, leader)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_interrupted_active_segment_upload_preserves_the_published_prefix() {
+        let env = Env::real(tokio::runtime::Handle::current());
+        let dir = tempfile::tempdir().unwrap();
+        let member = dir.path().join("member");
+        let remote =
+            Remote::open(&format!("file://{}/bucket", dir.path().display()), None).unwrap();
+        let (node, mut leader) = publish(&env, &remote, &member, 0).await;
+        publish(&env, &remote, &member, 1).await;
+        let before = node.committed_head();
+        let segment = format!("main/segments/{}.zst", kronik_log::segment_name(1));
+        let original = leader.target.get(&segment).await.unwrap();
+        let after = node
+            .record_audit_event_authorized(
+                "test.note",
+                "next",
+                Default::default(),
+                Default::default(),
+                node.local_operator_authority().unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(after > before);
+        let fault = crate::ship_round(
+            &env,
+            &leader.target,
+            &leader.data,
+            "main",
+            &mut ShipState::load(&leader.data).unwrap(),
+            Source::Cluster(&leader),
+            &|step| match step {
+                "segment" => Err(io::Error::other("interrupted")),
+                _ => Ok(()),
+            },
+        )
+        .await;
+        assert!(matches!(fault, Err(ShipError::Io(e)) if e.to_string() == "interrupted"));
+        let inventory = inspect(&remote, 0).await.unwrap().unwrap();
+        assert!(inventory.complete());
+        let head = &inventory.shards[0];
+        assert_eq!(head.shipped_lsn, before);
+        let keys = crate::root_phase(
+            &remote,
+            &member,
+            &env,
+            &Default::default(),
+            crate::KeystoreMode::Require,
+        )
+        .await
+        .unwrap();
+        let stage = crate::recovery::Stage {
+            remote: &remote,
+            destination: dir.path(),
+            env: &env,
+            keys: &keys,
+        };
+        let data = dir.path().join("before");
+        let report = stage.restore_shard(&data, head, before).await.unwrap();
+        assert_eq!(report.log_last_lsn, before);
+        let log = data
+            .join("branches/main/log")
+            .join(kronik_log::segment_name(1));
+        let prefix = zstd::decode_all(original.as_slice()).unwrap();
+        assert_eq!(std::fs::read(log).unwrap(), prefix);
+
+        let mut image =
+            zstd::decode_all(leader.target.get(&segment).await.unwrap().as_slice()).unwrap();
+        assert!(image.len() > prefix.len());
+        image.pop();
+        leader
+            .target
+            .put(&segment, crate::compress(&image).unwrap())
+            .await
+            .unwrap();
+        let bad = dir.path().join("bad");
+        assert!(matches!(
+            stage.restore_shard(&bad, head, before).await,
+            Err(ShipError::Damaged(_))
+        ));
+        let mut erased = prefix;
+        let erase = kronik_proto::Record::Erasure(kronik_proto::log::v1::Erasure {
+            epoch: 1,
+            subject: "user:1".into(),
+            key_version: 1,
+            ..Default::default()
+        });
+        kronik_log::encode_entry(before + 1, &erase, &mut erased);
+        leader
+            .target
+            .put(&segment, crate::compress(&erased).unwrap())
+            .await
+            .unwrap();
+        let error = stage.restore_shard(&bad, head, before).await.unwrap_err();
+        assert!(error.to_string().contains("erasure"), "{error}");
+
+        leader.round().await.unwrap();
+        let inventory = inspect(&remote, 0).await.unwrap().unwrap();
+        let head = &inventory.shards[0];
+        assert_eq!(head.shipped_lsn, after);
+        let report = stage
+            .restore_shard(&dir.path().join("after"), head, after)
+            .await
+            .unwrap();
+        assert_eq!(report.log_last_lsn, after);
+        leader.target.put(&segment, original).await.unwrap();
+        assert!(matches!(
+            stage.restore_shard(&bad, head, after).await,
+            Err(ShipError::LogShort(_))
+        ));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn idle_leaders_publish_and_inventory_requires_the_newest_term_and_keys() {
         let env = Env::real(tokio::runtime::Handle::current());
@@ -609,31 +749,7 @@ mod tests {
         let remote =
             Remote::open(&format!("file://{}/bucket", dir.path().display()), None).unwrap();
         for shard in 0..2 {
-            let data = if shard == 0 {
-                member.clone()
-            } else {
-                member.join("shards/1")
-            };
-            let node = kronik_sched::start_local(env.clone(), &data, Default::default())
-                .await
-                .unwrap();
-            let target = shard_remote(&remote, shard, 2);
-            let hash = begin(&remote, &target, &data, &manifest(), shard)
-                .await
-                .unwrap();
-            let mut leader = Leader {
-                env: env.clone(),
-                remote: remote.clone(),
-                target,
-                member: member.clone(),
-                data,
-                manifest: hash,
-                shard,
-                term: 2,
-                node: Arc::downgrade(&node),
-                published: false,
-            };
-            leader.round().await.unwrap();
+            let (node, mut leader) = publish(&env, &remote, &member, shard).await;
             let head: Head =
                 serde_json::from_slice(&leader.target.get(HEAD).await.unwrap()).unwrap();
             let inventory = inspect(&remote, head.wall_ms + 50).await.unwrap().unwrap();

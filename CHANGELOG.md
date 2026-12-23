@@ -48,6 +48,11 @@ until the v1.0 compatibility promise takes effect.
   When `cluster init` converts a populated node, the backup now records
   its actors even if saving the local membership file fails.
 
+- **Interrupted shard uploads (#2671).** If a leader extends the active
+  segment but fails to publish the new shard head, `restore` can still
+  recover the last published position. It refuses a damaged segment or
+  a recovery point that would undo an erasure.
+
 ## v0.7.1 — 2026-12-23
 
 This patch release fixes cluster shutdown, replay, backups and the admin

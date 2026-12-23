@@ -2085,6 +2085,7 @@ pub struct RootPhase {
     wrapped: Option<(PathBuf, Vec<u8>)>,
     keystore: Result<Arc<KeystoreBackup>, &'static str>,
     snapshot_limit: Lsn,
+    shard_head: Option<Lsn>,
     mode: KeystoreMode,
     /// The stores of the data directory are checked against the key before
     /// anything is downloaded (a KMS source, or a backup to install), not once
@@ -2323,6 +2324,7 @@ pub async fn root_phase_from(
         check_stores_first,
         allow_missing_blobs: false,
         snapshot_limit: Lsn::MAX,
+        shard_head: None,
     })
 }
 
@@ -2554,6 +2556,7 @@ async fn stage_after_keys(
         check_stores_first,
         allow_missing_blobs,
         snapshot_limit,
+        shard_head,
     } = phase;
     let (master, deferred) = match master {
         Some(Ok(master)) => (Some(master), None),
@@ -2605,6 +2608,13 @@ async fn stage_after_keys(
     // serve` truncates. Bytes after the last record of any earlier, closed
     // segment are damage: startup would refuse the log (#1531).
     let active = objects.iter().map(|&(_, _, start)| start).max();
+    if let (Some(head), Some(start)) = (shard_head, active)
+        && start > head
+    {
+        return Err(ShipError::Damaged(format!(
+            "segment {start} starts beyond published lsn {head}"
+        )));
+    }
     for (n, seg, start) in objects {
         if !segments.is_empty() && start != through_lsn + 1 {
             return Err(ShipError::LogShort(format!(
@@ -2617,8 +2627,17 @@ async fn stage_after_keys(
         let bytes = get_decoded(remote, &rel, segment_max_bytes(), Vec::new())
             .await?
             .out;
-        let allow_tail = Some(start) == active;
+        let allow_tail = shard_head.is_none() && Some(start) == active;
+        let mut published_len = bytes.len();
+        let mut unpublished_erasure = None;
         kronik_log::scan_segment_image(&bytes, branch, start, 0, Lsn::MAX, allow_tail, |mut c| {
+            if Some(start) == active && shard_head.is_some_and(|head| c.lsn > head) {
+                published_len = published_len.min(c.pos.offset as usize);
+                if matches!(c.record, kronik_proto::Record::Erasure(_)) {
+                    unpublished_erasure = Some(c.lsn);
+                }
+                return Ok(());
+            }
             through_lsn = through_lsn.max(c.lsn);
             if let kronik_proto::Record::Erasure(e) = &c.record {
                 let wall = e.audit.as_ref().map_or(0, |a| a.wall_time_ms);
@@ -2635,7 +2654,12 @@ async fn stage_after_keys(
             Ok::<_, kronik_log::LogError>(())
         })
         .map_err(|e| ShipError::Damaged(format!("segment {seg}: {e}")))?;
-        std::fs::write(log.join(seg), bytes)?;
+        if let Some(lsn) = unpublished_erasure {
+            return Err(ShipError::Restore(format!(
+                "published position {through_lsn} predates erasure at lsn {lsn}"
+            )));
+        }
+        std::fs::write(log.join(seg), &bytes[..published_len])?;
         segments.push(seg.to_owned());
     }
     // 2. Only now do we know which snapshot directories the log reaches.

@@ -3708,9 +3708,9 @@ does.
   a segment after the listing but before the read, it is skipped; the
   round still uploads the rest. A closed segment that does not decode to
   its end is not uploaded: the round fails with `closed segment … is
-  invalid at offset …`. Only the active segment may end in a record being
-  written, and `restore` accepts such a tail only on the bucket's highest
-  segment, which `kronik serve` truncates when it starts.
+  invalid at offset …`. On a single shard, `restore` accepts a partial
+  record only on the bucket's highest segment, which `kronik serve`
+  truncates when it starts. Multi-shard backups ship only complete records.
 - **What is never uploaded:** the plaintext master key or its bootstrap
   credentials. File/env keys need a separate backup; KMS sources ship
   their ciphertext envelope with the encrypted keystore backup (see
@@ -3772,11 +3772,15 @@ instead. Before relying on backups:
    A cluster dry run temporarily downloads and verifies **every** shard;
    allow room for the entire restore in temporary storage. Check the
    `cluster.shards` positions. Shipping is asynchronous: acknowledged
-   writes may be lost. There is no global LSN. A receive without its
-   send, an acknowledgement without delivery or an unfinished call
-   can move the recovery point back further. `trimmed` counts the
-   records dropped from that shard's shipped prefix. Missing causal
-   evidence or a cut that would undo an erasure stops recovery.
+   writes may be lost. If an upload extends the active segment but stops
+   before publishing the shard head, restore verifies the segment but
+   recovers at most the published `shipped_lsn`. Later records do not
+   count toward `trimmed`. An erasure among them stops recovery.
+   There is no global LSN. A receive without its send, an acknowledgement
+   without delivery or an unfinished call can move the recovery point
+   back further. `trimmed` counts the records dropped from that shard's
+   shipped prefix. Missing causal evidence or a cut that would undo an
+   erasure stops recovery.
 
 For a real recovery, fence every old member. Restore without `--dry-run`
 into an empty data directory (only `keys/master.key` may be present).

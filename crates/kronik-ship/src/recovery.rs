@@ -53,6 +53,7 @@ impl Stage<'_> {
             check_stores_first: true,
             allow_missing_blobs: false,
             snapshot_limit: limit,
+            shard_head: Some(head.shipped_lsn),
         };
         fs::create_dir_all(data)?;
         let lock = lock_data(data)?;

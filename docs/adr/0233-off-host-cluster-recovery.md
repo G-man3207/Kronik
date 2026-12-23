@@ -67,3 +67,17 @@ check is not a restore drill. Leadership changes cost a fresh upload.
 Verify the cut, retained histories, pending effects with an external request
 counter, and refusal of a copy missing a shard. Never use an operator retry
 of an uncertain request without first reconciling with the target.
+
+## Amendment (2026-12-23): growth of the active segment (#2671)
+
+Within a term, appending to the active segment preserves its published
+bytes. The next upload can replace the object before `head.json` advances.
+When the inventory still matches, use the head's `shipped_lsn` as the
+publication boundary, not the length of the object. This works for existing
+backups without a second copy of the active segment.
+
+Check the entire segment. A cluster leader uploads only complete records,
+so reject a damaged tail or an erasure beyond the head. Stage the original
+bytes through the head and collect dependencies only from that prefix.
+The staged log must still end exactly at the published LSN. Compute the
+consistent cut from these prefixes, not from any unpublished records.
