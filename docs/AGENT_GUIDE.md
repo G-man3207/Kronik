@@ -31,8 +31,9 @@ personal data unless your token has `pii:read`.
 ## Rules for every call
 
 - Use the exact argument names in the tool's `inputSchema` from `tools/list`.
-  An unknown argument such as `dryRun` instead of `dry_run` returns
-  `BAD_REQUEST` before the tool runs.
+  Since v0.7.1, an unknown argument such as `dryRun` instead of `dry_run`
+  returns `BAD_REQUEST` before the tool runs. Older versions could
+  ignore the argument and perform a real change instead of a dry run.
 - A tool that changes something requires `reason`: one sentence on why,
   recorded with your token's name. Most such tools also accept
   `dry_run: true`, which checks the call and changes nothing.
