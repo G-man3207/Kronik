@@ -205,10 +205,7 @@ async fn browser_request(
         let incoming = hyper::Request::from_parts(parts, body);
         return Ok(kronik_api::event_stream::serve(api.clone(), req, incoming).await);
     }
-    let protocol = matches!(
-        path,
-        "/v1/auth/session" | "/v1/auth/login" | "/v1/auth/callback" | "/v1/auth/logout"
-    );
+    let protocol = BrowserAuth::is_protocol_path(path);
     let captured = if protocol {
         browser.capture_protocol_request(&req, api)?
     } else {

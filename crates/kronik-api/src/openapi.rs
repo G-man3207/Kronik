@@ -1459,7 +1459,8 @@ fn operation(op: &Operation, g: &mut SchemaGenerator, error: &Schema) -> Value {
     out.insert("operationId".into(), json!(operation_id(op)));
     out.insert("summary".into(), json!(op.summary));
     out.insert("x-kronik-scope".into(), json!(scope(op)));
-    if op.path.starts_with("/v1/auth/") || matches!(op.answer, Answer::Asset(_)) {
+    if crate::oidc::BrowserAuth::is_protocol_path(op.path) || matches!(op.answer, Answer::Asset(_))
+    {
         out.insert("x-kronik-listener".into(), json!("admin"));
     }
     if matches!(op.path, "/v1/auth/login" | "/v1/auth/callback")
@@ -1530,11 +1531,13 @@ pub fn document() -> Value {
             "title": "Kronik JSON API",
             "version": kronik_runtime::KRONIK_VERSION,
             "description": "The daemon's API, versioned under /v1, on the Unix socket and, with a \
-                bearer token, over TCP (`--api-listen`). The admin listener serves the same \
-                operations to bearer callers or OIDC sessions and the admin-only /v1/auth \
-                transport operations. Mutations require a nonblank reason. They support \
-                dry_run except for fork messages and fork replay. Errors use the stable \
-                error JSON. x-kronik-scope declares the required scope."
+                bearer token, over TCP (`--api-listen`). The TLS admin listener serves the same \
+                API to bearer callers and OIDC sessions. `x-kronik-listener: admin` marks the \
+                operations available only there: browser login, callback, session, logout and UI \
+                assets. GET and PUT /v1/auth/config require admin scope, not the admin listener. \
+                Mutations require a nonblank reason. They support dry_run except for fork messages \
+                and fork replay. Errors use the stable error JSON. x-kronik-scope declares the \
+                required scope."
         },
         "paths": paths,
         "components": {
@@ -1598,11 +1601,15 @@ mod tests {
             "/v1/auth/login",
             "/v1/auth/callback",
             "/v1/auth/logout",
-            "/v1/auth/config",
         ] {
             for (_, operation) in paths[path].as_object().unwrap() {
                 assert_eq!(operation["x-kronik-listener"], "admin");
             }
+        }
+        for method in ["get", "put"] {
+            let config = &paths["/v1/auth/config"][method];
+            assert!(config.get("x-kronik-listener").is_none());
+            assert_eq!(config["x-kronik-scope"], "admin");
         }
         for path in ["/v1/auth/login", "/v1/auth/callback"] {
             assert!(paths[path]["get"]["responses"].get("303").is_some());
@@ -1653,8 +1660,6 @@ mod tests {
             doc["components"]["securitySchemes"]["browserSession"]["name"],
             "__Host-kronik-session"
         );
-        assert_eq!(paths["/v1/auth/config"]["get"]["x-kronik-scope"], "admin");
-        assert_eq!(paths["/v1/auth/config"]["put"]["x-kronik-scope"], "admin");
         assert_eq!(
             paths["/v1/cluster/status"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
                 ["$ref"],
