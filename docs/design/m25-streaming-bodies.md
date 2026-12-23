@@ -155,15 +155,17 @@ impl BlobReader {
 }
 pub enum BlobError {
     NotFound(BlobId), Corrupt { id: BlobId, why: String }, StoreFull { free: u64, reserve: u64 },
-    Erased, KeyMissing(String /* subject */), TooLarge { limit: u64 }, Invalid(String), Io(String),
+    Erased, KeyMissing(String /* subject */), TooLarge { limit: u64 }, Invalid(String),
+    Io { context: &'static str, source: std::io::Error },
 }
 ```
 
 `StoreConfig { reserve: u64, lease_ttl: Duration }`; each writer gets its
 own limit. Errors map to codes in §14: `Corrupt` is `STORAGE_CORRUPT`,
-`NotFound` of a committed reference is `BLOB_MISSING`, `StoreFull` is
-`BLOB_STORE_FULL`, `Erased` is `SUBJECT_ERASED`, `KeyMissing` is
-`KEYSTORE_INCOMPLETE`.
+`NotFound` of a committed reference is `BLOB_MISSING`, and both a reserve
+check (`StoreFull`) and a full file system (`Io` with `ErrorKind::StorageFull`)
+give `BLOB_STORE_FULL`. Only the reserve check has free-space and reserve
+figures. `Erased` is `SUBJECT_ERASED`, `KeyMissing` is `KEYSTORE_INCOMPLETE`.
 
 ### 4.2 Layout and format
 
@@ -867,7 +869,7 @@ reserve.
 | Code | Status | Milestone | When |
 | --- | --- | --- | --- |
 | `BLOB_NOT_HELD` | 403 | M25 | A reference outside the turn's references (outcome code, effect error, API) |
-| `BLOB_STORE_FULL` | 503 | M25 | The blob store is below `[blobs] disk_reserve` |
+| `BLOB_STORE_FULL` | 503 | M25 | The blob store is below `[blobs] disk_reserve` or its file system is full |
 | `UPLOAD_TOO_SLOW` | 408 | M25 | A body read as it arrives fell below `[gateway] upload_min_rate` after the grace |
 | `BLOB_MISSING` | 500 | M25 | A committed reference's bytes are not in the store (never expected; a restore with `--allow-missing-blobs` can cause it) |
 | `BLOB_NOT_FOUND` | 404 | M25 | The API knows no such blob (`/v1/blobs/{hash}`) |

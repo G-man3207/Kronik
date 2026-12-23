@@ -23,6 +23,8 @@
 //! the store at every step. The crate holds no key: callers pass the keys of a
 //! subject's blob ([`BlobKeys`], [`KeyAccess`]).
 
+use std::io;
+
 mod budget;
 mod erase;
 pub mod format;
@@ -43,7 +45,7 @@ pub use store::{
 pub use sweep::{Roots, SweepOptions, SweepReport, Unrooted};
 
 /// Why a blob operation failed.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 pub enum BlobError {
     /// The caller lost authority during a collector pass.
     #[error(transparent)]
@@ -54,12 +56,8 @@ pub enum BlobError {
     /// A blob file failed a check: `STORAGE_CORRUPT`, never wrong bytes.
     #[error("STORAGE_CORRUPT: blob {id}: {why}")]
     Corrupt { id: BlobId, why: String },
-    /// The blob store's file system is below `[blobs] disk_reserve`, or full.
-    #[error(
-        "the blob store's file system has {} MiB free, less than its reserve of {} MiB",
-        free >> 20,
-        reserve >> 20
-    )]
+    /// The blob store's free-space estimate is below `[blobs] disk_reserve`.
+    #[error("the blob store has {free} bytes free, below its reserve of {reserve}")]
     StoreFull { free: u64, reserve: u64 },
     /// The blob belongs to an erased subject (`SUBJECT_ERASED`).
     #[error("SUBJECT_ERASED: the blob belonged to an erased subject")]
@@ -81,25 +79,63 @@ pub enum BlobError {
     /// A malformed identity, reference or argument.
     #[error("invalid blob: {0}")]
     Invalid(String),
-    /// The file system failed.
-    #[error("blob store I/O failed: {0}")]
-    Io(String),
+    /// The failed operation and its original error, including `StorageFull`.
+    #[error("blob store I/O failed: {context}: {source}")]
+    Io {
+        context: &'static str,
+        source: io::Error,
+    },
 }
 
 impl From<kronik_core::env::EntropyError> for BlobError {
     fn from(error: kronik_core::env::EntropyError) -> Self {
-        Self::Io(error.to_string())
+        Self::io("getting randomness for a blob", error.into())
     }
 }
 
 impl BlobError {
-    pub(crate) fn io(what: &str, error: std::io::Error) -> BlobError {
-        if error.kind() == std::io::ErrorKind::StorageFull {
-            return BlobError::StoreFull {
-                free: 0,
-                reserve: 0,
-            };
+    /// Keeps the cause of an I/O failure alongside the operation that failed.
+    pub fn io(context: &'static str, source: io::Error) -> Self {
+        Self::Io { context, source }
+    }
+
+    fn encoding(why: String) -> Self {
+        Self::io("encoding a blob", io::Error::other(why))
+    }
+
+    fn key_unavailable(why: String) -> Self {
+        Self::io("reading a blob key", io::Error::other(why))
+    }
+
+    /// A reserve refusal or a full file system, both `BLOB_STORE_FULL` (ADR 0117 §9).
+    pub fn is_store_full(&self) -> bool {
+        match self {
+            Self::StoreFull { .. } => true,
+            Self::Io { source, .. } => source.kind() == io::ErrorKind::StorageFull,
+            _ => false,
         }
-        BlobError::Io(format!("{what}: {error}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as _;
+    use std::io::{Error, ErrorKind};
+
+    use super::*;
+
+    #[test]
+    fn a_full_disk_reports_the_failed_operation_not_a_reserve_reading() {
+        let error = BlobError::io(
+            "writing a blob",
+            Error::new(ErrorKind::StorageFull, "disk full"),
+        );
+        assert_eq!(
+            error.to_string(),
+            "blob store I/O failed: writing a blob: disk full"
+        );
+        let source = error.source().unwrap().downcast_ref::<Error>().unwrap();
+        assert_eq!(source.kind(), ErrorKind::StorageFull);
+        assert!(error.is_store_full());
     }
 }

@@ -107,7 +107,7 @@ async fn an_empty_keystore_copy_does_not_open_a_plaintext_subject_blob() {
         store
             .reader(&Space::Main, &meta, &shard.blob_key_access())
             .await,
-        Err(BlobError::Io(why)) if why.contains("granted")
+        Err(BlobError::Io { source, .. }) if source.to_string().contains("granted")
     ));
 
     let backup = own.keystore().unwrap().export_backup([9; 24]).unwrap();

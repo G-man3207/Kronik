@@ -179,10 +179,10 @@ async fn erased_blobs_files_go_and_a_read_says_erased() {
     let err = read_error(&store, &one, &keys).await;
     assert!(matches!(err, Some(BlobError::NotFound(_))), "{err:?}");
     keys.erase("user:1");
-    assert_eq!(
+    assert!(matches!(
         read_error(&store, &one, &keys).await,
         Some(BlobError::Erased)
-    );
+    ));
 }
 
 /// §9.3, #2406: writers of a subject that began before its erasure and
@@ -219,7 +219,7 @@ async fn a_writer_finishing_after_its_subjects_erasure_names_no_file() {
     }
     let (naming, claiming) = (writers.pop().unwrap(), writers.pop().unwrap());
     erased.store(true, Ordering::Relaxed);
-    assert_eq!(claiming.finish().await.unwrap_err(), BlobError::Erased);
+    assert!(matches!(claiming.finish().await, Err(BlobError::Erased)));
     assert_eq!(
         store
             .delete_erased(&Space::Main, &[stored.id])
@@ -228,7 +228,7 @@ async fn a_writer_finishing_after_its_subjects_erasure_names_no_file() {
             .0,
         1
     );
-    assert_eq!(naming.finish().await.unwrap_err(), BlobError::Erased);
+    assert!(matches!(naming.finish().await, Err(BlobError::Erased)));
     assert!(!object(dir.path(), &stored).exists());
     for _ in 0..200 {
         if store.live_writers().is_empty() {
@@ -441,7 +441,7 @@ async fn a_failed_header_read_fails_an_erasures_pass() {
     *fail.lock().unwrap() = Some(store.object_path(&fork, &forked.id));
     assert!(matches!(
         store.delete_erased_subjects(&fork, &erased, None).await,
-        Err(BlobError::Io(_))
+        Err(BlobError::Io { .. })
     ));
     assert!(store.object_path(&fork, &forked.id).exists());
     *fail.lock().unwrap() = None;
@@ -471,7 +471,7 @@ async fn a_failed_header_read_fails_an_erasures_pass() {
     *fail.lock().unwrap() = Some(object(dir.path(), &loose));
     assert!(matches!(
         store.sweep(&Space::Main, &mut roots, options, None).await,
-        Err(BlobError::Io(_))
+        Err(BlobError::Io { .. })
     ));
     assert!(object(dir.path(), &loose).exists());
     *fail.lock().unwrap() = None;

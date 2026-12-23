@@ -6,6 +6,7 @@
 
 mod common;
 
+use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -394,10 +395,10 @@ async fn limits_the_reserve_and_aborts_leave_nothing() {
         .await
         .unwrap();
     w.write(b"0123456789").await.unwrap();
-    assert_eq!(
-        w.write(b"x").await.unwrap_err(),
-        BlobError::TooLarge { limit: 10 }
-    );
+    assert!(matches!(
+        w.write(b"x").await,
+        Err(BlobError::TooLarge { limit: 10 })
+    ));
     w.abort().await;
     assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
 
@@ -405,7 +406,7 @@ async fn limits_the_reserve_and_aborts_leave_nothing() {
     assert_eq!(store.below_reserve(), Some(1000));
     assert!(matches!(
         store.writer(Space::Main, None, 10, lease.clone()).await,
-        Err(BlobError::StoreFull { .. })
+        Err(BlobError::StoreFull { free: 1000, reserve }) if reserve == 1 << 20
     ));
     store.set_free(2 << 20);
     let mut w = store
@@ -414,10 +415,12 @@ async fn limits_the_reserve_and_aborts_leave_nothing() {
         .unwrap();
     w.write(b"abc").await.unwrap();
     store.set_free(10);
-    assert!(matches!(
-        w.write(b"def").await,
-        Err(BlobError::StoreFull { .. })
-    ));
+    let error = w.write(b"def").await.unwrap_err();
+    assert!(error.is_store_full());
+    assert_eq!(
+        error.to_string(),
+        "the blob store has 10 bytes free, below its reserve of 1048576"
+    );
     drop(w);
     let env = Env::real(tokio::runtime::Handle::current());
     for _ in 0..400 {
@@ -678,7 +681,7 @@ async fn a_failed_read_of_an_existing_object_fails_the_claim() {
             };
             if hit {
                 *fail = None;
-                return Then::Fail(std::io::Error::other("injected"));
+                return Then::Fail(ErrorKind::PermissionDenied.into());
             }
             Then::Forward
         }
@@ -704,7 +707,11 @@ async fn a_failed_read_of_an_existing_object_fails_the_claim() {
             .await
             .unwrap();
         w.write(&data).await.unwrap();
-        assert!(matches!(w.finish().await, Err(BlobError::Io(_))), "{what}");
+        let error = w.finish().await.unwrap_err();
+        assert!(
+            matches!(&error, BlobError::Io { source, .. } if source.kind() == ErrorKind::PermissionDenied),
+            "{what}: {error}"
+        );
         assert!(fail.lock().unwrap().is_none(), "{what} was read");
         assert_eq!(std::fs::read(&path).unwrap(), before, "{what}");
     }

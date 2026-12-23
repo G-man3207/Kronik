@@ -342,7 +342,7 @@ impl Node {
     /// A blob error while staging a rebase: nothing was switched.
     fn rebase_blob_error(&self, error: kronik_blob::BlobError) -> ApiError {
         match error {
-            kronik_blob::BlobError::StoreFull { .. } => ApiError::new(
+            error if error.is_store_full() => ApiError::new(
                 ErrorCode::BlobStoreFull,
                 format!("{error}; nothing was switched"),
             ),
@@ -355,8 +355,8 @@ impl Node {
             ),
             // The blob store's disk failed: the node stops, as for a
             // failure of its log (M25 §4.7).
-            kronik_blob::BlobError::Io(message) => {
-                let message = format!("the blob store failed: {message}");
+            kronik_blob::BlobError::Io { context, source } => {
+                let message = format!("the blob store failed: {context}: {source}");
                 tracing::error!("{message}");
                 self.stop(message.clone());
                 ApiError::new(ErrorCode::Unavailable, message)
