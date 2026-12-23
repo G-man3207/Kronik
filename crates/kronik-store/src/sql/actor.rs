@@ -17,7 +17,7 @@ use rusqlite::functions::FunctionFlags;
 use rusqlite::hooks::{Action, AuthAction, AuthContext, Authorization};
 use rusqlite::limits::Limit;
 use rusqlite::types::{Value, ValueRef};
-use rusqlite::{Connection, OpenFlags, StatementStatus};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, StatementStatus};
 
 use super::ApplyError;
 use super::ffi::{self, Change, Op, Val};
@@ -763,6 +763,58 @@ fn sql_err(e: rusqlite::Error, shared: &Mutex<Shared>) -> SqlError {
 type LoggedChangesets = Vec<(Option<String>, Vec<u8>)>;
 type CellRewrite<'a> = &'a dyn Fn(&str, &[u8]) -> Vec<u8>;
 
+fn read_applied_lsn(conn: &Connection) -> rusqlite::Result<u64> {
+    conn.query_row(
+        "SELECT v FROM _kronik_meta WHERE k = 'applied_lsn'",
+        [],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|v| v as u64)
+}
+
+fn initialize_meta(conn: &mut Connection) -> rusqlite::Result<()> {
+    const CREATE_META: &str = "CREATE TABLE _kronik_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL)";
+    let tx = conn.transaction()?;
+    let meta: Option<String> = tx
+        .query_row(
+            "SELECT name FROM sqlite_schema \
+             WHERE type = 'table' AND name = '_kronik_meta' COLLATE NOCASE",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(name) = meta {
+        if name != "_kronik_meta" {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                Some(format!(
+                    "the actor database has \"{name}\", which SQLite takes for Kronik's _kronik_meta"
+                )),
+            ));
+        }
+        if read_applied_lsn(&tx).optional()?.is_some() {
+            return tx.commit();
+        }
+    } else {
+        tx.execute(CREATE_META, [])?;
+    }
+    let pristine: bool = tx.query_row(
+        "SELECT NOT EXISTS (SELECT 1 FROM _kronik_meta)
+            AND NOT EXISTS (SELECT 1 FROM sqlite_schema WHERE sql IS NOT NULL AND sql <> ?1)
+            AND (SELECT schema_version FROM pragma_schema_version) = 1",
+        [CREATE_META],
+        |r| r.get(0),
+    )?;
+    if !pristine {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+            Some("the actor database is missing _kronik_meta.applied_lsn".into()),
+        ));
+    }
+    tx.execute("INSERT INTO _kronik_meta VALUES ('applied_lsn', 0)", [])?;
+    tx.commit()
+}
+
 impl SqlActor {
     pub fn open(opener: &dyn SqliteOpener, actor: &str) -> rusqlite::Result<Self> {
         let vfs = ffi::TimeVfs::new()?;
@@ -779,27 +831,7 @@ impl SqlActor {
         // Created here, before any guest statement: only a file Kronik did
         // not write has another case of the name, which SQLite takes for
         // this one (#1456).
-        let meta: Vec<String> = conn
-            .prepare(
-                "SELECT name FROM sqlite_schema \
-                 WHERE type = 'table' AND name = '_kronik_meta' COLLATE NOCASE",
-            )?
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        if let Some(other) = meta.iter().find(|n| *n != "_kronik_meta") {
-            return Err(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
-                Some(format!(
-                    "the actor database has \"{other}\", which SQLite takes for Kronik's _kronik_meta"
-                )),
-            ));
-        }
-        if meta.is_empty() {
-            conn.execute_batch(
-                "CREATE TABLE _kronik_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL);
-                 INSERT INTO _kronik_meta VALUES ('applied_lsn', 0);",
-            )?;
-        }
+        initialize_meta(&mut conn)?;
         let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
         // The size limit applies to a turn's writes only (begin_turn).
         conn.pragma_update(None, "max_page_count", UNLIMITED_PAGES)?;
@@ -984,13 +1016,7 @@ impl SqlActor {
 
     pub fn applied_lsn(&self) -> rusqlite::Result<u64> {
         lock(&self.shared).host = true;
-        self.conn
-            .query_row(
-                "SELECT v FROM _kronik_meta WHERE k = 'applied_lsn'",
-                [],
-                |r| r.get::<_, i64>(0),
-            )
-            .map(|v| v as u64)
+        read_applied_lsn(&self.conn)
     }
 
     pub fn begin_turn(&mut self, opts: &TurnOpts) -> rusqlite::Result<()> {
@@ -3569,6 +3595,95 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_failed_marker_insert_rolls_back_the_meta_table() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Insert {
+                table_name: "_kronik_meta",
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }))
+        .unwrap();
+        let err = initialize_meta(&mut conn).unwrap_err();
+        assert_eq!(
+            err.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::AuthorizationForStatementDenied)
+        );
+        assert!(!conn.table_exists(None, "_kronik_meta").unwrap());
+    }
+
+    #[test]
+    fn a_new_or_interrupted_actor_starts_at_zero_and_keeps_its_applied_lsn() {
+        let dir = tempfile::tempdir().unwrap();
+        let opener = FileOpener {
+            root: dir.path().to_path_buf(),
+        };
+        opener
+            .open("notes/interrupted", "unix")
+            .unwrap()
+            .execute_batch("CREATE TABLE _kronik_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL)")
+            .unwrap();
+        for name in ["notes/new", "notes/interrupted"] {
+            let mut actor = SqlActor::open(&opener, name).unwrap();
+            assert_eq!(actor.applied_lsn().unwrap(), 0);
+            actor
+                .apply(&TurnSql::default(), 42, &BTreeSet::new())
+                .unwrap();
+            drop(actor);
+            let reopened = SqlActor::open(&opener, name).unwrap();
+            assert_eq!(reopened.applied_lsn().unwrap(), 42);
+        }
+    }
+
+    #[test]
+    fn a_missing_marker_requires_the_original_empty_schema() {
+        for sql in [
+            "CREATE TABLE _kronik_meta (k TEXT, v INTEGER)",
+            "CREATE TABLE _kronik_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL);
+             INSERT INTO _kronik_meta VALUES ('other', 1)",
+            "CREATE TABLE _kronik_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL);
+             CREATE TABLE notes (body TEXT); DROP TABLE notes",
+        ] {
+            let mut conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch(sql).unwrap();
+            let err = initialize_meta(&mut conn).unwrap_err();
+            assert_eq!(
+                err.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseCorrupt),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_populated_actor_never_gets_a_replacement_applied_lsn() {
+        let dir = tempfile::tempdir().unwrap();
+        let opener = FileOpener {
+            root: dir.path().to_path_buf(),
+        };
+        for (name, damage) in [
+            ("notes/row", "DELETE FROM _kronik_meta"),
+            ("notes/table", "DROP TABLE _kronik_meta"),
+            ("notes/value", "UPDATE _kronik_meta SET v = 'unreadable'"),
+        ] {
+            let actor = SqlActor::open(&opener, name).unwrap();
+            actor
+                .conn
+                .execute_batch("CREATE TABLE notes (body TEXT); INSERT INTO notes VALUES ('kept');")
+                .unwrap();
+            actor.conn.execute_batch(damage).unwrap();
+            drop(actor);
+            assert!(SqlActor::open(&opener, name).is_err(), "{damage}");
+            let conn = opener.open(name, "unix").unwrap();
+            let body: String = conn
+                .query_row("SELECT body FROM notes", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(body, "kept");
+            assert!(read_applied_lsn(&conn).is_err(), "{damage}");
+        }
+    }
+
     /// #1456: `_kronik_meta` exists from an actor's first open, before any
     /// guest statement, so only a file Kronik did not write has it in another
     /// case. Opening that file names the table instead of failing on the
@@ -3600,12 +3715,14 @@ mod tests {
             root: dir.path().to_path_buf(),
         };
         {
-            let conn = opener.open("notes/old", "unix").unwrap();
-            conn.execute_batch(
-                "CREATE TABLE notes (id INTEGER PRIMARY KEY, _Subject TEXT);
-                 INSERT INTO notes VALUES (1, 'user:1');",
-            )
-            .unwrap();
+            let actor = SqlActor::open(&opener, "notes/old").unwrap();
+            actor
+                .conn
+                .execute_batch(
+                    "CREATE TABLE notes (id INTEGER PRIMARY KEY, _Subject TEXT);
+                     INSERT INTO notes VALUES (1, 'user:1');",
+                )
+                .unwrap();
         }
         let actor = SqlActor::open(&opener, "notes/old").unwrap();
         let sql = subject_delete_sql("notes");
