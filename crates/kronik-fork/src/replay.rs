@@ -623,7 +623,10 @@ impl Runner {
 
     fn deferred(&self, key: &pb::CausalKey, to: &ActorRef, msg: Option<&pb::Message>) -> bool {
         let index = &self.setup.index;
-        if self.setup.cluster.is_some() || index.turn(key).is_some() {
+        if let Some(view) = &self.setup.cluster {
+            return self.setup.rebase && view.holds(to) && self.matched(key, to).is_none();
+        }
+        if index.turn(key).is_some() {
             return false;
         }
         if self.setup.rebase {

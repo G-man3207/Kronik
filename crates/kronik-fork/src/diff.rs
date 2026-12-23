@@ -761,12 +761,16 @@ fn reached_world(e: &pb::EffectRecord) -> bool {
 
 /// The irreversible effects of a rebase: each of main's effects in the
 /// window without an exact counterpart in the fork's continuous history.
-fn irreversible(index: &ProductionIndex, fork: &[ForkTurn]) -> Irreversible {
+fn collect_irreversible(
+    out: &mut Irreversible,
+    shard: Option<u32>,
+    index: &ProductionIndex,
+    fork: &[ForkTurn],
+) {
     let by_prod: BTreeMap<Lsn, &pb::TurnRecord> = fork
         .iter()
         .filter_map(|f| f.prod_lsn.map(|l| (l, &f.record)))
         .collect();
-    let mut out = Irreversible::default();
     for c in index.records.iter() {
         if c.lsn <= index.fork_lsn || c.lsn > index.to_lsn {
             continue;
@@ -791,7 +795,7 @@ fn irreversible(index: &ProductionIndex, fork: &[ForkTurn]) -> Irreversible {
                 &mut out.items,
                 MAX_ITEMS,
                 IrreversibleItem {
-                    turn_prod: Position::local(c.lsn).id(),
+                    turn_prod: Position { shard, lsn: c.lsn }.id(),
                     kind,
                     method,
                     host,
@@ -809,7 +813,6 @@ fn irreversible(index: &ProductionIndex, fork: &[ForkTurn]) -> Irreversible {
             );
         }
     }
-    out
 }
 
 impl Diff {
@@ -3813,7 +3816,11 @@ pub fn build(input: DiffInput<'_>) -> Result<Diff, ReplayError> {
         isolated: input.isolated.is_some(),
         continuous: input.continuous.is_some(),
         irreversible: match (input.rebase, &input.continuous) {
-            (true, Some(c)) => Some(irreversible(index, c.turns)),
+            (true, Some(c)) => {
+                let mut out = Irreversible::default();
+                collect_irreversible(&mut out, None, index, c.turns);
+                Some(out)
+            }
             _ => None,
         },
         cluster: None,

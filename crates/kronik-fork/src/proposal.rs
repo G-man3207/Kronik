@@ -2246,11 +2246,10 @@ impl Proposals {
                  kronik propose <wasm> --mode both --reason \"...\"",
             ));
         }
-        if entry.meta.rebase.is_none()
-            && (entry.meta.cluster.is_some()
-                || entry.meta.manifest.is_some()
-                || self.node.cluster_shards().is_some_and(|count| count > 1)
-                || entry.meta.shards.as_ref().is_some_and(|s| s.count > 1))
+        if entry.meta.cluster.is_some()
+            || entry.meta.manifest.is_some()
+            || self.node.cluster_shards().is_some()
+            || entry.meta.shards.as_ref().is_some_and(|s| s.count > 1)
         {
             return self.promote_cluster(entry, audit, dry_run, authority).await;
         }

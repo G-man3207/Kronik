@@ -228,3 +228,4 @@
 - [ADR 0227: Keep pre-merge approval separate from the Action](adr/0227-pre-merge-approval.md)
 - [ADR 0228: Bound the cache of completed proposal replays](adr/0228-bounded-proposal-replays.md)
 - [ADR 0229: Check WebSocket origins at the gateway](adr/0229-websocket-origins.md)
+- [ADR 0233: A durable decision for rollback by replay across shards](adr/0233-cluster-rebase.md)

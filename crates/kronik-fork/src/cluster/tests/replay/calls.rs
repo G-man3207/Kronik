@@ -494,6 +494,140 @@ fn with_receipt(mut logs: [Vec<pb::TurnRecord>; 3], ran: bool) -> History {
 }
 
 #[tokio::test]
+async fn rebase_resolves_a_timeout_then_acknowledges_its_compensation_without_copying_inputs() {
+    use pb::rebase_delivery::Action;
+    use pb::state_rebase::Part;
+
+    let code = code();
+    let logs = timeout(&code, "call-fail").await;
+    let compensation = logs[0][0].compensations[0].message_id.clone();
+    let h = with_receipt(logs, true);
+    let replay = fork(&h, &code, "counter", Point::Lsn(0)).await.for_rebase();
+    let (_, shards, parts) = replay.rebase(&DiffOptions::default()).await.unwrap();
+    let [
+        Part::Turn(_),
+        Part::Delivery(call),
+        Part::Delivery(ack),
+        Part::Delivery(comp),
+    ] = parts[0].as_slice()
+    else {
+        panic!("{:?}", parts[0]);
+    };
+    assert!(matches!(&ack.action, Some(Action::Ack(a))
+        if a.message_ids == std::slice::from_ref(&compensation)));
+    for (delivery, source, receiver) in [
+        (call, pb::MessageSource::Call, &shards[2].turns[0]),
+        (comp, pb::MessageSource::Compensation, &shards[2].turns[1]),
+    ] {
+        let Some(Action::Finish(f)) = &delivery.action else {
+            panic!("{delivery:?}");
+        };
+        let Some(pb::input::Kind::Message(m)) = &receiver.record.input.as_ref().unwrap().kind
+        else {
+            panic!();
+        };
+        assert!(f.committed);
+        assert_eq!(f.actor, receiver.record.actor);
+        assert_eq!(
+            f.input,
+            Some(pb::MessageInput {
+                source: source as i32,
+                message_id: m.message_id.clone(),
+                compensates: m.compensates.clone(),
+                ..Default::default()
+            })
+        );
+        if source == pb::MessageSource::Call {
+            assert_eq!(
+                shards[2]
+                    .store
+                    .db()
+                    .remote_outcome(&m.message_id, false)
+                    .unwrap(),
+                Some((receiver.lsn, pb::call_receipt::State::Committed))
+            );
+        }
+    }
+    let db = shards[0].store.db();
+    assert!(db.mailbox().unwrap().is_empty());
+    assert!(db.orphans(false).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_pre_switch_compensation_cannot_resolve_a_rebased_orphan() {
+    use pb::state_rebase::Part;
+
+    let code = code();
+    let target = actor(2);
+    let logs = recording(
+        &code,
+        vec![input(
+            &caller(),
+            10,
+            "call-fail",
+            &format!("{target} increment increment"),
+        )],
+    )
+    .await;
+    let mut h = History::new([0; 3]);
+    h.pins.insert(caller());
+    let stage = |part| {
+        Record::StateRebase(pb::StateRebase {
+            rebase_id: "attempt".into(),
+            part: Some(part),
+        })
+    };
+    let verified = logs.each_ref().map(|l| l.len() as u64 + 2);
+    let hash = guest(&code, "counter").1.hash;
+    for (i, turns) in logs.into_iter().enumerate() {
+        let mut records = vec![deploy(1), deploy(2)];
+        records.extend(turns.iter().cloned().map(Record::TurnRecord));
+        let mut turn = 0;
+        if let Some(record) = turns.into_iter().next() {
+            turn = verified[i] + 1;
+            records.push(stage(Part::Turn(pb::RebasedTurn {
+                fork_lsn: 2,
+                record: Some(record),
+            })));
+        }
+        let Record::Deployment(mut old) = deploy(1) else {
+            unreachable!()
+        };
+        old.kinds[0].code_hash = hash.0.to_vec();
+        let switch = pb::RebaseSwitch {
+            base_lsn: 1,
+            rolled_back_epoch: 2,
+            verified_through_lsn: verified[i],
+            first_turn_lsn: turn,
+            last_turn_lsn: turn,
+            turns: u64::from(turn != 0),
+            deployment: Some(pb::Deployment {
+                epoch: 3,
+                rollback_of_epoch: 2,
+                cause: pb::DeploymentCause::Rollback as i32,
+                proposal_id: "r-previous".into(),
+                verified_through_lsn: verified[i],
+                verified_shards: verified.to_vec(),
+                ..old
+            }),
+            ..Default::default()
+        };
+        if i != 0 {
+            records.push(stage(Part::Prepare(switch.clone())));
+        }
+        records.push(stage(Part::Switch(switch)));
+        h.heads[i] = records.len() as u64;
+        log(h.data.path(), i as u32, &records);
+    }
+    let replay = fork(&h, &code, "counter", Point::Head).await.for_rebase();
+    let (_, shards, parts) = replay.rebase(&DiffOptions::default()).await.unwrap();
+    let db = shards[0].store.db();
+    assert_eq!(db.orphans(false).unwrap().len(), 1);
+    assert_eq!(db.mailbox().unwrap().len(), 1);
+    assert!(parts[0].is_empty());
+}
+
+#[tokio::test]
 async fn a_caller_snapshot_preserves_late_calls_and_their_compensations() {
     let code = code();
     let b = actor(2);

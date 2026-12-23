@@ -6,6 +6,11 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Rollback by replay across shards (#1071).** Review one diff covering
+  every shard, approve it and promote to restore the previous code and its
+  replayed state at one epoch. If a switch loses its reply, check the
+  deployment before retrying.
+
 - **Shipping checks snapshot files before publishing the manifest
   (#2608).** A truncated or corrupt file now stops the upload before
   the bucket loses the previous snapshot and the log it needs for restore.

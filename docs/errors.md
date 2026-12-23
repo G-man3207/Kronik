@@ -1212,11 +1212,11 @@ See also: [`turn`](concepts/glossary.md#turn), [`behavior-diff`](concepts/glossa
 
 HTTP status 409, milestone M3. The schema version changed since that deployment.
 
-Default hint: For the newest deployment, run `kronik rollback <epoch> --by-replay --reason '...'` (scopes `propose` and `pii:read`). Review `kronik diff show <proposal>` (`read`), then run `kronik approve <proposal> --diff-hash <hash> --reason '...'` (`approve`) and `kronik promote <proposal> --reason '...'` (`promote`). With more than one shard, `--by-replay` is refused; propose a fix instead.
+Default hint: For the newest deployment, run `kronik rollback <epoch> --by-replay --reason '...'` (scopes `propose` and `pii:read`). Review `kronik diff show <proposal>` (`read`), then run `kronik approve <proposal> --diff-hash <hash> --reason '...'` (`approve`) and `kronik promote <proposal> --reason '...'` (`promote`). With more than one shard, review every shard's replay window.
 
 `kronik rollback <epoch> --reason '...'` would lower the schema version of at least one actor type. This can happen if a promotion raised the version while the rollback waited. No actor type is rolled back, even if no actor has run `migrate` yet.
 
-On a single node or a one-shard cluster, you can undo the newest deployment by replay. This creates a proposal, not an immediate switch. It replays the inputs since the deployment through the old code on full data, so creation needs both `propose` and `pii:read`. The CLI also needs `read` to show the diff.
+You can undo the newest deployment by replay. This creates a proposal, not an immediate switch. It replays the inputs since the deployment through the old code on full data, so creation needs both `propose` and `pii:read`. The CLI also needs `read` to show the diff.
 
     kronik rollback 4 --by-replay --reason "undo the schema change"
 
@@ -1228,7 +1228,7 @@ Use the returned proposal ID below. Review the diff, especially the external eff
 
 Replace `b3:...` with the full hash of the diff you reviewed. If it changed, review the new diff before approving.
 
-With more than one shard, Kronik refuses `--by-replay` with `NOT_IMPLEMENTED`. If replay is unavailable, propose a corrected version that keeps or raises the current schema version and promote it after review:
+With more than one shard, review every window in `base.cluster` in the diff. If replay is unavailable, propose a corrected version that keeps or raises the current schema version and promote it after review:
 
     kronik propose ./dist/billing.wasm --window 1h --reason "fix the invoice total"
 

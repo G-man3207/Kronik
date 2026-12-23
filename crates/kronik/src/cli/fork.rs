@@ -1738,17 +1738,19 @@ pub fn promote(ctx: &Ctx, a: ProposalArgs) -> Result<ExitCode, Error> {
         if let Some(rb) = &r.rebase {
             let _ = writeln!(
                 out,
-                "Rebased main at lsn {}, epoch {}: the state is the old code's from lsn {} on, and the old code runs",
-                rb.lsn, d.epoch, rb.base_lsn
+                "Rebased main at {} {}, epoch {}: the state is the old code's from {} {} on, and the old code runs",
+                lsn_label(d.cluster.is_some()), rb.lsn, d.epoch, lsn_label(d.cluster.is_some()), rb.base_lsn
             );
             switch_fields(&mut out, d);
+            cluster_lines(&mut out, d.cluster.as_ref(), d.diff_hash.as_deref());
             field(
                 &mut out,
                 "Rebased",
                 &[format!(
-                    "{} replayed {}, verified through lsn {}; {} irreversible {}",
+                    "{} replayed {}, verified through {} {}; {} irreversible {}",
                     rb.turns,
                     plural(rb.turns, "turn"),
+                    lsn_label(d.cluster.is_some()),
                     d.verified_through_lsn,
                     rb.irreversible_effects,
                     plural(rb.irreversible_effects, "effect")
@@ -1830,10 +1832,13 @@ fn rollback_by_replay(ctx: &Ctx, a: &RollbackArgs) -> Result<ExitCode, Error> {
         let _ = write!(rerun, " --reason {}", shell_quote(reason));
         let _ = writeln!(
             out,
-            "Dry run: epoch {} can be rolled back by replay from lsn {}; nothing was written",
-            a.epoch, p.fork_lsn
+            "Dry run: epoch {} can be rolled back by replay from {} {}; nothing was written",
+            a.epoch,
+            lsn_label(p.cluster.is_some()),
+            p.fork_lsn
         );
         summary_lines(&mut out, &p.summary);
+        cluster_lines(&mut out, p.cluster.as_ref(), Some(&p.diff_hash));
         warning_lines(&mut out, &p.warnings);
         let _ = writeln!(
             out,
@@ -1847,9 +1852,15 @@ fn rollback_by_replay(ctx: &Ctx, a: &RollbackArgs) -> Result<ExitCode, Error> {
     let diff = fetch_diff(ctx, &p.fork)?;
     let _ = writeln!(
         out,
-        "Rebase proposal {} rolls back epoch {}: replayed main since lsn {} through the old code, verified through lsn {}",
-        p.id, a.epoch, p.fork_lsn, p.verified_through_lsn
+        "Rebase proposal {} rolls back epoch {}: replayed main since {} {} through the old code, verified through {} {}",
+        p.id,
+        a.epoch,
+        lsn_label(p.cluster.is_some()),
+        p.fork_lsn,
+        lsn_label(p.cluster.is_some()),
+        p.verified_through_lsn
     );
+    cluster_lines(&mut out, p.cluster.as_ref(), Some(&p.diff_hash));
     warning_lines(&mut out, &p.warnings);
     out.push('\n');
     out.push_str(&diff_block(&diff));

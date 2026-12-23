@@ -26,15 +26,22 @@ impl Call {
 impl ClusterReplay {
     /// A timeout can straddle the cut. Inherit only a call the cut's caller
     /// actually made, and only if the destination subsequently ran or closed it.
-    pub(super) fn inherited(&self, stores: &[Arc<Store>]) -> Result<Vec<Send>, ReplayError> {
+    pub(super) fn inherited(&self, shards: &mut [Shard]) -> Result<Vec<Send>, ReplayError> {
         let mut pending = self
             .start
             .pending
             .iter()
             .map(|(from, row)| Send::inherited(*from, row))
             .collect::<Result<Vec<_>, _>>()?;
+        let mut switches = Vec::with_capacity(shards.len());
+        for shard in shards.iter() {
+            let switch = shard.runner.store.db().last_rebase()?;
+            switches.push(switch.map_or(0, |(lsn, _)| lsn));
+        }
         for (i, setup) in self.setups.iter().enumerate() {
-            for c in setup.index.records.iter() {
+            let records = &setup.index.records;
+            let first = records.partition_point(|c| c.lsn <= switches[i]);
+            for c in &records[first..] {
                 let Record::TurnRecord(t) = &c.record else {
                     continue;
                 };
@@ -57,9 +64,10 @@ impl ClusterReplay {
                 if from as usize == i {
                     continue;
                 }
-                let store = &stores[from as usize];
+                let shard = &mut shards[from as usize];
                 if m.source() == pb::MessageSource::Compensation {
-                    finish(store, t, m)?;
+                    let (actor, committed) = resolution(t)?;
+                    shard.finish(m, actor, committed)?;
                     continue;
                 }
                 let source = &self.setups[from as usize].index;
@@ -81,10 +89,14 @@ impl ClusterReplay {
                 } else {
                     continue;
                 };
+                if lsn <= switches[from as usize] {
+                    continue;
+                }
                 if received {
                     if timeout {
-                        finish(store, t, m)?;
-                        if let Some(send) = released(store, from, t, m)? {
+                        let (actor, committed) = resolution(t)?;
+                        shard.finish(m, actor, committed)?;
+                        if let Some(send) = released(&shard.runner.store, from, t, m)? {
                             pending.push(send);
                         }
                     }
@@ -288,12 +300,6 @@ fn released(
     send.order.0 = t.logical_time_ms;
     send.pending.time = t.logical_time_ms;
     Ok(Some(send))
-}
-
-fn finish(store: &Store, t: &pb::TurnRecord, m: &pb::MessageInput) -> Result<(), ReplayError> {
-    let (actor, committed) = resolution(t)?;
-    store.db().finish_fork_call(m, actor, committed)?;
-    Ok(())
 }
 
 fn resolution(t: &pb::TurnRecord) -> Result<(&pb::ActorRef, bool), ReplayError> {

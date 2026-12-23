@@ -149,6 +149,7 @@ impl ClusterReplay {
             ));
         }
         let mut state = Vec::new();
+        let mut irreversible = first.rebase.then(Irreversible::default);
         if mode.continuous() {
             shards.sort_unstable_by_key(|s| s.shard);
             if shards.len() != indexes.len()
@@ -171,6 +172,9 @@ impl ClusterReplay {
                     if let Record::TurnRecord(t) = &c.record {
                         prod.push((pos(c.lsn), mask.get(&c.lsn).unwrap_or(t)));
                     }
+                }
+                if let Some(out) = &mut irreversible {
+                    collect_irreversible(out, Some(s.shard), &s.index, &s.turns);
                 }
                 append_turns(&mut fork, std::mem::take(&mut s.turns), &s.index);
             }
@@ -205,13 +209,13 @@ impl ClusterReplay {
             .collect();
         let report = Report {
             fork: &first.fork,
-            proposal_id: first.fork.starts_with("p-").then_some(&first.fork),
+            proposal_id: (first.rebase || first.fork.starts_with("p-")).then_some(&first.fork),
             indexes: &indexes,
             code: self.code.clone(),
             options,
             isolated: mode.isolated(),
             continuous: mode.continuous(),
-            irreversible: None,
+            irreversible,
             cluster: Some(ClusterCoverage {
                 start_shortened: self.start.shortened,
                 end_shortened: self.end_shortened,

@@ -14,7 +14,7 @@ use kronik_core::env::{BoxFuture, Env};
 use kronik_core::error::{ApiError, ErrorCode};
 use kronik_core::ids::{ActorRef, Lsn, shard_of};
 use kronik_log::LogReader;
-use kronik_sched::snapshots;
+use kronik_proto::Record;
 use kronik_store::Store;
 use kronik_store::db::MailboxRow;
 use serde::{Deserialize, Serialize};
@@ -71,6 +71,8 @@ pub enum Point {
 pub enum Start {
     Window(u64),
     At(Point),
+    /// Just before the local copy of this deployment on every shard.
+    BeforeDeployment(u64),
 }
 
 /// State between turns. Only `pending` should be dispatched; a receiver
@@ -172,6 +174,56 @@ impl ClusterWindow {
         let bytes = serde_json::to_vec(&self.saved).map_err(internal)?;
         crate::write_atomic(&dir.join(FILE), &bytes).map_err(internal)
     }
+
+    fn check_deployment(&self, epoch: u64) -> Result<(), ApiError> {
+        let first = &self.shards[0];
+        let before = first.config_records(first.fork_lsn);
+        let deployed = deployment(first, epoch)?;
+        for kind in deployed {
+            if !before.iter().rev().any(|(_, r)| {
+                matches!(r, Record::Deployment(d) if d.kinds.iter().any(|k| k.kind == kind.kind))
+            }) {
+                return Err(invalid(format!(
+                    "kind {:?} did not exist before deployment {epoch}",
+                    kind.kind
+                )));
+            }
+        }
+        for (i, index) in self.shards.iter().enumerate().skip(1) {
+            let config = index.config_records(index.fork_lsn);
+            let same = before.len() == config.len()
+                && before
+                    .iter()
+                    .zip(&config)
+                    .all(|((_, a), (_, b))| match (a, b) {
+                        (Record::Deployment(a), Record::Deployment(b)) => {
+                            a.epoch == b.epoch && a.kinds == b.kinds
+                        }
+                        _ => a == b,
+                    });
+            if !same || deployment(index, epoch)? != deployed {
+                return Err(invalid(format!(
+                    "shard {i}: inconsistent code or configuration at deployment {epoch}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn deployment(
+    index: &ProductionIndex,
+    epoch: u64,
+) -> Result<&[kronik_proto::log::v1::KindVersion], ApiError> {
+    index
+        .records
+        .iter()
+        .rev()
+        .find_map(|c| match &c.record {
+            Record::Deployment(d) if d.epoch == epoch => Some(d.kinds.as_slice()),
+            _ => None,
+        })
+        .ok_or_else(|| invalid(format!("missing deployment {epoch}")))
 }
 
 pub(crate) fn privacy_stamp(privacy: &ForkPrivacy) -> Result<blake3::Hash, ApiError> {
@@ -230,9 +282,9 @@ impl ClusterHistory<'_> {
     }
 
     /// Sample committed heads once, then close both bounds under dependencies.
-    pub async fn capture(&self, start: Start, to: Point) -> Result<ClusterWindow, ApiError> {
+    pub async fn capture(&self, requested: Start, to: Point) -> Result<ClusterWindow, ApiError> {
         let plan = Plan::read(self).await?;
-        let (start, end) = plan.select(start, to)?;
+        let (start, end) = plan.select(requested, to)?;
         let saved = Saved {
             schema: SCHEMA,
             cluster_id: self.cluster_id.into(),
@@ -242,7 +294,11 @@ impl ClusterHistory<'_> {
             end,
             history_hash: String::new(),
         };
-        self.load(saved, &plan).await
+        let window = self.load(saved, &plan).await?;
+        if let Start::BeforeDeployment(epoch) = requested {
+            window.check_deployment(epoch)?;
+        }
+        Ok(window)
     }
 
     /// Rebuild exactly the saved interval, even if all leaders and heads moved.
@@ -306,7 +362,7 @@ impl ClusterHistory<'_> {
             let from = saved.start.positions[i];
             let to = saved.end.positions[i];
             let data = self.data_at(shard);
-            let rebase = snapshots::last_rebase_at(&data, "main").map_err(internal)?;
+            let rebase = plan.rebase(i);
             let base = crate::pick_base(&data, "main", from, false, rebase)?;
             if base.as_ref().is_some_and(|b| b.lsn < plan.erasure(i)) {
                 return Err(unavailable(format!(

@@ -265,6 +265,188 @@ async fn a_callee_commit_and_the_callers_reply_cannot_straddle_either_cut() {
     }
 }
 
+fn deploy(epoch: u64) -> Record {
+    Record::Deployment(pb::Deployment {
+        epoch,
+        effective_lsn: if epoch == 1 { 1 } else { 4 },
+        cause: pb::DeploymentCause::Deploy as i32,
+        kinds: vec![pb::KindVersion {
+            kind: "counter".into(),
+            code_hash: vec![epoch as u8; 32],
+            manifest: Some(pb::Manifest {
+                kind: "counter".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    })
+}
+
+#[tokio::test]
+async fn rollback_uses_local_deployment_positions_and_reopens_before_a_split_call() {
+    let h = History::new([5, 3, 2]);
+    let (a, b) = (actor(0), actor(1));
+    let mut caller = root(&a, 25);
+    let callee = child(&mut caller, &b, 15, true);
+    let begin = Record::TurnBegin(pb::TurnBegin {
+        execution_id: caller.execution_id.clone(),
+        actor: caller.actor.clone(),
+        causal_key: caller.causal_key.clone(),
+        input: caller.input.clone(),
+        logical_time_ms: 25,
+        ..Default::default()
+    });
+    let mut zero = [
+        deploy(1),
+        Record::TurnRecord(root(&a, 1)),
+        begin,
+        deploy(2),
+        Record::TurnRecord(caller),
+    ];
+    log(h.data.path(), 0, &zero);
+    log(
+        h.data.path(),
+        1,
+        &[deploy(1), Record::TurnRecord(callee), deploy(2)],
+    );
+    log(h.data.path(), 2, &[deploy(1), deploy(2)]);
+    let start = Start::BeforeDeployment(2);
+    let window = h.capture(start, Point::Head).await;
+    assert_eq!(window.start.positions, [2, 1, 1]);
+    assert!(window.start.shortened);
+    assert_eq!(window.start.epoch, 1);
+    assert_eq!(window.end.epoch, 2);
+    assert_eq!(window.shards[0].roots[0].lsn, 5);
+    let dir = tempfile::tempdir().unwrap();
+    window.save(dir.path()).unwrap();
+    let heads = |s: u32| Some(h.heads[s as usize]);
+    let source = h.source(&heads);
+    let reopened = source.reopen(dir.path()).await.unwrap();
+    assert_eq!(reopened.start.positions, [2, 1, 1]);
+    assert!(reopened.start.shortened);
+    for shard in &reopened.shards {
+        assert_eq!(shard.kinds_at(shard.fork_lsn)["counter"].code_hash, [1; 32]);
+    }
+
+    zero.swap(0, 2);
+    log(h.data.path(), 0, &zero);
+    let err = source.capture(start, Point::Head).await.err().unwrap();
+    assert!(err.message.contains("configuration before deployment 2"));
+}
+
+#[tokio::test]
+async fn rollback_refuses_missing_copies_and_lost_configuration() {
+    let h = History::new([3; 3]);
+    let records = |epoch| {
+        [
+            deploy(1),
+            Record::Limits(pb::Limits {
+                epoch,
+                ..Default::default()
+            }),
+            deploy(3),
+        ]
+    };
+    for i in 0..3 {
+        log(h.data.path(), i, &records(2));
+    }
+    let start = Start::BeforeDeployment(3);
+    let lagging = h.source(&|s| Some(if s == 2 { 2 } else { 3 }));
+    assert!(lagging.capture(start, Point::Head).await.is_err());
+    let window = h.capture(start, Point::Head).await;
+    assert_eq!(window.start.positions, [2; 3]);
+    assert!(!window.start.shortened);
+    assert_eq!(window.start.epoch, 2);
+    log(h.data.path(), 1, &records(1));
+    let source = h.source(&|_| Some(3));
+    assert!(source.capture(start, Point::Head).await.is_err());
+}
+
+#[tokio::test]
+async fn replay_after_a_switch_uses_only_the_rebased_outbox_and_new_receipts() {
+    use pb::state_rebase::Part;
+
+    let h = History::new([5, 6, 4]);
+    let mut sender = root(&actor(0), 10);
+    let mut receipt = child(&mut sender, &actor(1), 20, false);
+    let id = sender.messages[0].message_id.clone();
+    let stage = |part| {
+        Record::StateRebase(pb::StateRebase {
+            rebase_id: "attempt".into(),
+            part: Some(part),
+        })
+    };
+    let switch = |i: usize| {
+        let verified_shards = vec![3, 3, 2];
+        let verified_through_lsn = verified_shards[i];
+        let turn = if i == 0 { 4 } else { 0 };
+        let Record::Deployment(old) = deploy(1) else {
+            unreachable!()
+        };
+        pb::RebaseSwitch {
+            base_lsn: 1,
+            rolled_back_epoch: 2,
+            verified_through_lsn,
+            first_turn_lsn: turn,
+            last_turn_lsn: turn,
+            turns: u64::from(i == 0),
+            deployment: Some(pb::Deployment {
+                epoch: 3,
+                rollback_of_epoch: 2,
+                cause: pb::DeploymentCause::Rollback as i32,
+                proposal_id: "r-1".into(),
+                verified_through_lsn,
+                verified_shards,
+                ..old
+            }),
+            ..Default::default()
+        }
+    };
+    let mut zero = vec![deploy(1), deploy(2), Record::TurnRecord(sender.clone())];
+    sender.execution_id = "replacement".into();
+    zero.push(stage(Part::Turn(pb::RebasedTurn {
+        fork_lsn: 1,
+        record: Some(sender),
+    })));
+    zero.push(stage(Part::Switch(switch(0))));
+    log(h.data.path(), 0, &zero);
+    let mut one = vec![deploy(1), deploy(2), Record::TurnRecord(receipt.clone())];
+    one.push(stage(Part::Prepare(switch(1))));
+    one.push(stage(Part::Switch(switch(1))));
+    receipt.execution_id = "fresh-delivery".into();
+    one.push(Record::TurnRecord(receipt));
+    log(h.data.path(), 1, &one);
+    log(
+        h.data.path(),
+        2,
+        &[
+            deploy(1),
+            deploy(2),
+            stage(Part::Prepare(switch(2))),
+            stage(Part::Switch(switch(2))),
+        ],
+    );
+    let staged = h.source(&|s| Some([4, 4, 3][s as usize]));
+    let before = staged
+        .capture(Start::Window(60), Point::Head)
+        .await
+        .unwrap();
+    assert_eq!(before.end.epoch, 2);
+    assert_eq!(before.shards[0].roots.len(), 1);
+    let heads = |s: u32| Some(h.heads[s as usize]);
+    let source = h.source(&heads);
+    assert!(source.resume(before.saved, None).await.is_err());
+    let after = h.capture(Start::Window(60), Point::Head).await;
+    assert_eq!(after.start.epoch, 3);
+    assert_eq!(after.start.positions, [5, 5, 4]);
+    assert!(after.start.shortened);
+    assert_eq!(after.start.pending[0].1.message_id, id);
+    assert_eq!(after.end.positions, h.heads);
+    assert_eq!(after.end.unacknowledged, [(0, id)]);
+    assert!(after.shards[0].roots.is_empty());
+}
+
 #[tokio::test]
 async fn saved_windows_bind_the_history_and_require_every_group_even_when_idle() {
     let h = History::new([0, 2, 0]);

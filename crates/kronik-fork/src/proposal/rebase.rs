@@ -91,7 +91,7 @@ impl Proposals {
     /// `PROPOSAL_STALE` when a deployment (or a rebase switch) landed after
     /// the rolled-back one since the rebase was created (H2): its switch
     /// would silently revert that code.
-    fn check_newest(&self, epoch: u64) -> Result<(), ApiError> {
+    pub(super) fn check_newest(&self, epoch: u64) -> Result<(), ApiError> {
         let deployments = self.node.store().db().deployments().map_err(internal)?;
         match deployments.iter().map(|(_, d)| d.epoch).find(|e| *e > epoch) {
             None => Ok(()),
@@ -120,7 +120,6 @@ impl Proposals {
             // New work (a replay of a window, a fork log): refused below
             // `[log] disk_reserve`, like proposals.
             this.node.check_running()?;
-            this.node.check_rebase_shards()?;
             diff::check_options(&req.options).map_err(bad)?;
             if !req.options.mode.continuous() {
                 return Err(bad(
@@ -184,6 +183,9 @@ impl Proposals {
                     )));
                 };
                 kinds.push(prev.clone());
+            }
+            if this.node.cluster_shards().is_some() {
+                return this.create_cluster_rebase(req, kinds, authority).await;
             }
             let base_lsn = match target.effective_lsn {
                 0 => dlsn - 1,
@@ -336,8 +338,6 @@ impl Proposals {
         dry_run: bool,
         authority: AuthLease,
     ) -> Result<PromoteResult, ApiError> {
-        // Before the catch-up and the staging, and in a dry run too.
-        self.node.check_rebase_shards()?;
         let epoch = entry
             .meta
             .rebase
