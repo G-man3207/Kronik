@@ -11,6 +11,8 @@ Commands have the brief's form `kronik <noun> <verb>`, such as
 `kronik actors list` and `kronik secret set`; the golden path's verbs
 (`deploy`, `send`, `grant`, `revoke`) stand on their own. Human output is
 short, in English, and ends with the exact next commands under `Next`.
+Keep the POSIX shell quoting when copying a command. For example, an actor
+listed as `counter/a;b` appears in `Next` as `kronik history 'counter/a;b'`.
 Placeholders such as `<key>` and `"..."` are yours to fill in. The examples
 on this page come from a daemon whose gateway listens on `127.0.0.1:8080`,
 except where a sample names another address.

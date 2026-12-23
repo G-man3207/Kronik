@@ -732,22 +732,17 @@ fn every_command_against_a_daemon() {
         assert_eq!(o.code, 0, "{o:?}");
         assert!(o.stdout.contains(" committed on notes/n\n"), "{o:?}");
     }
-    let o = d.run(&[
-        "send",
-        "counter/a",
-        "increment",
-        "--reason",
-        "test",
-        "--dry-run",
-    ]);
-    assert_eq!(o.code, 0, "{o:?}");
-    assert_eq!(
-        o.stdout,
-        format!(
-            "Dry run: the message is valid; nothing was sent\n\
-             Next     kronik send counter/a increment --reason test\n{reminder}"
-        )
-    );
+    for (actor, word) in [("counter/a", "counter/a"), ("counter/a;b", "'counter/a;b'")] {
+        let o = d.run(&["send", actor, "increment", "--reason", "test", "--dry-run"]);
+        assert_eq!(o.code, 0, "{o:?}");
+        assert_eq!(
+            o.stdout,
+            format!(
+                "Dry run: the message is valid; nothing was sent\n\
+                 Next     kronik send {word} increment --reason test\n{reminder}"
+            )
+        );
+    }
 
     // A failing message is a failed turn and a dead letter.
     let o = d.run(&["send", "counter/a", "fail", "--reason", "test"]);

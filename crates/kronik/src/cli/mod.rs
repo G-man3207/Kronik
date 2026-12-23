@@ -1043,7 +1043,7 @@ impl Ctx {
                     None => writeln!(out, "         (each with the same --socket path)"),
                 },
                 http::Endpoint::Tcp { .. } => {
-                    let url = endpoint.shown();
+                    let url = shell_quote(&endpoint.shown());
                     writeln!(
                         out,
                         "         (each with --url {url}, or export KRONIK_URL={url})"
@@ -1470,7 +1470,12 @@ fn send(ctx: &Ctx, a: SendArgs) -> Result<ExitCode, Error> {
     }
     let raw = ctx.post(&format!("{}/messages", actor_path(&actor)), &request)?;
     show_turn(ctx, &raw, request.dry_run, || {
-        let mut rerun = format!("kronik send {actor} {}", shell_quote(&a.name));
+        let actor = actor.to_string();
+        let mut rerun = format!(
+            "kronik send {} {}",
+            shell_quote(&actor),
+            shell_quote(&a.name)
+        );
         if let Some(text) = &a.text {
             rerun.push_str(&format!(" --text {}", shell_quote(text)));
         }
@@ -1481,10 +1486,7 @@ fn send(ctx: &Ctx, a: SendArgs) -> Result<ExitCode, Error> {
             rerun.push_str(&format!(" --content-type {}", shell_quote(ct)));
         }
         rerun.push_str(&format!(" --reason {}", shell_quote(reason)));
-        TurnContext::Send {
-            actor: actor.to_string(),
-            rerun,
-        }
+        TurnContext::Send { actor, rerun }
     })
 }
 

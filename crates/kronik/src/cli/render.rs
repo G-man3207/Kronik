@@ -39,6 +39,18 @@ pub fn error(e: &ApiError) -> String {
     out
 }
 
+fn grant_command(hint: &str) -> Option<String> {
+    let (kind, capability) = hint
+        .strip_prefix("kronik grant ")?
+        .strip_suffix(" --reason '...'")?
+        .split_once(' ')?;
+    Some(format!(
+        "kronik grant {} {} --reason '...'",
+        shell_quote(kind),
+        shell_quote(capability)
+    ))
+}
+
 pub fn deploy(r: &DeployResponse, rerun: &str, gateway: impl FnOnce() -> Option<String>) -> String {
     let d = &r.deployment;
     let mut out = String::new();
@@ -77,12 +89,13 @@ pub fn deploy(r: &DeployResponse, rerun: &str, gateway: impl FnOnce() -> Option<
     let mut warnings = Vec::new();
     let mut grants = Vec::new();
     for w in &r.warnings {
-        match w.split_once("; run: ") {
-            Some((text, cmd)) => {
-                warnings.push(text.to_owned());
-                grants.push(cmd.to_owned());
-            }
-            None => warnings.push(w.clone()),
+        if let Some((text, hint)) = w.split_once("; run: ")
+            && let Some(grant) = grant_command(hint)
+        {
+            warnings.push(text.to_owned());
+            grants.push(grant);
+        } else {
+            warnings.push(w.clone());
         }
     }
     field(&mut out, "Warnings", &warnings, "");
@@ -96,11 +109,9 @@ pub fn deploy(r: &DeployResponse, rerun: &str, gateway: impl FnOnce() -> Option<
             {
                 cmds.push(curl(route, &url));
             }
-            cmds.push(format!(
-                "kronik send {}/<key> <name> --reason \"...\"",
-                d.kind
-            ));
-            cmds.push(format!("kronik history {}/<key>", d.kind));
+            let kind = shell_quote(&d.kind);
+            cmds.push(format!("kronik send {kind}/<key> <name> --reason \"...\""));
+            cmds.push(format!("kronik history {kind}/<key>"));
             cmds
         }
     };
@@ -117,7 +128,7 @@ fn curl(route: &Route, gateway: &str) -> String {
     match route.method.as_str() {
         "GET" => format!("curl {url}"),
         "HEAD" => format!("curl -I {url}"),
-        method => format!("curl -X {method} {url}"),
+        method => format!("curl -X {} {url}", shell_quote(method)),
     }
 }
 
@@ -173,10 +184,7 @@ pub fn turn(t: &TurnResponse, ctx: &TurnContext) -> String {
     }
     if committed {
         let cmds = match ctx {
-            TurnContext::Send { actor, .. } => vec![
-                format!("kronik history {actor}"),
-                format!("kronik actors inspect {actor}"),
-            ],
+            TurnContext::Send { actor, .. } => vec![history_command(actor), inspect_command(actor)],
             TurnContext::Resend { .. } => vec!["kronik dead-letters list".to_owned()],
         };
         out.push_str(&next(&cmds));
@@ -191,16 +199,19 @@ pub fn turn(t: &TurnResponse, ctx: &TurnContext) -> String {
         unknown.hint()
     } else {
         if let TurnContext::Send { .. } = ctx {
-            cmds.push(format!("kronik dead-letters resend {id} --reason \"...\""));
+            cmds.push(format!(
+                "kronik dead-letters resend {} --reason \"...\"",
+                shell_quote(id)
+            ));
         }
         if let Some(code) = &outcome.error_code {
-            cmds.push(format!("kronik explain {code}"));
+            cmds.push(format!("kronik explain {}", shell_quote(code)));
         }
         "fix the cause, then resend it"
     };
     field(&mut out, "Dead letter", &[format!("{id}: {advice}")], "");
     cmds.push(match ctx {
-        TurnContext::Send { actor, .. } => format!("kronik history {actor}"),
+        TurnContext::Send { actor, .. } => history_command(actor),
         TurnContext::Resend { .. } => "kronik dead-letters list".to_owned(),
     });
     out.push_str(&next(&cmds));
@@ -248,6 +259,14 @@ fn coded(code: &str, message: &str) -> String {
     }
 }
 
+fn history_command(actor: &str) -> String {
+    format!("kronik history {}", shell_quote(actor))
+}
+
+fn inspect_command(actor: &str) -> String {
+    format!("kronik actors inspect {}", shell_quote(actor))
+}
+
 pub fn actors(r: &ActorsResponse, more: &str) -> String {
     if r.actors.is_empty() {
         let mut out = String::from("No actors yet; an actor appears with its first turn.\n");
@@ -273,11 +292,12 @@ pub fn actors(r: &ActorsResponse, more: &str) -> String {
     let mut out = table(&["ACTOR", "SCHEMA", "TURNS", "LAST TURN", "SQL"], rows);
     let mut cmds = Vec::new();
     if let Some(a) = r.actors.first() {
-        cmds.push(format!("kronik actors inspect {}/{}", a.kind, a.key));
-        cmds.push(format!("kronik history {}/{}", a.kind, a.key));
+        let actor = format!("{}/{}", a.kind, a.key);
+        cmds.push(inspect_command(&actor));
+        cmds.push(history_command(&actor));
     }
     if let Some(after) = &r.next {
-        cmds.push(format!("{more} --after {after}"));
+        cmds.push(format!("{more} --after {}", shell_quote(after)));
     }
     out.push_str(&next(&cmds));
     out
@@ -332,15 +352,16 @@ pub fn inspect(r: &InspectResponse) -> String {
             &mut out,
             "Blobs",
             &[format!(
-                "{} {noun} held, {}; kronik blobs list --actor {actor}",
+                "{} {noun} held, {}; kronik blobs list --actor {}",
                 blobs.held,
-                units::size(blobs.bytes)
+                units::size(blobs.bytes),
+                shell_quote(&actor)
             )],
         );
     }
     out.push_str(&next(&[
-        format!("kronik history {actor}"),
-        format!("kronik actors timers {actor}"),
+        history_command(&actor),
+        format!("kronik actors timers {}", shell_quote(&actor)),
     ]));
     out
 }
@@ -492,14 +513,15 @@ pub fn history(
     for hint in r
         .turns
         .iter()
-        .flat_map(|t| t.effects.iter().filter_map(|e| e.hint.clone()))
+        .flat_map(|t| &t.effects)
+        .filter_map(|e| grant_command(e.hint.as_deref()?))
     {
         if !cmds.contains(&hint) {
             cmds.push(hint);
         }
     }
     if let Some(before) = r.next {
-        let mut more = format!("kronik history {}", shell_quote(actor));
+        let mut more = history_command(actor);
         if let Some(id) = connection {
             let _ = write!(more, " --connection {}", shell_quote(id));
         }
@@ -513,7 +535,7 @@ pub fn history(
         cmds.push("kronik dead-letters list".to_owned());
     }
     if cmds.is_empty() {
-        cmds.push(format!("kronik actors inspect {}", shell_quote(actor)));
+        cmds.push(inspect_command(actor));
     }
     out.push_str(&next(&cmds));
     out
@@ -685,7 +707,7 @@ pub fn trace(r: &TraceResponse) -> String {
              nearest this one in the log and the root input\n",
         );
     }
-    out.push_str(&next(&[format!("kronik history {}", r.actor)]));
+    out.push_str(&next(&[history_command(&r.actor)]));
     out
 }
 
@@ -772,13 +794,13 @@ pub fn dead_letters(r: &DeadLettersResponse, more: Option<Option<u32>>) -> Strin
         if d.error_code != unknown.as_str() {
             cmds.push(format!(
                 "kronik dead-letters resend {} --reason \"...\"",
-                d.id
+                shell_quote(&d.id)
             ));
         }
-        cmds.push(format!("kronik explain {}", d.error_code));
+        cmds.push(format!("kronik explain {}", shell_quote(&d.error_code)));
     }
     if let (Some(limit), Some(last)) = (more, r.dead_letters.last()) {
-        let mut more = format!("kronik dead-letters list --after {}", last.id);
+        let mut more = format!("kronik dead-letters list --after {}", shell_quote(&last.id));
         if let Some(l) = limit {
             let _ = write!(more, " --limit {l}");
         }
@@ -850,10 +872,10 @@ pub fn connections(r: &ConnectionsResponse, again: &str) -> String {
     );
     let mut cmds = Vec::new();
     if let Some(c) = r.connections.first() {
-        cmds.push(format!("kronik connections inspect {}", c.id));
+        cmds.push(format!("kronik connections inspect {}", shell_quote(&c.id)));
     }
     if let Some(after) = &r.next {
-        cmds.push(format!("{again} --after {after}"));
+        cmds.push(format!("{again} --after {}", shell_quote(after)));
     }
     out.push_str(&next(&cmds));
     out
@@ -898,12 +920,10 @@ pub fn connection(c: &Connection) -> String {
     if let Some(s) = &c.subject {
         line("Subject", s.clone());
     }
-    let mut cmds = vec![format!("kronik history {} --connection {}", c.actor, c.id)];
+    let id = shell_quote(&c.id);
+    let mut cmds = vec![format!("{} --connection {id}", history_command(&c.actor))];
     if c.state == "open" {
-        cmds.push(format!(
-            "kronik connections close {} --reason \"...\"",
-            c.id
-        ));
+        cmds.push(format!("kronik connections close {id} --reason \"...\""));
     }
     out.push_str(&next(&cmds));
     out
@@ -923,13 +943,11 @@ pub fn connection_close(r: &ConnectionCloseResponse, code: u16) -> String {
             c.id, c.actor
         )
     };
+    let id = shell_quote(&c.id);
     let cmd = if r.dry_run {
-        format!(
-            "kronik connections close {} --code {code} --reason \"...\"",
-            c.id
-        )
+        format!("kronik connections close {id} --code {code} --reason \"...\"")
     } else {
-        format!("kronik connections inspect {}", c.id)
+        format!("kronik connections inspect {id}")
     };
     out.push_str(&next(&[cmd]));
     out
@@ -1555,7 +1573,7 @@ pub fn orphans(r: &OrphansResponse, all: bool) -> String {
     );
     let mut cmds = Vec::new();
     if let Some(o) = r.orphans.iter().find(|o| o.resolved_turn_id.is_none()) {
-        cmds.push(format!("kronik history {}", o.actor));
+        cmds.push(history_command(&o.actor));
     }
     if r.orphans.iter().any(|o| {
         o.compensation
@@ -1565,7 +1583,7 @@ pub fn orphans(r: &OrphansResponse, all: bool) -> String {
         cmds.push("kronik dead-letters list".to_owned());
     }
     if cmds.is_empty() {
-        cmds.push(format!("kronik history {}", r.orphans[0].actor));
+        cmds.push(history_command(&r.orphans[0].actor));
     }
     out.push_str(&next(&cmds));
     out
@@ -1574,7 +1592,7 @@ pub fn orphans(r: &OrphansResponse, all: bool) -> String {
 pub fn timers(actor: &str, r: &TimersResponse) -> String {
     if r.timers.is_empty() {
         let mut out = format!("{actor} has no pending timers.\n");
-        out.push_str(&next(&[format!("kronik history {actor}")]));
+        out.push_str(&next(&[history_command(actor)]));
         return out;
     }
     let rows = r
@@ -1583,7 +1601,7 @@ pub fn timers(actor: &str, r: &TimersResponse) -> String {
         .map(|t| vec![t.id.clone(), units::utc(t.due_ms), t.name.clone()])
         .collect();
     let mut out = table(&["ID", "DUE", "MESSAGE"], rows);
-    out.push_str(&next(&[format!("kronik history {actor}")]));
+    out.push_str(&next(&[history_command(actor)]));
     out
 }
 
@@ -1860,6 +1878,7 @@ mod tests {
             "{out}"
         );
         let mut closed = connection_view(ADA, "closed");
+        closed.actor = "chat/$room".into();
         closed.closed = Some(kronik_api::types::ConnectionClosed {
             turn_id: "main:40".into(),
             initiator: "host".into(),
@@ -1874,6 +1893,12 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("Queued") && !out.contains("Subject"), "{out}");
+        assert!(
+            out.ends_with(&format!(
+                "Next     kronik history 'chat/$room' --connection {ADA}\n"
+            )),
+            "{out}"
+        );
         assert!(!out.contains("connections close"), "{out}");
     }
 
@@ -2111,6 +2136,61 @@ mod tests {
         assert_eq!(shell_quote("$HOME"), "'$HOME'");
     }
 
+    #[test]
+    fn actor_commands_quote_the_whole_id_but_not_the_display_name() {
+        use kronik_api::types::{Actor, ActorBlobsSummary};
+
+        for (key, word) in [
+            ("a", "counter/a"),
+            ("a;b", "'counter/a;b'"),
+            ("$key", "'counter/$key'"),
+            ("it's", r"'counter/it'\''s'"),
+            ("a\"b", "'counter/a\"b'"),
+            ("`key`", "'counter/`key`'"),
+            ("$(key)", "'counter/$(key)'"),
+        ] {
+            let actor = Actor {
+                kind: "counter".into(),
+                key: key.into(),
+                schema_version: 0,
+                turns: 1,
+                last_turn_id: "main:5".into(),
+                sql: false,
+            };
+            let page = ActorsResponse {
+                actors: vec![actor.clone()],
+                next: Some(format!("counter/{key}")),
+            };
+            let list = actors(&page, "kronik actors list --limit 1");
+            assert!(list.contains(&format!("\ncounter/{key} ")), "{list}");
+            let commands = next(&[
+                format!("kronik actors inspect {word}"),
+                format!("kronik history {word}"),
+                format!("kronik actors list --limit 1 --after {word}"),
+            ]);
+            assert!(list.ends_with(&commands), "{list}");
+            let view = inspect(&InspectResponse {
+                actor,
+                state: Vec::new(),
+                sql: None,
+                blobs: Some(ActorBlobsSummary { held: 1, bytes: 42 }),
+            });
+            assert!(
+                view.starts_with(&format!("Actor    counter/{key} ")),
+                "{view}"
+            );
+            assert!(
+                view.contains(&format!("kronik blobs list --actor {word}\n")),
+                "{view}"
+            );
+            let commands = next(&[
+                format!("kronik history {word}"),
+                format!("kronik actors timers {word}"),
+            ]);
+            assert!(view.ends_with(&commands), "{view}");
+        }
+    }
+
     /// The output of `kronik limits set` and `limits show` as the CLI
     /// reference shows it (docs/reference/cli.md).
     #[test]
@@ -2200,6 +2280,10 @@ mod tests {
                 "capability http:api.example.com is not granted; run: kronik grant relay \
                  http:api.example.com --reason '...'"
                     .into(),
+                "capability http:*.example.com is not granted; run: kronik grant relay \
+                 http:*.example.com --reason '...'"
+                    .into(),
+                "unexpected warning; run: not a grant".into(),
             ],
         };
         let shown = deploy(&r, "unused", || panic!("no routes"));
@@ -2211,6 +2295,9 @@ mod tests {
             shown.contains("Next     kronik grant relay http:api.example.com --reason '...'\n"),
             "{shown}"
         );
+        let (_, commands) = shown.split_once("Next     ").unwrap();
+        assert!(commands.contains("kronik grant relay 'http:*.example.com' --reason '...'\n"));
+        assert!(!commands.contains("not a grant"));
     }
 
     #[test]
