@@ -636,7 +636,7 @@ pub(super) fn pin_ingress(
 }
 
 /// Deletes the pins of an open turn and of its recorded effects.
-fn unpin_execution(tx: &Connection, execution_id: &str) -> Result<(), StoreError> {
+pub(super) fn unpin_execution(tx: &Connection, execution_id: &str) -> Result<(), StoreError> {
     tx.prepare_cached("DELETE FROM blob_pins WHERE source = ?1 AND owner = ?2")?
         .execute(params![source::OPEN_TURN, execution_id])?;
     // Owners `<execution id>/<ordinal>`: the range after "<id>/" and before
