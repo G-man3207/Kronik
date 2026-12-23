@@ -240,9 +240,13 @@ before anything moves into place.
   (#1379). The shipper checks the uncompressed byte count and BLAKE3 of
   each file as it reads it. A mismatch or a change to the listed manifest
   stops the round before publishing that manifest, recording its LSN in
-  `ship.json` or pruning the bucket (#2608). A segment
-  that retention deletes after the listing does not fail the round. The active
-  segment is uploaded again
+  `ship.json` or pruning the bucket (#2608). A snapshot is current only
+  when the recorded digest of its manifest matches, even at the same LSN.
+  A replacement is published under `.replacement/` before the old manifest
+  is removed. The shipper publishes the normal files and manifest again,
+  then removes obsolete objects before recording the new digest (#2609).
+  A segment that retention deletes after the listing does not fail the
+  round. The active segment is uploaded again
   whenever it grew since the last round (the object is replaced; a torn
   tail at its end is cut off on open like a local one), so an idle node's
   last records leave within one round without rolling the log: data loss
@@ -421,8 +425,9 @@ is refused unless `--force`):
    above the log's last LSN, record it in `snapshots_skipped` without
    fetching the manifest or any other file in that directory (#1816).
 
-   Read the remaining manifests newest first. Retention deletes the
-   manifest first, so skip a directory whose manifest is gone. Any other
+   Read the remaining manifests newest first. If a manifest is absent,
+   look for a complete copy under that LSN's `.replacement/` and use its
+   files instead. Skip the LSN if neither manifest exists. Any other
    read or parse failure stops the restore. Check the reported size and
    count bytes as they arrive, refusing a manifest over 256 MiB before
    parsing it (#1729). If its `lsn` differs from the directory's LSN,

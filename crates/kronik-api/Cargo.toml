@@ -32,6 +32,7 @@ kronik-privacy = { workspace = true }
 kronik-proto = { workspace = true }
 kronik-runtime = { workspace = true }
 kronik-sched = { workspace = true }
+kronik-ship = { workspace = true }
 kronik-store = { workspace = true }
 prost = { workspace = true }
 ring = { workspace = true }

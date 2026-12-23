@@ -1,17 +1,15 @@
 //! The M6 storage endpoints (docs/design/m6-storage.md): snapshots and the
 //! integrity hashes a restore is checked against.
 
-use std::collections::BTreeSet;
-use std::path::Path;
-
 use kronik_core::error::{ApiError, ErrorCode};
 use kronik_sched::snapshots::Manifest;
+use kronik_ship::ShipState;
 
 use crate::auth::Scope;
 use crate::types::*;
 use crate::{Api, ApiResponse, AuthorizedRequest, Result, internal, json, ok, reason};
 
-fn entry(m: &Manifest, shipped: bool) -> SnapshotEntry {
+fn entry(m: &Manifest, state: &ShipState) -> SnapshotEntry {
     SnapshotEntry {
         id: m.id.clone(),
         lsn: m.lsn,
@@ -20,23 +18,8 @@ fn entry(m: &Manifest, shipped: bool) -> SnapshotEntry {
         bytes: m.bytes(),
         reason: m.reason.clone(),
         state_hash: m.state_hash.clone(),
-        shipped,
+        shipped: state.snapshot_shipped(m),
     }
-}
-
-/// Snapshot LSNs recorded as uploaded in `<data>/ship.json`. Empty when
-/// shipping is off or the file is missing or unreadable.
-fn shipped_snapshots(data: &Path) -> BTreeSet<u64> {
-    let Ok(bytes) = std::fs::read(data.join("ship.json")) else {
-        return BTreeSet::new();
-    };
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return BTreeSet::new();
-    };
-    v.get("snapshots")
-        .and_then(|s| s.as_array())
-        .map(|a| a.iter().filter_map(|n| n.as_u64()).collect())
-        .unwrap_or_default()
 }
 
 impl Api {
@@ -54,21 +37,21 @@ impl Api {
     }
 
     fn snapshots(&self) -> Result<ApiResponse> {
-        let shipped = self.shipped_lsns();
+        let state = self.ship_state();
         let snapshots = self
             .node
             .snapshots()?
             .iter()
             .rev()
-            .map(|m| entry(m, shipped.contains(&m.lsn)))
+            .map(|m| entry(m, &state))
             .collect();
         ok(&SnapshotsResponse { snapshots })
     }
 
-    fn shipped_lsns(&self) -> BTreeSet<u64> {
+    fn ship_state(&self) -> ShipState {
         self.node
             .storage_config()
-            .map(|s| shipped_snapshots(&s.data_dir))
+            .and_then(|s| ShipState::load(&s.data_dir).ok())
             .unwrap_or_default()
     }
 
@@ -86,11 +69,10 @@ impl Api {
         let details = [("lsn", m.lsn.to_string())];
         self.audit_event(req, "snapshot.create", &m.id, &details, r.reason)
             .await?;
-        let shipped = self.shipped_lsns().contains(&m.lsn);
         ok(&SnapshotCreateResponse {
             dry_run: false,
             lsn: m.lsn,
-            snapshot: Some(entry(&m, shipped)),
+            snapshot: Some(entry(&m, &self.ship_state())),
         })
     }
 

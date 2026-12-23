@@ -10,6 +10,10 @@ use super::*;
 use crate::test_support::{COUNTER, audit, env, run};
 use kronik_core::ids::ActorRef;
 
+#[path = "../../tests/common/erased_head.rs"]
+mod erased_head;
+use erased_head::{relabel, user_rows, user_rows_at};
+
 const NOTES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/guests/notes.wasm");
 
 fn message(name: &str, text: &str) -> pb::Message {
@@ -624,32 +628,6 @@ fn retention_deletes_a_snapshot_older_than_an_erasure() {
     });
 }
 
-/// `user:1`'s rows in a notes database.
-fn user_rows(conn: &rusqlite::Connection) -> i64 {
-    conn.query_row(
-        "SELECT count(*) FROM notes WHERE _subject = 'user:1'",
-        [],
-        |r| r.get(0),
-    )
-    .unwrap()
-}
-
-fn user_rows_at(path: &Path) -> i64 {
-    user_rows(&rusqlite::Connection::open(path).unwrap())
-}
-
-/// Labels the snapshot in `dir` as taken at `lsn`, with its files as they are.
-fn relabel(dir: &Path, lsn: Lsn) {
-    let path = dir.join("manifest.json");
-    let mut m: Manifest = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    m.lsn = lsn;
-    m.id = format!("{}-{lsn:020}", m.branch);
-    for f in &mut m.files {
-        (f.size, f.blake3) = hash_file(&dir.join(&f.path)).unwrap();
-    }
-    std::fs::write(&path, serde_json::to_vec_pretty(&m).unwrap()).unwrap();
-}
-
 /// A snapshot at the applied LSN whose actor file still holds rows an
 /// erasure deletes, as v0.6.1 and v0.6.5 could leave one (#1277), is not
 /// returned again (#1457): the erasure's job replaces it with a cut of the
@@ -773,13 +751,7 @@ async fn erased_note(node: &Node, data: &Path) -> (PathBuf, Manifest, PathBuf) {
 async fn erased_head(node: &Node, data: &Path) -> (PathBuf, Lsn) {
     let (clean, _, older) = erased_note(node, data).await;
     let applied = node.applied_lsn();
-    let head = snapshots_dir(data, node.branch()).join(dir_name(applied));
-    std::fs::rename(&clean, &head).unwrap();
-    let notes = kronik_store::sql::actor_file(Path::new("sql"), "notes/n");
-    std::fs::copy(&older, head.join(&notes)).unwrap();
-    relabel(&head, applied);
-    assert!(kronik_store::snapshot::holds_erased_sql(&head).unwrap());
-    (head, applied)
+    (erased_head::install(&clean, &older, applied), applied)
 }
 
 /// The interval does not take a head at the applied LSN that still holds

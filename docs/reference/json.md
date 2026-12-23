@@ -9534,7 +9534,7 @@ below it was is unknown, and `frames_written` is null.
     },
     "shipped": {
       "default": false,
-      "description": "True when this snapshot's LSN is recorded in `<data_dir>/ship.json`.\nFalse when shipping is off or the snapshot has not been uploaded.\nMissing on an older response decodes as false.",
+      "description": "True when `<data_dir>/ship.json` records this LSN and manifest digest.\nFalse when shipping is off or the snapshot has not been uploaded.\nMissing on an older response decodes as false.",
       "type": "boolean"
     },
     "state_hash": {

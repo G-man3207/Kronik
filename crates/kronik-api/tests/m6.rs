@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use common::{call, start_node, wasm};
 use kronik_api::Api;
+use kronik_ship::{Remote, ShipState, ship_once};
 use serde_json::{Value, json};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -53,6 +54,12 @@ async fn snapshots_and_integrity() {
 
     let (_, at_applied) = call(&api, "GET", "/v1/integrity", Value::Null).await;
     assert_eq!(at_applied["through_lsn"], applied);
+    let state = dir.path().join("ship.json");
+    std::fs::write(
+        &state,
+        json!({"segments": [], "snapshots": [applied], "code": []}).to_string(),
+    )
+    .unwrap();
     let (s, v) = call(&api, "POST", "/v1/snapshots", json!({"reason": "r"})).await;
     assert_eq!(s, 200, "{v}");
     let snap = v["snapshot"].clone();
@@ -61,6 +68,31 @@ async fn snapshots_and_integrity() {
     assert_eq!(snap["shipped"], false);
     let (_, list) = call(&api, "GET", "/v1/snapshots", Value::Null).await;
     assert_eq!(list["snapshots"][0], snap);
+
+    let bucket = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let remote = Remote::open(&format!("file://{}", bucket.path().display()), None).unwrap();
+    ship_once(
+        &kronik_core::env::Env::real(tokio::runtime::Handle::current()),
+        &remote,
+        dir.path(),
+        "main",
+        &mut ShipState::load(dir.path()).unwrap(),
+    )
+    .await
+    .unwrap();
+    let (_, list) = call(&api, "GET", "/v1/snapshots", Value::Null).await;
+    assert_eq!(list["snapshots"][0]["shipped"], true);
+    let (path, mut changed) = kronik_sched::snapshots::list(dir.path(), "main")
+        .pop()
+        .unwrap();
+    changed.files[0].blake3 = blake3::hash(b"replacement").to_string();
+    std::fs::write(
+        path.join("manifest.json"),
+        serde_json::to_vec(&changed).unwrap(),
+    )
+    .unwrap();
+    let (_, list) = call(&api, "GET", "/v1/snapshots", Value::Null).await;
+    assert_eq!(list["snapshots"][0]["shipped"], false);
 
     // The integrity hashes: the state hash equals the snapshot's at its
     // LSN; the snapshot marker and the `snapshot.create` AuditEvent (M28)

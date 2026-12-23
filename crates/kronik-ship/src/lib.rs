@@ -768,6 +768,9 @@ pub struct ShipState {
     /// The active segment's start and the size of its last uploaded prefix.
     pub active: Option<(Lsn, u64)>,
     pub snapshots: BTreeSet<Lsn>,
+    /// BLAKE3 of the published manifest, including every file's path, size and digest.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    snapshot_manifests_v1: BTreeMap<Lsn, String>,
     pub code: BTreeSet<String>,
     /// Wall time of the last uploaded keystore backup, by the shipper's
     /// clock; its name can be larger (see [`ship_keystore`]).
@@ -801,6 +804,18 @@ impl ShipState {
                 error.column()
             ))
         })
+    }
+
+    pub fn snapshot_shipped(&self, m: &Manifest) -> bool {
+        manifest_hash(m).is_ok_and(|hash| self.has_manifest(m.lsn, hash))
+    }
+
+    fn has_manifest(&self, lsn: Lsn, hash: blake3::Hash) -> bool {
+        self.snapshots.contains(&lsn)
+            && self
+                .snapshot_manifests_v1
+                .get(&lsn)
+                .is_some_and(|saved| hash.to_hex().as_str() == saved)
     }
 
     /// The LSN through which the bucket has the log's closed segments: the
@@ -1163,6 +1178,58 @@ async fn put_compressed(
     Ok(size)
 }
 
+fn manifest_hash(m: &Manifest) -> std::io::Result<blake3::Hash> {
+    let mut hash = blake3::Hasher::new();
+    serde_json::to_writer_pretty(&mut hash, m)?;
+    Ok(hash.finalize())
+}
+
+async fn publish_snapshot(
+    env: &Env,
+    remote: &Remote,
+    base: &str,
+    dir: &Path,
+    m: &Manifest,
+    paths: impl IntoIterator<Item = PathBuf>,
+    report: &mut ShipReport,
+) -> Result<(), ShipError> {
+    for (f, path) in m.files.iter().zip(paths) {
+        let rel = format!("{base}/{}.zst", f.path);
+        report.bytes += put_compressed(env, remote, &rel, path, Some(f.clone())).await?;
+        report.objects += 1;
+    }
+    let manifest = std::fs::read(dir.join("manifest.json"))?;
+    if serde_json::from_slice::<Manifest>(&manifest).map_err(std::io::Error::from)? != *m {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("snapshot {} manifest changed during shipping", m.lsn),
+        )
+        .into());
+    }
+    report.bytes += manifest.len() as u64;
+    report.objects += 1;
+    remote.put(&format!("{base}/manifest.json"), manifest).await
+}
+
+impl Remote {
+    async fn remove_obsolete_files(&self, base: &str, m: &Manifest) -> Result<(), ShipError> {
+        let mut keep = BTreeSet::from([self.key(&format!("{base}/manifest.json"))]);
+        for file in &m.files {
+            keep.insert(self.key(&format!("{base}/{}.zst", file.path)));
+        }
+        self.visit_objects(base, |key, _| {
+            let obsolete = (!keep.contains(key)).then(|| key.clone());
+            async move {
+                if let Some(key) = obsolete {
+                    self.delete_key(key).await?;
+                }
+                Ok(())
+            }
+        })
+        .await
+    }
+}
+
 /// Uploads components and blobs before the segments and snapshots that
 /// reference them, including deployments made after the `code/` listing.
 /// Ships closed segments once, the active segment when it grew (so an idle
@@ -1190,7 +1257,8 @@ pub async fn ship_once(
 /// upload, `blob-deleted` after a blob's object is deleted and before its
 /// record goes, `segment-read` before a segment file is read, `segment`
 /// after each segment upload, `snapshot` after each snapshot upload,
-/// `snapshot-manifest-delete` after a pruned snapshot's manifest delete,
+/// `snapshot-manifest-delete` after withdrawing a replaced or pruned manifest,
+/// `snapshot-published` before cleaning up a replacement,
 /// `snapshot-delete` and `segment-delete` after each remote deletion,
 /// `blob-delete` before the remote blobs gone locally are deleted. Tests
 /// stop a round anywhere with it (M26 §8).
@@ -1341,18 +1409,26 @@ async fn ship_round(
     }
     let local = local?;
     let mut roots = BTreeSet::new();
+    let mut covered = false;
     for (dir, m) in &local {
         let ids = snapshot_roots(dir, m)?;
         roots.extend(ids.iter().copied());
-        if state.snapshots.contains(&m.lsn) {
+        let covers = m.lsn >= first.saturating_sub(1);
+        let hash = manifest_hash(m)?;
+        if state.has_manifest(m.lsn, hash) {
+            covered |= covers;
             continue;
         }
-        let Ok(paths) = names::snapshot_destinations(dir, &m.files) else {
-            tracing::warn!(
-                lsn = m.lsn,
-                "snapshot manifest names unusable files; not shipped"
-            );
-            continue;
+        let paths = match names::snapshot_destinations(dir, &m.files) {
+            Ok(paths) => paths,
+            Err(error) if state.snapshots.contains(&m.lsn) => return Err(error),
+            Err(_) => {
+                tracing::warn!(
+                    lsn = m.lsn,
+                    "snapshot manifest names unusable files; not shipped"
+                );
+                continue;
+            }
         };
         let code = blocking_ship(env, "ship-snapshot-code", {
             let dir = dir.clone();
@@ -1367,35 +1443,53 @@ async fn ship_round(
         // The blobs its state roots go first (step 1).
         round.ship(remote, ids, &mut report, fault).await?;
         let base = format!("{branch}/snapshots/{:020}", m.lsn);
-        for (f, path) in m.files.iter().zip(paths) {
-            let rel = format!("{base}/{}.zst", f.path);
-            report.bytes += put_compressed(env, remote, &rel, path, Some(f.clone())).await?;
-            report.objects += 1;
+        let (files, dirs) = remote.list(&base).await?;
+        let published = files.iter().any(|name| name == "manifest.json");
+        let pending = format!("{base}/.replacement");
+        let marker = format!("{base}/manifest.json");
+        let matches = published
+            && state.snapshots.contains(&m.lsn)
+            && !state.snapshot_manifests_v1.contains_key(&m.lsn)
+            && blake3::hash(&remote.get_bounded(&marker, MANIFEST_MAX_BYTES).await?) == hash;
+        if state.snapshot_manifests_v1.remove(&m.lsn).is_some() {
+            state.save(data)?;
         }
-        let manifest = std::fs::read(dir.join("manifest.json"))?;
-        if serde_json::from_slice::<Manifest>(&manifest).map_err(std::io::Error::from)? != *m {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("snapshot {} manifest changed during shipping", m.lsn),
-            )
-            .into());
+        if !matches {
+            if published {
+                remote
+                    .delete_object(&format!("{pending}/manifest.json"))
+                    .await?;
+                publish_snapshot(
+                    env,
+                    remote,
+                    &pending,
+                    dir,
+                    m,
+                    paths.iter().cloned(),
+                    &mut report,
+                )
+                .await?;
+                remote.delete_object(&marker).await?;
+                fault("snapshot-manifest-delete")?;
+            }
+            publish_snapshot(env, remote, &base, dir, m, paths, &mut report).await?;
         }
-        report.bytes += manifest.len() as u64;
-        report.objects += 1;
-        remote
-            .put(&format!("{base}/manifest.json"), manifest)
-            .await?;
+        if !files.is_empty() || !dirs.is_empty() {
+            fault("snapshot-published")?;
+            remote
+                .delete_object(&format!("{pending}/manifest.json"))
+                .await?;
+            remote.remove_obsolete_files(&base, m).await?;
+        }
         state.snapshots.insert(m.lsn);
+        state.snapshot_manifests_v1.insert(m.lsn, hash.to_string());
         state.save(data)?;
         fault("snapshot")?;
+        covered |= covers;
     }
     let kept: BTreeSet<Lsn> = local.iter().map(|(_, m)| m.lsn).collect();
     let pruned: Vec<Lsn> = state.snapshots.difference(&kept).copied().collect();
-    if (!pruned.is_empty() || state.segments.first().is_some_and(|&s| s < first))
-        && !kept
-            .range(first.saturating_sub(1)..)
-            .any(|lsn| state.snapshots.contains(lsn))
-    {
+    if !covered && (!pruned.is_empty() || state.segments.first().is_some_and(|&s| s < first)) {
         return Err(std::io::Error::other(format!(
             "no published snapshot covers retention up to the log starting at lsn {first}"
         ))
@@ -1406,6 +1500,12 @@ async fn ship_round(
         // gone already (a lifecycle rule, a round that stopped here) is the
         // state wanted.
         let base = format!("{branch}/snapshots/{lsn:020}");
+        if state.snapshot_manifests_v1.remove(&lsn).is_some() {
+            state.save(data)?;
+        }
+        remote
+            .delete_object(&format!("{base}/.replacement/manifest.json"))
+            .await?;
         remote
             .delete_object(&format!("{base}/manifest.json"))
             .await?;
@@ -1438,7 +1538,11 @@ async fn ship_round(
             continue;
         }
         let base = format!("{snapshots}/{dir}");
-        if !remote.exists(&format!("{base}/manifest.json")).await? {
+        if !remote.exists(&format!("{base}/manifest.json")).await?
+            && !remote
+                .exists(&format!("{base}/.replacement/manifest.json"))
+                .await?
+        {
             remote.delete_snapshot_files(env, &base).await?;
             report.deleted += 1;
         }
@@ -2445,7 +2549,7 @@ async fn stage_after_keys(
     // 2. Only now do we know which snapshot directories the log reaches.
     let local = kronik_log::segment_starts(&log)?;
     let RestoreSnapshots {
-        newest: m,
+        newest: (base, m),
         older,
         skipped,
     } = restore_snapshots(remote, branch, &log, &local, through_lsn).await?;
@@ -2465,7 +2569,7 @@ async fn stage_after_keys(
     }
     // Staged as the whole snapshot tree that the install puts in place (#1630).
     let snap = stage.join("snapshots").join(format!("{:020}", m.lsn));
-    let listed = download_snapshot(remote, &snap, branch, &m).await?;
+    let listed = download_snapshot(remote, &snap, &base, &m).await?;
     if mode != KeystoreMode::Without && snap.join("secrets.db").exists() {
         // The snapshot holds a secret store, so the key is needed after all.
         match (&master, deferred) {
@@ -2521,9 +2625,9 @@ async fn stage_after_keys(
     // A rebase switch after the snapshot whose base is before it: the first
     // start rebuilds the shadow from a snapshot at or before that base
     // (docs/design/m13-rebase.md section 6).
-    if let Some(o) = &older {
+    if let Some((base, o)) = &older {
         let dir = stage.join("snapshots").join(format!("{:020}", o.lsn));
-        download_snapshot(remote, &dir, branch, o).await?;
+        download_snapshot(remote, &dir, base, o).await?;
     }
     // 4. Components: the ones the snapshot's deployments and the segments'
     //    deployments name, and no others (m6-storage §6 step 3). An object
@@ -3124,9 +3228,9 @@ fn install_staged(
 
 /// The snapshots to download and the LSNs to report as skipped (ADR 0146).
 struct RestoreSnapshots {
-    newest: Manifest,
+    newest: (String, Manifest),
     /// The newest snapshot at or before the base of a later rebase switch.
-    older: Option<Manifest>,
+    older: Option<(String, Manifest)>,
     skipped: Vec<Lsn>,
 }
 
@@ -3183,35 +3287,42 @@ async fn snapshot_manifest(
     remote: &Remote,
     branch: &str,
     lsn: Lsn,
-) -> Result<Option<Manifest>, ShipError> {
+) -> Result<Option<(String, Manifest)>, ShipError> {
     let dir = format!("{lsn:020}");
-    let rel = format!("{branch}/snapshots/{dir}/manifest.json");
-    let Some(bytes) = Bucket::Remote(remote).get(&rel, MANIFEST_MAX_BYTES).await? else {
-        return Ok(None);
+    let mut base = format!("{branch}/snapshots/{dir}");
+    let mut rel = format!("{base}/manifest.json");
+    let bucket = Bucket::Remote(remote);
+    let bytes = match bucket.get(&rel, MANIFEST_MAX_BYTES).await? {
+        Some(bytes) => bytes,
+        None => {
+            base.push_str("/.replacement");
+            rel = format!("{base}/manifest.json");
+            let Some(bytes) = bucket.get(&rel, MANIFEST_MAX_BYTES).await? else {
+                return Ok(None);
+            };
+            bytes
+        }
     };
     let m = serde_json::from_slice::<Manifest>(&bytes)
         .map_err(|e| ShipError::Restore(format!("the manifest of snapshot {dir}: {e}")))?;
-    // download_snapshot builds the file prefix from the manifest's LSN.
-    // It must lead back to the directory we read this manifest from.
     if m.lsn != lsn {
         return Err(ShipError::Damaged(format!(
             "{rel} declares lsn {} but its directory names lsn {lsn}",
             m.lsn
         )));
     }
-    Ok(Some(m))
+    Ok(Some((base, m)))
 }
 
 /// Downloads and checks one remote snapshot into `snap_dir`.
 async fn download_snapshot(
     remote: &Remote,
     snap_dir: &Path,
-    branch: &str,
+    base: &str,
     m: &Manifest,
 ) -> Result<Vec<kronik_blob::BlobId>, ShipError> {
     // Nothing is fetched or written for a manifest whose paths are unsound.
     let destinations = names::snapshot_destinations(snap_dir, &m.files)?;
-    let base = format!("{branch}/snapshots/{:020}", m.lsn);
     for (f, dest) in m.files.iter().zip(&destinations) {
         let rel = format!("{base}/{}.zst", f.path);
         if let Some(p) = dest.parent() {
