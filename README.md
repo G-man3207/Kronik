@@ -64,7 +64,7 @@ a reviewer signs in with OIDC to read a diff and approve it.
 On Linux (x86_64 or aarch64), the latest release:
 
 ```sh
-curl -fsSL https://github.com/G-man3207/Kronik/releases/download/v0.7.0/install.sh | sh
+curl -fsSL https://github.com/G-man3207/Kronik/releases/download/v0.7.1/install.sh | sh
 kronik doctor
 ```
 
@@ -120,20 +120,23 @@ those paths. `scripts/ci.sh book` builds an mdBook from `docs/`.
 
 ## Status
 
-The latest release is **v0.7.0** (22 December 2026,
-[release notes](https://github.com/G-man3207/Kronik/releases/tag/v0.7.0)),
-"Controllable from outside". The maintainers accepted fleet control (M29),
-the event stream with signed webhooks (M30) and the cluster (M16) on three
-VPSs. v0.6.0 brought the admin web interface, accepted on a single node.
-Earlier attested releases are **v0.6.5**, **v0.6.1**, **v0.6.0**,
+The latest release is **v0.7.1** (23 December 2026,
+[release notes](https://github.com/G-man3207/Kronik/releases/tag/v0.7.1)).
+It fixes cluster shutdown, replay and backups. Read
+[Upgrading from v0.7.0](docs/guides/operations.md#upgrading-from-v070)
+before switching, especially if you use SQL or WebSockets.
+The maintainers accepted fleet control (M29), the event stream with signed
+webhooks (M30) and the cluster (M16) on three VPSs in v0.7.0. v0.6.0
+brought the admin web interface, accepted on a single node.
+Earlier attested releases are **v0.7.0**, **v0.6.5**, **v0.6.1**, **v0.6.0**,
 **v0.5.0**, **v0.4.1** and **v0.4.0**. The historical **v0.3.0** and
 **v0.1.0** remain unsigned, and current consumers refuse their unsigned
-artifacts. `v0.7.0` ships static musl binaries for x86_64 and aarch64 with
+artifacts. `v0.7.1` ships static musl binaries for x86_64 and aarch64 with
 `install.sh`, checksums, CycloneDX SBOMs and two-build byte-equality
 evidence.
 
 `main` is the unreleased `0.8.0-dev` line. The [changelog](CHANGELOG.md)
-lists what changed since `v0.7.0`. As of `v0.7.0`, 168 of the 196 criteria
+lists what changed since `v0.7.1`. As of `v0.7.0`, 168 of the 196 criteria
 in the [build brief](https://github.com/G-man3207/Kronik/wiki/Build-Brief)
 are implemented. The
 [compliance audit](https://github.com/G-man3207/Kronik/wiki/Compliance-audit)

@@ -13,8 +13,11 @@ test('warm builds and test hosts follow inherited settings and shared modules', 
   const examples = resolve(sdk, '../../examples');
   const dir = join(root, 'counter-ts');
   mkdirSync(join(dir, 'src'), { recursive: true });
-  mkdirSync(join(dir, 'node_modules/@kronik'), { recursive: true });
-  symlinkSync(sdk, join(dir, 'node_modules/@kronik/sdk'), 'dir');
+  const installed = join(dir, 'node_modules/@kronik/sdk');
+  mkdirSync(installed, { recursive: true });
+  for (const name of ['package.json', 'src', 'testkit', 'types', 'wit']) {
+    symlinkSync(join(sdk, name), join(installed, name));
+  }
   symlinkSync(join(sdk, 'node_modules'), join(root, 'node_modules'), 'dir');
   for (const file of ['package.json', 'tsconfig.json', 'src/counter.ts']) {
     copyFileSync(join(examples, 'counter-ts', file), join(dir, file));

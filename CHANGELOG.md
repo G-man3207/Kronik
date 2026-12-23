@@ -6,6 +6,9 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **GitHub Action.** The example workflows now pin v0.7.1. Update the
+  Action commit, `KRONIK_BASE_URL` and `KRONIK_VERSION` together.
+
 - **Rollback by replay across shards (#1071).** Review one diff covering
   every shard, approve it and promote to restore the previous code and its
   replayed state at one epoch. If a switch loses its reply, check the
@@ -18,6 +21,27 @@ until the v1.0 compatibility promise takes effect.
   original shard count. A pending message may have caused an unsafe
   request in lost history; recovery reports an unknown outcome rather
   than risk sending it twice.
+
+## v0.7.1 — 2026-12-23
+
+This patch release fixes cluster shutdown, replay, backups and the admin
+UI on the v0.7 line. Log format v1 and WIT `kronik:actor@0.1.1` are
+unchanged. API `/v1` adds no operations. It gains the optional `gateway_url`
+in health responses, the `Kronik-Resend-Outcome` error header and the
+`WEBSOCKET_ORIGIN_REFUSED` error code. Credential headers are now redacted
+even for callers with `pii:read`.
+
+The engine is `kronik-0.7.1+wasmtime-50.0.5`. Before starting it on
+v0.7.0 data, back up the data and run `kronik upgrade check` with the new
+binary. Check WebSocket origins, policy limits and the SQL file migration
+before upgrading, including before a cluster roll
+([Upgrading from v0.7.0](docs/guides/operations.md#upgrading-from-v070)).
+
+- **SQL actors get distinct database files (#2606).** The first start
+  checkpoints and renames databases using the full actor hash. If two
+  actors already share a file, startup stops rather than give either one
+  the other's rows. To go back to v0.7.0 after conversion, restore a
+  pre-upgrade backup.
 
 - **Shipping checks snapshot files before publishing the manifest
   (#2608).** A truncated or corrupt file now stops the upload before
@@ -130,6 +154,9 @@ until the v1.0 compatibility promise takes effect.
   while the node starts, no longer logs `fatal storage failure; the daemon
   must restart` or `a start step failed after a storage failure` while it
   goes on as a follower. A node logs why it stopped once.
+  At INFO, `a start step stopped: its log's leadership went` in v0.7.0
+  becomes `a start step failed: the node stopped`. A dropped log writer
+  logs `the node stops: its log writer was shut down` at INFO.
 
 - **A failed view load no longer hides a background action in the admin UI
   (#2616).** If you refresh or switch views while an approval, promotion or

@@ -4641,6 +4641,27 @@ v0.3.0 or older](#upgrading-from-v030-or-older)). A restore from a bucket that
 an older binary shipped also needs the check before the restored directory's
 first start.
 
+### Upgrading from v0.7.0
+
+Wasmtime stays at 50.0.5 but the engine changes to
+`kronik-0.7.1+wasmtime-50.0.5`. Follow the [single-node
+procedure](#single-node) or, for a cluster, use
+[`kronik upgrade roll`](#cluster-members). Before either:
+
+- Keep a backup from before the first start. The [SQL file
+  migration](#sql-actor-files-from-v070-and-earlier) is automatic and
+  v0.7.0 cannot read the new names. Do not rely on switching binaries
+  back after conversion. For a cluster, keep copies of **every member**:
+  in v0.7.0 and v0.7.1 the bucket covers only shard 0.
+- Check that `[retention] snapshot_interval` is positive and `[gateway]
+  idempotency_header` is a valid HTTP header name. Invalid settings now
+  stop startup. Replace policies larger than 64 KiB or with more than
+  64 rules and guards combined before upgrading.
+- If browsers open WebSockets from a different host or port, list the
+  trusted page origins in `[gateway] websocket_origins` on the new
+  version. A reverse proxy should preserve the original `Host` and
+  `Origin`. See [WebSocket security](security.md#websocket-and-sse-connections).
+
 ### SQL actor files from v0.7.0 and earlier
 
 The first start automatically moves each SQL actor's database to a file

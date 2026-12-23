@@ -341,7 +341,11 @@ fn skipped_hold_operations_diverge_before_any_later_read() {
     let start = p.settle();
     for (op, reply) in [("retain", "retained"), ("release", "released")] {
         let at = p.settle();
-        let turn = ingress(&p, http(op, "", pb::body::Value::Blob(blob.clone())));
+        let turn = p.ingress(
+            ActorRef::parse("media/a").unwrap(),
+            http(op, "", pb::body::Value::Blob(blob.clone())),
+            blob.subject.as_deref(),
+        );
         assert_eq!(answer(&turn), reply);
         p.settle();
 
