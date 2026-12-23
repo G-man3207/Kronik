@@ -16,7 +16,7 @@ use kronik_core::env::Env;
 use kronik_core::env::test_fs::{FsCall, Then, hooked};
 use kronik_log::{encode_entry, segment_header, segment_name};
 use kronik_proto::{Record, log::v1 as pb};
-use kronik_sched::{NodeConfig, start_local};
+use kronik_sched::{Node, NodeConfig, start_local};
 use serde_json::{Value, json};
 
 /// The turns of `counter/a` in each segment, ...
@@ -83,6 +83,7 @@ fn start_of(path: &Path) -> u64 {
 
 struct Site {
     api: Api,
+    node: Arc<Node>,
     /// The opens, lengths and reads of segment files.
     calls: Arc<Mutex<Vec<FsCall>>>,
     _data: tempfile::TempDir,
@@ -90,13 +91,17 @@ struct Site {
 
 /// A node over [`TURNS`] turns of `counter/a`, [`PER_SEGMENT`] a segment.
 async fn site() -> Site {
+    site_with(turn).await
+}
+
+async fn site_with(record: impl Fn(u64) -> Record) -> Site {
     let data = tempfile::tempdir().unwrap();
     let log = data.path().join("branches/main/log");
     std::fs::create_dir_all(&log).unwrap();
     for first in (1..=TURNS).step_by(PER_SEGMENT as usize) {
         let mut image = segment_header("main", first);
         for lsn in first..first + PER_SEGMENT {
-            encode_entry(lsn, &turn(lsn), &mut image);
+            encode_entry(lsn, &record(lsn), &mut image);
         }
         std::fs::write(log.join(segment_name(first)), image).unwrap();
     }
@@ -117,7 +122,8 @@ async fn site() -> Site {
         .await
         .unwrap();
     Site {
-        api: Api::new(node),
+        api: Api::new(node.clone()),
+        node,
         calls,
         _data: data,
     }
@@ -169,6 +175,71 @@ async fn a_history_page_opens_each_segment_once() {
     assert_eq!(lsns, (TURNS - 99..=TURNS).rev().collect::<Vec<_>>());
     assert_eq!(page["next"], TURNS - 99);
     assert_each_segment_once(&calls, &lsns, lsns.len());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_page_opens_each_segment_once_even_with_interleaved_ids() {
+    use pb::connection_input::Event;
+
+    let openings = [61, 1, 62, 2, 121];
+    let site = site_with(|lsn| {
+        let mut record = turn(lsn);
+        let t = record.turn_mut().unwrap();
+        t.logical_time_ms = lsn * 10;
+        let Some(id) = openings.iter().position(|&at| lsn == at || lsn == at + 180) else {
+            return record;
+        };
+        let event = if lsn == openings[id] {
+            t.outcome.as_mut().unwrap().output =
+                Some(pb::outcome::Output::Accept(pb::ConnectionAccept::default()));
+            let body = pb::body::Value::Inline(pb::Sealable::new_plain(None, b""));
+            Event::Open(pb::ConnectionOpen {
+                request: Some(pb::HttpInput {
+                    method: "GET".into(),
+                    body: Some(pb::Body { value: Some(body) }),
+                    ..Default::default()
+                }),
+            })
+        } else {
+            Event::Close(pb::ConnectionClose {
+                cause: pb::CloseCause::Client as i32,
+                code: 1000,
+                frames_written_known: true,
+                ..Default::default()
+            })
+        };
+        t.input = Some(pb::Input {
+            kind: Some(pb::input::Kind::Connection(pb::ConnectionInput {
+                connection: format!("c-{id:032x}"),
+                protocol: pb::ConnectionProtocol::Websocket as i32,
+                event: Some(event),
+                ..Default::default()
+            })),
+        });
+        record
+    })
+    .await;
+
+    let path = "/v1/connections?state=closed&limit=4";
+    let (page, calls) = site.get(path).await;
+    assert_each_segment_once(&calls, &openings[..4], 4);
+    assert_eq!(page["next"], format!("c-{:032x}", 3));
+    for (id, &lsn) in openings[..4].iter().enumerate() {
+        let row = &page["connections"][id];
+        assert_eq!(row["id"], format!("c-{id:032x}"));
+        assert_eq!(row["opened"]["turn_id"], format!("main:{lsn}"));
+        assert_eq!(row["opened"]["logical_time_ms"], lsn * 10);
+    }
+
+    site.node.store().db().compact(61, 0).unwrap();
+    let (page, calls) = site.get(path).await;
+    assert_each_segment_once(&calls, &[61, 62], 2);
+    assert_eq!(page["connections"].as_array().unwrap().len(), 4);
+    assert_eq!(
+        page["connections"][1]["opened"]["logical_time_ms"],
+        Value::Null
+    );
+    assert_eq!(page["connections"][2]["opened"]["logical_time_ms"], 620);
 }
 
 /// No turn is the connection's, so the scan reads its 5,000 turns, 25

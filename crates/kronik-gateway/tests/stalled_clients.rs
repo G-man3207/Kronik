@@ -164,7 +164,7 @@ async fn an_open_whose_client_left_is_abandoned() {
     assert!(futures_util::poll!(open.as_mut()).is_pending());
     drop(open);
     let conn = loop {
-        if let Some(row) = node
+        if let Some((row, _)) = node
             .store()
             .db()
             .connections(None, kronik_store::db::ConnectionState::All, "", 10)

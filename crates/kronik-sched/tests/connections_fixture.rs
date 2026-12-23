@@ -268,13 +268,13 @@ fn the_m24_connections_fixture_reads_applies_and_rebuilds() {
         .connections(None, kronik_store::db::ConnectionState::Closed, "", 10)
         .unwrap();
     assert_eq!(rows.len(), 2);
-    let ada = rows
+    let (ada, _) = rows
         .iter()
-        .find(|r| r.cause == Some(pb::CloseCause::Restart as i32))
+        .find(|(r, _)| r.cause == Some(pb::CloseCause::Restart as i32))
         .unwrap();
-    let bob = rows
+    let (bob, _) = rows
         .iter()
-        .find(|r| r.cause == Some(pb::CloseCause::Actor as i32))
+        .find(|(r, _)| r.cause == Some(pb::CloseCause::Actor as i32))
         .unwrap();
     assert_eq!(ada.subject.as_deref(), Some("user:ada"));
     assert_eq!(bob.code, Some(1000));

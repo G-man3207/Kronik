@@ -4,6 +4,7 @@
 //! and the queries over them.
 
 use kronik_core::ids::Lsn;
+use kronik_log::Position;
 use kronik_proto::log::v1 as pb;
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -99,7 +100,8 @@ impl ConnectionState {
         };
         let key = if key.is_some() { " AND key = ?3" } else { "" };
         format!(
-            "SELECT {CONNECTION_COLUMNS} FROM {source} \
+            "SELECT {CONNECTION_COLUMNS}, segment, offset FROM {source} \
+             LEFT JOIN (SELECT lsn, segment, offset FROM turn_index) ON lsn = opened_lsn \
              WHERE id > ?1{kind}{key} ORDER BY id LIMIT ?4"
         )
     }
@@ -335,19 +337,28 @@ impl StateDb {
     /// Connections in id order after `after` (empty: from the start), at
     /// most `limit`: those of one owner or one kind when given, and live
     /// ones, closed ones (until retention's base passes their close) or
-    /// all.
+    /// all. The opening turn's position is absent after retention removes it.
     pub fn connections(
         &self,
         owner: Option<(&str, Option<&str>)>,
         state: ConnectionState,
         after: &str,
         limit: usize,
-    ) -> Result<Vec<ConnectionRow>, StoreError> {
+    ) -> Result<Vec<(ConnectionRow, Option<Position>)>, StoreError> {
         let (kind, key) = owner.unwrap_or_default();
         let mut st = self.conn.prepare_cached(&state.list_sql(kind, key))?;
         let rows = st.query_map(
             params![after, kind, key, i64::try_from(limit).unwrap_or(i64::MAX)],
-            connection_row,
+            |r| {
+                let pos = match r.get::<_, Option<i64>>(15)? {
+                    Some(segment) => Some(Position {
+                        segment: segment as u64,
+                        offset: r.get::<_, i64>(16)? as u64,
+                    }),
+                    None => None,
+                };
+                Ok((connection_row(r)?, pos))
+            },
         )?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
