@@ -257,6 +257,50 @@ fn damaged(result: Result<RestoreReport, ShipError>, what: &str) -> String {
     }
 }
 
+fn restore_refuses_dot_branches_before_touching_the_destination(flow: Flow) {
+    let bucket = tempdir("names-bucket-");
+    let remote = Remote::open(&format!("file://{}", bucket.path().display()), None).unwrap();
+    let dst = tempdir("names-dst-");
+    let data = dst.path();
+    for name in ["branches/log", "branches/sql", "log", "sql", ".restore"] {
+        let dir = data.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("keep"), name).unwrap();
+    }
+    let before = tree(data);
+    let rt = rt();
+    let env = Env::real(rt.handle().clone());
+    let keys = Default::default();
+    let mode = KeystoreMode::Require;
+    for branch in [".", ".."] {
+        let result = match flow {
+            Flow::Whole => rt.block_on(restore(
+                &remote,
+                data,
+                branch,
+                true,
+                &env,
+                &keys,
+                mode,
+                false,
+                &|_| Ok(()),
+            )),
+            Flow::Split => rt.block_on(async {
+                let lock = kronik_privacy::key_source::lock_data(data)?;
+                let phase = kronik_ship::root_phase(&remote, data, &env, &keys, mode).await?;
+                kronik_ship::restore_as_owner(&remote, data, branch, true, &env, phase, &lock).await
+            }),
+        };
+        assert_eq!(
+            tree(data),
+            before,
+            "restore changed the data for {branch:?}"
+        );
+        let error = refusal(result, branch);
+        assert!(error.contains("not a branch name"), "{error}");
+    }
+}
+
 /// A stray prefix cannot stop a restore or appear as a skipped snapshot.
 fn restore_ignores_non_snapshot_prefixes(flow: Flow) {
     let shipped = shipped(flow);
@@ -1120,6 +1164,7 @@ macro_rules! in_both_flows {
 }
 
 in_both_flows!(
+    restore_refuses_dot_branches_before_touching_the_destination,
     restore_ignores_non_snapshot_prefixes,
     a_stray_manifest_cannot_choose_the_snapshot_files,
     a_snapshot_manifest_must_match_its_directory,

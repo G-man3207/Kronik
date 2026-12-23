@@ -352,6 +352,22 @@ fn dry_run_args(url: &str, data: &Path) -> RestoreArgs {
     }
 }
 
+#[test]
+fn invalid_branches_are_refused_before_opening_the_bucket_even_on_a_dry_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = format!("file://{}/missing", dir.path().display());
+    for branch in [".", "..", "", "a/b", "a\0b"] {
+        for dry_run in [false, true] {
+            let mut args = dry_run_args(&missing, dir.path());
+            args.branch = branch.into();
+            args.dry_run = dry_run;
+            let err = execute(args).unwrap_err();
+            assert_eq!(err.code, ErrorCode::BadRequest, "{err:?}");
+            assert!(err.message.contains("--branch"), "{err:?}");
+        }
+    }
+}
+
 /// A dry run creates nothing: a `file://` directory that does not exist is
 /// refused and still does not exist afterwards, whether it is opened by path
 /// or, as root against another user's directory, by descriptor. The

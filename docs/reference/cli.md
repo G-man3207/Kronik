@@ -457,6 +457,11 @@ the number of records `trimmed`. A missing shard or unverifiable cut
 fails the command. Cluster recovery requires empty storage, `main`, and
 no overrides to force replacement or allow missing dependencies.
 
+`--branch` defaults to `main`. Give a single directory name, not a path,
+`.` or `..`. Restore rejects an invalid name with `BAD_REQUEST` before
+opening the bucket or changing the data directory, even with `--force`
+or `--dry-run`.
+
 For a single shard, the command downloads the newest snapshot the bucket's log reaches, every
 remote segment and the deployed components, checks the snapshot against
 its manifest, and installs it. `kronik serve` then applies the log from

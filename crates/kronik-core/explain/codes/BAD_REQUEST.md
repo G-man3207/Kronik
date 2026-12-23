@@ -22,6 +22,8 @@ If `kronik fleet enroll` cannot read or create the local client key, check `<dat
 
 `kronik cluster join` refuses an address that still belongs to a member. For a lost or rolled-back disk, fence that member and run `kronik cluster leave --lost <MEMBER_ID> --reason <REASON>` on shard 0's leader first. Do not restart the old disk. Join from an empty directory for a fresh id.
 
+For `kronik restore --branch`, give a single directory name or omit `--branch` to restore `main`. Restore refuses empty names, `.` and `..`, and names containing `/` or a NUL byte.
+
 If `kronik restore` reports that a shard's published position predates an erasure, its active segment reached the bucket before the new shard head. Do not remove the erasure or edit the head. Let the leader finish shipping or use a complete backup that includes the erasure. Check it with `restore --dry-run`.
 
 The message names the field or value that is wrong. Fix it and send the request again, or start the daemon again; the same input always gives the same error.
