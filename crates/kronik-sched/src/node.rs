@@ -1,6 +1,6 @@
 //! The node: one branch of one daemon.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -103,6 +103,18 @@ fn dead_letter_gone(lsn: Lsn) -> ApiError {
         ErrorCode::DeadLetterNotFound,
         format!("dead letter {lsn} is gone: a rollback via replay switched main's state"),
     )
+}
+
+/// Only local rows need queue entries. A remote destination needs one wakeup.
+fn local_mailbox(config: &NodeConfig, to: &ActorRef, remote: &mut BTreeSet<u32>) -> bool {
+    if let Some(cluster) = &config.cluster {
+        let shard = cluster.link.shard_of(to);
+        if shard != config.shard {
+            remote.insert(shard);
+            return false;
+        }
+    }
+    true
 }
 
 fn overdue_for_mailbox(wheel: &Wheel, mailbox: &[MailboxEntry], now: u64) -> Overdue {
@@ -434,13 +446,19 @@ struct Rerun {
     recorded: Vec<pb::EffectRecord>,
 }
 
+#[derive(Clone, Copy)]
+enum ActorHold {
+    Restart,
+    /// No TurnBegin: a rebase replaces the blocked message or timer.
+    Delivery,
+}
+
 #[derive(Default)]
 struct Slot {
     queue: VecDeque<Queued>,
     running: bool,
-    /// A job ended without a terminal record. Later inputs stay queued
-    /// until this process stops (#1235).
-    held: bool,
+    /// A job ended without a terminal record. Later inputs stay queued (#1235).
+    held: Option<ActorHold>,
 }
 
 /// A turn result several callers can wait for (ingress dedup).
@@ -729,6 +747,8 @@ pub struct Node {
     closing: Mutex<HashSet<String>>,
     /// Messages on their way to other shards (M16).
     outboxes: cluster::Outboxes,
+    /// A cluster rebase excludes delivery admission and receipt commits.
+    pub(crate) delivery_gate: Arc<tokio::sync::RwLock<()>>,
     /// How often retention compacted the index rows (`db.compact`).
     pub(crate) db_compactions: std::sync::atomic::AtomicU64,
     me: Weak<Node>,
@@ -1093,7 +1113,7 @@ impl Node {
             store.refill_subject_indexes()?;
         }
 
-        let mut remote_mailboxes = std::collections::BTreeSet::new();
+        let mut remote_mailboxes = BTreeSet::new();
         let mut pending = 0usize;
         let (hwm, epoch, kind_rows, mailbox, config_records, open_turns, erasures) = {
             let db = store.db();
@@ -1103,14 +1123,7 @@ impl Node {
                 db.kinds()?,
                 db.mailbox_entries(|to| {
                     pending += 1;
-                    if let Some(cluster) = &config.cluster {
-                        let shard = cluster.link.shard_of(to);
-                        if shard != config.shard {
-                            remote_mailboxes.insert(shard);
-                            return false;
-                        }
-                    }
-                    true
+                    local_mailbox(&config, to, &mut remote_mailboxes)
                 })?,
                 db.config_records()?,
                 db.open_turns()?,
@@ -1215,6 +1228,7 @@ impl Node {
                 ),
             }
         }
+        let outboxes = cluster::Outboxes::new(store.db().rebase_epoch()?);
         let node = Arc::new_cyclic(|me| Node {
             permits: match &config.cluster {
                 Some(c) => c.permits.clone(),
@@ -1273,13 +1287,16 @@ impl Node {
             hub: crate::connections::Hub::new(env.clone(), config.connections.clone()),
             edge: cluster::edge(&config),
             closing: Mutex::default(),
-            outboxes: cluster::Outboxes::default(),
+            outboxes,
+            delivery_gate: Arc::default(),
             me: me.clone(),
             segment_rewritten: Mutex::new(None),
             segments_rewritten: AtomicU64::new(0),
             foreign: config.foreign.0.clone(),
             cfg: config,
         });
+        node.recover_rebase_fence()
+            .map_err(|e| StartError::Corrupt(e.to_string()))?;
         native_execution
             .bind_node(Arc::downgrade(&node))
             .map_err(|error| StartError::Corrupt(error.to_string()))?;
@@ -1504,12 +1521,7 @@ impl Node {
                 .scan_timer_deadlines(|actor, id, due_ms| w.add(actor, id, due_ms, now))
         }
         .map_err(|e| node.start_failure(e.into()))?;
-        if let Some(cluster) = &node.cfg.cluster {
-            node.wake_call_recovery();
-            for shard in remote_mailboxes {
-                node.wake_outbox(cluster.link.clone(), shard);
-            }
-        }
+        node.start_outboxes(remote_mailboxes);
         let mut overdue = overdue_for_mailbox(&lock(&node.wheel), &mailbox, now.logical_ms);
         for row in mailbox {
             if rerun_messages.contains(&row.message_id) {
@@ -1826,6 +1838,7 @@ impl Node {
             .flat_map(|slot| slot.queue.drain(..))
             .collect();
         dropped.into_iter().for_each(Queued::refuse);
+        self.gate.changed.notify_waiters();
     }
 
     /// The node stopped, and the shard's next leader runs what did not begin
@@ -1950,14 +1963,15 @@ impl Node {
             return job.refuse();
         }
         let slot = actors.entry(actor.clone()).or_default();
+        let notify = self.rebase_blocked();
         let call = job.ready().is_some_and(Job::is_call);
         slot.queue.push_back(job);
-        if call {
+        if call || notify {
             // A drained worker runs callee turns.
             self.gate.changed.notify_waiters();
         }
         // Held: the head job has not committed, so nothing behind it starts.
-        if slot.held || slot.running {
+        if slot.held.is_some() || slot.running {
             return;
         }
         slot.running = true;
@@ -1965,12 +1979,11 @@ impl Node {
         self.env.spawn("actor", me.worker(actor));
     }
 
-    /// Parks `actor` until this process stops (#1235). The durable row (an
-    /// open turn, or a mailbox message) is what the next start runs first.
-    fn hold_actor(&self, actor: &ActorRef) {
+    /// The durable row (an open turn, mailbox message or timer) goes first.
+    fn hold_actor(&self, actor: &ActorRef, hold: ActorHold) {
         let mut actors = lock(&self.actors);
         let slot = actors.entry(actor.clone()).or_default();
-        slot.held = true;
+        slot.held = Some(hold);
         slot.running = false;
     }
 
@@ -2001,7 +2014,26 @@ impl Node {
                     return;
                 };
                 // While drained only callee turns start (ADR 0018).
-                let pick = if drain.drained {
+                let pick = if let Some(fence) = &drain.rebase {
+                    if fence.reject {
+                        slot.queue.retain_mut(|queued| {
+                            let Queued::Ready(job) = queued else {
+                                return true;
+                            };
+                            if job.rerun.is_some() || job.reply.is_none() {
+                                return true;
+                            }
+                            if let Some(lsn) = job.resend_of() {
+                                lock(&self.resending).remove(&lsn);
+                            }
+                            if let Some(reply) = job.reply.take() {
+                                let _ = reply.send(Err(crate::rebase::undecided()));
+                            }
+                            false
+                        });
+                    }
+                    None
+                } else if drain.drained {
                     slot.queue
                         .iter()
                         .position(|q| q.ready().is_some_and(Job::is_call))
@@ -2036,7 +2068,7 @@ impl Node {
                 Queued::Ready(job) => (*job, None),
                 Queued::Timer(id, due_ms) => {
                     let Ok(permit) = self.permits.acquire().await else {
-                        self.hold_actor(&actor);
+                        self.hold_actor(&actor, ActorHold::Restart);
                         self.gate.turn_ended();
                         return;
                     };
@@ -2250,9 +2282,15 @@ impl Node {
             // A terminal record, including a failed turn, returns Ok. Any
             // error after TurnBegin leaves this input first at the next
             // start, even on its first attempt (#1235, #1430, #1746).
-            let hold = (result.is_err() && progress.begun)
-                || (matches!(&result, Err(e) if e.code == ErrorCode::BlobStoreFull)
-                    && (queued_message || timer.is_some()));
+            let hold = if result.is_err() && progress.begun {
+                Some(ActorHold::Restart)
+            } else if matches!(&result, Err(e) if e.code == ErrorCode::BlobStoreFull)
+                && (queued_message || timer.is_some())
+            {
+                Some(ActorHold::Delivery)
+            } else {
+                None
+            };
             if let Some(lsn) = resend {
                 lock(&self.resending).remove(&lsn);
             }
@@ -2262,8 +2300,8 @@ impl Node {
             if let Err(e) = &result {
                 tracing::warn!(actor = %actor, error = %e, "input not processed");
             }
-            if hold {
-                self.hold_actor(&actor);
+            if let Some(hold) = hold {
+                self.hold_actor(&actor, hold);
             } else if let Some((conn, counts)) = close
                 && result.is_err()
                 && self.fatal().is_none()
@@ -2274,7 +2312,7 @@ impl Node {
             }
             progress.answer(result);
             self.gate.turn_ended();
-            if hold {
+            if hold.is_some() {
                 return;
             }
         }
@@ -2664,7 +2702,8 @@ impl Node {
             .collect();
         let now = self.timer_now();
         let mut wheel = Wheel::default();
-        let (mailbox, gone_letters) = {
+        let mut remote = BTreeSet::new();
+        let (mailbox, gone_letters, epoch) = {
             let db = self.store.db();
             let mut gone = HashSet::new();
             for lsn in resends {
@@ -2674,13 +2713,17 @@ impl Node {
             }
             db.scan_timer_deadlines(|actor, id, due_ms| wheel.add(actor, id, due_ms, now))
                 .map_err(store_err)?;
-            (db.mailbox_entries(|_| true).map_err(store_err)?, gone)
+            let mailbox = db
+                .mailbox_entries(|to| local_mailbox(&self.cfg, to, &mut remote))
+                .map_err(store_err)?;
+            (mailbox, gone, db.rebase_epoch().map_err(store_err)?)
         };
         enum Restored {
             Timer((ActorRef, u64, u64)),
             Message(MailboxEntry),
         }
         let mut gone = Vec::new();
+        let mut parked = Vec::new();
         {
             let mut w = lock(&self.wheel);
             *w = wheel;
@@ -2708,11 +2751,23 @@ impl Node {
             // Root inputs to queue right after the item of `order` they follow.
             let mut behind: HashMap<usize, Vec<(ActorRef, Queued)>> = HashMap::new();
             for (actor, slot) in lock(&self.actors).iter_mut() {
+                if matches!(slot.held, Some(ActorHold::Delivery)) {
+                    slot.held = None;
+                    slot.running = true;
+                    parked.push(actor.clone());
+                }
                 // The last in `order` of the messages and timers ahead of this job.
                 let mut after = None;
                 for job in std::mem::take(&mut slot.queue) {
                     if let Some(key) = job.state_job() {
                         after = after.max(positions.get(&(actor, key)).copied());
+                        continue;
+                    }
+                    if let Some(job) = job.ready()
+                        && job.rerun.is_none()
+                        && (job.probe.is_some()
+                            || matches!(&job.input.kind, Some(pb::input::Kind::Message(m)) if m.remote_call))
+                    {
                         continue;
                     }
                     match job.ready().and_then(Job::resend_of) {
@@ -2736,6 +2791,9 @@ impl Node {
                 }
             }
         }
+        for actor in parked {
+            self.env.spawn("actor", self.arc()?.worker(actor));
+        }
         for (lsn, job) in gone {
             lock(&self.resending).remove(&lsn);
             if let Queued::Ready(job) = job
@@ -2744,6 +2802,8 @@ impl Node {
                 let _ = reply.send(Err(dead_letter_gone(lsn)));
             }
         }
+        self.outboxes.replace(epoch);
+        self.start_outboxes(remote);
         self.wheel_notify.notify_one();
         Ok(())
     }
@@ -2784,7 +2844,15 @@ impl Node {
                 },
                 _ => None,
             };
-            let lsn = node.commit_origin(record, origin).await?;
+            let lsn = match node.commit_origin(record, origin).await {
+                Ok(lsn) => lsn,
+                Err(e) => {
+                    if rebase && node.shard() == 0 && node.fatal().is_none() {
+                        node.release_rebase();
+                    }
+                    return Err(e);
+                }
+            };
             // The Deployment has its LSN: later turn appends are above it.
             drop(commit);
             if let Some(deployment) = deployment {
@@ -2803,6 +2871,7 @@ impl Node {
                 }
                 node.rebase.clear_live();
                 node.close_after_rebase(&kinds);
+                node.await_rebase_barrier(epoch);
             }
             drop(_held);
             drop(_gate);
@@ -4470,7 +4539,6 @@ impl Node {
             Record::TurnRecord(_) => Some(self.gate.commit().await),
             _ => None,
         };
-        self.sharded_refusal(&record)?;
         self.hold_turn_commit(&record).await;
         let lsn = match self.log.append(record).await {
             Ok(lsn) => lsn,
@@ -4538,7 +4606,6 @@ impl Node {
             Record::TurnRecord(_) => Some(self.gate.commit().await),
             _ => None,
         };
-        self.sharded_refusal(&record)?;
         self.hold_turn_commit(&record).await;
         let lsn = match self.log.append_authorized(record, authority).await {
             Ok(lsn) => lsn,
@@ -4623,7 +4690,6 @@ impl Node {
         match origin {
             OperationOrigin::Internal => self.append(record).await,
             OperationOrigin::Request(authority) => {
-                self.sharded_refusal(&record)?;
                 let record = self.seal_authorized(record, authority.clone()).await?;
                 match self.log.append_authorized(record, authority).await {
                     Ok(lsn) => Ok(lsn),
@@ -4816,7 +4882,6 @@ impl Node {
 
     /// Appends a record and resolves after its fsync (not its apply).
     pub(crate) async fn append(&self, mut record: Record) -> Result<Lsn, ApiError> {
-        self.sharded_refusal(&record)?;
         self.seal_granted(&mut record).await?;
         self.decodable(&record)?;
         self.log.append(record).await.map_err(|e| {

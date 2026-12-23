@@ -1174,7 +1174,15 @@ multi-shard replay and dry runs do not call the model.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `max_pause` | `"2s"` | `kronik rollback --by-replay` ([M13](../design/m13-rebase.md)): the longest the switch holds new requests, messages and timers while it waits for running turns and replays the last root inputs. If that does not fit, nothing is switched and promote fails with `PROPOSAL_STALE` (run it again). The last round reloads the index of the whole window, so long windows may need more |
+| `max_pause` | `"2s"` | `kronik rollback --by-replay` ([M13](../design/m13-rebase.md)): how long the switch can hold new requests while it drains running turns and replays the last inputs. Long windows may need more. A known failure to catch up returns `PROPOSAL_STALE` without switching. |
+
+With several shards, a participant that has voted to switch cannot safely
+resume on a timeout. At the deadline it returns `UNAVAILABLE` for requests
+it has not started. It keeps turns, timers and deliveries stopped until it
+learns the decision. Restore quorum and connectivity; check `kronik
+deployments list` and `kronik proposal status <id>` before retrying. An
+abort resumes the original state. A committed switch finishes on all
+shards, even if a leader changed or the client lost the reply.
 
 ### [foreign]
 
@@ -1900,10 +1908,8 @@ turn before it is acknowledged. The member that leads a shard runs its turns. Th
 leaderships spread over the members, and another member takes a shard over
 within a few seconds when its leader fails. Messages between actors of
 different shards arrive once, and a grant's `--rate` holds for the whole
-cluster. A cluster of more than one shard refuses state rebases and
-[deployment watches](#watching-a-deployment) (`NOT_IMPLEMENTED`);
-`--shards 1` supports both on one replicated log, for durability and
-failover without more throughput.
+cluster. A cluster of more than one shard refuses
+[deployment watches](#watching-a-deployment) (`NOT_IMPLEMENTED`).
 
 Budget for one receipt (message ID and turn position) in the receiving
 shard's state and snapshots per cross-shard message. History retention
@@ -2195,7 +2201,11 @@ own verified position and count of root inputs between that position
 and the switch. `Shard 0 gap` (`deployment.unverified_inputs` in JSON)
 is **not** the cluster total. `deployment.cluster.windows` gives all
 verified positions and `deployment.diff_hash` identifies the diff the
-policy checked. `rollback --by-replay` is unavailable with several shards.
+policy checked. For `rollback --by-replay`, approve the full cluster diff,
+including irreversible effects. Its actual starts may precede the deployment
+to include both sides of a call. A switch replaces every shard's state and
+pending messages together. New messages without a matching production turn
+run live after the switch, not during replay.
 
 Saved partial diffs still have `base.shards` (`count`, `replayed`), not
 `base.cluster`. The warning that the replay covers only shard 0 still

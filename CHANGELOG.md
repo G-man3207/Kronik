@@ -6,6 +6,11 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **Rollback by replay across shards (#1071).** Review one diff covering
+  every shard, approve it and promote to restore the previous code and its
+  replayed state at one epoch. If a switch loses its reply, check the
+  deployment before retrying.
+
 - **Ship and recover every shard of a cluster (#2000).** Use a fresh
   backup prefix on every member. `cluster status` checks each shard's
   coverage and `restore --dry-run` verifies a consistent recovery point.

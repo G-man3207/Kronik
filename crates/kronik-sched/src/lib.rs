@@ -33,7 +33,7 @@ pub mod pool;
 mod privacy;
 mod rebase;
 pub mod record_budget;
-pub use rebase::rebase_turn_bytes;
+pub use rebase::{RebaseCommand, RebaseOp, RebaseStage, rebase_turn_bytes};
 mod reseal;
 pub mod scrub;
 mod sealing;

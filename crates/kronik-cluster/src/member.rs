@@ -178,10 +178,11 @@ impl Book {
         if (self.barrier.as_ref()).is_some_and(|old| old.epoch >= barrier.epoch) {
             return;
         }
-        let routed = routed_deployments(self.configs.iter().filter_map(|(&lsn, r)| match r {
-            Record::Deployment(d) => Some((lsn, d)),
-            _ => None,
-        }));
+        let routed = routed_deployments(
+            self.configs
+                .iter()
+                .filter_map(|(&lsn, r)| Some((lsn, deployment(r)?))),
+        );
         self.configs.retain(|lsn, r| {
             routed.contains(lsn) || config_epoch(r).is_some_and(|e| e > barrier.epoch)
         });
@@ -284,10 +285,22 @@ fn record_writes_book(record: &Record) -> bool {
     }
 }
 
+fn deployment(record: &Record) -> Option<&pb::Deployment> {
+    match record {
+        Record::Deployment(d) => Some(d),
+        _ => record
+            .rebase_switch()?
+            .1
+            .deployment
+            .as_ref()
+            .filter(|d| !d.verified_shards.is_empty()),
+    }
+}
+
 /// The epoch of a configuration record the other shards copy from shard 0.
 pub fn config_epoch(record: &Record) -> Option<u64> {
     match record {
-        Record::Deployment(d) => Some(d.epoch),
+        Record::Deployment(_) | Record::StateRebase(_) => deployment(record).map(|d| d.epoch),
         Record::Grant(g) => Some(g.epoch),
         Record::Limits(l) => Some(l.epoch),
         Record::Policy(p) => Some(p.epoch),
@@ -339,7 +352,7 @@ fn routed_deployments<'a>(
 fn routes_of<'a>(records: impl IntoIterator<Item = &'a Record>) -> Vec<(String, String)> {
     let mut kinds: BTreeMap<&str, &[pb::Route]> = BTreeMap::new();
     for record in records {
-        let Record::Deployment(d) = record else {
+        let Some(d) = deployment(record) else {
             continue;
         };
         for version in &d.kinds {
@@ -1749,7 +1762,15 @@ pub fn recovery_book(
             .map(|(lsn, d)| ConfigEntry {
                 lsn: *lsn,
                 kind: u32::from(kronik_proto::kind::DEPLOYMENT),
-                record: d.encode_to_vec(),
+                record: if d.cause() == pb::DeploymentCause::Rollback
+                    && !d.verified_shards.is_empty()
+                {
+                    let mut route = d.clone();
+                    route.verified_shards.clear();
+                    route.encode_to_vec()
+                } else {
+                    d.encode_to_vec()
+                },
             })
             .collect(),
         ..Default::default()
@@ -2587,6 +2608,27 @@ mod tests {
         let commit = member.meta().commit();
         member.read_through(commit).await;
         saved_through(dir, commit).await;
+    }
+
+    #[test]
+    fn a_recovered_route_from_a_rebase_does_not_require_another_switch() {
+        let Record::Deployment(mut d) = deployed(3, "room", &[("GET", "/rooms")]) else {
+            unreachable!()
+        };
+        d.cause = pb::DeploymentCause::Rollback as i32;
+        d.verified_shards = vec![3, 5];
+        d.verified_through_lsn = 3;
+        let barrier = pb::ClusterBarrier {
+            source_lsn: 6,
+            lsns: vec![6, 8],
+            epoch: 3,
+        };
+        let seed = recovery_book(&[6, 8], &BTreeSet::new(), Some(barrier), &[(6, d)]).unwrap();
+        let book = Book::from_file(BookFile::decode(seed.as_slice()).unwrap()).unwrap();
+        assert_eq!(
+            routes_of(book.configs.values()),
+            [("GET".into(), "/rooms".into())]
+        );
     }
 
     #[tokio::test]

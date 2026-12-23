@@ -1,6 +1,7 @@
 mod calls;
 mod comparison;
 mod distributed;
+mod rebase;
 
 use super::*;
 use crate::diff::{ContinuousView, DiffInput, build};
@@ -12,6 +13,7 @@ use crate::{Continuous, DiffOptions, ForkKind, ForkTurn, Mode, ReplayError, Repl
 use kronik_log::{Committed, Position};
 use kronik_policy::{Action, RuleSet};
 use kronik_runtime::{CodeStore, PoolSize, build_engine};
+use kronik_sched::snapshots;
 
 fn code() -> CodeStore {
     CodeStore::new(build_engine(PoolSize::instances(8)).unwrap(), None).unwrap()

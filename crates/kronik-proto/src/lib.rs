@@ -155,7 +155,7 @@ impl Record {
             }
             Record::EffectResult(m) => effect(m.effect.as_ref(), "EffectResult.effect"),
             Record::TurnRecord(m) => turn_record(m),
-            Record::Deployment(m) => deployment(m),
+            Record::Deployment(m) => deployment(m, false),
             Record::Grant(m) => {
                 epoch(m.epoch, "Grant.epoch")?;
                 enum_value::<pb::GrantOp>(m.op, "Grant.op")?;
@@ -289,8 +289,54 @@ impl Record {
                     Some(pb::state_rebase::Part::Turn(t)) => {
                         turn_record(some(t.record.as_ref(), "RebasedTurn.record")?)
                     }
-                    Some(pb::state_rebase::Part::Switch(s)) => {
-                        deployment(some(s.deployment.as_ref(), "RebaseSwitch.deployment")?)?;
+                    Some(pb::state_rebase::Part::Abort(true)) => Ok(()),
+                    Some(pb::state_rebase::Part::Abort(false)) => {
+                        Err(invalid("StateRebase.abort", "true required"))
+                    }
+                    Some(pb::state_rebase::Part::Delivery(d)) => match &d.action {
+                        Some(pb::rebase_delivery::Action::Ack(a))
+                            if !a.message_ids.is_empty()
+                                && a.message_ids.iter().all(|id| !id.is_empty()) =>
+                        {
+                            Ok(())
+                        }
+                        Some(pb::rebase_delivery::Action::Finish(f))
+                            if f.actor.is_some()
+                                && f.input.as_ref().is_some_and(|i| {
+                                    !i.message_id.is_empty() && i.msg.is_none() && i.audit.is_none()
+                                }) =>
+                        {
+                            Ok(())
+                        }
+                        _ => Err(invalid(
+                            "RebaseDelivery.action",
+                            "delivery or call identifiers required",
+                        )),
+                    },
+                    Some(
+                        pb::state_rebase::Part::Switch(s) | pb::state_rebase::Part::Prepare(s),
+                    ) => {
+                        let d = some(s.deployment.as_ref(), "RebaseSwitch.deployment")?;
+                        deployment(d, true)?;
+                        if matches!(m.part, Some(pb::state_rebase::Part::Prepare(_)))
+                            && d.verified_shards.is_empty()
+                        {
+                            return Err(invalid(
+                                "StateRebase.prepare",
+                                "verified positions required",
+                            ));
+                        }
+                        if !d.verified_shards.is_empty()
+                            && (s.verified_through_lsn != d.verified_through_lsn
+                                || d.rollback_of_epoch != s.rolled_back_epoch
+                                || d.cause != pb::DeploymentCause::Rollback as i32
+                                || d.proposal_id.is_empty())
+                        {
+                            return Err(invalid(
+                                "StateRebase.prepare",
+                                "cluster rollback deployment required",
+                            ));
+                        }
                         let range_ok = if s.turns == 0 {
                             s.first_turn_lsn == 0 && s.last_turn_lsn == 0
                         } else {
@@ -306,7 +352,7 @@ impl Record {
                         }
                         Ok(())
                     }
-                    None => Err(invalid("StateRebase.part", "turn or switch required")),
+                    None => Err(invalid("StateRebase.part", "missing rebase operation")),
                 }
             }
             Record::GuardTriggered(m) => {
@@ -540,17 +586,22 @@ pub fn validate_secret_link(m: &pb::SecretLink) -> Result<(), DecodeError> {
     Ok(())
 }
 
-fn deployment(m: &pb::Deployment) -> Result<(), DecodeError> {
+fn deployment(m: &pb::Deployment, rebase: bool) -> Result<(), DecodeError> {
     epoch(m.epoch, "Deployment.epoch")?;
     enum_value::<pb::DeploymentCause>(m.cause, "Deployment.cause")?;
     if !m.verified_shards.is_empty()
-        && (m.cause != pb::DeploymentCause::Promote as i32
+        && (m.cause
+            != if rebase {
+                pb::DeploymentCause::Rollback
+            } else {
+                pb::DeploymentCause::Promote
+            } as i32
             || m.verified_shards.len() < 2
             || !m.verified_shards.contains(&m.verified_through_lsn))
     {
         return Err(invalid(
             "Deployment.verified_shards",
-            "expected a cluster promotion with this shard's verified LSN",
+            "expected a cluster promotion or rebase with this shard's verified LSN",
         ));
     }
     for k in &m.kinds {

@@ -38,6 +38,7 @@ pub(crate) struct DrainState {
     pub(crate) drained: bool,
     /// Turns in progress.
     pub(crate) running: usize,
+    pub(crate) rebase: Option<crate::rebase::Fence>,
 }
 
 #[derive(Default)]

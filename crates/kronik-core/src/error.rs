@@ -275,7 +275,7 @@ codes! {
         "This is a determinism bug; report it with the turn id and the daemon log.";
     RollbackSchemaChanged = "ROLLBACK_SCHEMA_CHANGED", 409, "M3",
         "The schema version changed since that deployment",
-        "For the newest deployment, run `kronik rollback <epoch> --by-replay --reason '...'` (scopes `propose` and `pii:read`). Review `kronik diff show <proposal>` (`read`), then run `kronik approve <proposal> --diff-hash <hash> --reason '...'` (`approve`) and `kronik promote <proposal> --reason '...'` (`promote`). With more than one shard, `--by-replay` is refused; propose a fix instead.";
+        "For the newest deployment, run `kronik rollback <epoch> --by-replay --reason '...'` (scopes `propose` and `pii:read`). Review `kronik diff show <proposal>` (`read`), then run `kronik approve <proposal> --diff-hash <hash> --reason '...'` (`approve`) and `kronik promote <proposal> --reason '...'` (`promote`). With more than one shard, review every shard's replay window.";
     RootlessUnavailable = "ROOTLESS_UNAVAILABLE", 503, "M21",
         "The rootless service boundary is unavailable",
         "Run `kronik doctor --rootless` under the service identity; repair its owned namespace pin and delegated cgroup, then retry.";

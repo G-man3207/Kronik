@@ -121,6 +121,18 @@ impl ClusterLink for Link {
         self.barrier.load(Ordering::SeqCst)
     }
 
+    fn rebase(
+        &self,
+        cmd: kronik_sched::RebaseCommand,
+    ) -> BoxFuture<'static, Result<bool, ApiError>> {
+        let node = self.node(cmd.shard);
+        Box::pin(async move {
+            let node = node?;
+            node.receive_rebase(cmd, node.local_operator_authority()?)
+                .await
+        })
+    }
+
     fn run(
         &self,
         shard: u32,

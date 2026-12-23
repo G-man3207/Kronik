@@ -406,12 +406,14 @@ impl ClusterReplay {
         }
         let stores = self.stores()?;
         let mut groups = Groups((0..stores.len()).collect());
-        for (i, shard) in self.shards(&stores, None).into_iter().enumerate() {
+        let mut shards = self.shards(&stores, None);
+        let sends = self.prepare(&mut shards)?;
+        for (i, shard) in shards.into_iter().enumerate() {
             for receipt in shard.receipts {
                 groups.join(i, receipt.sender);
             }
         }
-        for send in self.prepare(&stores)? {
+        for send in sends {
             groups.join(
                 send.order.1 as usize,
                 self.routing.owner(&send.pending.actor) as usize,

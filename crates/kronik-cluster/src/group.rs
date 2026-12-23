@@ -1463,6 +1463,10 @@ impl Driver {
                     let record =
                         Record::decode(kind, bytes.get(kronik_log::ENVELOPE_LEN..).unwrap_or(&[]))
                             .map_err(|e| format!("STORAGE_CORRUPT: entry {lsn}: {e}"))?;
+                    if kind == kronik_proto::kind::STATE_REBASE && record.rebase_switch().is_none()
+                    {
+                        continue;
+                    }
                     out.push((lsn, record));
                 }
             }
@@ -1612,6 +1616,7 @@ fn delivered_kind(kind: u8) -> bool {
         || matches!(
             kind,
             k::DEPLOYMENT
+                | k::STATE_REBASE
                 | k::GRANT
                 | k::LIMITS
                 | k::POLICY

@@ -757,9 +757,8 @@ See [ADR 0233](../adr/0233-off-host-cluster-recovery.md).
   barrier until it can, with an error in its leader's log. While shard 0 has
   no leader, a turn that needs a key its shard has not used in this term
   waits, and a shard above 0 that changed leaders does not start (ADR 0181).
-- With more than one shard, refused with `NOT_IMPLEMENTED`:
-  `rollback --by-replay` (#1071) and [deployment watches](m11-watch.md)
-  (#2235).
+- With more than one shard, [deployment watches](m11-watch.md) are
+  refused with `NOT_IMPLEMENTED` (#2235).
 - A send or resend that another shard runs is checked there against the
   caller's token only (ADR 0186): a browser session's logout and a fleet
   binding are checked by shard 0 before each try, not by that shard. A
@@ -781,7 +780,8 @@ See [ADR 0233](../adr/0233-off-host-cluster-recovery.md).
   evaluates policy once. `kronik promote` checks every shard, even when
   shard 0 is idle. See [ADR 0220](../adr/0220-cluster-proposals.md).
   Saved shard-0-only proposals keep their warnings and cannot switch a
-  cluster. Rollback by replay still requires a single shard.
+  cluster. Rollback by replay stages the replayed state on each shard and
+  records the decision on shard 0 ([ADR 0234](../adr/0234-cluster-rebase.md)).
 - An older multi-shard installation's `[ship]` covered shard 0 alone
   (#1185). A legacy bucket without the other shards cannot restore them.
 - Clients of WebSocket and SSE connections connect to the member that leads

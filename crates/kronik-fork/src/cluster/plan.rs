@@ -16,6 +16,8 @@ struct Timeline {
     head: Lsn,
     base: Lsn,
     floor: Lsn,
+    rebase: Option<(Lsn, Lsn)>,
+    deployment: Option<(Lsn, u64)>,
     erasure: Lsn,
     times: Vec<(Lsn, u64)>,
     roots: Vec<(Lsn, u64)>,
@@ -59,7 +61,8 @@ struct Transit {
     timeout_erased: Option<bool>,
 }
 
-type Messages = HashMap<(usize, usize, String), Transit>;
+type Messages = HashMap<(usize, String), Transit>;
+type Arrivals = Vec<(usize, usize, String, Lsn)>;
 type HeldCompensations = HashMap<(usize, String), String>;
 
 pub(super) enum Source {
@@ -92,11 +95,14 @@ impl Plan {
                 })
             })
             .collect::<Result<Vec<_>, ApiError>>()?;
-        let mut messages = Messages::new();
+        let mut outgoing = Vec::with_capacity(lines.len());
+        let mut arrivals = Arrivals::new();
         let mut snapshots = Vec::new();
         let mut barriers = Vec::new();
         let mut receipts = Vec::new();
         for (i, line) in lines.iter_mut().enumerate() {
+            let mut messages = Messages::new();
+            let first_arrival = arrivals.len();
             let data = history.data_at(i as u32);
             let reader = history.reader(&data);
             let starts = reader.starts().await.map_err(internal)?;
@@ -109,16 +115,9 @@ impl Plan {
             let mut open = HashMap::new();
             let mut last = 0;
             snapshots.push(if let Some(base) = base {
-                let conn = rusqlite::Connection::open_with_flags(
-                    base.dir.join("state.db"),
-                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-                )
-                .map_err(internal)?;
-                let db = StateDb::read_only(conn).map_err(internal)?;
-                line.base = db.applied_lsn().map_err(internal)?;
-                if line.base != base.lsn {
-                    return Err(unavailable(format!("shard {i}: snapshot LSN mismatch")));
-                }
+                let db = read_snapshot(&base)?;
+                line.base = base.lsn;
+                line.rebase = db.last_rebase().map_err(internal)?;
                 line.times
                     .push((line.base, db.time_hwm().map_err(internal)?));
                 line.epochs
@@ -142,7 +141,7 @@ impl Plan {
                         for row in db.mailbox().map_err(internal)? {
                             let to = history.owner(&row.to) as usize;
                             if to != i {
-                                messages.entry((i, to, row.message_id)).or_default().sent = Some(row.lsn);
+                                messages.entry((to, row.message_id)).or_default().sent = Some(row.lsn);
                             }
                         }
                         Some(db)
@@ -160,12 +159,21 @@ impl Plan {
                         )));
                     }
                     last = c.lsn;
+                    if let Some((_, switch)) = c.record.rebase_switch() {
+                        line.rebase = Some((last, switch.base_lsn));
+                        line.deployment = None;
+                        messages.clear();
+                        arrivals.truncate(first_arrival);
+                        held.clear();
+                        open.clear();
+                    }
                     if last > line.base
                         && let Some(epoch) = kronik_sched::copied_epoch(&c.record)
                     {
                         line.epochs.push((last, epoch));
                     }
                     match c.record {
+                        Record::Deployment(d) => line.deployment = Some((last, d.epoch)),
                         Record::TurnBegin(b) => {
                             mark(&mut line.times, last, b.logical_time_ms);
                             open.insert(b.execution_id, last);
@@ -178,7 +186,7 @@ impl Plan {
                             if let Some(begin) = open.remove(&t.execution_id) {
                                 line.requires(last, i, begin);
                             }
-                            turn(history, &mut messages, &mut held, i, last, t)?;
+                            turn(history, &mut messages, &mut arrivals, &mut held, i, last, t)?;
                         }
                         Record::CallReceipt(r) => {
                             let fence = r.state() == pb::call_receipt::State::Fence;
@@ -197,7 +205,7 @@ impl Plan {
                             if r.state() == pb::call_receipt::State::Committed
                                 && let Some(id) = held.remove(&(to, r.call_message_id))
                             {
-                                messages.entry((i, to, id)).or_default().sent = Some(last);
+                                messages.entry((to, id)).or_default().sent = Some(last);
                             }
                         }
                         Record::OutboxDelivered(ack) => {
@@ -206,7 +214,7 @@ impl Plan {
                             }
                             for id in ack.message_ids {
                                 messages
-                                    .entry((i, ack.shard as usize, id))
+                                    .entry((ack.shard as usize, id))
                                     .or_default()
                                     .ack
                                     .get_or_insert(last);
@@ -248,9 +256,20 @@ impl Plan {
                     line.head
                 )));
             }
-            for ((to, _), id) in held {
-                messages.entry((i, to, id)).or_default().held = true;
+            if let Some((switch, base)) = line.rebase
+                && (switch > line.base || matches!(source, Source::Backup))
+            {
+                snapshots[i] = None;
+                let pending = switched_mailbox(history, i, switch, base).await?;
+                for row in pending {
+                    let to = history.owner(&row.to) as usize;
+                    messages.entry((to, row.message_id)).or_default().sent = Some(switch);
+                }
             }
+            for ((to, _), id) in held {
+                messages.entry((to, id)).or_default().held = true;
+            }
+            outgoing.push(messages);
             if let Some(begin) = open.into_values().min() {
                 line.requires(Lsn::MAX, i, begin);
             }
@@ -261,6 +280,9 @@ impl Plan {
                 && *first < cutoff
             {
                 line.floor = line.times[line.times.partition_point(|&(_, t)| t < cutoff)].0;
+            }
+            if let Some((switch, _)) = line.rebase {
+                line.floor = line.floor.max(switch);
             }
         }
         for (shard, lsn, caller, receipt) in receipts {
@@ -275,13 +297,28 @@ impl Plan {
             }
         }
         let mut timeouts = Vec::new();
-        for ((from, to, id), message) in messages {
+        for (from, to, id, lsn) in arrivals {
+            outgoing[from]
+                .entry((to, id))
+                .or_default()
+                .received
+                .get_or_insert(lsn);
+        }
+        let messages = outgoing.into_iter().enumerate().flat_map(|(from, sends)| {
+            sends
+                .into_iter()
+                .map(move |((to, id), m)| (from, to, id, m))
+        });
+        for (from, to, id, message) in messages {
             let mut received = message.received;
             if received.is_none()
                 && let Some(db) = &snapshots[to]
             {
                 received = db.delivery(&id).map_err(internal)?;
-                if received.is_none() && message.sent.is_some() && !message.call {
+                let at_switch = lines[to]
+                    .rebase
+                    .is_some_and(|(switch, _)| switch == lines[to].base);
+                if received.is_none() && message.sent.is_some() && !message.call && !at_switch {
                     return Err(unavailable(format!(
                         "shard {to}: delivery history was compacted"
                     )));
@@ -347,6 +384,10 @@ impl Plan {
 
     pub(super) fn erasure(&self, i: usize) -> Lsn {
         self.lines[i].erasure
+    }
+
+    pub(super) fn rebase(&self, i: usize) -> Option<(Lsn, Lsn)> {
+        self.lines[i].rebase
     }
 
     fn point(&self, point: Point) -> Result<Vec<Lsn>, ApiError> {
@@ -457,6 +498,31 @@ impl Plan {
         let end = self.end(to)?;
         let start = match start {
             Start::At(point) => self.close(self.point(point)?)?,
+            Start::BeforeDeployment(epoch) => {
+                let mut positions = Vec::with_capacity(self.lines.len());
+                for (i, line) in self.lines.iter().enumerate() {
+                    let Some((lsn, latest)) = line.deployment else {
+                        return Err(invalid(format!(
+                            "shard {i}: deployment {epoch} is missing from retained history"
+                        )));
+                    };
+                    if latest != epoch || lsn > end.positions[i] {
+                        return Err(invalid(format!(
+                            "shard {i}: deployment {epoch} must be the newest code change in the closed window"
+                        )));
+                    }
+                    positions.push(lsn - 1);
+                }
+                let start = self.close(positions)?;
+                for (i, line) in self.lines.iter().enumerate() {
+                    if at(&line.epochs, start.positions[i]) != epoch - 1 {
+                        return Err(invalid(format!(
+                            "shard {i}: the consistent cut would lose the configuration before deployment {epoch}"
+                        )));
+                    }
+                }
+                start
+            }
             Start::Window(ms) => {
                 let newest = self
                     .lines
@@ -501,6 +567,50 @@ impl Plan {
     }
 }
 
+/// The switch is a new starting state, not a series of production turns.
+/// A follower may have the committed switch but no snapshot of it yet.
+async fn switched_mailbox(
+    history: &ClusterHistory<'_>,
+    shard: usize,
+    switch: Lsn,
+    base: Lsn,
+) -> Result<Vec<kronik_store::db::MailboxEntry>, ApiError> {
+    let data = history.data_at(shard as u32);
+    let snapshot = crate::pick_base(&data, "main", switch, false, Some((switch, base)))?;
+    let remote = |to: &ActorRef| history.owner(to) as usize != shard;
+    if let Some(snapshot) = &snapshot
+        && snapshot.lsn == switch
+    {
+        return read_snapshot(snapshot)?
+            .mailbox_entries(remote)
+            .map_err(internal);
+    }
+    let mut index =
+        super::ProductionIndex::load_from(&history.reader(&data), snapshot, switch, switch)
+            .await
+            .map_err(internal)?;
+    index.sealer = history.privacy.sealer.clone();
+    let store = super::cursor(&index).map_err(internal)?;
+    super::advance(&store, &index, switch).map_err(internal)?;
+    if store.applied.get() != switch {
+        return Err(unavailable("missing committed rebase switch"));
+    }
+    store.db().mailbox_entries(remote).map_err(internal)
+}
+
+fn read_snapshot(base: &crate::index::Base) -> Result<StateDb, ApiError> {
+    let conn = rusqlite::Connection::open_with_flags(
+        base.dir.join("state.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(internal)?;
+    let db = StateDb::read_only(conn).map_err(internal)?;
+    if db.applied_lsn().map_err(internal)? != base.lsn {
+        return Err(unavailable("snapshot LSN mismatch"));
+    }
+    Ok(db)
+}
+
 fn ordered(start: &Boundary, end: &Boundary) -> Result<(), ApiError> {
     if start
         .positions
@@ -516,6 +626,7 @@ fn ordered(start: &Boundary, end: &Boundary) -> Result<(), ApiError> {
 fn turn(
     history: &ClusterHistory<'_>,
     messages: &mut Messages,
+    arrivals: &mut Arrivals,
     held: &mut HeldCompensations,
     i: usize,
     lsn: Lsn,
@@ -527,8 +638,9 @@ fn turn(
             "turn does not belong to shard {i}"
         )));
     }
-    if let Some(pb::input::Kind::Message(m)) =
-        t.input.as_ref().and_then(|input| input.kind.as_ref())
+    let erased = t.effects.iter().any(pb::EffectRecord::timed_out_call)
+        && crate::index::read_erased(&mut t, history.privacy);
+    if let Some(pb::input::Kind::Message(m)) = t.input.and_then(|input| input.kind)
         && matches!(
             m.source(),
             pb::MessageSource::Actor | pb::MessageSource::Compensation | pb::MessageSource::Call
@@ -540,15 +652,9 @@ fn turn(
             .map(owner)
             .ok_or_else(|| LogError::Corrupt("missing message sender".into()))?;
         if from != i {
-            messages
-                .entry((from, i, m.message_id.clone()))
-                .or_default()
-                .received
-                .get_or_insert(lsn);
+            arrivals.push((from, i, m.message_id, lsn));
         }
     }
-    let erased = t.effects.iter().any(pb::EffectRecord::timed_out_call)
-        && crate::index::read_erased(&mut t, history.privacy);
     let key = t
         .causal_key
         .as_ref()
@@ -572,7 +678,7 @@ fn turn(
             {
                 held.insert((to, causal::message_id(key, m.ordinal)), m.message_id);
             } else {
-                messages.entry((i, to, m.message_id)).or_default().sent = Some(lsn);
+                messages.entry((to, m.message_id)).or_default().sent = Some(lsn);
             }
         }
     }
@@ -589,7 +695,7 @@ fn turn(
             continue;
         }
         let id = causal::message_id(key, e.ordinal);
-        let call = messages.entry((i, to, id)).or_default();
+        let call = messages.entry((to, id)).or_default();
         call.sent = Some(lsn);
         call.call = true;
         call.timeout_erased = e.timed_out_call().then_some(erased);

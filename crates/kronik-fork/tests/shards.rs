@@ -195,10 +195,9 @@ async fn a_proposal_keeps_the_coverage_of_its_replay() {
     assert_eq!(props.warnings(&part).len(), 1);
 }
 
-/// A rollback via replay is refused before it replays, and one made on a
-/// single node before its promote does, also in a dry run.
+/// No cluster coordinator: a shard-local rebase cannot be made or promoted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_rollback_via_replay_is_refused_up_front() {
+async fn a_local_rebase_cannot_replace_cluster_state() {
     let dir = tempdir();
     let two = start(dir.path()).await;
     let props = open(&two, dir.path());
@@ -223,7 +222,7 @@ async fn a_rollback_via_replay_is_refused_up_front() {
     };
     for dry_run in [true, false] {
         let refused = rebase(dry_run).await.unwrap_err();
-        assert_eq!(refused.code, ErrorCode::NotImplemented, "{refused}");
+        assert_eq!(refused.code, ErrorCode::ProposalStale, "{refused}");
     }
 
     two.link.shards.store(1, Ordering::SeqCst);
@@ -232,6 +231,6 @@ async fn a_rollback_via_replay_is_refused_up_front() {
     for dry_run in [true, false] {
         let promoted = props.promote(&made.id, audit(), dry_run, owner(&two)).await;
         let refused = promoted.err().unwrap();
-        assert_eq!(refused.code, ErrorCode::NotImplemented, "{refused}");
+        assert_eq!(refused.code, ErrorCode::ProposalStale, "{refused}");
     }
 }
