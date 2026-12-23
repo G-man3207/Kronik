@@ -3644,8 +3644,9 @@ main-00000000000000000012  12   b3:9f2c1a0e4b7d8c6a5e3f1d0c9b8a70615243324150697
 Next     kronik snapshot create --reason "..."
 ```
 
-`shipped` is yes when that snapshot's LSN is recorded in `<data_dir>/ship.json`,
-and no when shipping is off or the snapshot has not been uploaded.
+`shipped` is yes when `<data_dir>/ship.json` records both the LSN and the
+current manifest's digest. A replacement at the same LSN shows no until
+the new files are published and the old ones removed.
 
 ## kronik snapshot create
 

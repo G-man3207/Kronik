@@ -1940,6 +1940,7 @@ dependencies = [
  "kronik-proto",
  "kronik-runtime",
  "kronik-sched",
+ "kronik-ship",
  "kronik-store",
  "kronik-ui",
  "prost",

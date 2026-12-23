@@ -1778,7 +1778,7 @@ pub struct SnapshotEntry {
     pub reason: String,
     /// BLAKE3 over the materialized state at `lsn` (m6-storage §8).
     pub state_hash: String,
-    /// True when this snapshot's LSN is recorded in `<data_dir>/ship.json`.
+    /// True when `<data_dir>/ship.json` records this LSN and manifest digest.
     /// False when shipping is off or the snapshot has not been uploaded.
     /// Missing on an older response decodes as false.
     #[serde(default)]

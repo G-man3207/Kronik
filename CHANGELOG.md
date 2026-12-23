@@ -10,6 +10,12 @@ until the v1.0 compatibility promise takes effect.
   (#2608).** A truncated or corrupt file now stops the upload before
   the bucket loses the previous snapshot and the log it needs for restore.
 
+- **Shipping replaces repaired snapshots at the same LSN (#2609).**
+  After an erasure repair, the bucket could keep the old actor database
+  while `kronik snapshot list` said the clean copy had shipped. The
+  shipper now checks the manifest and removes obsolete files before
+  reporting success.
+
 - **`kronik build` respects a Rust workspace's `Cargo.lock` (#2571).**
   Building an actor in a workspace now fails if its dependencies require
   changing the shared lockfile. Update the lockfile with Cargo before

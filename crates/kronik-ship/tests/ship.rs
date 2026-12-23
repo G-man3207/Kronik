@@ -5,6 +5,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
 
 mod common;
+#[path = "../../kronik-sched/tests/common/erased_head.rs"]
+mod erased_head;
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -14,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use common::{Proc, destination, restore_main, restore_two_phases, rt, s3_url, start, tempdir};
 use kronik_core::env::{BoxFuture, Env, Spawner};
+use kronik_sched::snapshots::{self, Manifest};
 use kronik_ship::{KeystoreMode, RESTORE_MARKER, Remote, ShipError, ShipState};
 use tokio::runtime::Runtime;
 
@@ -1021,6 +1024,155 @@ fn a_damaged_actor_database_keeps_the_previous_backup_and_its_log() {
     assert_eq!(bucket_first(bucket.path()), log_first(&p));
     assert!(snapshot_objects(&p.rt, &remote, old.lsn).is_empty());
     check_restore(latest.lsn);
+}
+
+fn replace_erased_head(remote: &Remote, legacy: bool) {
+    let src = tempdir("ship-erased-");
+    let data = src.path();
+    let p = start(data, None);
+    p.deploy("notes");
+    p.send("notes/n", "add", "keep");
+    let mut note = common::message("add", "");
+    note.body = Some(kronik_proto::log::v1::Sealable::new_plain(
+        Some("user:1".into()),
+        b"of user:1".to_vec(),
+    ));
+    let owner = || p.node.local_operator_authority().unwrap();
+    let turn =
+        p.rt.block_on(p.node.send(
+            kronik_core::ids::ActorRef::parse("notes/n").unwrap(),
+            note,
+            common::audit(),
+            false,
+            owner(),
+        ))
+        .unwrap()
+        .unwrap();
+    assert!(turn.committed());
+    let notes = kronik_store::sql::actor_file(Path::new("sql"), "notes/n");
+    let before = p.snapshot();
+    let root = snapshots::snapshots_dir(data, "main");
+    let older = data.join("older.db");
+    std::fs::copy(
+        root.join(format!("{:020}", before.lsn)).join(&notes),
+        &older,
+    )
+    .unwrap();
+    p.rt.block_on(
+        p.node
+            .erase_subject("user:1", common::audit(), false, owner()),
+    )
+    .unwrap();
+    p.rt.block_on(p.node.store().applied.wait(p.node.committed_head()));
+    let applied = p.node.applied_lsn();
+    let (clean, _) = snapshots::list(data, "main").pop().unwrap();
+    let head = erased_head::install(&clean, &older, applied);
+    let mut stale = p.node.snapshots().unwrap().pop().unwrap();
+    let mut obsolete = stale
+        .files
+        .iter()
+        .find(|f| Path::new(&f.path) == notes)
+        .unwrap()
+        .clone();
+    obsolete.path = "sql/ab/obsolete.db".into();
+    std::fs::create_dir_all(head.join("sql/ab")).unwrap();
+    std::fs::copy(&older, head.join(&obsolete.path)).unwrap();
+    stale.files.push(obsolete);
+    std::fs::write(
+        head.join("manifest.json"),
+        serde_json::to_vec_pretty(&stale).unwrap(),
+    )
+    .unwrap();
+
+    let base = format!("main/snapshots/{applied:020}");
+    let rows = || {
+        let object = format!("{base}/{}.zst", notes.display());
+        let bytes = p.rt.block_on(remote.get(&object)).unwrap();
+        let db = data.join("remote.db");
+        std::fs::write(&db, zstd::decode_all(&bytes[..]).unwrap()).unwrap();
+        erased_head::user_rows_at(&db)
+    };
+    let shipped = |m| ShipState::load(data).unwrap().snapshot_shipped(m);
+    p.ship(remote, data);
+    assert!(shipped(&stale));
+    assert_eq!(rows(), 1);
+    if legacy {
+        let mut state = serde_json::to_value(ShipState::load(data).unwrap()).unwrap();
+        state
+            .as_object_mut()
+            .unwrap()
+            .remove("snapshot_manifests_v1");
+        std::fs::write(data.join("ship.json"), serde_json::to_vec(&state).unwrap()).unwrap();
+        assert!(!shipped(&stale));
+    }
+    let repaired = p.snapshot();
+    assert_eq!(repaired.lsn, applied);
+    assert!(!shipped(&repaired));
+    assert_eq!(erased_head::user_rows_at(&head.join(&notes)), 0);
+
+    let key = std::fs::read(data.join("keys/master.key")).unwrap();
+    for stop in ["snapshot-manifest-delete", "snapshot-published"] {
+        let err =
+            p.rt.block_on(kronik_ship::ship_once_with_fault(
+                &Env::real(p.rt.handle().clone()),
+                remote,
+                data,
+                "main",
+                &mut ShipState::load(data).unwrap(),
+                &|step| {
+                    if step == stop {
+                        return Err(std::io::Error::other("interrupted"));
+                    }
+                    Ok(())
+                },
+            ))
+            .unwrap_err();
+        assert!(matches!(err, ShipError::Io(e) if e.to_string() == "interrupted"));
+        assert!(!shipped(&repaired));
+        assert!(
+            snapshot_objects(&p.rt, remote, applied).contains(&"sql/ab/obsolete.db.zst".into())
+        );
+        let dst = destination("ship-erased-dst-", &key);
+        assert_eq!(
+            restore_main(remote, dst.path()).unwrap().snapshot_lsn,
+            applied
+        );
+        let restored = start(dst.path(), None).send("notes/n", "list", "");
+        assert!(
+            restored.contains("keep") && !restored.contains("of user:1"),
+            "{restored}"
+        );
+    }
+    p.ship(remote, data);
+    assert!(shipped(&repaired));
+    assert!(!shipped(&stale));
+    assert_eq!(rows(), 0);
+    let objects = snapshot_objects(&p.rt, remote, applied);
+    assert_eq!(objects.len(), repaired.files.len() + 1, "{objects:?}");
+    assert!(!objects.contains(&"sql/ab/obsolete.db.zst".into()));
+    assert_eq!(p.ship(remote, data), kronik_ship::ShipReport::default());
+}
+
+#[test]
+fn a_same_lsn_repair_replaces_the_remote_actor_database() {
+    let bucket = tempdir("ship-erased-bucket-");
+    let remote = Remote::open(&format!("file://{}", bucket.path().display()), None).unwrap();
+    replace_erased_head(&remote, false);
+}
+
+#[test]
+fn a_same_lsn_repair_migrates_legacy_shipping_state_on_s3() {
+    let Some(url) = s3_url() else {
+        return;
+    };
+    let url = format!(
+        "{}/replace-{}",
+        url.trim_end_matches('/'),
+        std::process::id()
+    );
+    let endpoint = std::env::var("KRONIK_TEST_S3_ENDPOINT").ok();
+    let remote = Remote::open(&url, endpoint.as_deref()).unwrap();
+    replace_erased_head(&remote, true);
 }
 
 #[test]

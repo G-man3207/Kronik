@@ -3594,8 +3594,10 @@ and the cutoff. A turn whose LSN is below the log's first LSN is
 names `log_first_lsn`.
 
 `kronik snapshot list` shows whether each snapshot has been shipped
-(`shipped` in the JSON; yes or no in the table). Shipping off, or a
-snapshot not yet in `<data_dir>/ship.json`, is no.
+(`shipped` in the JSON; yes or no in the table). A yes requires both the
+LSN and the current manifest's digest in `<data_dir>/ship.json`. After an
+upgrade from a version that recorded only LSNs, expect no until the shipper
+checks the bucket's manifests.
 
 At start, when `state.db` is missing, or older than the first record the
 log still holds, the daemon installs the newest snapshot that the log
@@ -3681,6 +3683,11 @@ does.
   during upload, the round fails without publishing that snapshot or
   removing older backups. If retries keep failing, check the local
   snapshot files against `manifest.json`.
+  When an erasure repair replaces a snapshot at the same LSN, the shipper
+  keeps a complete replacement under `.replacement/` while it updates the
+  normal files. If interrupted after removing the old manifest, `restore`
+  can use that copy. The next round retries. The snapshot shows as shipped
+  only after obsolete files, including old actor databases, are removed.
   Retention removes expired segments and snapshots from the bucket too.
   The shipper publishes the snapshot that covers the expired records
   before removing the old log segments, oldest first. If the upload
@@ -4019,10 +4026,11 @@ whose reason is withheld while the inventory cannot be certified; a dry run
 checks the version, not the value
 ([ADR 0177](../adr/0177-restore-a-secret-versions-value.md)).
 Without the value nothing repairs the node, so after changing a secret on a
-node you may have to restore, check that `ship.json` lists a snapshot taken
-after the change. A version of a linked secret recorded after the newest
-shipped snapshot has no scrub-only copy on the restored node: the node
-fetches it from its backend, and `kronik secret restore` repairs it the same
+node you may have to restore, check that `kronik snapshot list` shows yes
+for a snapshot taken after the change. A version of a linked secret
+recorded after the newest shipped snapshot has no scrub-only copy on the
+restored node: the node fetches it from its backend, and `kronik secret
+restore` repairs it the same
 way when the backend no longer serves it (see [Secrets that an external
 backend no longer serves](#secrets-that-an-external-backend-no-longer-serves)).
 Recording such a version takes no snapshot, so its copy reaches the bucket

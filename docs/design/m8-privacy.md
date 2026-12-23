@@ -780,8 +780,9 @@ Where the code differs from the sections above:
   the floor from its newest snapshot's `state.db`, unless the log after
   that snapshot holds an erasure: then that erasure is the floor, and it
   rules out every snapshot the member holds (#2123, ADR 0203). The
-  shipper's next round deletes the matching remote
-  snapshots, manifest first, because they are no longer local.
+  shipper's next round deletes snapshots no longer local, manifest first.
+  For a replacement at the same LSN, it republishes the clean files and
+  removes obsolete objects before reporting the snapshot shipped (#2609).
 - **Keystore backup shipping (§10).** `ship_loop` uploads
   `keystore/<name>.bin` (the `export_backup` bytes, not zstd; the name is
   the wall time, or one more than the bucket's largest name when the clock

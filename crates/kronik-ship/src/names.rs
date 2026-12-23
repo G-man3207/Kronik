@@ -81,7 +81,8 @@ pub fn snapshot_destinations(
     let mut destinations = Vec::with_capacity(files.len());
     for file in files {
         let path = file.path.as_str();
-        let fault = path_fault(path).or((path == "manifest.json").then_some("reserved"));
+        let reserved = path == "manifest.json" || path.starts_with(".replacement/");
+        let fault = path_fault(path).or(reserved.then_some("reserved"));
         if let Some(fault) = fault {
             return Err(ShipError::Damaged(format!(
                 "the snapshot manifest names a file {} that is not a plain relative path ({fault})",
@@ -247,6 +248,7 @@ mod tests {
             ("a/", "has an empty part"),
             ("x\0y", "contains a NUL byte"),
             ("manifest.json", "reserved"),
+            (".replacement/state.db", "reserved"),
         ] {
             let message = refused(&[bad]);
             assert!(
