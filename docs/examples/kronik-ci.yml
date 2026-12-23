@@ -1,7 +1,7 @@
 # Copy this workflow to .github/workflows/kronik.yml in your actors' repository.
-# For the signed v0.7.0 release, set:
+# For the signed v0.7.1 release, set:
 #
-# - the repository variable KRONIK_BASE_URL: the download directory for v0.7.0
+# - the repository variable KRONIK_BASE_URL: the download directory for v0.7.1
 #   containing kronik-x86_64-unknown-linux-musl.tar.gz and its .tar.gz.sigstore.json
 #   bundle (not a "latest" URL);
 # - the repository secrets KRONIK_URL and KRONIK_TOKEN, a token with the
@@ -26,7 +26,7 @@ permissions:
   contents: read
 
 env:
-  KRONIK_VERSION: '0.7.0'
+  KRONIK_VERSION: '0.7.1'
 
 jobs:
   propose:
@@ -46,18 +46,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - &require-release-url
-        name: Require the release URL before installing with the v0.7.0 Action
-        env:
-          KRONIK_BASE_URL: ${{ vars.KRONIK_BASE_URL }}
-        run: |
-          python3 -I - <<'PY'
-          import os
-          if not os.environ["KRONIK_BASE_URL"].strip():
-              raise SystemExit("Set the KRONIK_BASE_URL repository variable to the signed release directory.")
-          PY
       - name: Install kronik
-        uses: G-man3207/Kronik/action@db6366ffe3e1721af4d23bf0a040dbc8c4af76ce # v0.7.0
+        uses: G-man3207/Kronik/action@ea375e41914a8e6585d5a4a43b22014461bff7f7 # v0.7.1
         with:
           command: install
           base-url: ${{ vars.KRONIK_BASE_URL }}
@@ -66,7 +56,7 @@ jobs:
         # Placeholder: build your actors into dist/.
         run: kronik build
       - name: Propose
-        uses: G-man3207/Kronik/action@db6366ffe3e1721af4d23bf0a040dbc8c4af76ce # v0.7.0
+        uses: G-man3207/Kronik/action@ea375e41914a8e6585d5a4a43b22014461bff7f7 # v0.7.1
         env:
           KRONIK_URL: ${{ secrets.KRONIK_URL }}
           KRONIK_TOKEN: ${{ secrets.KRONIK_TOKEN }}
@@ -91,9 +81,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - *require-release-url
       - name: Install kronik
-        uses: G-man3207/Kronik/action@db6366ffe3e1721af4d23bf0a040dbc8c4af76ce # v0.7.0
+        uses: G-man3207/Kronik/action@ea375e41914a8e6585d5a4a43b22014461bff7f7 # v0.7.1
         with:
           command: install
           base-url: ${{ vars.KRONIK_BASE_URL }}
@@ -103,7 +92,7 @@ jobs:
         run: kronik build
       - name: Propose
         id: propose
-        uses: G-man3207/Kronik/action@db6366ffe3e1721af4d23bf0a040dbc8c4af76ce # v0.7.0
+        uses: G-man3207/Kronik/action@ea375e41914a8e6585d5a4a43b22014461bff7f7 # v0.7.1
         env:
           KRONIK_URL: ${{ secrets.KRONIK_URL }}
           KRONIK_TOKEN: ${{ secrets.KRONIK_TOKEN }}
@@ -128,15 +117,14 @@ jobs:
       actions: read  # the run's environment approvals
       contents: read  # the branch's head: an older commit is not promoted
     steps:
-      - *require-release-url
       - name: Install kronik
-        uses: G-man3207/Kronik/action@db6366ffe3e1721af4d23bf0a040dbc8c4af76ce # v0.7.0
+        uses: G-man3207/Kronik/action@ea375e41914a8e6585d5a4a43b22014461bff7f7 # v0.7.1
         with:
           command: install
           base-url: ${{ vars.KRONIK_BASE_URL }}
           version: ${{ env.KRONIK_VERSION }}
       - name: Promote
-        uses: G-man3207/Kronik/action@db6366ffe3e1721af4d23bf0a040dbc8c4af76ce # v0.7.0
+        uses: G-man3207/Kronik/action@ea375e41914a8e6585d5a4a43b22014461bff7f7 # v0.7.1
         env:
           KRONIK_URL: ${{ secrets.KRONIK_URL }}
           KRONIK_TOKEN: ${{ secrets.KRONIK_TOKEN }}

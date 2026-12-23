@@ -8,7 +8,7 @@ This directory is what goes in a repository that runs Kronik's
 The workflow posts a comment and a check on pull requests from the same
 repository. After a merge to `main`, the `verify` job proposes the merged
 code. A reviewer checks the proposal ID, full diff hash and summary before
-approving the `promote` job. Use a `v0.7.0` daemon with this workflow.
+approving the `promote` job. Use a `v0.7.1` daemon with this workflow.
 
 > The maintainers accepted [M10 criterion 4](https://github.com/G-man3207/Kronik/issues/2004)
 > on a real pull request with human approval through Kronik Cloud. That approval
@@ -153,7 +153,7 @@ cargo test                         # the actor in a test host (kronik on PATH)
 git add . && git commit -m 'counter' && git push -u origin main
 ```
 
-The copied workflow pins the Kronik action to the commit tagged `v0.7.0`.
+The copied workflow pins the Kronik action to the commit tagged `v0.7.1`.
 The `Build` steps run `kronik build`. On GitHub's Ubuntu runners rustup
 installs the toolchain and the `wasm32-wasip2` target that
 `rust-toolchain.toml` pins, on first use.
@@ -164,7 +164,7 @@ In the repository's settings:
 
 | Where | Name | Value |
 | --- | --- | --- |
-| Variables → Actions | `KRONIK_BASE_URL` | `https://github.com/G-man3207/Kronik/releases/download/v0.7.0` or a mirror containing `kronik-x86_64-unknown-linux-musl.tar.gz` and `kronik-x86_64-unknown-linux-musl.tar.gz.sigstore.json` |
+| Variables → Actions | `KRONIK_BASE_URL` | `https://github.com/G-man3207/Kronik/releases/download/v0.7.1` or a mirror containing `kronik-x86_64-unknown-linux-musl.tar.gz` and `kronik-x86_64-unknown-linux-musl.tar.gz.sigstore.json` |
 | Secrets → Actions | `KRONIK_URL` | `https://kronik.example.com:7443` |
 | Secrets → Actions | `KRONIK_TOKEN` | The `ci-propose` token (`read`, `propose`) |
 | Environments | `kronik-production` | Required reviewers, "Prevent self-review" on, administrators may not bypass, deployment branches: `main` only |
@@ -174,11 +174,10 @@ In the repository's settings:
 The promote token lives only in the environment. So a job reaches it only
 after a reviewer approves, and only on main.
 
-Each install step passes the workflow's `env.KRONIK_VERSION` (`0.7.0`) as
-`version`. The workflow checks `KRONIK_BASE_URL` before each install because
-the pinned v0.7.0 Action ignores `version` when the URL is empty. With the
-URL set, the Action verifies the archive's attestation against that exact
-tag before installing it. To use another [signed release](https://github.com/G-man3207/Kronik/wiki/Installing),
+Each install step passes the workflow's `env.KRONIK_VERSION` (`0.7.1`) as
+`version`. The Action refuses an empty `KRONIK_BASE_URL` and verifies the
+archive's attestation against that exact tag before installing it.
+To use another [signed release](https://github.com/G-man3207/Kronik/wiki/Installing),
 update `KRONIK_BASE_URL`, `env.KRONIK_VERSION` and every
 `G-man3207/Kronik/action@` pin to match; use the tag's full commit SHA.
 

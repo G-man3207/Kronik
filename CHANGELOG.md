@@ -6,6 +6,9 @@ until the v1.0 compatibility promise takes effect.
 
 ## Unreleased
 
+- **GitHub Action.** The example workflows now pin v0.7.1. Update the
+  Action commit, `KRONIK_BASE_URL` and `KRONIK_VERSION` together.
+
 - **Rollback by replay across shards (#1071).** Review one diff covering
   every shard, approve it and promote to restore the previous code and its
   replayed state at one epoch. If a switch loses its reply, check the
