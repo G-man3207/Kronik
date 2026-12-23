@@ -19,6 +19,11 @@ until the v1.0 compatibility promise takes effect.
   replayed state at one epoch. If a switch loses its reply, check the
   deployment before retrying.
 
+- **Cluster log recovery (#2670).** A replica could truncate a damaged
+  record that the shard had already applied. It now reports
+  `STORAGE_CORRUPT` and leaves the segment unchanged, including when a
+  member reopens a shard after losing leadership.
+
 - **Rollback by replay keeps writes that depend on an open call (#2668).**
   On a single node, a rollback created while a caller was still waiting to
   finish could replay a later input without the write it had read from the

@@ -39,6 +39,7 @@ use kronik_privacy::keystore::Keystore;
 use kronik_privacy::sealer::KeystoreSlot;
 use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
+use kronik_sched::snapshots::replica_log;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
@@ -1001,10 +1002,7 @@ async fn append_records(
     first: pb::ClusterMember,
 ) -> anyhow::Result<()> {
     let env = Env::real(tokio::runtime::Handle::current());
-    let mut log = kronik_log::LogConfig::new(
-        config.server.data_dir.join("branches/main/log"),
-        "main".to_owned(),
-    );
+    let mut log = replica_log(&config.server.data_dir);
     log.segment_max_bytes = config.log.segment_max_mb * 1024 * 1024;
     let (mut replica, _) = kronik_log::Replica::open(&env, log)
         .await
@@ -5004,14 +5002,9 @@ impl Cluster {
             config.log.segment_max_mb * 1024 * 1024,
             Duration::from_secs(config.log.segment_max_age_s),
         );
-        let shard_data = data.clone();
+        let root = data.clone();
         let setup = Arc::new(move |s: u32| {
-            let dir = if s == 0 {
-                shard_data.join("branches/main/log")
-            } else {
-                shard_dir(&shard_data, s).join("branches/main/log")
-            };
-            let mut log = kronik_log::LogConfig::new(dir, "main".to_owned());
+            let mut log = replica_log(&shard_data(&root, s));
             log.segment_max_bytes = segment_bytes;
             log.segment_max_age = segment_age;
             kronik_cluster::member::ShardSetup {
@@ -7985,6 +7978,95 @@ mod tests {
                 .unwrap();
             out
         })
+    }
+
+    #[test]
+    fn a_replica_never_truncates_an_applied_record_on_start_or_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let path = config_at(root.path(), &data, "");
+        let mut args = init_args(&path, 2, reasoned());
+        args.listen = "127.0.0.1:0".into();
+        init(args).unwrap();
+        let config = load_config(&path).unwrap();
+        let branch = shard_data(&data, 1).join("branches/main");
+        std::fs::create_dir_all(branch.join("log")).unwrap();
+        let segment = branch.join("log").join(kronik_log::segment_name(1));
+        let db = rusqlite::Connection::open(branch.join("state.db")).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL) WITHOUT ROWID;
+             INSERT INTO meta VALUES ('applied_lsn', 2);",
+        )
+        .unwrap();
+        let mut image = kronik_log::segment_header("main", 1);
+        let append = |image: &mut Vec<u8>, term| {
+            let record = Record::ClusterTerm(pb::ClusterTerm {
+                term,
+                leader: 1,
+                wall_time_ms: 0,
+            });
+            kronik_log::encode_entry(term, &record, image);
+        };
+        append(&mut image, 1);
+        let mut damaged = image.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        append(&mut damaged, 2);
+        std::fs::write(&segment, &damaged).unwrap();
+
+        let open = || async {
+            Cluster::open(
+                &Env::real(tokio::runtime::Handle::current()),
+                &config,
+                &mut Default::default(),
+                Default::default(),
+                Some(16),
+                &mut None,
+            )
+            .await
+        };
+        let err = runtime()
+            .unwrap()
+            .block_on(open())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("shard 1: STORAGE_CORRUPT"), "{err}");
+        assert!(err.contains("lsn 1"), "{err}");
+        assert_eq!(std::fs::read(&segment).unwrap(), damaged);
+
+        runtime().unwrap().block_on(async {
+            db.execute("UPDATE meta SET v = 1 WHERE k = 'applied_lsn'", [])
+                .unwrap();
+            let mut torn = image.clone();
+            append(&mut torn, 2);
+            torn.pop();
+            std::fs::write(&segment, &torn).unwrap();
+            let cluster = open().await.unwrap().unwrap();
+            assert_eq!(std::fs::read(&segment).unwrap(), image);
+            cluster.shutdown_shards().await;
+            let group = cluster.member.group(1).unwrap();
+            group.stop();
+            group.wait_for(|s| s.restartable()).await;
+
+            db.execute("UPDATE meta SET v = 2 WHERE k = 'applied_lsn'", [])
+                .unwrap();
+            std::fs::write(&segment, &torn).unwrap();
+            let err = cluster.member.restart(1, false).await.unwrap_err();
+            assert!(err.contains("shard 1: STORAGE_CORRUPT"), "{err}");
+            assert!(err.contains("lsn 2"), "{err}");
+            assert_eq!(std::fs::read(&segment).unwrap(), torn);
+
+            db.execute("UPDATE meta SET v = 'broken' WHERE k = 'applied_lsn'", [])
+                .unwrap();
+            let err = cluster.member.restart(1, true).await.unwrap_err();
+            assert!(err.contains("shard 1: STORAGE_CORRUPT"), "{err}");
+            assert!(err.contains("state.db"), "{err}");
+            assert_eq!(std::fs::read(&segment).unwrap(), torn);
+
+            std::fs::write(&segment, &image).unwrap();
+            cluster.member.restart(1, true).await.unwrap();
+        });
     }
 
     #[test]
