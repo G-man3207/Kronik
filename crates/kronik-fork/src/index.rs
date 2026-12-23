@@ -128,10 +128,13 @@ pub struct Base {
     /// The snapshot's configuration records (deployments, grants, limits,
     /// foreign actors, secret links), in LSN order.
     pub config: Vec<(Lsn, Record)>,
+    /// The turns open at the snapshot, by execution id. The records after
+    /// it do not hold their `TurnBegin`.
+    open_turns: Vec<(String, ActorRef)>,
 }
 
 impl Base {
-    /// Reads the configuration a snapshot's `state.db` holds.
+    /// Reads the configuration and open turns a snapshot's `state.db` holds.
     pub fn open(lsn: Lsn, dir: std::path::PathBuf) -> Result<Base, kronik_store::StoreError> {
         let conn = rusqlite::Connection::open_with_flags(
             dir.join("state.db"),
@@ -145,7 +148,17 @@ impl Base {
             .collect();
         config.extend(db.config_records()?);
         config.sort_by_key(|(lsn, _)| *lsn);
-        Ok(Base { lsn, dir, config })
+        let open_turns = db
+            .open_turns()?
+            .into_iter()
+            .map(|t| (t.execution_id, t.actor))
+            .collect();
+        Ok(Base {
+            lsn,
+            dir,
+            config,
+            open_turns,
+        })
     }
 }
 
@@ -290,10 +303,13 @@ impl ProductionIndex {
                 c.lsn
             )));
         }
-        let mut index =
-            ProductionIndex::from_shared(std::sync::Arc::new(records), fork_lsn, to_lsn, shard);
-        index.base = base;
-        Ok(index)
+        Ok(ProductionIndex::from_shared(
+            std::sync::Arc::new(records),
+            base,
+            fork_lsn,
+            to_lsn,
+            shard,
+        ))
     }
 
     /// Whether `actor` is another shard's: the replay of this shard's log
@@ -323,11 +339,12 @@ impl ProductionIndex {
     }
 
     pub fn from_records(records: Vec<Committed>, fork_lsn: Lsn, to_lsn: Lsn) -> ProductionIndex {
-        ProductionIndex::from_shared(std::sync::Arc::new(records), fork_lsn, to_lsn, None)
+        ProductionIndex::from_shared(std::sync::Arc::new(records), None, fork_lsn, to_lsn, None)
     }
 
     fn from_shared(
         records: std::sync::Arc<Vec<Committed>>,
+        base: Option<Base>,
         fork_lsn: Lsn,
         to_lsn: Lsn,
         shard: Option<ShardView>,
@@ -338,6 +355,11 @@ impl ProductionIndex {
         let mut roots = Vec::new();
         let mut arrived = BTreeSet::new();
         let mut begins: BTreeMap<Vec<u8>, (Lsn, Option<Lsn>)> = BTreeMap::new();
+        let mut older: BTreeMap<String, (ActorRef, Option<Lsn>)> = base
+            .iter()
+            .flat_map(|b| b.open_turns.iter().cloned())
+            .map(|(execution_id, actor)| (execution_id, (actor, None)))
+            .collect();
         let mut erasures = Vec::new();
         for c in records.iter().take_while(|c| c.lsn <= to_lsn) {
             if let Record::Erasure(e) = &c.record {
@@ -351,6 +373,7 @@ impl ProductionIndex {
             let Record::TurnRecord(t) = &c.record else {
                 continue;
             };
+            older.remove(&t.execution_id);
             let Some(key) = &t.causal_key else { continue };
             let encoded = causal::encode(key);
             let begin = begins.remove(&encoded);
@@ -361,8 +384,12 @@ impl ProductionIndex {
                     Some(pb::input::Kind::Message(m)) if m.source() == pb::MessageSource::Call)
             {
                 let mut parent = key.clone();
-                parent.path.pop();
+                let caller = parent.path.pop().and_then(|step| step.actor);
                 if let Some((_, first)) = begins.get_mut(&causal::encode(&parent)) {
+                    first.get_or_insert(c.lsn);
+                } else if let Some(caller) = caller.as_ref().map(ActorRef::from_pb)
+                    && let Some((_, first)) = older.values_mut().find(|(a, _)| *a == caller)
+                {
                     first.get_or_insert(c.lsn);
                 }
             }
@@ -420,7 +447,9 @@ impl ProductionIndex {
             });
         }
         let mut closed_lsn = to_lsn;
-        if let Some(first) = begins.into_values().filter_map(|(_, first)| first).min() {
+        let open = begins.into_values().filter_map(|(_, first)| first);
+        let older = older.into_values().filter_map(|(_, first)| first);
+        if let Some(first) = open.chain(older).min() {
             closed_lsn = first - 1;
             for (&caller, &callee) in call_starts.iter().rev() {
                 if caller <= closed_lsn {
@@ -432,7 +461,7 @@ impl ProductionIndex {
         ProductionIndex {
             fork_lsn,
             to_lsn,
-            base: None,
+            base,
             records,
             turns,
             trees,
@@ -462,9 +491,13 @@ impl ProductionIndex {
         let mut records = std::mem::take(&mut self.records);
         std::sync::Arc::make_mut(&mut records)
             .truncate((self.closed_lsn - self.base_lsn()) as usize);
-        let mut prefix =
-            Self::from_shared(records, self.fork_lsn, self.closed_lsn, self.shard.take());
-        prefix.base = self.base.take();
+        let mut prefix = Self::from_shared(
+            records,
+            self.base.take(),
+            self.fork_lsn,
+            self.closed_lsn,
+            self.shard.take(),
+        );
         prefix.sealer = self.sealer.clone();
         prefix.no_pii = self.no_pii;
         prefix.erased_turns = std::mem::take(&mut self.erased_turns);
@@ -600,11 +633,11 @@ impl ProductionIndex {
         records.extend(std::sync::Arc::unwrap_or_clone(tail.records));
         let mut index = ProductionIndex::from_shared(
             std::sync::Arc::new(records),
+            self.base.clone(),
             self.fork_lsn,
             to_lsn,
             self.shard.clone(),
         );
-        index.base = self.base.clone();
         index.sealer = privacy.sealer.clone();
         index.no_pii = privacy.no_pii;
         index.erased_turns = self.erased_turns.clone();

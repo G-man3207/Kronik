@@ -2602,6 +2602,14 @@ fn a_rebase_keeps_a_write_that_depends_on_an_open_call() {
     rollback_over_an_open_call(false, false);
 }
 
+/// #2668: the log that the replay reads starts after the caller's
+/// `TurnBegin`, which only the base snapshot knows.
+#[test]
+fn a_rebase_keeps_a_write_behind_a_call_older_than_its_snapshot() {
+    rollback_over_an_open_call(true, true);
+    rollback_over_an_open_call(true, false);
+}
+
 /// Holds every actor worker back until it is released.
 struct HeldWorkers {
     inner: Arc<dyn Spawner>,
