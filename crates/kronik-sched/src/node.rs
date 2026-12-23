@@ -660,6 +660,8 @@ pub struct Node {
     integrity_lock: tokio::sync::Mutex<()>,
     /// File position of the applied head, so export does not walk to find it.
     pub(crate) applied_cut: Arc<records::AppliedCut>,
+    export_directory: tokio::sync::OnceCell<Arc<source_gc::ExportDirectory>>,
+    export_segments: tokio::sync::Mutex<records::ExportSegments>,
     event_offsets: Arc<Mutex<records::EventOffsets>>,
     group_commit_window: Duration,
     fatal: Arc<Fatal>,
@@ -1236,6 +1238,8 @@ impl Node {
             snapshot_lock: Arc::new(tokio::sync::Mutex::new(())),
             integrity_lock: tokio::sync::Mutex::new(()),
             applied_cut: applied_cut.clone(),
+            export_directory: Default::default(),
+            export_segments: Default::default(),
             event_offsets: Arc::default(),
             group_commit_window,
             fatal: fatal.clone(),

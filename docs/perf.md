@@ -2032,8 +2032,9 @@ its cursor was at the head, where the page itself reads nothing. At the
 default segment age of 60 s a node with a week of retention keeps about
 10 000 segments.
 
-A page now captures from the cursor's next LSN: one listing, the head read
-with one `read_at`, and only the segments from that LSN to the head. A
+That change captured from the cursor's next LSN: one listing, one head read
+and only the segments from that LSN to the head. Issues #2064 and #2621
+below bound the opens and share the listing. A
 stream whose cursor is at the applied head captures no reader. At rest it
 waits for the applied LSN to advance, and after a round that read records it
 keeps the 100 ms tick, so traffic does not speed it up.
@@ -2060,9 +2061,9 @@ it printed the record 2.6 s later. With 300 turns/s flowing under a stream
 at the head, the stream received 58 cursor frames in 11 s before the change
 and 49 after.
 
-`crates/kronik-api/src/event_stream.rs` counts the same through the test
-`Env`'s file system: over 200 segments a page at the head opens one and
-lists the directory once, a page from a cursor opens no segment before it,
+`crates/kronik-api/src/event_stream.rs` counts opens and listings through the
+test `Env`'s file system: over 200 segments a page at the head opens one
+without another listing, a page from a cursor opens no segment before it,
 and a stream at the head captures no reader until a record is applied.
 
 ## A secret-scrub matcher per item (issue #1914)
@@ -2604,9 +2605,9 @@ measured and header-read every segment after it, and the next page did the
 same for the rest. An export follower without a resume point held every
 retained segment. Catching up across `M` segments cost `O(M)` opens a page.
 
-A reader now holds no segment: the capture lists the log, reads the head
-with one `read_at` and keeps the listing. A page opens the segments that
-can hold its records, from that listing, and closes them when it returns.
+A reader holds no segment: it reads the head with one `read_at` and keeps
+the segment listing. A page opens the segments that can hold its records,
+from that listing, and closes them when it returns.
 
 ### Results (2026-12-20)
 
@@ -2666,12 +2667,28 @@ sent 200 more records. Two runs of each gave the same counts.
 | Records exported | 200 | 200 |
 | Listings of the log | 400 | 200 |
 
-The listing left is the one each batch's reader takes to find the segments
-of its records. `the_gap_check_lists_the_log_once_and_again_after_retention`
-in `crates/kronik-otel/src/follow.rs` counts the same through the test
-`Env`'s file system: over dozens of segments and a batch per record, the
-log is listed once a batch and once more, and once more again after the
-oldest segments are deleted.
+The remaining listing was the one each batch's reader took to find the
+segments of its records. Issue #2621 removes that repeated work.
+
+## Event pages and exports share the segment listing (issue #2621)
+
+For an unchanged log, readers on a node share one sorted list of segment
+starts. A page searches it for the first segment it needs. A capture checks
+that the oldest segment still exists, since retention deletes oldest first.
+It refreshes the list after a deletion, when the applied head reaches a new
+segment, or after a reseal. A reader already in use keeps its own cut.
+
+The node resolves the owned data and log directories once, on first use.
+The retention probe checks their identities against the held directories.
+The deploy lock protects the epoch and applied position, not filesystem work.
+Each capture still checks the head record and the original execution and
+epoch before returning.
+
+`crates/kronik-sched/src/node/records/export_reads.rs` counts one listing
+across hundreds of segments with a reader per page, one more for two readers
+after a roll and one more after deletion. The follower's separate gap check
+and the reader each list once for a backlog of one-record batches
+(`the_gap_check_lists_the_log_once_and_again_after_retention`).
 
 ## Every export cursor save rewrote the manifest on its own (issue #2065)
 

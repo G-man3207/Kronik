@@ -98,6 +98,69 @@ async fn configuration_change_invalidates_original_reader_and_not_yet_polled_cap
 }
 
 #[tokio::test]
+async fn configuration_can_change_during_a_head_read_and_invalidates_the_capture() {
+    use kronik_core::env::test_fs::{FsCall, Then, hooked};
+    let data = tempfile::tempdir().unwrap();
+    let mut env = Env::real(tokio::runtime::Handle::current());
+    let pause = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let opened = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    env.fs = hooked(env.fs.clone(), {
+        let (pause, opened, resume) = (pause.clone(), opened.clone(), resume.clone());
+        move |call| {
+            if let FsCall::ReadAt { path, .. } = call
+                && path.ends_with(kronik_log::segment_name(1))
+                && pause.swap(false, Ordering::SeqCst)
+            {
+                opened.notify_one();
+                let resume = resume.clone();
+                return Then::Wait(Box::pin(async move {
+                    resume.notified().await;
+                    Ok(())
+                }));
+            }
+            Then::Forward
+        }
+    });
+    let node = crate::start_local(env, data.path(), NodeConfig::default())
+        .await
+        .unwrap();
+    append(&node, "before-configuration").await;
+    pause.store(true, Ordering::SeqCst);
+    let capture = node.capture_system_export_reader();
+    tokio::pin!(capture);
+    tokio::select! {
+        biased;
+        () = opened.notified() => {}
+        _ = &mut capture => panic!("capture did not read the applied head"),
+    }
+    assert!(node.deploy_lock.try_lock().is_ok());
+    let original = node.local_operator_authority().unwrap();
+    node.set_policy("", audit(), false, original).await.unwrap();
+    resume.notify_one();
+    assert!(matches!(capture.await, Err(error) if error.code == ErrorCode::Unavailable));
+}
+
+#[tokio::test]
+async fn a_cached_source_rejects_a_substituted_log_directory() {
+    let data = tempfile::tempdir().unwrap();
+    let env = Env::real(tokio::runtime::Handle::current());
+    let node = crate::start_local(env, data.path(), NodeConfig::default())
+        .await
+        .unwrap();
+    append(&node, "original").await;
+    node.capture_system_export_reader().await.unwrap();
+    let log = node.reader().dir();
+    let original = data.path().join("original");
+    std::fs::rename(log, &original).unwrap();
+    std::fs::create_dir(log).unwrap();
+    let segment = kronik_log::segment_name(1);
+    std::fs::copy(original.join(&segment), log.join(&segment)).unwrap();
+    let capture = node.capture_system_export_reader().await;
+    assert!(matches!(capture, Err(error) if error.code == ErrorCode::Unavailable));
+}
+
+#[tokio::test]
 async fn stopped_original_native_role_denies_a_capture_waiting_on_actual_deploy_lock() {
     let data = tempfile::tempdir().unwrap();
     let env = Env::real(tokio::runtime::Handle::current());

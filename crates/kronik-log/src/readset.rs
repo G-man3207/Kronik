@@ -40,8 +40,7 @@ impl LogReader {
     }
 
     /// [`Self::capture_readset`] over the listing from [`Self::starts`] that
-    /// the caller already took, so a capture lists the directory once. A
-    /// range that holds nothing is not opened, as there.
+    /// the caller already took. Opens only the segments in the requested range.
     pub async fn capture_listed_readset(
         &self,
         starts: &[Lsn],
@@ -57,10 +56,10 @@ impl LogReader {
             return Ok(CapturedLogReadset::empty(from, through));
         }
         let mut files = Vec::new();
-        for (index, &start) in starts.iter().enumerate() {
-            if starts.get(index + 1).is_some_and(|&next| next <= from) {
-                continue;
-            }
+        let first = starts
+            .partition_point(|&start| start <= from)
+            .saturating_sub(1);
+        for (index, &start) in starts.iter().enumerate().skip(first) {
             if start > through {
                 break;
             }

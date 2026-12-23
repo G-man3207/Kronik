@@ -177,3 +177,27 @@ restart certifies it from the coverage watermark
 unchanged: while the inventory is not certified, an exporter stalls without
 moving its cursor, and its hold keeps the log it has not sent until the hold
 gives way.
+
+## Amendment 2026-12-23: share the listing, not the capture (#2621)
+
+An event page or export batch needs the oldest retained LSN and the
+segment containing its cursor. Listing and sorting the directory under
+the deploy lock for every page made both costs grow with retention.
+
+Share an immutable list on the node, not in a process-wide cache keyed by
+path. It covers the applied head segment at capture. A later segment or
+reseal requires a fresh listing. A head alone cannot certify the prefix:
+if the oldest file is gone, refresh even at the same head. Only a fresh
+listing can establish a new gap. This relies on oldest-first retention;
+deleting arbitrary segments would require a different check.
+
+Resolve the original owned root and log directory on first use and keep
+the log directory open. The prefix probe compares the named directories
+with their pinned identities, so replacing a directory cannot silently
+substitute a different source. An ownership failure is not a gap.
+
+Capture the configuration epoch and applied position together under the
+deploy lock, release it before I/O, and check the original execution and
+epoch again before returning. Each reader still validates its own head
+and holds only the files of the page it is reading. See the [performance
+checks](../perf.md#event-pages-and-exports-share-the-segment-listing-issue-2621).
