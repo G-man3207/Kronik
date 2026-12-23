@@ -123,6 +123,10 @@ let result = http_client::fetch(&http_client::Request {
 });
 ```
 
+For `foreign://echo/healthz`, grant the calling kind `foreign:echo` instead
+of `http:echo` and use `HttpBody::Inline` for the request. The response is
+inline too. See [Calling a foreign actor](wit.md#calling-a-foreign-actor).
+
 ## crypto
 
 Both calls need the actual secret grant. The signature call additionally
@@ -232,10 +236,11 @@ fn close(event: Closed) -> Result<(), HandlerError> {
 
 ## blobs
 
-A component that imports `blobs` receives large request bodies and effect
-responses as `HttpBody::Blob`. Read them in ranges of at most 1 MiB; write a
-large response with a `writer` and return its reference as the body. Handle
-`not-held` (a reference the turn neither holds nor received) and `erased`.
+A component that imports `blobs` receives large gateway requests and HTTP
+or HTTPS responses as `HttpBody::Blob`. Read them in ranges of at most
+1 MiB; write a large response with a `writer` and return its reference as
+the body. Handle `not-held` (a reference the turn neither holds nor
+received) and `erased`.
 These calls work on a normal daemon. A turn with no blob host traps with
 `NOT_IMPLEMENTED`.
 

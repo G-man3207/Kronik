@@ -326,13 +326,15 @@ the effects that cannot be undone; it needs a human's approval, then
 
 ## Large bodies and blobs
 
-A body larger than its kind's blob threshold (1 MiB by default) is a
-**blob**: an upload, a `fetch` response, or bytes a turn writes. The record
-keeps only a reference, `b3:` and the BLAKE3 hash of the bytes (`b3s:` and
-a hash keyed per subject for a subject's blob) with the size; the bytes
-stay in the node's blob store. This holds for code that imports the blob
-interface, `kronik:actor/blobs` (`ctx.blobs` in the SDKs); other code gets
-no blobs. When you write or review such code:
+For code that imports `kronik:actor/blobs` (`ctx.blobs` in the SDKs),
+uploads and HTTP or HTTPS `fetch` responses above the kind's blob threshold
+(1 MiB by default) become **blobs**. A turn can also write a blob.
+Code without that import gets no blobs. `foreign://` calls always require
+inline requests and return inline responses.
+
+The record keeps only a reference: `b3:` and the BLAKE3 hash of the bytes
+(`b3s:` and a hash keyed per subject for a subject's blob) with the size.
+The bytes stay in the node's blob store. When you write or review such code:
 
 - **A hash is not a reference.** A turn may use exactly the blobs its actor
   holds, the ones its input carries (an upload, a message's or timer's

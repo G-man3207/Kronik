@@ -137,6 +137,8 @@ code imports `kronik:actor/blobs` (the SDKs' blob API): an HTTP request
 body or a `fetch` response (standard `fetch` too) above it reaches the turn
 as a blob, streamed into the blob store as it arrives, and the record holds
 only its hash and size. A body at or below it stays inline, in the record.
+`foreign://` calls require inline requests and return inline responses
+even above the threshold.
 A kind whose code does not import blobs gets no blobs and works as before.
 
 The largest request body of a kind that reads blobs is its upload size,

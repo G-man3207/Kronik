@@ -156,9 +156,9 @@ record manifest { kind: string, schema-version: u32, routes: list<route>, capabi
   traps where it is used.
 - A `blob-ref` is a blob's hash and size, not a permission. `message.blobs`
   carries references the receiver may read; an empty list is a message with
-  no blobs. `http-body` is `inline`, or `blob` above the kind's blob
-  threshold when the component imports `blobs`. A blob in a turn that has
-  no blob host traps with `NOT_IMPLEMENTED`.
+  no blobs. An `http-body` is `inline` bytes or a `blob` reference (see
+  [who gets blobs](#blobs)). A blob in a turn that has no blob host traps
+  with `NOT_IMPLEMENTED`.
 
 ## state
 
@@ -370,17 +370,25 @@ interface http-client {
 `fetch` (M2) sends an HTTP request from the host
 ([M2 effects design](../design/m2-effects.md), §3):
 
-- **URL.** `https://` (TLS with the system's root certificates) or
-  `http://`. `foreign://<name>/...` reaches a foreign actor from M7 and is
-  denied until then.
-- **Capability.** The kind needs a grant of `http:<host>`, or of a wildcard
-  `http:*.<suffix>`; the most specific wildcard wins, and a wildcard never
+- **HTTP and HTTPS.** For `http://` or `https://` (TLS with the system's
+  root certificates), the kind needs `http:<host>` or a wildcard grant
+  `http:*.<suffix>`. The most specific wildcard wins, and a wildcard never
   matches the bare suffix. An IPv6 literal may be granted with brackets
   (`http:[::1]`); the denial names the host without them (`http:::1`), the
   same string the grant stores. A port is not part of the capability.
-  Without one the guest gets
-  `denied("CAPABILITY_NOT_GRANTED: http:<host>")`, and the denied effect is
-  recorded in the turn.
+- **Foreign actors.** `foreign://<name>/...` calls the actor declared with
+  [`kronik foreign add`](cli.md#kronik-foreign-add). The calling kind needs
+  the exact grant `foreign:<name>`; neither an `http:` grant nor a wildcard
+  covers it. The effect is recorded as `foreign.http`, not `http.fetch`.
+- **Missing grant.** The host records the denial and the guest gets
+  `denied("CAPABILITY_NOT_GRANTED: http:<host>")` or
+  `denied("CAPABILITY_NOT_GRANTED: foreign:<name>")`.
+- **Foreign bodies.** Send `http-body::inline` within the kind's message
+  size limit. On an authorized call, passing a blob the turn holds traps
+  the turn with [`NOT_IMPLEMENTED`](../errors.md#not_implemented) before
+  dispatch, in production and replay. Responses stay inline even above the
+  blob threshold. A response over the effect response limit or the turn's
+  remaining effect or record budget gives `too-large`, not a blob.
 - **Secret headers.** A `secret(secret-template)` value names a secret and
   a template such as `Bearer {}`; the host puts the secret's current value
   in place of `{}` on the wire. It needs the capability `secret:<name>`. The
@@ -395,7 +403,8 @@ interface http-client {
 - **Framing.** The host frames the request from its body. A guest's
   `Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`, `TE`,
   `Trailer`, `Upgrade` and `Proxy-*` headers are not sent.
-- **Host.** Without a `Host` header the host sends the URL's host and port.
+- **Host.** For `foreign://`, the bridge sets `Host` to the actor's name.
+  For HTTP and HTTPS the default is the URL's host and port.
   A guest's `Host` header must name them (in any letter case, with or
   without the scheme's default port) and appear once, as text; otherwise
   the guest gets `denied("HTTP_HOST_REFUSED: <host>")` and nothing is sent,
@@ -405,7 +414,7 @@ interface http-client {
 - **Errors.** `network(message)` when the connection fails or breaks,
   `timeout` after the kind's effect timeout (10 s by default), `too-large`
   for a response over the kind's effect response limit (10 MiB by default).
-  A request body over the message limit traps.
+  An inline request body over the message limit traps.
 - **Response.** Exact occurrences of the inserted secret values are
   replaced by `[secret:<name>]` before the guest sees the response.
 - **Recording.** Before the turn's first external effect, `call` or secret
@@ -421,6 +430,25 @@ interface http-client {
   `EFFECT_OUTCOME_UNKNOWN`. The delivery class comes from the grant, and
   defaults to `replay-safe` for GET, HEAD and OPTIONS and `unsafe`
   otherwise.
+
+### Calling a foreign actor
+
+From the repository root, run `scripts/build-foreign-examples.sh --only foreign-echo`
+and [add the image as `echo`](cli.md#kronik-foreign-add) on a test node
+with gVisor. The `media` test guest makes a GET with an empty inline body.
+Deploy warns about `http:*` in the guest's manifest, but this request needs
+only `foreign:echo`:
+
+```sh
+kronik deploy tests/guests/media.wasm --reason demo
+kronik limits set media --blob-threshold 1B --reason demo
+kronik grant media foreign:echo --reason healthcheck
+kronik send media/a fetch --text foreign://echo/healthz --reason healthcheck
+```
+
+The guest reports `status 200 inline 2`: the two bytes of `ok` stay inline
+despite the one-byte threshold. With only `http:echo` granted, it reports
+`denied(CAPABILITY_NOT_GRANTED: foreign:echo)`.
 
 ## crypto
 
@@ -664,9 +692,10 @@ whatever its hash, is `not-held` (`BLOB_NOT_HELD`).
 normal turn. A turn with no blob host traps with `NOT_IMPLEMENTED`.
 
 - **Who gets blobs.** A component that imports `blobs` reads blob bodies:
-  an HTTP request body or an effect response above the kind's blob
-  threshold (1 MiB by default) reaches it as `http-body::blob`. A component
-  that does not import it keeps getting inline bodies and their limits.
+  a gateway request body or an HTTP or HTTPS response above the kind's
+  blob threshold (1 MiB by default) reaches it as `http-body::blob`.
+  [Foreign calls](#http-client) use inline bodies in both directions.
+  A component without `blobs` keeps getting inline bodies and their limits.
 - **`get`** returns up to `len` bytes (at most 1 MiB) from `offset`, fewer
   only at the end of the blob and none at or past it. Its result depends only
   on the blob and the arguments; the host reads only the 64 KiB frames the
@@ -801,7 +830,7 @@ Since M22 a component may send HTTP requests through
 ([ADR 0070](../adr/0070-wasi-http-outgoing-handler.md)). Each request is an
 `http.fetch` effect, as with [`http-client`](#http-client): the same
 capability (`http:<host>`), delivery class, rate limit, recording, replay,
-fork matching and simulators.
+fork matching and simulators. For `foreign://` use `http-client` instead.
 
 - A request runs when the guest waits (`wasi:io/poll`, `pollable.block` or a
   blocking stream call) and its body is complete. Requests run one at a
@@ -858,7 +887,6 @@ fork matching and simulators.
   `http.fetch` effect). WASI 0.3 waits for Wasmtime to support it stably
   ([ADR 0070](../adr/0070-wasi-http-outgoing-handler.md) §5).
 - Threads and shared memory.
-- `foreign://` URLs before M7.
 
 ## The complete WIT
 

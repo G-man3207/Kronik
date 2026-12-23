@@ -4070,7 +4070,7 @@ limits (`kronik limits set <kind> ...`) decide:
 
 | Flag | Default | What |
 | --- | --- | --- |
-| `--blob-threshold` | 1 MiB | An HTTP request body or a `fetch` response above this becomes a blob; never above the message size |
+| `--blob-threshold` | 1 MiB | A gateway request or an HTTP or HTTPS response above this becomes a blob; `foreign://` bodies stay inline. Never above the message size |
 | `--upload-size` | 64 MiB | The largest request body. Above it the gateway answers 413 `PAYLOAD_TOO_LARGE`, at once when `Content-Length` says so |
 | `--effect-response-size` | as before | The largest `fetch` response, blob or not |
 | `--blob-size-per-actor` | 1 GiB | What one actor may keep alive, and what one turn may write ([below](#holds-and-the-quota)) |

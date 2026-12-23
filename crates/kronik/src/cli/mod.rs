@@ -443,16 +443,18 @@ pub enum Delivery {
 pub struct GrantArgs {
     /// The actor type, e.g. billing.
     kind: String,
-    /// The capability: http:<host>, http:*.<domain>, secret:<name>,
-    /// secret-reveal:<name> or connection:send-now. An IPv6 host may include
-    /// brackets (`http:[::1]`). A port is not part of an http: capability.
+    /// The capability: http:<host>, http:*.<domain>, foreign:<name>,
+    /// secret:<name>, secret-reveal:<name> or connection:send-now.
+    /// For foreign:// calls grant the exact foreign:<name>, not http:<name>.
+    /// An IPv6 host may include brackets (`http:[::1]`). A port is not
+    /// part of an http: capability.
     capability: String,
-    /// How the target tolerates retries, for http: capabilities [default:
+    /// How an http: or foreign: target tolerates retries [default:
     /// replay-safe for GET, HEAD and OPTIONS, unsafe otherwise].
     #[arg(long, value_enum)]
     delivery: Option<Delivery>,
     /// At most this many requests per second, minute or hour, for http:
-    /// capabilities, e.g. 2/s. N is at most 10000.
+    /// or foreign: capabilities, e.g. 2/s. N is at most 10000.
     #[arg(long, value_name = "N/s|N/m|N/h")]
     rate: Option<String>,
     /// Unmatched crypto.hmac-sha256 and crypto.sign-ed25519 in a fork:
@@ -552,8 +554,8 @@ pub struct LimitsSetArgs {
     /// e.g. ts,nonce; replaces the type's list, and '' clears it.
     #[arg(long, value_name = "NAMES", value_delimiter = ',')]
     fingerprint_exclude_query: Option<Vec<String>>,
-    /// Bodies above this become blobs, for code that reads blobs, e.g. 1Mi;
-    /// at most the message size.
+    /// Bodies above this become blobs for code that reads blobs, except
+    /// on foreign:// calls. At most the message size, e.g. 1Mi.
     #[arg(long, value_name = "SIZE", value_parser = units::parse_size)]
     blob_threshold: Option<u64>,
     /// Largest HTTP request body for code that reads blobs, e.g. 512Mi.

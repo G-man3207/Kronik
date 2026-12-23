@@ -1808,12 +1808,18 @@ Next     kronik connections inspect c-3f9a0d1c4b2e4f6a8d7c5b1e0a9f8e7d
 Grants an actor type a capability (M2). Every external effect is denied
 until it is granted (I6). Capabilities are `http:<host>`, `http:*.<domain>`
 (the most specific match wins, and a wildcard never matches the domain
-itself), `secret:<name>` (use the secret in a header template or in
-`crypto`), `secret-reveal:<name>` (read its value) and
+itself), `foreign:<name>` (call exactly that foreign actor),
+`secret:<name>` (use the secret in a header template or in `crypto`),
+`secret-reveal:<name>` (read its value) and
 `connection:send-now` (send on a WebSocket or SSE connection during the
 turn, M24; always delivery class `unsafe`, so `--delivery` other than
 `unsafe` and `--rate` are refused). Grants apply per actor type, not per
 code hash, and take effect at a new configuration epoch.
+
+For `foreign://<name>/...`, grant the calling kind `foreign:<name>`, not
+`http:<name>`. There is no wildcard for foreign actors. Requests and
+responses are inline only; see the
+[grant and request example](wit.md#calling-a-foreign-actor).
 
 An `http:` host is a hostname, an IPv4 address, or an IPv6 literal. Brackets
 are accepted (`http:[::1]`, `http:[2001:db8::1]`) and stored without them
@@ -1841,13 +1847,14 @@ denied with `SECRET_UNAVAILABLE` when it holds none: a fork never fetches.
 Either way the effect is graded synthetic (ADR 0132), as what the node
 holds is not part of the log.
 
-For `http:` capabilities, `--delivery` says how the target tolerates
-retries after a crash: `replay-safe` and `idempotency-keyed` requests are
-sent again with the same `Idempotency-Key`, `unsafe` ones are not, and the
-guest gets `outcome-unknown` (I17). Without it the method decides:
+For `http:` and `foreign:` capabilities, `--delivery` says how the target
+tolerates retries after a crash. Kronik sends `replay-safe` and
+`idempotency-keyed` requests again with the same `Idempotency-Key`. It does
+not resend `unsafe` ones; the guest gets `outcome-unknown` (I17).
+Without `--delivery` the method decides:
 `replay-safe` for GET, HEAD and OPTIONS, `unsafe` otherwise. `--rate`
-limits the requests per target host; N is from 1 to 10000, and a larger N
-is refused with `BAD_REQUEST`.
+limits requests per target host or foreign actor; N is from 1 to 10000,
+and a larger N is refused with `BAD_REQUEST`.
 
 ```text
 $ kronik grant counter http:api.example.com --delivery idempotency-keyed --rate 5/s --reason "rates API" --dry-run
@@ -1924,7 +1931,7 @@ configuration epoch. The output shows every limit in force afterwards.
 | `--effect-response-size` | Largest effect response | 10 MiB |
 | `--fingerprint-exclude-header` | Header names left out of HTTP fingerprints | none (the six defaults always) |
 | `--fingerprint-exclude-query` | Query-parameter names left out of HTTP fingerprints | none |
-| `--blob-threshold` | Bodies above it become blobs, for code that imports `blobs` (M25); at most the message size, and a smaller message size lowers it too | 1 MiB |
+| `--blob-threshold` | Bodies above it become blobs for code that imports `blobs` (M25), except on `foreign://` calls; at most the message size, and a smaller message size lowers it too | 1 MiB |
 | `--upload-size` | Largest HTTP request body, for code that imports `blobs` (M25) | 64 MiB |
 | `--blob-size-per-actor` | Blob bytes one actor may keep alive (M26): its holds, and the blobs of its timers, of the messages and compensations it sent while they wait, and of the dead letters of its messages and timers, each blob once; and the bytes one turn may create | 1 GiB |
 | `--effect-bytes-per-turn` | Bytes one turn's effects may record in the log: the requests and responses of its effect results, a body stored as a blob counting only its reference; an effect that would pass it fails with `EFFECT_BYTES_EXCEEDED` (ADR 0145) | 32 MiB |
@@ -3260,8 +3267,9 @@ Next     kronik preview list
 Declares a foreign actor (M7) and starts it: a Linux program from an OCI
 image, pinned by digest (`<registry>/<repo>@sha256:<digest>`, or a local
 layout `oci-layout:<dir>`, made absolute), in gVisor with no outbound
-network. Actors call it with `http.fetch` on `foreign://<NAME>/...` once
-granted `foreign:<NAME>`. Writes a `ForeignActor` record; needs `operate`.
+network. Actors call it with [`http-client.fetch`](wit.md#http-client) on
+`foreign://<NAME>/...` once [granted](#kronik-grant) `foreign:<NAME>`.
+Writes a `ForeignActor` record; needs `operate`.
 A layout outside `[foreign] layout_dirs` needs `admin` (the daemon reads it
 as root); symbolic links inside a layout are refused. Pulls stop after
 `[foreign] pull_timeout` (default 10 minutes) and above 8 GiB.
