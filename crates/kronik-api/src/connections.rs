@@ -240,18 +240,34 @@ impl Api {
             .map_err(internal)?;
         let more = rows.len() > limit;
         rows.truncate(limit);
+        let next = more
+            .then(|| rows.last().map(|(r, _)| r.id.clone()))
+            .flatten();
         let live: Vec<String> = rows
             .iter()
-            .filter(|r| r.closed_lsn.is_none())
-            .map(|r| r.id.clone())
+            .filter(|(r, _)| r.closed_lsn.is_none())
+            .map(|(r, _)| r.id.clone())
             .collect();
         let stats = self.node.live_stats(&live).await;
         let mut connections = Vec::with_capacity(rows.len());
-        for row in &rows {
+        let mut openings = Vec::with_capacity(rows.len());
+        for (row, pos) in rows {
+            if let Some(pos) = pos {
+                openings.push((row.opened_lsn, pos, connections.len()));
+            }
             let stats = stats.get(&row.id).copied();
-            connections.push(self.connection_view(row, stats, pii).await);
+            connections.push(self.connection_view(row, stats, pii, None));
         }
-        let next = more.then(|| rows.last().map(|r| r.id.clone())).flatten();
+        openings.sort_unstable_by_key(|&(lsn, ..)| lsn);
+        let mut log = self.node.reader().position_reader();
+        for (lsn, pos, index) in openings {
+            if let Ok(c) = log.read(lsn, pos).await
+                && c.lsn == lsn
+            {
+                connections[index].opened.logical_time_ms =
+                    c.record.turn().map(|t| t.logical_time_ms);
+            }
+        }
         Ok(ConnectionsResponse { connections, next })
     }
 
@@ -265,7 +281,7 @@ impl Api {
             .connection_any(id)
             .map_err(internal)?;
         if let Some(row) = row {
-            return ok(&self.connection_now(&row, pii).await);
+            return ok(&self.connection_now(row, pii).await);
         }
         if let Some(shards) = self.sharded().filter(|_| conn::valid_id(id)) {
             let path = format!("/v1/connections/{id}");
@@ -367,7 +383,7 @@ impl Api {
             )
             .await?;
         }
-        let connection = match (&row, shard) {
+        let connection = match (row, shard) {
             (Some(row), _) => self.connection_now(row, pii).await,
             (None, Some((shards, shard))) => {
                 let path = format!("/v1/connections/{id}");
@@ -385,7 +401,7 @@ impl Api {
         })
     }
 
-    async fn connection_now(&self, row: &ConnectionRow, pii: bool) -> Connection {
+    async fn connection_now(&self, row: ConnectionRow, pii: bool) -> Connection {
         let stats = match row.closed_lsn {
             None => self
                 .node
@@ -394,22 +410,23 @@ impl Api {
                 .remove(&row.id),
             Some(_) => None,
         };
-        self.connection_view(row, stats, pii).await
-    }
-
-    /// A connection as the API shows it: its row, the open turn's logical
-    /// time, and the hub's counts while it holds it.
-    async fn connection_view(
-        &self,
-        row: &ConnectionRow,
-        stats: Option<LiveStats>,
-        pii: bool,
-    ) -> Connection {
         // The open turn's record; gone once retention removed it.
         let logical_time_ms = match self.node.read_record(row.opened_lsn).await {
             Ok(Some(c)) => c.record.turn().map(|t| t.logical_time_ms),
             _ => None,
         };
+        self.connection_view(row, stats, pii, logical_time_ms)
+    }
+
+    /// A connection as the API shows it: its row, the open turn's logical
+    /// time, and the hub's counts while it holds it.
+    fn connection_view(
+        &self,
+        row: ConnectionRow,
+        stats: Option<LiveStats>,
+        pii: bool,
+        logical_time_ms: Option<u64>,
+    ) -> Connection {
         let out = row.next_seq;
         let (written, queued, dropped, unknown) = match (row.closed_lsn, stats, row.frames_written)
         {
@@ -441,10 +458,10 @@ impl Api {
             "open"
         };
         Connection {
-            id: row.id.clone(),
+            id: row.id,
             actor: row.actor.to_string(),
             protocol: conn::protocol_name(row.protocol).to_owned(),
-            route: row.route.clone(),
+            route: row.route,
             state: state.to_owned(),
             opened: ConnectionOpened {
                 turn_id: self.turn_ref(row.opened_lsn),
@@ -470,7 +487,7 @@ impl Api {
             live: stats.map(|s| ConnectionLive {
                 queued_bytes: s.queued_bytes as u64,
             }),
-            subject: if pii { row.subject.clone() } else { None },
+            subject: if pii { row.subject } else { None },
         }
     }
 }
