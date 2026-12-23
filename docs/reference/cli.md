@@ -3559,7 +3559,7 @@ Dry run: privacy mode would turn on (epoch 1); nothing was written
 Next     kronik privacy mode on --reason 'GDPR: seal personal data'
 
 $ kronik privacy mode on --reason "GDPR: seal personal data"
-Privacy mode is on (epoch 1, lsn 1)
+Privacy mode is on (epoch 1, lsn 3)
 Values with a subject written from now on are sealed with their subject's key;
 values written before stay as they are.
 Next     kronik privacy status
@@ -3578,15 +3578,17 @@ before the first change), the keystore's counts, how many erasures still
 have a plain value in the log, in `state.db` (a state value, a queued
 timer or message body, a saved response, a dead letter, an open turn's
 recorded effect) or in flight from before the erasure (an input still
-queued, a turn that runs across it), and reseal progress. If a rewritten segment has not been replaced in object storage
-yet, it says the shipped copy still holds the old bytes. Needs `read`.
+queued, a turn that runs across it), and reseal progress. Erasures also
+count as pending while the subject's blobs await deletion. If a rewritten
+segment or sealed blob has not been replaced in object storage yet, the
+command says the shipped copy still holds the old bytes. Needs `read`.
 
 ```text
 $ kronik privacy status
   Mode          on (epoch 1)
   Keystore      0 subjects, 0 keys, 0 erased
   Erasures      0 still have a plain value in the log, state.db or in flight
-  Reseal        0 of 0 segments, 0 values sealed, 0 tombstones
+  Reseal        0 of 0 segments, 0 values sealed, 0 tombstones, 0 blob files sealed
 Next     kronik privacy mode off --reason "..."
 ```
 
@@ -3612,9 +3614,11 @@ that went, it fails with `SUBJECT_ERASED`. An `Erasure` record keeps
 the reason and the caller. `key version 0` means the subject had no key: none of its
 values was sealed. Values that were written with privacy mode off are
 still plain in the log until they are resealed, and the command warns with
-their count. When `complete_after_ms` is set, the command prints that wall
-time: the erasure counts as complete after it, once reseal and snapshot
-replacement have run. In a cluster of several shards (M16, ADR 0181) the
+their count. `blobs` counts the subject's local blob files deleted and
+`pending_blob_objects` counts objects the shipper still has to delete.
+When `complete_after_ms` is set, the command prints that wall time. The
+erasure counts as complete after it, once reseal and snapshot replacement
+have run. In a cluster of several shards (M16, ADR 0181) the
 erasure takes effect on every shard before the command answers; with a shard
 that has no leader it fails with `UNAVAILABLE`, and nothing is erased. Needs
 `operate`.
@@ -3622,32 +3626,35 @@ that has no leader it fails with `UNAVAILABLE`, and nothing is erased. Needs
 ```text
 $ kronik privacy erase user:42 --reason "GDPR art. 17 request #1182" --dry-run
 Dry run: subject user:42 can be erased (epoch 2); nothing was written
+Erasure is complete after 2027-01-22T23:20:29Z, once reseal and snapshot replacement have run.
 Next     kronik privacy erase user:42 --reason 'GDPR art. 17 request #1182'
 
 $ kronik privacy erase user:42 --reason "GDPR art. 17 request #1182"
-Erased subject user:42: its sealed values can't be read again (key version 0, epoch 2, lsn 3)
+Erased subject user:42: its sealed values can't be read again (key version 0, epoch 2, lsn 4)
+Erasure is complete after 2027-01-22T23:20:29Z, once reseal and snapshot replacement have run.
 Next     kronik privacy status
 
 $ kronik --json privacy erase user:43 --reason "GDPR art. 17 request #1183"
-{"dry_run":false,"subject":"user:43","key_version":0,"epoch":3,"lsn":4,"plain_values":0}
+{"dry_run":false,"subject":"user:43","key_version":0,"epoch":3,"lsn":6,"plain_values":0,"complete_after_ms":1800660029146,"blobs":0,"pending_blob_objects":0}
 ```
 
 ## kronik privacy reseal
 
 `kronik privacy reseal --reason <REASON> [--dry-run]`
 
-Rewrites closed log segments (M8). Privacy mode must already be on
-(`BAD_REQUEST` otherwise). A tagged plain value becomes sealed with the
+Rewrites closed log segments and seals subjects' plain blob files in place.
+Requires a keystore and privacy mode on (`BAD_REQUEST` otherwise).
+A tagged plain value in the log becomes sealed with the
 subject's current key; a value of an erased subject becomes a tombstone.
 The rows the rewritten records hold in `state.db` follow: state values, the
 bodies of pending timers and undelivered messages, saved responses and dead
 letters. The segment still being written is left until it rolls.
-`--dry-run` reports how many closed segments would change and writes
-nothing. Needs `operate`.
+`--dry-run` reports how many closed segments and blob files would change
+and writes nothing. Needs `operate`.
 
 ```text
 $ kronik privacy reseal --reason "seal history written before privacy mode" --dry-run
-Dry run: reseal would rewrite 2 closed segments; nothing was written
+Dry run: reseal would rewrite 2 closed segments and seal 0 blob files; nothing was written
 Next     kronik privacy reseal --reason 'seal history written before privacy mode'
 
 $ kronik privacy reseal --reason "seal history written before privacy mode"

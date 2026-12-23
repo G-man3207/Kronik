@@ -7677,7 +7677,7 @@ below it was is unknown, and `frames_written` is null.
     },
     "pending_erasures": {
       "default": 0,
-      "description": "Erasures whose subject still has a plain value in the log, in\n`state.db` (§6.5, §8: a state value, a queued timer or message body,\na saved response, a dead letter, an open turn's effect), or in this\nprocess from before the erasure: an input still queued, or a turn\nthat runs across it (§6.8). The count names no subject.",
+      "description": "Erasures whose subject still has a plain value in the log, in\n`state.db` (§6.5, §8: a state value, a queued timer or message body,\na saved response, a dead letter, an open turn's effect), or in this\nprocess from before the erasure: an input still queued, or a turn\nthat runs across it (§6.8). Includes erasures still waiting for blob\ndeletion (M26 §9.3). The count names no subject.",
       "format": "uint64",
       "minimum": 0,
       "type": "integer"
@@ -8340,7 +8340,7 @@ below it was is unknown, and `frames_written` is null.
       "type": "integer"
     },
     "started": {
-      "description": "False for a dry run, and when no closed segment needed rewriting.",
+      "description": "False for a dry run or when neither closed segments nor blob files\nneeded rewriting.",
       "type": "boolean"
     }
   },
