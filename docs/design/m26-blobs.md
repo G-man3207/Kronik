@@ -234,7 +234,8 @@ out of the quota because it was erased at or before the actor's `last_lsn`.
 A release counts while its LSN is after the actor's `last_lsn` and the blob
 is not already out of the quota that way, so a turn's charge depends only on
 the log up to the actor's last turn. The actor's next turn record deletes
-the release.
+the release. A catch-up batch of simple HTTP turns creates no releases,
+so it settles them once per actor through that actor's last turn in the batch.
 
 Known bounds (v0.5): two kinds of rows keep blobs without counting against
 any actor's quota.
