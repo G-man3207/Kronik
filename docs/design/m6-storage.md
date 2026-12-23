@@ -532,10 +532,12 @@ read:
    or state that erased data shaped) are unverifiable, not a behavior change
    (ADR 0109). A verified difference exits with `ENGINE_UPGRADE_DIVERGED`,
    writes the diff next to it and prints a summary.
-3. When the new binary starts and the engine version recorded in `state.db`
-   (`meta.engine_version`, written by the applier from the newest
-   `TurnBegin`/`TurnRecord`/`EngineUpgrade`) differs from its own, it
-   requires a passing report for exactly that pair and appends
+3. For each batch, both normal apply and startup catch-up use the newest
+   `TurnBegin`, `TurnRecord` or `EngineUpgrade` to set `meta.engine_version`
+   in `state.db`. If that record's version is empty, the batch leaves the
+   stored version unchanged, even if an earlier record named an engine.
+   When the new binary starts and the recorded version differs from its
+   own, it requires a passing report for exactly that pair and appends
    `EngineUpgrade {epoch (the current one: not a configuration change),
    from_engine_version, to_engine_version, effective_lsn: 0,
    check_report_hash (BLAKE3 of the report file), checked_through_lsn,
