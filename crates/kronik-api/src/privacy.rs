@@ -82,7 +82,8 @@ pub struct PrivacyStatus {
     /// `state.db` (§6.5, §8: a state value, a queued timer or message body,
     /// a saved response, a dead letter, an open turn's effect), or in this
     /// process from before the erasure: an input still queued, or a turn
-    /// that runs across it (§6.8). The count names no subject.
+    /// that runs across it (§6.8). Includes erasures still waiting for blob
+    /// deletion (M26 §9.3). The count names no subject.
     #[serde(default)]
     pub pending_erasures: u64,
     /// Reseal progress (§8). Zero until the first reseal.
@@ -164,7 +165,8 @@ pub struct ResealRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ResealResponse {
     pub dry_run: bool,
-    /// False for a dry run, and when no closed segment needed rewriting.
+    /// False for a dry run or when neither closed segments nor blob files
+    /// needed rewriting.
     pub started: bool,
     /// Closed segments rewritten, or that a dry run would rewrite.
     pub segments: u64,

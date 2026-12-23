@@ -90,7 +90,7 @@ points read. Asking for the current mode commits nothing and answers
   encryption; the subject tags are written as in M1.
 - `kronik privacy status` → `GET /v1/privacy`: the mode, the epoch of its
   record, keystore counts (`subjects`, `keys`, `erased`; `null` without a
-  keystore), and (later) pending erasures and reseal progress.
+  keystore), the number of pending erasures and reseal progress (§12).
 
 ## 4. Sealing points
 
@@ -204,10 +204,10 @@ without it.
    too. As a consequence, `pick_base` and restore can't go back past an
    erasure. That is intended: going back would bring the subject's rows back.
 7. **Completion:** shipped keystore backups (§10) still hold the keys until
-   they expire. The command prints `erasure of user:123 is complete on
-   <erased_at + privacy.keystore_backup_retention>` (30 days by default),
-   provided steps 5 and 6 are done by then; `privacy status` lists pending
-   erasures without naming subjects unless the caller has `pii:read`.
+   they expire. `complete_after_ms` is the erasure's wall time plus
+   `privacy.keystore_backup_retention` (30 days by default). Completion
+   also requires reseal and snapshot replacement (steps 5 and 6).
+   `privacy status` counts pending erasures without naming subjects.
 8. **What was in flight** (ADR 0123). Plaintext of the subject that the node
    already held is never handed to a guest after the erasure, nor sealed
    again under a key version newer than the erased ones:
@@ -358,7 +358,9 @@ rewritten by the application.
 ## 8. Reseal via compaction
 
 `kronik privacy reseal --reason R [--dry-run]` → `POST /v1/privacy/reseal`
-starts a background compaction that requires the mode to be `on`:
+requires privacy mode `on` and a keystore. A dry run counts the closed
+segments and blob files that would change, without writing anything.
+Otherwise the request waits for the rewrite:
 
 - It rewrites log segments with the same LSNs, records and order. Only
   `Sealable` values change: a tagged `plain` becomes `sealed` with the
@@ -388,9 +390,10 @@ starts a background compaction that requires the mode to be `on`:
   That fix is journaled durably before the rename too: a reseal that
   stops between the rename and the fix (a crash, an error) is finished at
   the next start or reseal pass, from the segment's records as they are.
-- Progress (segments done/total, values sealed, tombstones) appears in
-  `privacy status`. Docs recommend running reseal right after turning the
-  mode on, before the first erasure.
+- It also seals subjects' plain blob files in place and marks them for
+  re-upload ([M26 §9.4](m26-blobs.md#94-reseal)). `privacy status` shows
+  progress for both segments and blobs (§12). Run reseal right after
+  turning the mode on, before the first erasure.
 
 ## 9. Forks without PII
 
@@ -492,22 +495,51 @@ retention is what makes erasure complete (§6.7).
 
 ## 12. API and CLI
 
-| Endpoint | Scope | Request | Response | Phase |
-|---|---|---|---|---|
-| `GET /v1/privacy` | `read` | — | `{mode, epoch, keystore: {subjects, keys, erased} \| null}` | M8 |
-| `POST /v1/privacy/mode` | `operate` | `{mode: "on"\|"off", reason, dry_run}` | `{dry_run, changed, mode, previous, epoch, lsn}` | M8 |
-| `POST /v1/privacy/erase` | `operate` | `{subject, reason, dry_run}` | `{dry_run, subject, key_version, lsn, plain_values, complete_after_ms}` | planned |
-| `POST /v1/privacy/reseal` | `operate` | `{reason, dry_run}` | `{dry_run, started, segments}` | planned |
+| Endpoint | Scope | Request | Response |
+|---|---|---|---|
+| `GET /v1/privacy` | `read` | — | `{mode, epoch, keystore, pending_erasures, reseal}` |
+| `POST /v1/privacy/mode` | `operate` | `{mode, reason, dry_run}` | `{dry_run, changed, mode, previous, epoch, lsn}` |
+| `POST /v1/privacy/erase` | `operate` | `{subject, reason, dry_run}` | `{dry_run, subject, key_version, epoch, lsn, plain_values, complete_after_ms, blobs, pending_blob_objects}` |
+| `POST /v1/privacy/reseal` | `operate` | `{reason, dry_run}` | `{dry_run, started, segments, blobs}` |
 
-`mode` is `"off"` or `"on"`. `epoch` is `null` before the first `PrivacyMode`
-record. `lsn` is `null` for a dry run or when nothing changed. Errors:
-`BAD_REQUEST` (a bad mode or subject), `REASON_REQUIRED`, `SUBJECT_ERASED`,
-and the usual auth errors.
+Each [CLI command](../reference/cli.md#kronik-privacy-mode) accepts `--json`
+to print the API response. See [OpenAPI](../reference/openapi.json) and the
+[CLI JSON schemas](../reference/json.md#privacystatus) for the field types.
 
-CLI (in `cli/privacy.rs`): `kronik privacy mode on|off --reason R
-[--dry-run]`, `kronik privacy status`, and the planned `kronik privacy erase
-<subject> --reason R` and `kronik privacy reseal --reason R`, all with
-`--json`.
+```text
+kronik privacy status
+kronik privacy mode on|off --reason <REASON> [--dry-run]
+kronik privacy erase <SUBJECT> --reason <REASON> [--dry-run]
+kronik privacy reseal --reason <REASON> [--dry-run]
+```
+
+Each POST requires a `reason`, even for a dry run. A blank reason gives
+`REASON_REQUIRED`; an invalid mode or subject gives `BAD_REQUEST`.
+`dry_run` defaults to `false`. A dry run writes nothing and reports the
+would-be `epoch` and `complete_after_ms` where applicable. `lsn` is `null`
+for a dry run or an unchanged mode.
+
+- **Status and mode (§3).** `mode` is `"off"` or `"on"`. Status reports the
+  latest `PrivacyMode` record's `epoch`, or `null` before the first.
+  `keystore` holds counts of `subjects`, `keys` and `erased` subjects, or
+  is `null` without a keystore. `pending_erasures` counts subjects, not
+  values. It includes subjects with plaintext in the log, state or in
+  flight, and those whose blobs still await deletion. In a cluster, an
+  erasure stays pending until it has taken effect on every shard.
+- **Reseal progress.** The `reseal` object reports `segments_done`,
+  `segments_total`, `values_sealed`, `tombstones` and `blobs_sealed`.
+  `pending_segments` counts segments awaiting a state fix or replacement
+  in object storage. `pending_blobs` counts sealed files whose shipped
+  copies are still plain.
+- **Erase (§6).** `plain_values` counts values still plain in the log.
+  `blobs` counts local files deleted and `pending_blob_objects` counts
+  objects still to delete from the bucket. Both blob counts and
+  `key_version` are zero on a dry run. A conflicting SQL reference blocks
+  erasure with `ERASURE_BLOCKED`.
+- **Reseal (§8).** `segments` and `blobs` count closed segments rewritten
+  and blob files sealed, or what a dry run would change. `started` is
+  `false` for a dry run or when neither needed work. Reseal without a
+  keystore or with the mode off fails with `BAD_REQUEST`.
 
 Seams in the core crates, agreed:
 
@@ -690,16 +722,12 @@ Where the code differs from the sections above:
   (`erasures (subject, key_version, lsn)`), and at start the node commits
   an `Erasure` record (audit token `kronik`) for every keystore erasure
   without one, before anything runs.
-- **`POST /v1/privacy/erase`** answers `{dry_run, subject, key_version,
-  epoch, lsn, plain_values, complete_after_ms}`. `complete_after_ms` is
-  the erase's wall time plus `privacy.keystore_backup_retention` (the
-  default 30 days, or the value `serve` passes from the configuration
-  file).
-- **Reseal (§8)** is `Node::reseal` and `POST /v1/privacy/reseal`
-  `{reason, dry_run}` → `{dry_run, started, segments}` (scope `operate`).
+- **Erasure (§6)** also deletes the subject's blob files and reports
+  outstanding deletions in the bucket ([M26 §9.3](m26-blobs.md#93-erasure)).
+- **Reseal (§8)** is `Node::reseal` and `POST /v1/privacy/reseal` (§12).
   The mode must be `on` (`BAD_REQUEST` otherwise, hint
-  `kronik privacy mode on --reason '...'`). It rewrites closed segments
-  only: same LSNs and order, tagged plain values sealed with the current
+  `kronik privacy mode on --reason '...'`). It rewrites only closed log
+  segments: same LSNs and order, tagged plain values sealed with the current
   key, erased subjects replaced by a tombstone `Sealed` (erased version,
   zero nonce, empty ciphertext), checksums recomputed, written beside the
   old file and fsynced; its re-upload mark (below) and the journal entry
@@ -727,15 +755,11 @@ Where the code differs from the sections above:
   segment is left for the next roll. A snapshot
   follows. Rewritten segments are marked for re-upload
   (`privacy/reupload/<start>`); `GET /v1/privacy` counts them in
-  `reseal.pending_segments` until the shipper replaces the object, and a
-  segment whose fix is journaled until it is done; while one is, every
-  erased subject counts in `pending_erasures` too. Status
-  also reports `pending_erasures` and `reseal.{segments_done,
-  segments_total, values_sealed, tombstones}`. `pending_erasures` counts
-  the erased subjects that still have a plain value in the log or in
-  `state.db` (state values, queued timer and message bodies, saved
-  responses, dead letters, the recorded effects of open turns). A dry run
-  writes nothing.
+  `reseal.pending_segments` until the shipper replaces the object. It also
+  counts segments with a journaled `state.db` fix. While a fix is pending,
+  every erased subject counts in `pending_erasures` (§12). Plain values in
+  `state.db` include state values, queued timer and message bodies, saved
+  responses, dead letters and the recorded effects of open turns (§6.8).
   A second reseal with nothing plain left rewrites nothing. No guest code
   runs. `kronik privacy reseal [--dry-run] --reason '...'` is the CLI
   wrapper.
@@ -747,7 +771,9 @@ Where the code differs from the sections above:
   keeps the deploy lock through request publication and rewriting, without
   draining open turns for an unchanged mode. The `privacy.reseal` audit is
   still emitted only after successful work. A dry run records neither.
-  A requested reseal with no eligible closed segments rewrites nothing.
+  Even when no closed segment needs rewriting, reseal can seal plain
+  blob files ([M26 §9.4](m26-blobs.md#94-reseal)). In that case the API
+  returns `started: true` with `segments: 0` and a positive `blobs` count.
 - **Snapshots after erasure (§6.6).** Applying an `Erasure` record takes
   a snapshot (`reason: erasure`) and deletes local snapshots older than
   that LSN once the new one exists. Each is renamed out of the snapshot
