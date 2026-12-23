@@ -14,6 +14,11 @@ until the v1.0 compatibility promise takes effect.
   its replay position, Kronik refuses to open it rather than replaying
   changes it may already have applied.
 
+- **Local call recovery (#2677).** If the daemon stopped after recording a
+  timeout but before the caller finished, a compensation for a call that
+  never ran could stay pending until a second restart. The first restart
+  now closes the lost call and drops the compensation.
+
 - **Rollback by replay across shards (#1071).** Review one diff covering
   every shard, approve it and promote to restore the previous code and its
   replayed state at one epoch. If a switch loses its reply, check the

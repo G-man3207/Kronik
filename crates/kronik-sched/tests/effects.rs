@@ -2222,22 +2222,7 @@ fn a_call_that_times_out_is_an_orphan_once_its_callee_commits() {
     assert_eq!(closed.len(), 1, "{closed:?}");
     assert_eq!(closed[0].kind, pb::OutcomeKind::Failed as i32);
     assert_eq!(closed[0].error_code, "UNAVAILABLE");
-    assert!(
-        p.node
-            .store()
-            .db()
-            .waiting_timed_out_calls()
-            .unwrap()
-            .is_empty()
-    );
-    let held: i64 = p
-        .node
-        .store()
-        .db()
-        .conn()
-        .query_row("SELECT count(*) FROM mailbox", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(held, 0, "the held compensation is dropped");
+    assert_no_pending_calls(&p);
     assert!(orphan_of(&p, "e").is_none());
     assert_eq!(p.kv("counter/e", "n"), None);
     // The rest stands after the restart, and another start closes nothing
@@ -2247,6 +2232,151 @@ fn a_call_that_times_out_is_an_orphan_once_its_callee_commits() {
     drop(p);
     let p = start(dir.path());
     assert_eq!(lost_turns(&p).len(), 1);
+}
+
+fn assert_no_pending_calls(p: &Proc) {
+    let db = p.node.store().db();
+    let waiting = db.waiting_timed_out_calls().unwrap();
+    assert!(waiting.is_empty(), "still waiting: {waiting:?}");
+    let held: i64 = db
+        .conn()
+        .query_row("SELECT count(*) FROM mailbox", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(held, 0, "the held compensation is dropped");
+}
+
+fn hold_before_commit(dir: &Path) -> Proc {
+    let armed = dir.join("armed");
+    std::fs::write(&armed, b"armed").unwrap();
+    let p = start_with(
+        dir,
+        NodeConfig {
+            concurrency: 8,
+            test_hold: Some(kronik_sched::TestHold {
+                point: kronik_sched::HoldPoint::BeforeCommit,
+                armed,
+                reached: dir.join("reached"),
+            }),
+            ..NodeConfig::default()
+        },
+    );
+    p.deploy();
+    p.rt.block_on(p.node.set_limits(
+        pb::Limits {
+            kind: "counter".into(),
+            effect_timeout_ms: Some(100),
+            ..Default::default()
+        },
+        audit(),
+        false,
+        p.owner(),
+    ))
+    .unwrap();
+    p
+}
+
+#[test]
+fn a_recorded_timeout_of_a_queued_call_is_closed_on_the_first_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = hold_before_commit(dir.path());
+    let reached = dir.path().join("reached");
+    let before = p.records().len();
+    p.send_detached("counter/b", msg("increment", ""));
+    p.wait_until("the callee to be busy", |_| reached.exists());
+    std::fs::remove_file(&reached).unwrap();
+    p.send_detached(
+        "counter/a",
+        msg("call-fail", "counter/b increment increment"),
+    );
+    p.wait_until("the caller to park with its result applied", |p| {
+        reached.exists() && p.node.applied_lsn() >= before as u64 + 2
+    });
+
+    let records = p.records();
+    let [Record::TurnBegin(begin), Record::EffectResult(result)] = &records[before..] else {
+        panic!("expected a begin and a durable timeout: {records:?}");
+    };
+    assert_eq!(begin.actor.as_ref().unwrap().key, "a");
+    assert_eq!(result.execution_id, begin.execution_id);
+    let effect = result.effect.as_ref().unwrap();
+    assert!(effect.timed_out_call());
+    let call =
+        pb::CallEffectRequest::decode(effect.request.as_ref().unwrap().plain().unwrap()).unwrap();
+    assert_eq!(call.to.unwrap().key, "b");
+    assert_eq!(call.compensate.unwrap().name, "increment");
+    assert_eq!(p.open_turns(), 1);
+    assert_no_pending_calls(&p);
+    drop(p);
+
+    let p = start(dir.path());
+    p.wait_until("the caller to finish", |p| p.open_turns() == 0);
+    let turns = turn_records(&p.records());
+    assert_no_pending_calls(&p);
+    let [closed, caller] = turns.as_slice() else {
+        panic!("expected one lost call and one caller: {turns:?}");
+    };
+    assert_eq!(caller.execution_id, begin.execution_id);
+    assert_eq!(
+        caller.outcome.as_ref().unwrap().kind(),
+        pb::OutcomeKind::Failed
+    );
+    assert_eq!(caller.effects, std::slice::from_ref(effect));
+    assert_eq!(caller.compensations.len(), 1);
+    assert_eq!(closed.actor.as_ref().unwrap().key, "b");
+    let Some(pb::input::Kind::Message(input)) = &closed.input.as_ref().unwrap().kind else {
+        panic!("expected a call: {closed:?}");
+    };
+    assert_eq!(input.source(), pb::MessageSource::Call);
+    assert_eq!(input.message_id, call.message_id);
+    let outcome = closed.outcome.as_ref().unwrap();
+    assert_eq!(outcome.kind(), pb::OutcomeKind::Failed);
+    assert_eq!(outcome.error_code, "UNAVAILABLE");
+    assert!(p.node.store().db().orphans(true).unwrap().is_empty());
+    assert_eq!(p.kv("counter/b", "n"), None);
+    drop(p);
+
+    let p = start(dir.path());
+    assert_eq!(turn_records(&p.records()), turns);
+}
+
+#[test]
+fn a_recorded_timeout_with_an_open_callee_allows_it_to_finish() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = hold_before_commit(dir.path());
+    p.send_detached("counter/a", msg("call-fail", "counter/x call increment"));
+    p.wait_until("both turns open and the caller timed out", |p| {
+        p.open_turns() == 2
+            && p.records().iter().any(|r| {
+                matches!(r, Record::EffectResult(result)
+                if result.effect.as_ref().is_some_and(pb::EffectRecord::timed_out_call))
+            })
+    });
+    let callee = p
+        .node
+        .store()
+        .db()
+        .open_turns()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.actor.key == "x")
+        .unwrap();
+    drop(p);
+
+    let p = start(dir.path());
+    p.wait_until("the compensation", |p| {
+        p.kv("counter/x", "n").as_deref() == Some("1")
+    });
+    assert_eq!(turns_from(&p, "counter/x", pb::MessageSource::Call), 1);
+    assert_eq!(
+        turns_from(&p, "counter/x", pb::MessageSource::Compensation),
+        1
+    );
+    assert!(
+        turn_records(&p.records())
+            .iter()
+            .any(|t| t.execution_id == callee.execution_id
+                && t.outcome.as_ref().unwrap().kind() == pb::OutcomeKind::Committed)
+    );
 }
 
 /// The real clock with a wall clock the test steps, as NTP or an operator

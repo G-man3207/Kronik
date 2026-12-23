@@ -1426,7 +1426,7 @@ impl Node {
                 }
             })
             .collect();
-        node.close_lost_calls(&rerun_calls)
+        node.close_lost_calls(&rerun_calls, &reruns)
             .await
             .map_err(|e| node.start_failure(e))?;
         // Open turns first: each is the delivery of its input, so its mailbox
@@ -2511,11 +2511,14 @@ impl Node {
     /// did not commit (no orphan; the held compensation is dropped) and a
     /// rebuild of the log does the same. `running`: the calls whose callee
     /// turn is re-run, which resolves them. A call whose caller's record the
-    /// log no longer holds is left waiting. The closing record is built from
-    /// the caller's record, so it is sealed with that record's provenance
-    /// (ADR 0123 §1): a value of a subject erased since becomes the
-    /// erasure's tombstone, never a value under a new key version.
-    async fn close_lost_calls(&self, running: &HashSet<String>) -> Result<(), StartError> {
+    /// log no longer holds is left waiting. For an open caller, the timeout
+    /// is already durable but the waiting row does not exist yet. Use the
+    /// caller's begin as provenance in that case (ADR 0123 §1).
+    async fn close_lost_calls(
+        &self,
+        running: &HashSet<String>,
+        reruns: &[(ActorRef, pb::TurnBegin, Vec<pb::EffectRecord>, Lsn)],
+    ) -> Result<(), StartError> {
         let waiting = self.store.db().waiting_timed_out_calls()?;
         for call in waiting {
             if running.contains(&call.call_message_id)
@@ -2526,7 +2529,7 @@ impl Node {
             {
                 continue;
             }
-            let Some((callee, input, key, parent_time)) = self.lost_call(&call).await else {
+            let Some(lost) = self.lost_call(&call).await else {
                 tracing::warn!(
                     call = %call.call_message_id,
                     caller = %call.caller,
@@ -2536,42 +2539,74 @@ impl Node {
                 );
                 continue;
             };
-            if self.remote_shard(&callee).is_some() {
+            self.close_lost_call(call.caller_lsn, lost).await?;
+        }
+        for (caller, begin, effects, lsn) in reruns {
+            let Some(key) = &begin.causal_key else {
                 continue;
+            };
+            for effect in effects.iter().filter(|e| e.timed_out_call()) {
+                let id = causal::message_id(key, effect.ordinal);
+                if running.contains(&id) || self.store.db().delivery(&id)?.is_some() {
+                    continue;
+                }
+                if let Some(lost) = self.call_from_timeout(
+                    caller,
+                    begin.input.as_ref(),
+                    key,
+                    begin.logical_time_ms,
+                    id,
+                    effect,
+                ) {
+                    self.close_lost_call(*lsn, lost).await?;
+                }
             }
-            tracing::info!(
-                call = %call.call_message_id,
-                callee = %callee,
-                "closing a call lost with the process that queued it"
-            );
-            let kind = self.kind(&callee.kind);
-            let epoch = self.epoch.load(Ordering::Acquire);
-            self.record_unrun(
-                &callee,
-                kind.as_deref(),
-                epoch,
-                input,
-                key,
-                parent_time,
-                ErrorCode::Unavailable,
-                "the daemon stopped while the call waited for its callee: the call never ran"
-                    .into(),
-                OperationOrigin::Internal,
-                Born::Lsn(call.caller_lsn),
-                &mut false,
-            )
-            .await?;
         }
         Ok(())
     }
 
-    /// A lost call's callee, its turn's input and causal key, and the
-    /// caller's logical time, from the caller's failed record: as the call
-    /// would have run (`perform_call`). `None` when the record is not there.
+    async fn close_lost_call(
+        &self,
+        caller_lsn: Lsn,
+        (callee, message, key): (ActorRef, pb::MessageInput, pb::CausalKey),
+    ) -> Result<(), StartError> {
+        if self.remote_shard(&callee).is_some() {
+            return Ok(());
+        }
+        tracing::info!(
+            call = %message.message_id,
+            callee = %callee,
+            "closing a call lost with the process that queued it"
+        );
+        let kind = self.kind(&callee.kind);
+        let epoch = self.epoch.load(Ordering::Acquire);
+        let parent_time = message.sent_logical_time_ms;
+        let input = pb::Input {
+            kind: Some(pb::input::Kind::Message(message)),
+        };
+        self.record_unrun(
+            &callee,
+            kind.as_deref(),
+            epoch,
+            input,
+            key,
+            parent_time,
+            ErrorCode::Unavailable,
+            "the daemon stopped while the call waited for its callee: the call never ran".into(),
+            OperationOrigin::Internal,
+            Born::Lsn(caller_lsn),
+            &mut false,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Recover the callee, message and causal key from the failed caller's
+    /// record. `None` when the record is no longer in the log.
     async fn lost_call(
         &self,
         call: &kronik_store::db::WaitingCall,
-    ) -> Option<(ActorRef, pb::Input, pb::CausalKey, u64)> {
+    ) -> Option<(ActorRef, pb::MessageInput, pb::CausalKey)> {
         let Ok(Some(committed)) = self.read_record(call.caller_lsn).await else {
             return None;
         };
@@ -2582,6 +2617,25 @@ impl Node {
         let effect = caller.effects.iter().find(|e| {
             e.timed_out_call() && causal::message_id(key, e.ordinal) == call.call_message_id
         })?;
+        self.call_from_timeout(
+            &call.caller,
+            caller.input.as_ref(),
+            key,
+            caller.logical_time_ms,
+            call.call_message_id.clone(),
+            effect,
+        )
+    }
+
+    fn call_from_timeout(
+        &self,
+        caller: &ActorRef,
+        input: Option<&pb::Input>,
+        key: &pb::CausalKey,
+        time: u64,
+        id: String,
+        effect: &pb::EffectRecord,
+    ) -> Option<(ActorRef, pb::MessageInput, pb::CausalKey)> {
         let callee = effect
             .target
             .strip_prefix("actor:")
@@ -2599,24 +2653,22 @@ impl Node {
                 )),
                 ..Default::default()
             });
-        let mut chain = match caller.input.as_ref().and_then(|i| i.kind.as_ref()) {
+        let mut chain = match input.and_then(|i| i.kind.as_ref()) {
             Some(pb::input::Kind::Message(m)) => m.call_chain.clone(),
             _ => Vec::new(),
         };
-        chain.push(call.caller.to_pb());
-        let input = pb::Input {
-            kind: Some(pb::input::Kind::Message(pb::MessageInput {
-                source: pb::MessageSource::Call as i32,
-                sender: Some(call.caller.to_pb()),
-                msg: Some(msg),
-                message_id: call.call_message_id.clone(),
-                sent_logical_time_ms: caller.logical_time_ms,
-                call_chain: chain,
-                ..Default::default()
-            })),
+        chain.push(caller.to_pb());
+        let message = pb::MessageInput {
+            source: pb::MessageSource::Call as i32,
+            sender: Some(caller.to_pb()),
+            msg: Some(msg),
+            message_id: id,
+            sent_logical_time_ms: time,
+            call_chain: chain,
+            ..Default::default()
         };
-        let child = causal::child(key, &call.caller, effect.ordinal);
-        Some((callee, input, child, caller.logical_time_ms))
+        let child = causal::child(key, caller, effect.ordinal);
+        Some((callee, message, child))
     }
 
     /// The message of a recorded call request, opened when sealed.
