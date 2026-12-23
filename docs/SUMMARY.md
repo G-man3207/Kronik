@@ -233,3 +233,5 @@
 - [ADR 0230: No API scope reveals a recorded credential header](adr/0230-credential-headers-are-not-personal-data-access.md)
 - [ADR 0231: Seal credential headers without a subject](adr/0231-seal-credential-headers-without-a-subject.md)
 - [ADR 0232: Republish a snapshot replaced at the same LSN](adr/0232-republish-replaced-snapshots.md)
+- [ADR 0233: Restore every shard from off-host storage](adr/0233-off-host-cluster-recovery.md)
+- [ADR 0234: A durable decision for rollback by replay across shards](adr/0234-cluster-rebase.md)

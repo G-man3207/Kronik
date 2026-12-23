@@ -4652,7 +4652,7 @@ procedure](#single-node) or, for a cluster, use
   migration](#sql-actor-files-from-v070-and-earlier) is automatic and
   v0.7.0 cannot read the new names. Do not rely on switching binaries
   back after conversion. For a cluster, keep copies of **every member**:
-  the bucket covers only shard 0.
+  in v0.7.0 and v0.7.1 the bucket covers only shard 0.
 - Check that `[retention] snapshot_interval` is positive and `[gateway]
   idempotency_header` is a valid HTTP header name. Invalid settings now
   stop startup. Replace policies larger than 64 KiB or with more than
