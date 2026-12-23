@@ -19,6 +19,12 @@ binary. Check WebSocket origins, policy limits and the SQL file migration
 before upgrading, including before a cluster roll
 ([Upgrading from v0.7.0](docs/guides/operations.md#upgrading-from-v070)).
 
+- **SQL actors get distinct database files (#2606).** The first start
+  checkpoints and renames databases using the full actor hash. If two
+  actors already share a file, startup stops rather than give either one
+  the other's rows. To go back to v0.7.0 after conversion, restore a
+  pre-upgrade backup.
+
 - **Shipping checks snapshot files before publishing the manifest
   (#2608).** A truncated or corrupt file now stops the upload before
   the bucket loses the previous snapshot and the log it needs for restore.
