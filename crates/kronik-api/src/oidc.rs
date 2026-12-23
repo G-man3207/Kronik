@@ -1234,6 +1234,14 @@ impl BrowserAuth {
         Ok(&profile.bindings[index].token_name)
     }
 
+    /// Paths handled by the admin listener's browser protocol instead of the ordinary API.
+    pub fn is_protocol_path(path: &str) -> bool {
+        matches!(
+            path,
+            "/v1/auth/session" | "/v1/auth/login" | "/v1/auth/callback" | "/v1/auth/logout"
+        )
+    }
+
     pub fn capture_protocol_request(
         &self,
         req: &ApiRequest,

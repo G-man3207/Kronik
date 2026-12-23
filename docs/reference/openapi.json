@@ -11366,7 +11366,7 @@
     }
   },
   "info": {
-    "description": "The daemon's API, versioned under /v1, on the Unix socket and, with a bearer token, over TCP (`--api-listen`). The admin listener serves the same operations to bearer callers or OIDC sessions and the admin-only /v1/auth transport operations. Mutations require a nonblank reason. They support dry_run except for fork messages and fork replay. Errors use the stable error JSON. x-kronik-scope declares the required scope.",
+    "description": "The daemon's API, versioned under /v1, on the Unix socket and, with a bearer token, over TCP (`--api-listen`). The TLS admin listener serves the same API to bearer callers and OIDC sessions. `x-kronik-listener: admin` marks the operations available only there: browser login, callback, session, logout and UI assets. GET and PUT /v1/auth/config require admin scope, not the admin listener. Mutations require a nonblank reason. They support dry_run except for fork messages and fork replay. Errors use the stable error JSON. x-kronik-scope declares the required scope.",
     "title": "Kronik JSON API",
     "version": "0.8.0-dev"
   },
@@ -12285,7 +12285,6 @@
           }
         ],
         "summary": "Durably admitted authentication profile source and activation status",
-        "x-kronik-listener": "admin",
         "x-kronik-scope": "admin"
       },
       "put": {
@@ -12354,7 +12353,6 @@
           }
         ],
         "summary": "Admit a typed authentication profile; null explicitly disables it",
-        "x-kronik-listener": "admin",
         "x-kronik-scope": "admin"
       }
     },
