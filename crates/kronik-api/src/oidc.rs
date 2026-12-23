@@ -15,7 +15,7 @@ use jsonwebtoken::jwk::{AlgorithmParameters, JwkSet, KeyAlgorithm, KeyOperations
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use kronik_core::env::{Env, HttpRequest, OpenMode, TlsConfig};
 use kronik_core::error::{ApiError, ErrorCode};
-use kronik_core::ids::SourcePos;
+use kronik_core::ids::{SourcePos, TurnId};
 use kronik_core::sync::lock;
 use kronik_proto::log::v1 as pb;
 use schemars::JsonSchema;
@@ -30,7 +30,7 @@ use crate::{ApiRequest, Query, bad, reason};
 const LOGIN_COOKIE: &str = "__Host-kronik-login";
 const SESSION_COOKIE: &str = "__Host-kronik-session";
 const SESSION_PREFIX: &str = "kronik_ui_";
-/// A refused browser sign-in. One fixed address: no code, state, cookie or subject.
+/// A refused browser sign-in. No code, state, cookie or subject.
 const REFUSED_SIGN_IN: &str = "/ui/?sign_in=refused";
 const LOGIN_MS: u64 = 5 * 60 * 1000;
 const SESSION_MS: u64 = 60 * 60 * 1000;
@@ -301,30 +301,62 @@ fn inactive() -> ApiError {
     )
 }
 
-// The UI supplies a view, never a redirect URL. Only a proposal's generated
-// route id may follow a view name. Keep the destination in the single-use
-// login, not in the provider request or in a callback parameter.
-fn login_destination(query: &str) -> String {
+fn generated_id(id: &str) -> bool {
+    id.len() == 12 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn login_fork_turn(id: &str) -> bool {
+    let Some((branch, turn)) = id.split_once(':') else {
+        return false;
+    };
+    if !matches!(branch.split_once('-'), Some(("p" | "v" | "f", hex)) if generated_id(hex)) {
+        return false;
+    }
+    let shard = |s: &str| s.parse::<u32>().is_ok_and(|n| n.to_string() == s);
+    let lsn = |s: &str| s.parse::<u64>().is_ok_and(|n| n > 0 && n.to_string() == s);
+    let (cluster, turn) = match turn.split_once(':') {
+        Some((s, turn)) if shard(s) => (true, turn),
+        Some(_) => return false,
+        None => (false, turn),
+    };
+    let Some((root, index)) = turn.strip_prefix('r').and_then(|s| s.split_once('.')) else {
+        return lsn(turn);
+    };
+    (index == "0" || lsn(index))
+        && match root.split_once('-') {
+            Some((s, root)) => cluster && shard(s) && lsn(root),
+            None => !cluster && lsn(root),
+        }
+}
+
+fn login_fragment(query: &str) -> String {
     let Ok(query) = Query::parse(query) else {
-        return "/ui/".into();
+        return String::new();
     };
     if let [(key, view)] = query.0.as_slice()
         && key == "view"
-        && (matches!(
-            view.as_str(),
-            "history" | "turn" | "proposals" | "deadletters" | "deployments" | "cluster"
-        ) || view.strip_prefix("proposals/p-").is_some_and(|id| {
-            id.len() == 12 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        }))
+        && match view.split_once('/') {
+            None => matches!(
+                view.as_str(),
+                "history" | "turn" | "proposals" | "deadletters" | "deployments" | "cluster"
+            ),
+            Some(("proposals", id)) => id.strip_prefix("p-").is_some_and(generated_id),
+            Some((route @ ("turn" | "deadletters"), id)) => {
+                TurnId::parse(id)
+                    .is_some_and(|t| t.branch == "main" && t.lsn > 0 && t.to_string() == id)
+                    || (route == "turn" && login_fork_turn(id))
+            }
+            _ => false,
+        }
     {
-        return format!("/ui/#{view}");
+        return format!("#{view}");
     }
-    "/ui/".into()
+    String::new()
 }
 
 struct Pending {
     browser: [u8; 32],
-    destination: String,
+    fragment: String,
     verifier: Zeroizing<String>,
     nonce: Zeroizing<String>,
     expires: u64,
@@ -599,7 +631,10 @@ fn redirect(location: String, cookie: String) -> Response {
 /// A refused login or callback returns the browser to the UI. The vague
 /// [`denied`] JSON stays available to every other caller; this path is only
 /// the human sign-in, and a JSON document there has no way back.
-fn browser_sign_in(result: Result<Response, ApiError>) -> Result<Response, ApiError> {
+fn browser_sign_in(
+    result: Result<Response, ApiError>,
+    fragment: &str,
+) -> Result<Response, ApiError> {
     match result {
         Ok(response) => Ok(response),
         Err(error)
@@ -608,10 +643,11 @@ fn browser_sign_in(result: Result<Response, ApiError>) -> Result<Response, ApiEr
                 ErrorCode::Unauthenticated | ErrorCode::Unavailable | ErrorCode::BadRequest
             ) =>
         {
-            Ok(redirect(
-                REFUSED_SIGN_IN.into(),
-                cookie(LOGIN_COOKIE, "", 0),
-            ))
+            let mut location = REFUSED_SIGN_IN.to_owned();
+            if fragment.starts_with("#turn/") || fragment.starts_with("#deadletters/") {
+                location.push_str(fragment);
+            }
+            Ok(redirect(location, cookie(LOGIN_COOKIE, "", 0)))
         }
         Err(error) => Err(error),
     }
@@ -1347,9 +1383,14 @@ impl BrowserAuth {
                 },
                 Err(error) => Err(error),
             },
-            ("GET", ["v1", "auth", "login"]) => browser_sign_in(self.login(&req.query, peer)),
+            ("GET", ["v1", "auth", "login"]) => {
+                let fragment = login_fragment(&req.query);
+                browser_sign_in(self.login(&fragment, peer), &fragment)
+            }
             ("GET", ["v1", "auth", "callback"]) => {
-                browser_sign_in(self.callback(req, cookies, api).await)
+                let mut fragment = String::new();
+                let result = self.callback(req, cookies, api, &mut fragment).await;
+                browser_sign_in(result, &fragment)
             }
             ("POST", ["v1", "auth", "logout"]) => match original {
                 Some(original) => self.logout(req, api, original).await,
@@ -1412,8 +1453,7 @@ impl BrowserAuth {
         json(&info)
     }
 
-    fn login(&self, query: &str, peer: IpAddr) -> Result<Response, ApiError> {
-        let destination = login_destination(query);
+    fn login(&self, fragment: &str, peer: IpAddr) -> Result<Response, ApiError> {
         let mut inner = self.state();
         if !inner.admitted {
             return Err(noted(SignInClass::Unavailable, inactive()));
@@ -1457,7 +1497,7 @@ impl BrowserAuth {
             digest(&state),
             Pending {
                 browser: digest(&browser),
-                destination,
+                fragment: fragment.to_owned(),
                 verifier,
                 nonce,
                 expires: now.saturating_add(LOGIN_MS),
@@ -1552,6 +1592,7 @@ impl BrowserAuth {
         req: &ApiRequest,
         cookies: Option<&str>,
         api: &crate::Api,
+        fragment: &mut String,
     ) -> Result<Response, ApiError> {
         let physical = self
             .tokens
@@ -1605,6 +1646,7 @@ impl BrowserAuth {
         if pending.browser != digest(browser) || pending.expires <= self.env.clock.wall_ms() {
             return Err(refusal(SignInClass::ExpiredOrReused));
         }
+        *fragment = pending.fragment;
         if query.get("error").is_some()
             || query
                 .get("iss")
@@ -1728,7 +1770,7 @@ impl BrowserAuth {
             .await
             .map_err(completion_refusal)?;
         let mut response = redirect(
-            pending.destination,
+            format!("/ui/{fragment}"),
             cookie(
                 SESSION_COOKIE,
                 &credential,
@@ -2119,6 +2161,37 @@ mod tests {
 
     /// The address a test's login comes from.
     const PEER: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+
+    #[test]
+    fn login_accepts_only_generated_turn_and_dead_letter_ids() {
+        for view in [
+            "turn/main:4294967295:18446744073709551615",
+            "deadletters/main:1",
+            "turn/p-012345abcdef:42",
+            "turn/v-012345abcdef:r12.0",
+            "turn/f-012345abcdef:0:r3-12.1",
+        ] {
+            assert_eq!(login_fragment(&format!("view={view}")), format!("#{view}"));
+        }
+        for view in [
+            "turn/main:0",
+            "deadletters/main:01",
+            "turn/main:4294967296:1",
+            "deadletters/main:18446744073709551616",
+            "turn/main:%2B1",
+            "turn/main:1/extra",
+            "turn/main:1%0D%0A",
+            "deadletters/main:1%23history",
+            "turn/https://example.com:12",
+            "turn/user-input:12",
+            "deadletters/p-012345abcdef:1",
+            "turn/p-012345abcdef:r1.0%3Fother",
+            "turn/p-012345abcdef:0:r1.0",
+            "turn/main:1&view=history",
+        ] {
+            assert_eq!(login_fragment(&format!("view={view}")), "", "{view}");
+        }
+    }
 
     #[test]
     fn verified_claim_bounds_and_strict_historical_codec() {

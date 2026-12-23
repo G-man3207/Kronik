@@ -258,6 +258,17 @@ fn inactive_login_returns_the_reviewer_to_the_ui() {
     let origin = provider.origin.clone();
     let login = provider.request("GET", &format!("{origin}/v1/auth/login"), json!({}), None);
     assert_refused(&login);
+    let response = provider.request(
+        "GET",
+        &format!("{origin}/v1/auth/login?view=turn%2Fmain%3A12"),
+        json!({}),
+        None,
+    );
+    assert_eq!(
+        oidc_provider::header(&response, "location"),
+        "/ui/?sign_in=refused#turn/main:12"
+    );
+    assert!(!minted_session(&response));
     assert!(sign_in_class(&daemon, "unavailable"), "{}", daemon.log());
 }
 
@@ -302,6 +313,39 @@ fn only_a_successful_sign_in_returns_to_the_requested_proposal() {
     }
     provider.set_mode("expired");
     assert_refused(&provider.exchange_from(review));
+}
+
+#[test]
+fn turn_and_dead_letter_links_survive_refusal_and_a_fresh_sign_in() {
+    let (mut provider, _dir, _daemon) = admitted(&["read"]);
+    for view in ["turn/main:12", "deadletters/main:7:42"] {
+        let path = format!(
+            "/v1/auth/login?view={}",
+            kronik_core::http::percent_encode(view)
+        );
+        let (unbound, _) = provider.authorize(&path);
+        assert_refused(&provider.request("GET", &unbound, json!({}), None));
+        provider.set_mode("expired");
+        let (callback, cookie) = provider.authorize(&path);
+        let callback = format!("{callback}&view=turn/main:999");
+        let mut visit = || provider.request("GET", &callback, json!({"Cookie": cookie}), None);
+        let refused = visit();
+        assert_eq!(refused["status"], 303);
+        assert_eq!(
+            oidc_provider::header(&refused, "location"),
+            format!("/ui/?sign_in=refused#{view}")
+        );
+        assert!(!minted_session(&refused));
+        assert_refused(&visit());
+
+        provider.set_mode("valid");
+        let response = provider.exchange_from(&path);
+        assert!(minted_session(&response));
+        assert_eq!(
+            oidc_provider::header(&response, "location"),
+            format!("/ui/#{view}")
+        );
+    }
 }
 
 #[test]

@@ -55,6 +55,25 @@ async function run() {
     throw new Error('address bar kept the callback: ' + url.href);
   }
   if (url.href.includes('secret-code') || url.href.includes('secret-state')) throw new Error('secret left in ' + url.href);
+  for (const [hash, view] of [
+    ['turn/main:12', 'turn/main:12'],
+    ['deadletters/main%3A7%3A42', 'deadletters/main:7:42'],
+    ['turn/p-012345abcdef%3Ar12.0', 'turn/p-012345abcdef:r12.0'],
+    ['turn/f-012345abcdef:0:r3-12.1', 'turn/f-012345abcdef:0:r3-12.1'],
+    ['deadletters/main:0', null],
+    ['turn/main:18446744073709551616', null],
+    ['turn/main:1/extra', null],
+    ['turn/main%3A1%23history', null],
+    ['turn/user-input:1', null],
+  ]) {
+    const changed = new Promise((resolve) => window.addEventListener('hashchange', resolve, { once: true }));
+    location.hash = hash;
+    await changed;
+    const expected = '/v1/auth/login' + (view ? '?view=' + encodeURIComponent(view) : '');
+    if (header.getAttribute('href') !== expected || document.getElementById('sign-in-again').href !== header.href) {
+      throw new Error('unexpected sign-in link for ' + hash + ': ' + header.href);
+    }
+  }
 }
 run().then(() => finish(true, 'ok')).catch((error) => finish(false, String(error && error.message || error)));
 `;

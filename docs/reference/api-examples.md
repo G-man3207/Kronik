@@ -524,8 +524,19 @@ logs the class `unavailable`. The body is not the error JSON.
 For example, `GET /v1/auth/login?view=proposals%2Fp-012345abcdef` asks the
 callback to return to `/ui/#proposals/p-012345abcdef` on success. The optional
 `view` is a UI view name (`history`, `turn`, `proposals`, `deadletters`,
-`deployments` or `cluster`) or `proposals/p-` and 12 lowercase hex digits,
-not a URL. An absent, repeated or unknown view falls back to `/ui/`.
+`deployments` or `cluster`) or one of these detail routes:
+
+- `proposals/p-` followed by 12 lowercase hex digits.
+- `turn/main:12` or `deadletters/main:12`, for example
+  `GET /v1/auth/login?view=deadletters%2Fmain%3A12`. Use the turn's positive
+  decimal LSN, with the shard number before it on shards above zero
+  (`main:7:12`).
+- `turn/` followed by a generated fork turn ID, including isolated replay
+  (`turn/p-012345abcdef:r12.0`). The fork name must be `p-`, `v-` or `f-`
+  followed by 12 lowercase hex digits.
+
+`view` is not a URL. An absent, repeated or unknown view falls back to
+`/ui/`. The issuer never receives the view.
 
 ```http
 GET /v1/auth/login HTTP/1.1
@@ -538,8 +549,11 @@ The address the configured issuer redirects the browser back to. The daemon
 consumes the provider's single-use code together with the browser-bound state,
 and on success installs the opaque session cookie with the `303` answer. A
 refusal is the same status, with `Location: /ui/?sign_in=refused` and no
-session cookie. That location does not contain the authorization code or the
-state. The daemon logs one class and nothing from the request:
+session cookie. A refused login or a refusal after the callback matches
+the live browser-bound login keeps a validated turn or dead-letter route
+as a fragment for retry, for example `/ui/?sign_in=refused#turn/main:12`.
+The location never contains the authorization code or state. The daemon
+logs one class and nothing from the request:
 `no_binding` (no mapping, or the mapped token is missing or revoked),
 `expired_or_reused` (the login expired, was already used, or does not match
 this browser), or `provider_error` (the provider denied the login, or its

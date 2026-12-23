@@ -355,7 +355,7 @@ pub const OPERATIONS: &[Operation] = &[
         query: &[Param {
             name: "view",
             kind: "string",
-            description: "Return to this UI view after sign-in: history, turn, proposals, deadletters, deployments, cluster or proposals/p- followed by 12 lowercase hex digits. Not a URL. An unknown view returns to /ui/.",
+            description: "Return to a UI view after sign-in: history, turn, proposals, deadletters, deployments or cluster. Detail views: proposals/p- followed by 12 lowercase hex digits, turn/{id} or deadletters/{id}. Use a canonical main turn ID (main:lsn or main:shard:lsn); turn also accepts generated fork turn IDs. Not a URL. An unknown view returns to /ui/.",
         }],
         request: None,
         answer: Answer::Redirect,
@@ -1440,7 +1440,7 @@ fn operation(op: &Operation, g: &mut SchemaGenerator, error: &Schema) -> Value {
             "x-kronik-event-schema": schema::<kronik_fleet::events::Event>(g).to_value()
         }),
         Answer::Redirect => json!({
-            "description": "See Other. Login redirects to the issuer, or to /ui/?sign_in=refused when sign-in cannot start. Callback installs the opaque session cookie, or redirects to that same address when sign-in is refused.",
+            "description": "See Other. Login redirects to the issuer. Callback installs the opaque session cookie. Refusal redirects to /ui/?sign_in=refused, retaining a validated turn or dead-letter fragment for retry only from login or a matching browser-bound callback.",
             "headers": {
                 "Location": {"schema": {"type": "string"}},
                 "Set-Cookie": {"description": "Host-only HttpOnly Secure SameSite=Lax login/session cookie.", "schema": {"type": "string"}}
