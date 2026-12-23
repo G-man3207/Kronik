@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-10-25
-- **Updated:** 2026-12-23 (SQL actor file identity)
+- **Updated:** 2026-12-23 (SQL actor file identity and initialization)
 
 ## Current decision
 
@@ -908,3 +908,13 @@ an old name, even for an actor first seen during recovery.
 Older snapshots keep their names and manifest hashes. Replay and
 upgrade checks read them in place; a restore converts the staged copy.
 File names and the layout marker are not part of the state hash.
+
+## Amendment (2026-12-23): initialize the actor's replay position atomically
+
+The first open creates `_kronik_meta` and inserts `applied_lsn = 0` in one
+transaction. Older versions could commit just the table (#2672). Opening
+such a file completes the insert only if the table is empty, its original
+definition is the only DDL in `sqlite_schema` and the schema version is
+still 1. This also rules out a database whose guest tables were dropped.
+Otherwise a missing or unreadable marker stops the open: starting at zero
+could apply the same changes twice.

@@ -9,6 +9,11 @@ until the v1.0 compatibility promise takes effect.
 - **GitHub Action.** The example workflows now pin v0.7.1. Update the
   Action commit, `KRONIK_BASE_URL` and `KRONIK_VERSION` together.
 
+- **SQL actor recovery (#2672).** A restart can now finish an interrupted
+  first open of an empty actor database. If a populated database has lost
+  its replay position, Kronik refuses to open it rather than replaying
+  changes it may already have applied.
+
 - **Rollback by replay across shards (#1071).** Review one diff covering
   every shard, approve it and promote to restore the previous code and its
   replayed state at one epoch. If a switch loses its reply, check the
