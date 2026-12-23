@@ -381,7 +381,8 @@ inline comment on a `mixed` line does not save a line when removed.
   dependencies beyond SQLite, which is bundled through `rusqlite`. Every
   dependency must pass `scripts/ci.sh deny`. It checks every committed
   `Cargo.lock` with all features, including the Wasm actors on
-  `wasm32-wasip2` and the foreign examples on `x86_64-unknown-linux-musl`.
+  `wasm32-wasip2` and the foreign examples on `x86_64-unknown-linux-musl`
+  and `aarch64-unknown-linux-musl`.
   Add new lockfiles and their targets to `scripts/check-deny.py`. Extend
   the license allowlist in `deny.toml` only when a new dependency needs it.
   Exceptions are local to one graph. A second version of a crate fails

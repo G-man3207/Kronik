@@ -60,8 +60,25 @@ while [ $# -gt 0 ]; do
     shift
 done
 
-target=x86_64-unknown-linux-musl
+host=$(rustc --print host-tuple)
+case "${host%%-*}" in
+    x86_64) platform=linux/amd64; elf_machine=3e00 ;;
+    aarch64) platform=linux/arm64; elf_machine=b700 ;;
+    *) echo "error: foreign examples are not supported on $host" >&2; exit 1 ;;
+esac
+target="${host%%-*}-unknown-linux-musl"
+packer=(cargo run -q --release --locked --target "$host" -p kronik-foreign --example oci_pack --)
 cargo_home=$(cd "${CARGO_HOME:-$HOME/.cargo}" && pwd)
+
+check_elf() {
+    local magic machine
+    magic=$(od -An -tx1 -N6 "$1" | tr -d ' \n')
+    machine=$(od -An -tx1 -j18 -N2 "$1" | tr -d ' \n')
+    if [[ $magic != 7f454c460201 || $machine != "$elf_machine" ]]; then
+        echo "error: $1 is not a 64-bit little-endian ELF for $platform" >&2
+        return 1
+    fi
+}
 
 # build NAME TARGET_DIR: builds the static binary of examples/NAME.
 build() {
@@ -73,6 +90,7 @@ build() {
             RUSTFLAGS="-C target-feature=+crt-static --remap-path-prefix=$dir=/src --remap-path-prefix=$cargo_home=/cargo" \
             cargo build --quiet --release --locked --target "$target"
     )
+    check_elf "$target_dir/$target/release/$name"
 }
 
 # stage NAME BINARY ROOTFS: lays out the image's file system.
@@ -94,7 +112,7 @@ pack() {
     local name=$1 rootfs=$2 out=$3
     local user=nobody
     [ "$name" != foreign-probe ] || user=0
-    cargo run -q --release --locked -p kronik-foreign --example oci_pack -- \
+    "${packer[@]}" \
         --out "$out" \
         --ref "$name:dev" \
         --layer "gzip:$rootfs" \
@@ -112,14 +130,15 @@ PG_BASE=postgres@sha256:5660c2cbfea50c7a9127d17dc4e48543eedd3d7a41a595a2dfa57247
 image_pg() {
     local target_dir=$1 out=$2 rootfs=$1/rootfs cid
     build foreign-pg "$target_dir"
-    docker pull -q "$PG_BASE" >/dev/null
+    docker pull -q --platform "$platform" "$PG_BASE" >/dev/null
     rm -rf "$rootfs"
     mkdir -p "$rootfs"
-    cid=$(docker create "$PG_BASE")
+    cid=$(docker create --platform "$platform" "$PG_BASE")
     docker export "$cid" | tar -x -C "$rootfs"
     docker rm "$cid" >/dev/null
+    check_elf "$rootfs/usr/local/bin/postgres"
     install -m 0755 "$target_dir/$target/release/foreign-pg" "$rootfs/usr/local/bin/foreign-pg"
-    cargo run -q --release --locked -p kronik-foreign --example oci_pack -- \
+    "${packer[@]}" \
         --out "$out" \
         --ref "foreign-pg:dev" \
         --layer "gzip:$rootfs" \
