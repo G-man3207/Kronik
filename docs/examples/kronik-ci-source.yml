@@ -25,7 +25,7 @@ jobs:
           persist-credentials: false
       - run: kronik build
       - id: propose
-        uses: G-man3207/Kronik/action@e53969f4fb53e6d8388ffdda2e9abc8faabd6978
+        uses: G-man3207/Kronik/action@db6366ffe3e1721af4d23bf0a040dbc8c4af76ce # v0.7.0
         env:
           KRONIK_URL: ${{ secrets.KRONIK_URL }}
           KRONIK_TOKEN: ${{ secrets.KRONIK_TOKEN }}
@@ -48,7 +48,7 @@ jobs:
       actions: read
       contents: read
     steps:
-      - uses: G-man3207/Kronik/action@e53969f4fb53e6d8388ffdda2e9abc8faabd6978
+      - uses: G-man3207/Kronik/action@db6366ffe3e1721af4d23bf0a040dbc8c4af76ce # v0.7.0
         env:
           KRONIK_URL: ${{ secrets.KRONIK_URL }}
           KRONIK_TOKEN: ${{ secrets.KRONIK_TOKEN }}

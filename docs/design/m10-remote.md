@@ -149,7 +149,8 @@ environment, masked; `read,propose` for `propose` and `verify`,
   promotion after the branch moved on (skipped with a newer run of the head
   that is live or succeeded, failed without one, when it failed or was
   cancelled, or on an API error), the token never on a command line;
-  the reference workflow's shape and pins (pinned to an ancestor).
+  the shape of both reference workflows and their Action pins against
+  the release tag selected by `KRONIK_VERSION`.
 - The maintainers accepted criterion 4 on 2026-12-21
   ([#2004](https://github.com/G-man3207/Kronik/issues/2004)). On two heads of
   a private PR, the Action updated one comment and posted a neutral

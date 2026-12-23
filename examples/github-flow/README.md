@@ -35,9 +35,11 @@ Copy it to `.github/workflows/kronik.yml`. Use the tokens, secrets and
 protected `kronik-production` environment below, but omit `KRONIK_BASE_URL`.
 Restrict the `kronik` runner group to the trusted workflow on `main`. Give
 each job a fresh, isolated Linux runner with Python 3 and `kronik` on
-`PATH`, and the verify runner the actor build tools. Build the CLI and
-daemon from the same commit pinned by both `uses: G-man3207/Kronik/action@`
-steps. The promote job does not check out or build actor code.
+`PATH`, and the verify runner the actor build tools. Both Action steps pin
+the same release commit as the [release workflow](../../docs/examples/kronik-ci.yml).
+Build the CLI and daemon from that commit. When upgrading, update both
+pins and rebuild both binaries together. The promote job does not check
+out or build actor code.
 
 ## This repository's bounded proof
 

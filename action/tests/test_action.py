@@ -773,6 +773,12 @@ class PromoteTest(ActionTest):
             verified = self.outputs()
             diff_hash = verified["diff-hash"]
             self.assertEqual(diff_hash, DIFF_HASH)
+            with self.subTest(workflow=path.name, review="missing"):
+                self.gh.approvals = []
+                p, calls = self.promote(scen, verified["proposal-id"], diff_hash, script=script)
+                self.assert_promotion_failed(p, "No reviewer of the GitHub environment")
+                self.assertNotIn("promote", self.subcommands(calls))
+
             self.gh.approvals = [self.approval("bob")]
             with self.subTest(workflow=path.name, review="same diff"):
                 p, calls = self.promote(scen, verified["proposal-id"], diff_hash, script=script)
@@ -1206,14 +1212,18 @@ class LintTest(unittest.TestCase):
 
         self.assertEqual(git("rev-parse", "--is-shallow-repository").stdout.strip(), "false",
                          "needs the full Git history, not a shallow clone: git fetch --unshallow --tags")
-        pins = set(re.findall(r"G-man3207/Kronik/action@([0-9a-f]{40})", WORKFLOW.read_text()))
-        self.assertEqual(len(pins), 1, pins)
-        (sha,) = pins
-        version = load(WORKFLOW)["env"]["KRONIK_VERSION"]
+        release = load(WORKFLOW)
+        version = release["env"]["KRONIK_VERSION"]
         tag = git("rev-parse", "--verify", f"refs/tags/v{version}^{{commit}}")
         self.assertEqual(tag.returncode, 0, tag.stderr)
-        self.assertEqual(sha, tag.stdout.strip())
+        sha = tag.stdout.strip()
         self.assertEqual(git("merge-base", "--is-ancestor", sha, "HEAD").returncode, 0, f"{sha} is not an ancestor of HEAD")
+        action = "G-man3207/Kronik/action@"
+        for workflow in (release, load(SOURCE_WORKFLOW)):
+            with self.subTest(workflow=workflow["name"]):
+                pins = {step["uses"] for job in workflow["jobs"].values() for step in job["steps"]
+                        if step.get("uses", "").startswith(action)}
+                self.assertEqual(pins, {action + sha})
 
     @unittest.skipIf(yaml is None, "PyYAML is not installed; skipping the YAML structure checks")
     def test_action_yml(self):
@@ -1253,7 +1263,6 @@ class LintTest(unittest.TestCase):
         self.assertEqual(deploy["uses"], propose["uses"])
         self.assertRegex(deploy["uses"], r"^G-man3207/Kronik/action@[0-9a-f]{40}$")
         pin = deploy["uses"].split("@")[1]
-        subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", pin, "HEAD"], check=True)
         metadata = yaml.safe_load(subprocess.check_output(["git", "-C", str(ROOT), "show", f"{pin}:action/action.yml"]))
         for output, name in (("proposal-id", "proposal"), ("diff-hash", "diff-hash")):
             self.assertIn(output, metadata["outputs"])
