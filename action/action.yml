@@ -11,11 +11,11 @@ inputs:
     description: "install, propose (on pull_request, push or workflow_dispatch) or promote (the verify job's proposal, in a job with a protected environment)."
     required: true
   base-url:
-    description: "Where one signed release's licensed kronik-<arch>-unknown-linux-musl.tar.gz and .tar.gz.sigstore.json are: https://, file://, or loopback http://. Requires version. The exact GitHub workflow/tag/issuer and numeric repository identity are verified before use. Empty: use kronik already on PATH."
+    description: "Where one signed release's licensed kronik-<arch>-unknown-linux-musl.tar.gz and .tar.gz.sigstore.json are: https://, file://, or loopback http://. Requires version. The exact GitHub workflow/tag/issuer and numeric repository identity are verified before use. Omit both base-url and version to use kronik already on PATH."
     required: false
     default: ""
   version:
-    description: "Exact signed release version when base-url is set, such as 0.4.0. Historical unsigned releases are refused."
+    description: "Exact signed release version, such as 0.4.0. Requires base-url. Historical unsigned releases are refused."
     required: false
     default: ""
   components:

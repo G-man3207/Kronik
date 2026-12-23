@@ -46,6 +46,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - &require-release-url
+        name: Require the release URL before installing with the v0.7.0 Action
+        env:
+          KRONIK_BASE_URL: ${{ vars.KRONIK_BASE_URL }}
+        run: |
+          python3 -I - <<'PY'
+          import os
+          if not os.environ["KRONIK_BASE_URL"].strip():
+              raise SystemExit("Set the KRONIK_BASE_URL repository variable to the signed release directory.")
+          PY
       - name: Install kronik
         uses: G-man3207/Kronik/action@db6366ffe3e1721af4d23bf0a040dbc8c4af76ce # v0.7.0
         with:
@@ -81,6 +91,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - *require-release-url
       - name: Install kronik
         uses: G-man3207/Kronik/action@db6366ffe3e1721af4d23bf0a040dbc8c4af76ce # v0.7.0
         with:
@@ -117,6 +128,7 @@ jobs:
       actions: read  # the run's environment approvals
       contents: read  # the branch's head: an older commit is not promoted
     steps:
+      - *require-release-url
       - name: Install kronik
         uses: G-man3207/Kronik/action@db6366ffe3e1721af4d23bf0a040dbc8c4af76ce # v0.7.0
         with:
