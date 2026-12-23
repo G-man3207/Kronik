@@ -131,6 +131,11 @@ function config(ctx: Ctx): Config {
   return ctx.state.getJson<Config>("config") ?? { payments: DEFAULT_PAYMENTS, api_key_secret: null };
 }
 
+function validateNet(net: number): void {
+  if (net <= 0) throw new BadRequest("the invoice total must be positive");
+  if (net > MAX_NET) throw new BadRequest(`the invoice's net must be at most ${MAX_NET}`);
+}
+
 function draft(req: Request, ctx: Ctx, id: string): Output {
   const previous = ctx.state.getJson<Invoice>(`invoice/${id}`);
   if (previous?.status === "paid") throw new Conflict(`invoice ${id} is paid and cannot change`);
@@ -139,7 +144,7 @@ function draft(req: Request, ctx: Ctx, id: string): Output {
   if (typeof currency !== "string" || !/^[A-Z]{3}$/.test(currency)) throw new BadRequest("currency must be a code such as EUR");
   const items = lines(b.lines);
   const net = items.reduce((sum, l) => sum + l.quantity * l.unit_price, 0);
-  if (net > MAX_NET) throw new BadRequest(`the invoice's net must be at most ${MAX_NET}`);
+  validateNet(net);
   const invoice: Invoice = {
     id,
     customer: ctx.self().key,
@@ -200,6 +205,7 @@ function finalize(ctx: Ctx, id: string, vatRule: VatRule, pingPaymentsAfterCharg
   const invoice = ctx.state.getJson<Invoice>(`invoice/${id}`);
   if (invoice === undefined) return ctx.status(404);
   if (invoice.status !== "draft") throw new Conflict(`invoice ${id} is already ${invoice.status}`);
+  validateNet(invoice.net);
   const who = ctx.state.getJson<Customer>("customer");
   if (who === undefined) throw new Conflict(`set the customer first: PUT /billing/${invoice.customer}`);
   const vat: Vat = vatRule(who);

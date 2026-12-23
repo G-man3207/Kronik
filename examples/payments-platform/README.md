@@ -12,3 +12,9 @@ realistic billing-ts traffic, fork/replay/diff, and propose expectations.
 The scenarios reuse [`billing-ts`](../billing-ts/) and [`fake-payments`](../fake-payments/)
 rather than a separate app tree. More scenarios from #136 will land here as the
 library grows.
+
+`POST /billing/{key}/invoices/{id}` accepts free lines (`unit_price: 0`) as
+long as the invoice total is positive. An all-free invoice returns `400`
+without saving or replacing a draft. If an earlier version saved a zero-total
+draft, finalizing it also returns `400` without posting to the ledger or
+requesting a charge. Replace the draft with a positive invoice first.
