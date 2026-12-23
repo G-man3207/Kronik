@@ -498,10 +498,12 @@ Measured (warm page cache, real disk):
 rusqlite's `session` feature turns on `libsqlite3-sys/buildtime_bindgen`,
 which needs libclang on every build machine (the first build failed with
 "Unable to find libclang"). The pre-generated bundled bindings already
-declare the session API. So the bundled SQLite is compiled with
-`LIBSQLITE3_FLAGS = "-DSQLITE_ENABLE_SESSION -DSQLITE_ENABLE_PREUPDATE_HOOK"`
-from `[env]` in `.cargo/config.toml`, and sessions are called through
-`ffi.rs`. M1 moves that `[env]` entry to the workspace root.
+declare the session API, so `ffi.rs` calls it directly. The workspace's
+`.cargo/config.toml` forces `LIBSQLITE3_FLAGS` to enable `SQLITE_ENABLE_SESSION`,
+`SQLITE_ENABLE_PREUPDATE_HOOK`, `SQLITE_ENABLE_FILESTAT` and
+`SQLITE_ENABLE_WALSTAT` (§5). Cargo replaces any inherited value rather than
+letting it change the bundled SQLite build. The `test` step runs the suite
+with `-USQLITE_ENABLE_SESSION` in the environment to check that override.
 
 ## Alternatives
 

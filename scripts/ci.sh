@@ -194,7 +194,7 @@ PY
 step_test() {
     "${KRONIK_TEST_PYTHON:?Prepare the pinned Python runtime in CONTRIBUTING.md}" -I -c 'from cryptography import x509'
     # --no-fail-fast: one failing test binary must not hide the others' results.
-    cargo test --workspace --locked --no-fail-fast
+    LIBSQLITE3_FLAGS=-USQLITE_ENABLE_SESSION cargo test --workspace --locked --no-fail-fast
 }
 
 # The error catalog (docs/errors.md) and the concepts page
