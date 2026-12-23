@@ -1464,8 +1464,8 @@ impl StateDb {
         Ok(self.catchup_lsn.unwrap_or(db_lsn).max(db_lsn))
     }
 
-    /// The engine version of the newest turn or engine upgrade applied
-    /// (`None` before the first).
+    /// The recorded engine version, or `None` before one is recorded. A batch
+    /// whose newest turn or engine upgrade has an empty version leaves it unchanged.
     pub fn engine_version(&self) -> Result<Option<String>, StoreError> {
         Ok(self
             .conn
@@ -5499,6 +5499,34 @@ mod tests {
             bulk.kv_get("counter", "a", "n").unwrap(),
             Some(b"3".to_vec())
         );
+    }
+
+    #[test]
+    fn catchup_preserves_the_stored_engine_when_the_last_version_is_empty() {
+        let record = |lsn, version: &str| {
+            let id = format!("e{lsn}");
+            let Record::TurnRecord(mut t) = turn(&id, &id, http_input()) else {
+                unreachable!("turn() builds a TurnRecord");
+            };
+            t.engine_version = version.into();
+            committed(lsn, Record::TurnRecord(t))
+        };
+        let mut normal = StateDb::open(Connection::open_in_memory().unwrap()).unwrap();
+        let mut catchup = StateDb::open(Connection::open_in_memory().unwrap()).unwrap();
+        let empty_begin = committed(6, begin("e6", "e6", http_input()));
+        for (batch, expected) in [
+            ([record(1, "A"), record(2, "")], None),
+            ([record(3, ""), record(4, "B")], Some("B")),
+            ([record(5, "A"), empty_begin], Some("B")),
+        ] {
+            normal.apply(&batch).unwrap();
+            let rows = CatchupRows::of(&batch, catchup.applied_lsn().unwrap())
+                .unwrap()
+                .unwrap();
+            catchup.apply_rows(rows).unwrap();
+            assert_eq!(normal.engine_version().unwrap().as_deref(), expected);
+            assert_eq!(catchup.engine_version().unwrap().as_deref(), expected);
+        }
     }
 
     /// A record the full apply path materializes must never take the catch-up

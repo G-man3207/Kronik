@@ -291,7 +291,9 @@ impl CatchupRows {
 
     fn time_and_engine(&mut self, time: u64, engine: &str) {
         self.max_time = self.max_time.max(time);
-        if !engine.is_empty() && self.engine.as_deref() != Some(engine) {
+        if engine.is_empty() {
+            self.engine = None;
+        } else if self.engine.as_deref() != Some(engine) {
             self.engine = Some(engine.to_owned());
         }
     }
