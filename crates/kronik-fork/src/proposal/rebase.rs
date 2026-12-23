@@ -614,8 +614,8 @@ impl Proposals {
         // The whole pause is bounded (H5): the last round reads only main's
         // records since the catch-up, and gives up at the deadline.
         *consistent = false;
+        let head = self.node.applied_lsn();
         let last = async {
-            let head = self.node.applied_lsn();
             if head > live.index.to_lsn {
                 self.catch_up(id, live, head, &options, false, authority.clone())
                     .await?;
@@ -651,6 +651,20 @@ impl Proposals {
             }
         }
         *consistent = true;
+        if live.index.to_lsn < head {
+            return Err(ApiError::new(
+                ErrorCode::ProposalStale,
+                format!(
+                    "a turn that made a call has not finished, so the replay covers main only \
+                     through lsn {} of {head}; nothing was switched",
+                    live.index.to_lsn
+                ),
+            )
+            .with_hint(
+                "Run the promote again once the turn has finished; the turns already written \
+                 are reused. A turn that stopped on an error finishes after a restart.",
+            ));
+        }
         let sw = pb::RebaseSwitch {
             base_lsn: fork_lsn,
             rolled_back_epoch: info.rolled_back_epoch,

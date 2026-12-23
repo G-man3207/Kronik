@@ -14,6 +14,14 @@ until the v1.0 compatibility promise takes effect.
   replayed state at one epoch. If a switch loses its reply, check the
   deployment before retrying.
 
+- **Rollback by replay keeps writes that depend on an open call (#2668).**
+  On a single node, a rollback created while a caller was still waiting to
+  finish could replay a later input without the write it had read from the
+  callee, and install state without that input's own write. The replay now
+  stops before such a call and continues once the caller has finished. If
+  a caller cannot finish, promotion returns `PROPOSAL_STALE` and leaves
+  main unchanged.
+
 - **Ship and recover every shard of a cluster (#2000).** Use a fresh
   backup prefix on every member. `cluster status` checks each shard's
   coverage and `restore --dry-run` verifies a consistent recovery point.

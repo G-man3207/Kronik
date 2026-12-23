@@ -1174,7 +1174,7 @@ multi-shard replay and dry runs do not call the model.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `max_pause` | `"2s"` | `kronik rollback --by-replay` ([M13](../design/m13-rebase.md)): how long the switch can hold new requests while it drains running turns and replays the last inputs. Long windows may need more. A known failure to catch up returns `PROPOSAL_STALE` without switching. |
+| `max_pause` | `"2s"` | `kronik rollback --by-replay` ([M13](../design/m13-rebase.md)): how long the switch can hold new requests while it drains running turns and replays the last inputs. Long windows may need more. A known failure to catch up returns `PROPOSAL_STALE` without switching. The replay stops before a call whose caller has not finished, so if calls overlap for longer than `[promote] max_gap`, raise that too. |
 
 With several shards, a participant that has voted to switch cannot safely
 resume on a timeout. At the deadline it returns `UNAVAILABLE` for requests
