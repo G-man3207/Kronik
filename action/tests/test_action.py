@@ -297,6 +297,20 @@ class InstallTest(ActionTest):
         self.assertEqual(hashlib.sha256(old.read_bytes()).hexdigest(), digest)
         self.assertEqual(calls, [])
 
+    def test_version_without_base_url_never_runs_kronik_on_path(self):
+        for command in ("install", "propose", "promote"):
+            with self.subTest(command=command):
+                p, calls = self.run_action(command, base_url="", version="0.7.0", event={}, event_name="push")
+                self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                self.assertIn("version requires base-url", p.stdout)
+                self.assertEqual(calls, [])
+
+    def test_install_uses_path_when_both_release_inputs_are_omitted(self):
+        p, calls = self.run_action("install")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("Using kronik 0.0.0-fake", p.stdout)
+        self.assertEqual(self.subcommands(calls), ["--version"])
+
     def test_exact_version_is_required_before_download(self):
         base_url = f"http://127.0.0.1:{self.gh.server_port}/release"
         for version in ("", "not-a-version", "0.4.0/another-ref"):

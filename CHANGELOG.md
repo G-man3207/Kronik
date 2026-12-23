@@ -182,6 +182,11 @@ until the v1.0 compatibility promise takes effect.
   rebuild its windows after a restart no longer rolls back or reports
   success on partial data. A committed rollback is still reported.
 
+- **The GitHub Action rejects `version` without `base-url` (#2574).**
+  Set both inputs to install a signed release, or omit both to use
+  `kronik` on `PATH`. The reference workflow checks `KRONIK_BASE_URL`
+  before each install because the pinned v0.7.0 Action lacks this check.
+
 - **The reference workflow uses the v0.7.0 GitHub Action (#2493).**
   When updating a copy, change the Action pins, `KRONIK_VERSION` and
   `KRONIK_BASE_URL` together. Pass `verify`'s `diff-hash` to `promote`

@@ -175,7 +175,9 @@ The promote token lives only in the environment. So a job reaches it only
 after a reviewer approves, and only on main.
 
 Each install step passes the workflow's `env.KRONIK_VERSION` (`0.7.0`) as
-`version`. The action verifies the archive's attestation against that exact
+`version`. The workflow checks `KRONIK_BASE_URL` before each install because
+the pinned v0.7.0 Action ignores `version` when the URL is empty. With the
+URL set, the Action verifies the archive's attestation against that exact
 tag before installing it. To use another [signed release](https://github.com/G-man3207/Kronik/wiki/Installing),
 update `KRONIK_BASE_URL`, `env.KRONIK_VERSION` and every
 `G-man3207/Kronik/action@` pin to match; use the tag's full commit SHA.

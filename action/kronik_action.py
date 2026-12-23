@@ -290,7 +290,7 @@ def kronik(*args, as_json=True):
     try:
         p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=write_end, text=True, env=child_env, timeout=limit)
     except FileNotFoundError as e:
-        raise Failure("kronik is not on PATH; set the input base-url, or install it in an earlier step") from e
+        raise Failure("kronik is not on PATH; set base-url and version, or install it in an earlier step") from e
     except subprocess.TimeoutExpired as e:
         raise KronikError(
             "TIMEOUT",
@@ -617,8 +617,10 @@ def newer_push_run(head):
 def prepare(command):
     flag("comment", "true")  # bad values fail before anything runs
     timeout_seconds()
-    if inp("base-url"):
-        install(inp("base-url"))
+    if base_url := inp("base-url"):
+        install(base_url)
+    elif inp("version"):
+        raise Failure("version requires base-url; omit both inputs to use kronik on PATH")
     version = kronik("--version", as_json=False).strip()
     print(f"Using {version}")
     if command != "install" and not env("KRONIK_URL"):
