@@ -102,6 +102,13 @@ pub fn read_pin() -> Result<Zeroizing<Vec<u8>>, Error> {
     Ok(pin)
 }
 
+fn check_owner(owner: u32, uid: u32) -> Result<(), Error> {
+    if owner != 0 && owner != uid {
+        return Err(Error::Module);
+    }
+    Ok(())
+}
+
 pub fn module(request: &Request<'_>) -> Result<File, Error> {
     let path = Path::new(request.module.as_ref());
     let canonical = path.canonicalize().map_err(|_| Error::Module)?;
@@ -112,11 +119,9 @@ pub fn module(request: &Request<'_>) -> Result<File, Error> {
     let uid = unsafe { libc::geteuid() };
     for ancestor in path.ancestors().skip(1) {
         let metadata = ancestor.symlink_metadata().map_err(|_| Error::Module)?;
+        check_owner(metadata.uid(), uid)?;
         let protected_sticky = metadata.uid() == 0 && metadata.mode() & libc::S_ISVTX != 0;
-        if !metadata.is_dir()
-            || (metadata.uid() != 0 && metadata.uid() != uid)
-            || (metadata.mode() & 0o022 != 0 && !protected_sticky)
-        {
+        if !metadata.is_dir() || (metadata.mode() & 0o022 != 0 && !protected_sticky) {
             return Err(Error::Module);
         }
     }
@@ -126,11 +131,8 @@ pub fn module(request: &Request<'_>) -> Result<File, Error> {
         .open(path)
         .map_err(|_| Error::Module)?;
     let metadata = file.metadata().map_err(|_| Error::Module)?;
-    if !metadata.is_file()
-        || (metadata.uid() != 0 && metadata.uid() != uid)
-        || metadata.mode() & 0o022 != 0
-        || metadata.len() > 64 * 1024 * 1024
-    {
+    check_owner(metadata.uid(), uid)?;
+    if !metadata.is_file() || metadata.mode() & 0o022 != 0 || metadata.len() > 64 * 1024 * 1024 {
         return Err(Error::Module);
     }
     let mut hash = Sha256::new();
@@ -153,3 +155,6 @@ pub fn module(request: &Request<'_>) -> Result<File, Error> {
     // Loading /proc/self/fd pins the validated inode rather than reopening a replaceable pathname.
     Ok(file)
 }
+
+#[cfg(test)]
+mod tests;

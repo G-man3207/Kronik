@@ -1,10 +1,9 @@
 use std::borrow::Cow;
 
 use super::*;
+use crate::ENROLL;
 use kronik_keyhelper_protocol::{LIMIT, parse};
 use serde_json::{Value, json};
-
-const ENROLL: &[u8] = include_bytes!("../../../kronik-keyhelper-protocol/fixtures/enroll-v1.json");
 
 fn fixture() -> Value {
     serde_json::from_slice(ENROLL).unwrap()
