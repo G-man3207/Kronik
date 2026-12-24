@@ -173,7 +173,16 @@ It also runs the regressions of the microVM tool builder
 (`scripts/tests/test_build_microvm_tools.py`), which run
 `scripts/build-microvm-tools.sh` for its argument checks and for its
 cancellation of the processes it owns, without fetching or building anything.
-The `examples` step tests `tools/loadgen` and runs the locked tests of
+The `examples` step runs `scripts/build-test-guests.sh --check`. It rebuilds
+the Rust guests for `wasm32-wasip2` in a temporary directory, including both
+webhook relays from the examples, and compares the filenames and bytes with
+`tests/guests/*.wasm`. After a guest, SDK, WIT or toolchain change, run
+`scripts/build-test-guests.sh` to regenerate the files and commit the changes.
+If either counter used by the GitHub flow changes, review and update its
+SHA-256 pin in `scripts/e2e-github-flow.py`. Ordinary `cargo test` runs still
+use the committed guests without rebuilding them.
+
+The `examples` step also tests `tools/loadgen` and runs the locked tests of
 `fake-payments`, `foreign-echo` and `foreign-probe` separately. The probe
 needs Linux with `/proc`, not root or gVisor. The step also builds `kronik`
 and runs the `github-flow` actor test in a temporary copy with the SDK
