@@ -219,6 +219,8 @@ The gateway also answers with this code when a request body does not arrive in t
 
 `kronik watch` needs both windows, including on a dry run. If retention left a gap, try a shorter `--for` or a newer deployment. Keep enough `[retention] history` for both windows so a restart can rebuild them.
 
+`kronik blobs get --json` needs `-o FILE` so that only JSON goes to stdout. Omit both options to stream the blob's bytes to stdout instead.
+
 The CLI and `kronik mcp` report this code if they need the file named by `KRONIK_CONFIG` and it is missing or invalid. Check the path and the setting named in the message. An explicit socket skips the file for socket lookup, but `propose` and `replay` still read it for their replay defaults.
 
 `kronik serve` also stops at start with this code when a `kronik.toml` setting is invalid. For `[gateway] idempotency_header`, use an HTTP header name such as `"Idempotency-Key"` without spaces or a colon. Check `[secrets]` for a zero `refresh` or a backend Kronik cannot use.

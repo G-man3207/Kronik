@@ -9,6 +9,10 @@ until the v1.0 compatibility promise takes effect.
 - **GitHub Action.** The example workflows now pin v0.7.1. Update the
   Action commit, `KRONIK_BASE_URL` and `KRONIK_VERSION` together.
 
+- **Blob downloads (#2713).** `kronik blobs get --json` now requires
+  `-o FILE` instead of writing binary data to stdout. Omit `--json` to
+  pipe the blob's bytes to another command.
+
 - **SQL actor recovery (#2672).** A restart can now finish an interrupted
   first open of an empty actor database. If a populated database has lost
   its replay position, Kronik refuses to open it rather than replaying

@@ -3825,7 +3825,7 @@ Next     kronik blobs get b3:4f1c09ab77e9d0c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c
 
 ## kronik blobs get
 
-`kronik blobs get <HASH> [-o <FILE>]`
+`kronik blobs get <HASH> [-o <FILE> [--json]]`
 
 Writes a blob's bytes to `FILE`, or to standard output
 (`GET /v1/blobs/{hash}/content`, scope `read`, and `pii:read` for a
@@ -3834,6 +3834,12 @@ answer of the daemon does: a secret value in them reads `[secret:NAME]`.
 The CLI requests `application/octet-stream`. It accepts only HTTP 200
 with that media type, even for an empty blob. A proxy's HTML page or an
 unexpected 204 fails with `UNAVAILABLE` before any bytes are written.
+
+`--json` requires `-o FILE` (or `--output FILE`). The CLI writes the blob
+to the file and prints one JSON object with `hash`, `path` and `bytes`
+(the number of bytes written). Without a file, `--json` exits 1 with a
+`BAD_REQUEST` JSON error before contacting the daemon. Omit both options
+to stream the bytes to stdout.
 
 The daemon reads the blob to count and check what it sends, so the
 transfer has its exact length, which can differ from the stored size.
@@ -3844,8 +3850,8 @@ already written to standard output cannot be taken back. A download may
 take as long as the blob needs: it times out with `UNAVAILABLE` if the
 daemon stays silent for an hour while it counts or between two parts of
 the body.
-`--json` prints the hash, path and bytes written, with `-o` only. Only
-blobs that a record within retention or the state references can be read:
+
+Only blobs that a record within retention or the state references can be read:
 `BLOB_NOT_FOUND` otherwise, `SUBJECT_ERASED` for an erased subject's blob,
 `KEYSTORE_INCOMPLETE` for a sealed blob whose key the keystore lacks (the
 error does not name the subject).

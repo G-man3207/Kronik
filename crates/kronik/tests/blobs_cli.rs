@@ -287,6 +287,50 @@ fn blobs_status_inspect_get_and_gc() {
 }
 
 #[test]
+fn blobs_get_keeps_blob_bytes_out_of_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Daemon::start(dir.path());
+    let o = d.run(&["deploy", MEDIA, "--reason", "blob output"]);
+    assert_eq!(o.code, 0, "{o:?}");
+    assert!(d.post("put", "size=256").contains(" 200 "));
+    let bytes = pattern(256);
+    let hash = hash(&bytes);
+
+    let o = d.run(&["blobs", "get", &hash, "--json"]);
+    assert_eq!(o.code, 1, "{o:?}");
+    let error = &o.json()["error"];
+    assert_eq!(error["code"], "BAD_REQUEST", "{error}");
+    assert!(
+        error["message"].as_str().unwrap().contains("-o FILE"),
+        "{error}"
+    );
+
+    let file = dir.path().join("out.bin");
+    let path = file.to_str().unwrap();
+    let o = d.run(&["blobs", "get", &hash, "-o", path, "--json"]);
+    assert_eq!(o.code, 0, "{o:?}");
+    assert_eq!(
+        o.json(),
+        serde_json::json!({"hash": hash, "path": file, "bytes": bytes.len()})
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+
+    let raw = command()
+        .arg("--socket")
+        .arg(d.socket())
+        .args(["blobs", "get", &hash])
+        .output()
+        .unwrap();
+    assert!(raw.status.success(), "{raw:?}");
+    assert_eq!(raw.stdout, bytes);
+
+    d.term();
+    let o = d.run(&["--json", "blobs", "get", &hash]);
+    assert_eq!(o.code, 1, "{o:?}");
+    assert_eq!(o.json()["error"]["code"], "BAD_REQUEST", "{o:?}");
+}
+
+#[test]
 fn holds_in_actors_inspect_blobs_list_inspect_and_the_plan() {
     let dir = tempfile::tempdir().unwrap();
     let d = Daemon::start(dir.path());

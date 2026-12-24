@@ -63,6 +63,7 @@ pub struct GetArgs {
     /// The blob's hash.
     hash: String,
     /// Write to this file (created or replaced) instead of standard output.
+    /// Required with --json, which prints the hash, path and byte count.
     #[arg(short = 'o', long = "output", value_name = "FILE")]
     output: Option<PathBuf>,
 }
@@ -236,6 +237,14 @@ fn render_inspect(r: &BlobInspectResponse) -> String {
 }
 
 fn get(ctx: &Ctx, a: GetArgs) -> Result<ExitCode, Error> {
+    if ctx.json && a.output.is_none() {
+        return Err(ApiError::new(
+            ErrorCode::BadRequest,
+            "kronik blobs get --json requires -o FILE",
+        )
+        .with_hint("Use -o FILE to save the blob, or omit --json to stream its bytes to stdout.")
+        .into());
+    }
     let target = format!("/v1/blobs/{}/content", segment(&a.hash));
     let response = ctx.download(&target)?;
     let mut body = response.body;
