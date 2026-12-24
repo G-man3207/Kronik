@@ -860,6 +860,48 @@ async fn wrote(node: &Node, id: u32, subject: &str, k: &str, value: &[u8]) -> u6
     .await
 }
 
+#[test]
+fn status_and_dry_run_read_no_log_segments() {
+    let data = tempfile::tempdir().unwrap();
+    run(async {
+        let (environment, rec) = recording(Duration::ZERO, Duration::ZERO);
+        let node = start(data.path(), environment).await;
+        settle(&node).await;
+        wrote(&node, 1, "user:1", "k", b"old").await;
+        wrote(&node, 2, "user:1", "k", b"new").await;
+        erase(&node, "user:1").await;
+        erase(&node, "user:2").await;
+        for extra in [0, 2048] {
+            append_noise(&node, extra).await;
+            quiesce(&node).await;
+            let before = rec.segment_reads();
+            assert_eq!(node.pending_erasures().await.unwrap(), 1);
+            for (subject, count) in [("user:1", 2), ("absent", 0)] {
+                let dry = node
+                    .erase_subject(subject, audit(), true, authority(&node))
+                    .await
+                    .unwrap();
+                assert_eq!(dry.plain_values, count);
+                assert!(dry.lsn.is_none());
+            }
+            assert_eq!(rec.segment_reads(), before, "{extra} unrelated records");
+        }
+    });
+    for legacy in [false, true] {
+        if legacy {
+            let db =
+                rusqlite::Connection::open(data.path().join("branches/main/state.db")).unwrap();
+            db.execute_batch("DROP TABLE plain_log; DELETE FROM meta WHERE k = 'plain_lsn';")
+                .unwrap();
+        }
+        run(async {
+            let node = start(data.path(), env()).await;
+            assert_eq!(node.pending_erasures().await.unwrap(), 1);
+            assert_eq!(node.store().db().plain_values_of("user:1").unwrap(), 2);
+        });
+    }
+}
+
 const PLAIN: &[u8] = b"a value of user:7 written while the privacy mode was off";
 
 /// How long a step of the reseal tests may take on a loaded machine before

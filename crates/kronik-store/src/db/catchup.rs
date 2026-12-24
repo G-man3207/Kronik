@@ -144,6 +144,7 @@ pub struct CatchupRows {
     /// end; `closing_ends` splits them.
     closing: String,
     closing_ends: Vec<usize>,
+    pub(super) plain: Option<super::PlainCounts>,
 }
 
 impl CatchupRows {
@@ -166,6 +167,7 @@ impl CatchupRows {
             open_ix: Default::default(),
             closing: String::new(),
             closing_ends: Vec::new(),
+            plain: None,
         }
     }
 
@@ -179,6 +181,15 @@ impl CatchupRows {
             }
         }
         Ok(Some(rows))
+    }
+
+    /// Like [`Self::push`] for node recovery, including the log's plaintext index.
+    pub fn push_log(&mut self, c: &mut Committed) -> Result<bool, StoreError> {
+        let accepted = self.push(c)?;
+        if accepted && c.lsn > self.applied {
+            self.plain.get_or_insert_default().add(c);
+        }
+        Ok(accepted)
     }
 
     /// Adds the next record. `false` when it is not a simple turn: the rows
@@ -501,6 +512,9 @@ impl StateDb {
             let mut st = tx.prepare_cached("UPDATE meta SET v = ?2 WHERE k = ?1")?;
             st.execute(params!["applied_lsn", i(rows.last)])?;
             st.execute(params!["time_hwm", i(rows.max_time.max(hwm))])?;
+        }
+        if let Some(counts) = rows.plain {
+            counts.write(&tx, rows.last)?;
         }
         if let Some(e) = &rows.engine {
             tx.prepare_cached("INSERT OR REPLACE INTO meta (k, v) VALUES ('engine_version', ?1)")?
