@@ -249,7 +249,7 @@ step_examples() {
     cargo clippy --manifest-path examples/Cargo.toml --locked -p kronik-sdk --all-targets -- -D warnings
     cargo clippy --manifest-path examples/Cargo.toml --locked --workspace --target wasm32-wasip2 -- -D warnings
     cargo test --manifest-path examples/Cargo.toml --locked -p kronik-sdk
-    scripts/build-examples.sh
+    scripts/build-test-guests.sh --check
     cargo run --quiet --locked -p kronik-runtime --example check_imports -- examples/dist/*.wasm
     cargo test --locked --manifest-path tools/loadgen/Cargo.toml
 

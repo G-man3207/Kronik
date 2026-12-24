@@ -33,7 +33,7 @@ check below runs from the repository root; the tool requirements are in
 | `build-examples-ts.sh` | The TypeScript example actors |
 | `build-examples-py-go.sh` | The Python and Go example actors |
 | `build-foreign-examples.sh` | Builds Linux OCI images for the Rust host architecture (x86_64 or aarch64). The builder selects the matching Docker platform for the pinned Postgres base and rejects a mismatched executable before packing. |
-| `build-test-guests.sh` | Rebuilds the test actors committed under `tests/guests/` |
+| `build-test-guests.sh` | Rebuilds the test actors committed under `tests/guests/`. `--check` compares a temporary build with the committed files without replacing them (`ci.sh examples`). |
 | `build-microvm-tools.sh`, `e2fsprogs-1.47.2-directory-times.patch` | The pinned Firecracker guest tools (ADR 0095) |
 
 ## Tool installers
