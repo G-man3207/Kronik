@@ -23,6 +23,7 @@ enum Output {
     Api(&'static [(&'static str, &'static str, &'static str)]),
     /// Answered by the CLI itself.
     Local(fn(&mut SchemaGenerator) -> Schema),
+    Conditional(&'static str),
     /// No `--json`: why.
     None(&'static str),
 }
@@ -339,7 +340,9 @@ const COMMANDS: &[(&str, Output)] = &[
     ),
     (
         "blobs get",
-        Output::None("writes the blob's bytes; with -o, --json prints the hash, path and bytes"),
+        Output::Conditional(
+            "with `-o FILE`: `hash`, `path` and `bytes` written; without `-o`: `BAD_REQUEST`",
+        ),
     ),
     (
         "blobs gc",
@@ -512,6 +515,7 @@ pub(crate) fn page() -> String {
     for (command, output) in COMMANDS {
         let text = match output {
             Output::None(why) => format!("no JSON: {why}"),
+            Output::Conditional(description) => (*description).to_owned(),
             Output::Local(schema) => {
                 let s = schema(&mut g);
                 roots.push(s.clone().to_value());
