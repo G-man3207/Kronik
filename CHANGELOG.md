@@ -9,6 +9,11 @@ until the v1.0 compatibility promise takes effect.
 - **GitHub Action.** The example workflows now pin v0.7.1. Update the
   Action commit, `KRONIK_BASE_URL` and `KRONIK_VERSION` together.
 
+- **`kronik build` selects the Rust actor package explicitly (#2739).**
+  If a Cargo workspace's `default-members` excluded the root actor, a clean
+  build failed and a later build could publish stale Wasm. Kronik now builds
+  the actor and reports its compile errors instead.
+
 - **Admin UI session renewal (#2712).** Before your OIDC session expires,
   choose **Extend session (new tab)** to sign in again without losing your
   view, typed reasons or keyboard focus. Return to the original tab and
