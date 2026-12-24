@@ -3646,8 +3646,17 @@ without `pii:read` gets only how many.
 ## Shipping to object storage
 
 With shipping on, the daemon copies the log, its snapshots and the deployed
-code to an S3 bucket every 10 seconds (on a cluster of more than one shard,
-shard 0's only: see [a cluster](#a-cluster)):
+code to an S3 bucket every 10 seconds. A standalone node and a cluster
+with `--shards 1` use the same single-shard layout.
+
+In a multi-shard cluster, `v0.7.1` shipped only shard 0. Upgrading does
+not add the other shards to that backup. On `main`, each shard's leader
+ships its committed log, snapshots, code and blobs. Set `ship.url` to the
+same **new, empty prefix** on every member. Shard 0 creates `cluster.json`
+there and refuses to reuse a legacy prefix. Before relying on the backup,
+check `backup.inventory_complete` and `backup.shards[]` with
+`kronik cluster status --json` as described in
+[Recovering a cluster](#recovering-a-cluster).
 
 ```toml
 [ship]
@@ -3837,6 +3846,9 @@ first attempt. Reconcile with the external system before retrying.
 
 ### Restoring from the bucket
 
+These steps are for the single-shard layout. For a multi-shard backup,
+follow [Recovering a cluster](#recovering-a-cluster) instead.
+
 For a replacement server, follow [Restoring onto a new
 machine](#restoring-onto-a-new-machine). For an isolated check without a
 service, use the [Restore runbook](https://github.com/G-man3207/Kronik/wiki/Restore).
@@ -4023,9 +4035,9 @@ unless another copy of it has the missing segments.
 The error `a segment starts at lsn 74, expected 62` says that the records from
 62 to 73 are missing: the object `main/segments/00000000000000000062.seg.zst`
 and any others before `00000000000000000074.seg.zst`. When the segment starts
-below the LSN expected, two segments overlap instead: each leader of a
-cluster's shard 0 ships the segments it cut itself, so a change of leader can
-leave such segments in the bucket. Restore refuses both anywhere in the log. A
+below the LSN expected, two segments overlap instead. In a single-shard
+cluster, each leader ships the segments it cut itself, so a change of leader
+can leave overlaps in the bucket. Restore refuses gaps and overlaps. A
 node with such a log answers reads with `SECRET_UNAVAILABLE`, if it starts.
 
 If the source is gone as well, make a copy of the bucket and remove the broken
@@ -4046,11 +4058,23 @@ keeps its break, so what the node shipped there could not be restored.
 #### Restore options and interrupted installs
 
 `--endpoint` is the same URL as `[ship] endpoint` when the bucket is not
-AWS. An existing `state.db` is refused unless `--force`. Each staged file
-is fsynced before it is renamed into place; a failure before that leaves
-the previous file. The branch's snapshots are replaced as a whole, so a
-forced restore keeps none that the directory held, older or newer, beside the
-ones it downloaded. A live directory (the log, the actor databases, the
+AWS. Restore writes no log record, so it takes no `--reason`.
+
+For the single-shard layout, `--dry-run` checks only that the bucket can
+be listed. It reads no manifest, chooses no snapshot and writes nothing,
+not even a missing `file://` directory.
+
+For a multi-shard backup, point `--from` at the prefix containing
+`cluster.json`. `--dry-run` downloads and verifies every shard in temporary
+storage, so allow room for **all shards at once**. It computes a consistent
+recovery point but does not install it. See [Recovering a
+cluster](#recovering-a-cluster) for the key and destination requirements.
+
+Only a single-shard restore accepts `--force` to replace an existing
+`state.db`. Each staged file is fsynced before it is renamed into place;
+a failure before that leaves the previous file. A forced restore replaces
+the branch's snapshots as a whole, keeping only the ones it downloaded.
+A live directory (the log, the actor databases, the
 branch's snapshots, the blob store) is moved aside into `<data-dir>/.restore/previous`
 before the staged one takes its name, and is deleted with `.restore` only
 after that: a failure puts it back, and after a kill the next restore puts it
@@ -4061,11 +4085,7 @@ a failed restore's I/O error says which case it is: before the new log has
 its name, nothing was replaced and a node that served the directory can be
 started again; after it, the previous copy of each replaced tree went with
 `.restore`, so do not start the daemon and run the restore again; only when
-a tree could not be put back does it name `.restore/previous`. `--dry-run`
-checks that the bucket can be listed and writes nothing, not even a missing
-`file://` directory. It reads no manifest, so it does not say which snapshot
-the restore would install: the newest one the bucket's log reaches. Restore writes no log record, so it takes no
-`--reason`.
+a tree could not be put back does it name `.restore/previous`.
 
 Forks, previews, proposals and their diffs are local, not shipped. When
 restoring `main` into a used directory, even with `--force`, restore moves
