@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS open_turns (
   segment INTEGER NOT NULL, offset INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS open_effects (
   execution_id TEXT NOT NULL, ordinal INTEGER NOT NULL, record BLOB NOT NULL,
+  request_subject TEXT, response_subject TEXT,
   PRIMARY KEY (execution_id, ordinal)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS timers (
   kind TEXT NOT NULL, key TEXT NOT NULL, timer_id INTEGER NOT NULL, due_ms INTEGER NOT NULL,
@@ -105,6 +106,10 @@ CREATE TABLE IF NOT EXISTS trees (
   root TEXT NOT NULL, lsn INTEGER NOT NULL, PRIMARY KEY (root, lsn)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS segments (
   start INTEGER PRIMARY KEY, last_lsn INTEGER NOT NULL, last_time_ms INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS plain_log (
+  subject TEXT NOT NULL, segment INTEGER NOT NULL, n INTEGER NOT NULL,
+  PRIMARY KEY (subject, segment)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS plain_log_segment ON plain_log (segment);
 CREATE TABLE IF NOT EXISTS erasures (
   subject TEXT PRIMARY KEY, key_version INTEGER NOT NULL, lsn INTEGER NOT NULL,
   epoch INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
@@ -358,6 +363,8 @@ pub use catchup::CatchupRows;
 mod connections;
 pub use connections::{ConnectionRow, ConnectionState, MAX_CONNECTION_DEAD_LETTERS};
 mod control;
+mod plain;
+pub(crate) use plain::PlainCounts;
 mod sealables;
 pub use sealables::{SubjectKeys, note_key, note_sealed, plain_subjects, sealed_keys};
 mod secrets;
@@ -533,6 +540,7 @@ impl StateDb {
             conn.execute_batch("ALTER TABLE mailbox ADD COLUMN released_ms INTEGER")?;
         }
         add_queued_subjects(&conn, false)?;
+        sealables::index_effects(&conn, false)?;
         add_subject_columns(&conn)?;
         let has_from_mailbox: bool = conn.query_row(
             "SELECT count(*) > 0 FROM pragma_table_info('deliveries') WHERE name = 'from_mailbox'",
@@ -914,7 +922,7 @@ impl StateDb {
     /// or below `applied_lsn` are skipped. SQL changes are applied to the
     /// actor databases by the caller before this runs.
     pub fn apply(&mut self, batch: &[Committed]) -> Result<(), StoreError> {
-        self.apply_keeping(batch, &[])
+        self.apply_keeping(batch, &[], None)
     }
 
     /// [`Self::apply`], keeping the `sql_subjects` row of each (subject,
@@ -924,10 +932,12 @@ impl StateDb {
         &mut self,
         batch: &[Committed],
         keep: &[(String, String)],
+        plain: Option<PlainCounts>,
     ) -> Result<(), StoreError> {
         if self.bulk
-            && let Some(rows) = CatchupRows::of(batch, self.catchup_applied()?)?
+            && let Some(mut rows) = CatchupRows::of(batch, self.catchup_applied()?)?
         {
+            rows.plain = plain;
             return self.apply_rows(rows);
         }
         let mut applied = self.applied_lsn()?;
@@ -1026,9 +1036,15 @@ impl StateDb {
                             .as_ref()
                             .ok_or_else(|| corrupt("effect result without effect"))?;
                         tx.prepare_cached(
-                            "INSERT OR REPLACE INTO open_effects (execution_id, ordinal, record) VALUES (?1, ?2, ?3)",
+                            "INSERT OR REPLACE INTO open_effects \
+                             (execution_id, ordinal, record, request_subject, response_subject) \
+                             VALUES (?1, ?2, ?3, ?4, ?5)",
                         )?
-                        .execute(params![e.execution_id, rec.ordinal, rec.encode_to_vec()])?;
+                        .execute(params![
+                            e.execution_id, rec.ordinal, rec.encode_to_vec(),
+                            sealables::plain_subject(rec.request.as_ref()),
+                            sealables::plain_subject(rec.response.as_ref())
+                        ])?;
                     }
                 }
                 Record::Deployment(d) => {
@@ -1186,6 +1202,9 @@ impl StateDb {
                  last_time_ms = excluded.last_time_ms",
             )?
             .execute(params![i(start), i(last_lsn), i(last_time)])?;
+        }
+        if let Some(counts) = plain {
+            counts.write(&tx, applied)?;
         }
         {
             let mut st = tx.prepare_cached("UPDATE meta SET v = ?2 WHERE k = ?1")?;
@@ -1433,6 +1452,10 @@ impl StateDb {
         )?;
         blobs::apply_switch(&shadow.conn, &tx, actors, base)?;
         apply_deployment(&tx, c.lsn, deployment)?;
+        tx.execute(
+            "UPDATE meta SET v = ?1 WHERE k = 'plain_lsn' AND v = ?2",
+            params![i(c.lsn), i(applied)],
+        )?;
         {
             let mut st = tx.prepare_cached("INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)")?;
             st.execute(params!["applied_lsn", i(c.lsn)])?;
@@ -2149,6 +2172,7 @@ impl StateDb {
     pub fn compact(&mut self, first_lsn: Lsn, ingress_before_ms: u64) -> Result<(), StoreError> {
         let deliveries_before = self.delivery_delete_before(first_lsn)?;
         let tx = self.conn.savepoint()?;
+        tx.execute("DELETE FROM plain_log WHERE segment < ?1", [i(first_lsn)])?;
         tx.execute(
             "DELETE FROM turn_index WHERE lsn < ?1",
             params![i(first_lsn)],
@@ -2325,11 +2349,9 @@ impl StateDb {
         effects: &[(String, pb::EffectRecord)],
     ) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM plain_log WHERE segment = ?1", [i(segment)])?;
         for (execution_id, effect) in effects {
-            tx.execute(
-                "UPDATE open_effects SET record = ?3 WHERE execution_id = ?1 AND ordinal = ?2",
-                params![execution_id, effect.ordinal as i64, effect.encode_to_vec()],
-            )?;
+            sealables::update_effect(&tx, execution_id, effect.ordinal, effect)?;
         }
         for (lsn, offset) in offsets {
             tx.execute(
@@ -2890,6 +2912,7 @@ impl StateDb {
     /// from their bodies: rows that a release without the column queued
     /// after this one had filled it (#1005).
     pub(crate) fn refill_queued_subjects(&self) -> Result<(), StoreError> {
+        sealables::index_effects(&self.conn, true)?;
         add_queued_subjects(&self.conn, true)
     }
 
@@ -4072,10 +4095,7 @@ fn erase_rows(
         let mut hit = false;
         kronik_proto::sealables::effect_mut(&mut effect, &mut |s| hit |= f(s));
         if hit {
-            tx.prepare_cached(
-                "UPDATE open_effects SET record = ?3 WHERE execution_id = ?1 AND ordinal = ?2",
-            )?
-            .execute(params![id, ordinal, effect.encode_to_vec()])?;
+            sealables::update_effect(tx, &id, ordinal, &effect)?;
         }
     }
     // Every actor leaves the index but one in `keep`, whose delete waits
@@ -5708,6 +5728,107 @@ mod tests {
         }
     }
 
+    fn indexed_plain(db: &StateDb) -> std::collections::BTreeSet<String> {
+        let subjects = [
+            "user:1".to_owned(),
+            "user:2".to_owned(),
+            "absent".to_owned(),
+        ]
+        .into();
+        let indexed = db.pending_plain(&subjects).unwrap().into_iter().collect();
+        assert_eq!(plain_subjects(&db.conn).unwrap(), indexed);
+        indexed
+    }
+
+    #[test]
+    fn privacy_probes_have_a_fixed_instruction_budget_with_unrelated_rows() {
+        let mut db = StateDb::open(Connection::open_in_memory().unwrap()).unwrap();
+        db.conn.execute_batch(
+            "CREATE TEMP TABLE noise AS WITH RECURSIVE n(i) AS (
+                VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 4096
+             ) SELECT i, 'other:' || i AS subject FROM n;
+             INSERT INTO plain_log SELECT subject, i, 1 FROM noise;
+             INSERT INTO kv SELECT 'k','a',i,x'',subject,i,0 FROM noise;
+             INSERT INTO mailbox (message_id,to_kind,to_key,lsn,ordinal,input,causal,subject)
+               SELECT i,'k','a',i,0,x'',x'',subject FROM noise;
+             INSERT INTO timers (kind,key,timer_id,due_ms,msg,causal,lsn,subject)
+               SELECT 'k','a',i,0,x'',x'',i,subject FROM noise;
+             INSERT INTO deliveries (message_id,lsn,outcome,subject) SELECT i,i,x'',subject FROM noise;
+             INSERT INTO dead_letters (lsn,kind,key,input,error_code,message,subject)
+               SELECT i,'k','a',x'','X','',subject FROM noise;
+             INSERT INTO ingress_keys (kind,key,idem_key,request_hash,lsn,logical_time_ms,outcome,subject)
+               SELECT 'k','a',i,x'',i,0,x'',subject FROM noise;
+             INSERT INTO open_effects SELECT 'e',i,x'',subject,subject FROM noise;
+             INSERT INTO blobs SELECT i,0,subject,0,i,i,0,NULL FROM noise;",
+        ).unwrap();
+        db.conn.progress_handler(1000, Some(|| true)).unwrap();
+        assert!(
+            db.pending_plain(&["absent".into()].into())
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(db.plain_values_of("absent").unwrap(), 0);
+        assert_eq!(db.plain_values_of("other:42").unwrap(), 1);
+        assert!(db.erased_subject_blobs().unwrap().is_empty());
+    }
+
+    #[test]
+    fn plain_log_counts_follow_batch_retries_bulk_replay_reseal_and_retention() {
+        let store = crate::Store::memory().unwrap();
+        let entry = |lsn, segment| {
+            let id = format!("t{lsn}");
+            let mut c = committed(
+                lsn,
+                with_outcome(turn(&id, &id, http_input()), reply("user:1")),
+            );
+            c.pos.segment = segment;
+            c
+        };
+        let mut batch = [entry(1, 1), entry(2, 1), entry(3, 3)];
+        store.apply_log(&mut batch).unwrap();
+        store.apply_log(&mut batch).unwrap();
+        let mut rows = CatchupRows::new(3);
+        assert!(rows.push_log(&mut entry(4, 4)).unwrap());
+        store.apply_catchup(rows).unwrap();
+        let mut db = store.db();
+        assert_eq!(db.plain_values_of("user:1").unwrap(), 4);
+        db.compact(3, 0).unwrap();
+        assert_eq!(db.plain_values_of("user:1").unwrap(), 2);
+        db.fix_reseal(3, &[], &[], &[]).unwrap();
+        assert_eq!(db.plain_values_of("user:1").unwrap(), 1);
+    }
+
+    #[test]
+    fn legacy_open_effects_index_both_plain_subjects() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE open_effects (execution_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
+            record BLOB NOT NULL, PRIMARY KEY (execution_id, ordinal)) WITHOUT ROWID;",
+        )
+        .unwrap();
+        let effect = pb::EffectRecord {
+            request: tagged("user:1", "request"),
+            response: tagged("user:2", "response"),
+            ..Default::default()
+        };
+        conn.execute(
+            "INSERT INTO open_effects VALUES ('e', 0, ?1)",
+            [effect.encode_to_vec()],
+        )
+        .unwrap();
+        let mut db = StateDb::open(conn).unwrap();
+        assert_eq!(indexed_plain(&db).len(), 2);
+        db.apply(&[committed(
+            1,
+            Record::Erasure(pb::Erasure {
+                subject: "user:1".into(),
+                ..Default::default()
+            }),
+        )])
+        .unwrap();
+        assert_eq!(indexed_plain(&db), ["user:2".into()].into());
+    }
+
     /// H9: an erasure deletes the subject's dead letters and saved ingress
     /// responses and tombstones its saved call responses; another
     /// subject's rows stay.
@@ -5747,9 +5868,11 @@ mod tests {
             .map(|(i, r)| committed(i as u64 + 1, r))
             .collect();
         db.apply(&batch[..4]).unwrap();
+        assert_eq!(indexed_plain(&db).len(), 2);
         assert_eq!(db.dead_letters(0, 10).unwrap().len(), 2);
         assert!(db.ingress("counter", "a", "k1").unwrap().is_some());
         db.apply(&batch[4..]).unwrap();
+        assert_eq!(indexed_plain(&db), ["user:2".to_owned()].into());
         let dl = db.dead_letters(0, 10).unwrap();
         assert_eq!(dl.iter().map(|d| d.lsn).collect::<Vec<_>>(), vec![2]);
         assert!(db.ingress("counter", "a", "k1").unwrap().is_none());
@@ -5790,9 +5913,8 @@ mod tests {
             committed(2, Record::TurnRecord(t2)),
         ])
         .unwrap();
-        let plain = |db: &StateDb| plain_subjects(&db.conn).unwrap();
         assert_eq!(
-            plain(&db),
+            indexed_plain(&db),
             ["user:1".to_owned(), "user:2".to_owned()].into()
         );
         let queued = |db: &StateDb| -> (pb::Sealable, pb::Sealable) {
@@ -5834,7 +5956,7 @@ mod tests {
                 "{v:?}"
             );
         }
-        assert_eq!(plain(&db), ["user:2".to_owned()].into());
+        assert_eq!(indexed_plain(&db), ["user:2".to_owned()].into());
         // Erasing user:2 (no key: version 0) tombstones its plain bodies and
         // leaves user:1's.
         db.apply(&[committed(
@@ -5846,7 +5968,7 @@ mod tests {
             }),
         )])
         .unwrap();
-        assert!(plain(&db).is_empty(), "{:?}", plain(&db));
+        assert!(indexed_plain(&db).is_empty());
         let timer = db
             .timers(None)
             .unwrap()
@@ -5932,9 +6054,8 @@ mod tests {
             committed(2, Record::TurnRecord(close_turn.clone())),
         ])
         .unwrap();
-        let plain = |db: &StateDb| plain_subjects(&db.conn).unwrap();
         assert_eq!(
-            plain(&db),
+            indexed_plain(&db),
             ["user:1".to_owned(), "user:2".to_owned()].into()
         );
         let sealed = pb::Sealed {
@@ -5966,11 +6087,11 @@ mod tests {
             close_before,
             "the close was rewritten early"
         );
-        assert_eq!(plain(&db), ["user:2".to_owned()].into());
+        assert_eq!(indexed_plain(&db), ["user:2".to_owned()].into());
         db.fix_reseal(0, &[], &[(2, resealed_close.clone())], &[])
             .unwrap();
         assert_eq!(stored(&db, 2), resealed_close.input.clone().unwrap());
-        assert!(plain(&db).is_empty(), "{:?}", plain(&db));
+        assert!(indexed_plain(&db).is_empty());
     }
 
     /// Issue #72: the recorded effects of a turn still open hold a plain
@@ -6000,7 +6121,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(
-            plain_subjects(&db.conn).unwrap(),
+            indexed_plain(&db),
             ["user:1".to_owned(), "user:2".to_owned()].into()
         );
         let mut resealed = effect("user:2", 2);
@@ -6029,7 +6150,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [erased_value(0), pb::sealable::Value::Sealed(sealed)]
         );
-        assert!(plain_subjects(&db.conn).unwrap().is_empty());
+        assert!(indexed_plain(&db).is_empty());
     }
 
     fn timer_or(sealed: &pb::Sealed) -> pb::Sealable {

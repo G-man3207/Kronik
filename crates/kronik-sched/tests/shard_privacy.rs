@@ -391,12 +391,19 @@ async fn a_reseal_takes_every_shard() {
         }
     }
     set_mode(&two, pb::PrivacyState::On).await;
+    let owner = || two.zero.local_operator_authority().unwrap();
+    let dry = two
+        .zero
+        .erase_subject("user:1", audit(), true, owner())
+        .await
+        .unwrap();
+    assert_eq!(dry.plain_values, 2);
+    assert_eq!(two.zero.pending_erasures().await.unwrap(), 0);
     let done = erase(&two, "user:1").await.unwrap();
     assert_eq!(done.plain_values, 2, "one on each shard");
     two.copy().await;
     assert_eq!(two.zero.pending_erasures().await.unwrap(), 1);
 
-    let owner = || two.zero.local_operator_authority().unwrap();
     let dry = two.zero.reseal(audit(), true, owner()).await.unwrap();
     assert_eq!((dry.started, dry.segments >= 2), (false, true), "{dry:?}");
     // The reseal's own configuration is copied, as the members do.
@@ -413,6 +420,12 @@ async fn a_reseal_takes_every_shard() {
     );
     assert_eq!(resealed.tombstones, 2, "{resealed:?}");
     assert_eq!(two.zero.pending_erasures().await.unwrap(), 0);
+    let dry = two
+        .zero
+        .erase_subject("user:1", audit(), true, owner())
+        .await
+        .unwrap();
+    assert_eq!(dry.plain_values, 0);
     for (node, key) in [(&two.zero, "a"), (&two.one, "one")] {
         let turn = turns(node, key).await.pop().unwrap();
         assert_eq!(values_of(&turn, "user:1"), [None], "{turn:?}");

@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS blobs (
   first_lsn INTEGER NOT NULL, last_ref_lsn INTEGER NOT NULL,
   erased INTEGER NOT NULL DEFAULT 0, erased_lsn INTEGER) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS blobs_subject ON blobs (subject) WHERE subject IS NOT NULL;
+CREATE INDEX IF NOT EXISTS blobs_erased ON blobs (hash) WHERE erased = 1;
 CREATE TABLE IF NOT EXISTS blob_pins (
   hash TEXT NOT NULL, source INTEGER NOT NULL, owner TEXT NOT NULL, lsn INTEGER NOT NULL,
   charged TEXT,

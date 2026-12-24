@@ -9,6 +9,7 @@ use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
 
 use crate::Node;
+use crate::node::store_err;
 
 pub mod shard;
 
@@ -144,7 +145,7 @@ impl Node {
                 ),
             ));
         }
-        let mut plain_values = self.plain_values_of(subject).await?;
+        let mut plain_values = self.plain_values_of(subject)?;
         let guard = self.lock_deploy_authorized(&authority).await?;
         let epoch = self.epoch() + 1;
         let complete_after_ms = self
@@ -268,26 +269,11 @@ impl Node {
 
     /// Plain values in the log (§6.5), including the extra string older
     /// writers stored even when the ingress header was sealed (#1658).
-    async fn plain_values_of(&self, subject: &str) -> Result<u64, ApiError> {
-        let mut n = 0u64;
-        self.reader()
-            .read(1, self.applied_lsn(), |mut c| {
-                if c.record.plain_ingress_subject() == Some(subject) {
-                    n += 1;
-                }
-                kronik_store::sql::repair_legacy_subjects(&mut c.record);
-                kronik_proto::sealables::record_mut(&mut c.record, &mut |s| {
-                    if s.subject.as_deref() == Some(subject)
-                        && matches!(s.value, Some(pb::sealable::Value::Plain(_)))
-                    {
-                        n += 1;
-                    }
-                });
-                Ok(())
-            })
-            .await
-            .map_err(|e| ApiError::new(ErrorCode::Internal, format!("reading the log: {e}")))?;
-        Ok(n)
+    fn plain_values_of(&self, subject: &str) -> Result<u64, ApiError> {
+        self.store()
+            .db()
+            .plain_values_of(subject)
+            .map_err(store_err)
     }
 
     /// The keystore's counts for `kronik privacy status`; `None` when the
@@ -335,12 +321,11 @@ impl Node {
         if erased.is_empty() {
             return Ok(unrecorded);
         }
-        let mut pending: std::collections::HashSet<String> =
-            kronik_store::db::plain_subjects(self.store().db().conn())
-                .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?
-                .into_iter()
-                .filter(|s| erased.contains(s))
-                .collect();
+        let mut pending = self
+            .store()
+            .db()
+            .pending_plain(&erased)
+            .map_err(store_err)?;
         pending.extend(unrecorded);
         // Plaintext from before an erasure still waiting in a queue, or held
         // by a turn that runs across it (§6.8).
@@ -363,30 +348,6 @@ impl Node {
                 .into_iter()
                 .map(|(_, subject, _)| subject),
         );
-        let upto = self.applied_lsn();
-        if upto < 1 {
-            return Ok(pending);
-        }
-        self.reader()
-            .read(1, upto, |mut c| {
-                if let Some(subject) = c.record.plain_ingress_subject()
-                    && erased.contains(subject)
-                {
-                    pending.insert(subject.to_owned());
-                }
-                kronik_store::sql::repair_legacy_subjects(&mut c.record);
-                kronik_proto::sealables::record_mut(&mut c.record, &mut |s| {
-                    if let Some(subject) = s.subject.as_ref()
-                        && erased.contains(subject)
-                        && matches!(s.value, Some(pb::sealable::Value::Plain(_)))
-                    {
-                        pending.insert(subject.clone());
-                    }
-                });
-                Ok(())
-            })
-            .await
-            .map_err(|e| ApiError::new(ErrorCode::Internal, format!("reading the log: {e}")))?;
         Ok(pending)
     }
 

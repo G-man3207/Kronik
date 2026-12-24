@@ -36,8 +36,7 @@ impl PrivacyQuery {
         }
     }
 
-    /// Whether the answer needs no more than a commit: the others read the
-    /// shard's log.
+    /// Whether this is a key request rather than a shard-wide privacy operation.
     pub fn is_short(&self) -> bool {
         matches!(self.ask, Some(Ask::Key(_) | Ask::Keystore(())))
     }
@@ -194,7 +193,7 @@ impl Node {
                 Some(Ask::Erase(subject)) => {
                     self.check_erasure(&subject)?;
                     Ok(PrivacyAnswer {
-                        plain_values: self.plain_values_of(&subject).await?,
+                        plain_values: self.plain_values_of(&subject)?,
                         ..PrivacyAnswer::default()
                     })
                 }

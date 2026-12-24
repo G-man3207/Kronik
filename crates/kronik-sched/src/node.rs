@@ -920,9 +920,9 @@ async fn replay_segments(
                             from,
                             upto,
                             allow_tail,
-                            |c| {
+                            |mut c| {
                                 if let Some(r) = &mut rows
-                                    && !r.push(&c)?
+                                    && !r.push_log(&mut c)?
                                 {
                                     rows = None;
                                 }
@@ -969,8 +969,8 @@ async fn replay_segments(
         expected = Some(next_lsn);
         match decoded {
             Decoded::Rows(rows) => store.apply_catchup(*rows)?,
-            Decoded::Records(records) => {
-                for batch in records.chunks(batch_cap) {
+            Decoded::Records(mut records) => {
+                for batch in records.chunks_mut(batch_cap) {
                     rebase.apply(store, batch).await?;
                 }
             }
@@ -1081,6 +1081,7 @@ impl Node {
                 opened.first_lsn
             )));
         }
+        store.index_plain_log(&reader, opened.first_lsn).await?;
         if from < last {
             tracing::info!(from = from + 1, to = last, "replaying the log");
             replay_unapplied(&env, &rebase, &store, from, last, &config).await?;
@@ -5846,7 +5847,7 @@ async fn applier(
         if let Some(last) = batch.last() {
             cut.stage(last.lsn, last.pos);
         }
-        if let Err(e) = rebase.apply(&store, &batch).await {
+        if let Err(e) = rebase.apply(&store, &mut batch).await {
             cut.clear_staged();
             fatal.set(format!("applying lsn {}: {e}", batch[0].lsn));
             return;

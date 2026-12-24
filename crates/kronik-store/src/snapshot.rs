@@ -1474,6 +1474,7 @@ pub fn stage_state(snapshot: &Path, stage: &Path) -> Result<(), StoreError> {
     std::fs::copy(snapshot.join("state.db"), &state).map_err(io)?;
     copy_tree(&snapshot.join("sql"), &root).map_err(io)?;
     let conn = Connection::open_with_flags(state, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    conn.execute("DELETE FROM meta WHERE k = 'plain_lsn'", [])?;
     migrate_sql_files(&conn, &root)
 }
 
@@ -2985,12 +2986,26 @@ mod tests {
     fn install_carries_the_cut_to_every_database_and_leaves_the_snapshot_alone() {
         let dir = tempfile::tempdir().unwrap();
         let store = store_with(dir.path(), 100, &[("a/idle", 5), ("b/recent", 90)]);
+        store
+            .db()
+            .conn()
+            .execute("INSERT INTO meta (k,v) VALUES ('plain_lsn', 100)", [])
+            .unwrap();
         let snap = dir.path().join("snap");
         store.snapshot_to(&snap).unwrap();
         drop(store);
         let branch = dir.path().join("restored");
         std::fs::create_dir_all(&branch).unwrap();
         install(&snap, &branch).unwrap();
+        let indexed = |dir: &Path| {
+            Connection::open(dir.join("state.db"))
+                .unwrap()
+                .query_row("SELECT count(*) FROM meta WHERE k = 'plain_lsn'", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap()
+        };
+        assert_eq!((indexed(&snap), indexed(&branch)), (1, 0));
         let sql = branch.join("sql");
         assert_eq!(marker_of(&actor_file(&sql, "a/idle")), 100);
         assert_eq!(marker_of(&actor_file(&sql, "b/recent")), 100);
@@ -3292,12 +3307,16 @@ mod tests {
         let mut db = store.db();
         db.forget_sql_subject("user:1", "notes/n", 4).unwrap();
         let keep = [("user:1".to_string(), "notes/n".to_string())];
-        db.apply_keeping(&[turn, erasure_of(4)], &keep).unwrap();
+        db.apply_keeping(&[turn, erasure_of(4)], &keep, None)
+            .unwrap();
         assert!(indexed(db.conn()).is_empty());
         // A delete that has not committed keeps its actor.
         drop(db);
         commit_row(&store, 5, "later");
-        store.db().apply_keeping(&[erasure_of(6)], &keep).unwrap();
+        store
+            .db()
+            .apply_keeping(&[erasure_of(6)], &keep, None)
+            .unwrap();
         assert_eq!(indexed(store.db().conn()), ["notes/n"]);
     }
 

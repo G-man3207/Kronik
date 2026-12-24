@@ -480,6 +480,24 @@ impl Store {
     /// actors. An erasure's actor-database WAL checkpoints run after the lock
     /// is released.
     pub fn apply(&self, batch: &[Committed]) -> Result<(), StoreError> {
+        self.apply_batch(batch, None)
+    }
+
+    /// Applies a node's log and indexes its tagged plaintext before waking waiters.
+    pub fn apply_log(&self, batch: &mut [Committed]) -> Result<(), StoreError> {
+        let applied = self.applied.get();
+        let mut counts = db::PlainCounts::default();
+        for c in batch.iter_mut().filter(|c| c.lsn > applied) {
+            counts.add(c);
+        }
+        self.apply_batch(batch, Some(counts))
+    }
+
+    fn apply_batch(
+        &self,
+        batch: &[Committed],
+        plain: Option<db::PlainCounts>,
+    ) -> Result<(), StoreError> {
         let Some(last) = batch.last() else {
             return Ok(());
         };
@@ -518,7 +536,7 @@ impl Store {
                         _ => {}
                     }
                 }
-                self.db().apply_keeping(batch, &keep)?;
+                self.db().apply_keeping(batch, &keep, plain)?;
                 let checkpoint_state = batch.iter().any(|c| matches!(c.record, Record::Erasure(_)));
                 self.applied.set(self.applied.get().max(last.lsn));
                 (actors, checkpoint_state)

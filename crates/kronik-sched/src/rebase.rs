@@ -61,12 +61,16 @@ impl RebaseCtx {
 
     /// Applies a batch, building the shadow of every switch in it: the live
     /// shadow when this node prepared it, else from the log (recovery).
-    pub(crate) async fn apply(&self, store: &Store, batch: &[Committed]) -> Result<(), StoreError> {
+    pub(crate) async fn apply(
+        &self,
+        store: &Store,
+        batch: &mut [Committed],
+    ) -> Result<(), StoreError> {
         if batch.iter().all(|c| c.record.rebase_switch().is_none()) {
-            return store.apply(batch);
+            return store.apply_log(batch);
         }
         let mut shadows: HashMap<Lsn, Arc<Store>> = HashMap::new();
-        for c in batch {
+        for c in batch.iter() {
             let Some((id, sw)) = c.record.rebase_switch() else {
                 continue;
             };
@@ -100,12 +104,21 @@ impl RebaseCtx {
             };
             shadows.insert(c.lsn, shadow);
         }
-        store.apply_with(batch, &mut |c| {
-            shadows
-                .get(&c.lsn)
-                .cloned()
-                .ok_or_else(|| StoreError::Corrupt(format!("no shadow for lsn {}", c.lsn)))
-        })
+        for part in batch.split_inclusive_mut(|c| c.record.rebase_switch().is_some()) {
+            if let Some((switch, records)) = part.split_last_mut()
+                && switch.record.rebase_switch().is_some()
+            {
+                store.apply_log(records)?;
+                store.apply_with(std::slice::from_ref(switch), &mut |c| {
+                    shadows
+                        .remove(&c.lsn)
+                        .ok_or_else(|| StoreError::Corrupt(format!("no shadow for lsn {}", c.lsn)))
+                })?;
+            } else {
+                store.apply_log(part)?;
+            }
+        }
+        Ok(())
     }
 
     /// The newest snapshot at or before `lsn`, if snapshots are kept.

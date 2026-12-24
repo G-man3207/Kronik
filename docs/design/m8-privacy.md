@@ -197,7 +197,10 @@ without it.
    reports their count as `plain_values`. While any remain,
    `kronik privacy status` counts the erasure as pending. With privacy mode
    `on`, run `kronik privacy reseal` to replace them with tombstones in
-   closed segments (§8).
+   closed segments (§8). Each node counts these values by subject and log
+   segment as it applies records. Erasure, including a dry run, sums only
+   that subject's counts. Status checks each erased subject's counts and
+   indexed state rows ([ADR 0237](../adr/0237-index-retained-plaintext.md)).
 6. **Snapshots** hold the actors' SQL files in plaintext. After an erasure,
    a new snapshot is taken, and the local and shipped snapshots older than
    the erasure are deleted once a newer one exists, from shipping storage
@@ -739,8 +742,9 @@ Where the code differs from the sections above:
   record too) still own (`kv` values, the bodies of their pending timers
   and undelivered messages, saved ingress and call responses, dead-letter
   inputs, including a failed connection frame or close; a row a later turn
-  replaced is left), are fixed in one `state.db` transaction, followed by
-  a WAL checkpoint (issue #31: a timer scheduled in `off` mode kept its
+  replaced is left), are fixed in one `state.db` transaction. That same
+  transaction removes the segment's plaintext counts. A WAL checkpoint
+  follows (issue #31: a timer scheduled in `off` mode kept its
   plain body after a reseal and was handed to its guest after the subject's
   erasure). Rows of an erased
   subject are already gone or tombstoned by its `Erasure`; a value of it
