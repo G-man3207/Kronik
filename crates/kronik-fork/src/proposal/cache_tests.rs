@@ -1,3 +1,6 @@
+use std::sync::Barrier;
+use std::sync::atomic::Ordering;
+
 use kronik_core::env::Env;
 use kronik_core::ids::ActorRef;
 use kronik_sched::{NodeConfig, start_local};
@@ -70,6 +73,49 @@ async fn submit(props: &Arc<Proposals>, at: Lsn) -> Proposal {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_first_cursors_load_one_snapshot_and_keep_writes_private() {
+    let dir = tempfile::tempdir().unwrap();
+    let (props, at) = setup(dir.path()).await;
+    let head = props.node.applied_lsn();
+    let index = props.index(at, head, false).await.unwrap();
+    let start = Barrier::new(4);
+    let cursors = std::thread::scope(|scope| {
+        let workers = [(); 4].map(|_| {
+            scope.spawn(|| {
+                start.wait();
+                replay::cursor(&index).unwrap()
+            })
+        });
+        workers.map(|worker| worker.join().unwrap())
+    });
+    assert_eq!(index.snapshot_loads.load(Ordering::Relaxed), 1);
+
+    replay::advance(&cursors[0], &index, head).unwrap();
+    let count = |i: usize| cursors[i].db().kv_get("counter", "a", "n").unwrap();
+    assert_eq!(count(0), Some(b"4".to_vec()));
+    for i in 1..cursors.len() {
+        assert_eq!(count(i), None);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_snapshot_load_can_be_retried_on_the_same_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let (props, at) = setup(dir.path()).await;
+    let index = props.index(at, at, false).await.unwrap();
+    let state = index.base.as_ref().unwrap().dir.join("state.db");
+    let away = dir.path().join("state.away");
+    std::fs::rename(&state, &away).unwrap();
+    assert!(matches!(
+        replay::cursor(&index),
+        Err(replay::ReplayError::Store(_))
+    ));
+    std::fs::rename(away, state).unwrap();
+    assert_eq!(replay::cursor(&index).unwrap().applied.get(), at);
+    assert_eq!(index.snapshot_loads.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn completed_jobs_release_trees_records_and_images_but_keep_the_evidence() {
     let dir = tempfile::tempdir().unwrap();
     let (props, at) = setup(dir.path()).await;
@@ -80,7 +126,7 @@ async fn completed_jobs_release_trees_records_and_images_but_keep_the_evidence()
         assert_eq!(live.trees.len(), 2);
         (
             Arc::downgrade(&live.index.records),
-            Arc::downgrade(live.index.snapshot.get().unwrap()),
+            Arc::downgrade(lock(&live.index.snapshot).as_ref().unwrap()),
             Arc::downgrade(&live.continuous.as_ref().unwrap().store),
             live.trees[0].turns[0].id.clone(),
         )

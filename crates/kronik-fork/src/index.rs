@@ -11,6 +11,7 @@ use kronik_log::{Committed, LogError, LogReader};
 use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
 use kronik_store::StateDb;
+use kronik_store::snapshot::SnapshotImage;
 
 /// A root input of the window.
 #[derive(Debug, Clone)]
@@ -247,7 +248,9 @@ pub struct ProductionIndex {
     /// them, skipping `_subject` by name.
     pub no_pii: bool,
     /// One snapshot image for every cursor of this index (#197).
-    pub(crate) snapshot: std::sync::OnceLock<std::sync::Arc<kronik_store::snapshot::SnapshotImage>>,
+    pub(crate) snapshot: std::sync::Mutex<Option<std::sync::Arc<SnapshotImage>>>,
+    #[cfg(test)]
+    pub(crate) snapshot_loads: std::sync::atomic::AtomicUsize,
     /// Set for the log of one shard of several ([`ProductionIndex::load_shard`]):
     /// `roots` then holds the inputs that arrived from other shards too, and
     /// nothing is sent to or run on an actor of another shard.
@@ -470,7 +473,9 @@ impl ProductionIndex {
             erasures,
             sealer: std::sync::Arc::new(kronik_privacy::sealer::Sealer::plain()),
             no_pii: false,
-            snapshot: std::sync::OnceLock::new(),
+            snapshot: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            snapshot_loads: Default::default(),
             shard,
             arrived,
         }

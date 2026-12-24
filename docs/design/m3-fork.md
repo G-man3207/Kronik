@@ -93,9 +93,10 @@ the root id).
 - **Parallelism.** Root inputs are partitioned into contiguous chunks, one
   per worker; each worker builds its own cursor (state at the fork point,
   then main's records up to its chunk) and runs its chunk in order of the
-  trees' first records. The cursors share one read-only image of the base
-  snapshot; a page is copied only when that cursor writes it, so N workers
-  do not hold N copies of the snapshot.
+  trees' first records. The first cursor loads one read-only image of the
+  base snapshot per production index. Other cursors, including continuous
+  replay's, wait for that load and share the image. If the load fails, the
+  next cursor can retry. Each cursor copies only the pages it writes.
   Results are merged in LSN order. Each root input's result depends only
   on (state at its LSN, its input, the fork's code, the recordings), so the
   diff is byte-identical with 1, 4 or 16 workers. A request for more workers

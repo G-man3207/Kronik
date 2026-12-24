@@ -42,6 +42,7 @@ use kronik_sched::effects::{
 use kronik_sched::host::{SqlHandle, SqlTurn};
 use kronik_store::Store;
 use kronik_store::db::message_input;
+use kronik_store::snapshot::SnapshotImage;
 use kronik_store::sql::TurnOpts;
 use prost::Message as _;
 
@@ -359,16 +360,15 @@ pub fn cursor(index: &ProductionIndex) -> Result<Arc<Store>, ReplayError> {
 fn shared_image(
     index: &ProductionIndex,
     dir: &std::path::Path,
-) -> Result<std::sync::Arc<kronik_store::snapshot::SnapshotImage>, ReplayError> {
-    if let Some(image) = index.snapshot.get() {
+) -> Result<Arc<SnapshotImage>, ReplayError> {
+    let mut snapshot = lock(&index.snapshot);
+    if let Some(image) = &*snapshot {
         return Ok(image.clone());
     }
-    let loaded = std::sync::Arc::new(kronik_store::snapshot::SnapshotImage::load(dir)?);
-    if index.snapshot.set(loaded.clone()).is_err()
-        && let Some(winner) = index.snapshot.get()
-    {
-        return Ok(winner.clone());
-    }
+    #[cfg(test)]
+    index.snapshot_loads.fetch_add(1, Ordering::Relaxed);
+    let loaded = Arc::new(SnapshotImage::load(dir)?);
+    *snapshot = Some(loaded.clone());
     Ok(loaded)
 }
 
