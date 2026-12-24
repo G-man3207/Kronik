@@ -2959,6 +2959,36 @@ matching plaintext prefix. It writes the fork log before measuring the
 one-turn case to exclude reopening that log. These are allocation counts,
 not timings of the switch.
 
+## Log point reads (issue #2705)
+
+On Linux, run `cargo test --locked -p kronik-log --test point_reads -- --nocapture`.
+The test appends a small policy record, batches of 64 policies with 16 KiB
+of rules each, then another small record. It counts bytes requested from
+the segment and all heap allocations, including the blocking pool's file
+buffers. These are not physical disk reads or timings.
+
+For the last record immediately after append, **each** of `read(lsn, lsn)`
+and `lookup(lsn)` measured:
+
+| Segment bytes | LSN | Bytes read | Heap bytes | Allocations |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,050,114 | 66 | 47 | 5,174 | 39 |
+| 67,203,138 | 4,098 | 16,454 | 21,581 | 39 |
+
+The difference is the alignment of the last frame. With the writer's
+[sparse positions](adr/0236-bounded-log-point-reads.md), the reader needs
+the header, less than 32 KiB before the target, the target itself and at
+most one chunk of read-ahead. For these small targets the test allows two
+32 KiB chunks plus the header, under 128 KiB allocated and fewer than 128
+allocations. It also checks the first record with a fresh reader, repeated
+late reads after validation, active recovery and a segment roll.
+
+The node uses `LogReader::with_writer`. Without a verified position, a
+first late lookup must still check the prefix in chunks. This includes
+standalone readers, replaced or evicted segments and files without change
+tracking. Total I/O for that validation depends on the prefix length.
+Listing the directory still depends on the number of segments.
+
 ## M32 benchmark and regression contract
 
 The M32 targets are unchanged:

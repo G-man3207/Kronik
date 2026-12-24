@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bytes::Bytes;
-use kronik_core::env::{BoxFuture, Env, File, Fs, OpenMode, Spawner};
+use kronik_core::env::{BoxFuture, Env, File, FileRevision, Fs, OpenMode, Spawner};
 use tokio::sync::Notify;
 
 struct State {
@@ -255,12 +255,28 @@ impl File for ScopedFile {
         self.run(|f| f.len())
     }
 
+    fn extent(
+        &self,
+        previous: Option<FileRevision>,
+    ) -> BoxFuture<'static, io::Result<(u64, Option<FileRevision>)>> {
+        self.run(|f| f.extent(previous))
+    }
+
     fn read_at(&self, offset: u64, len: usize) -> BoxFuture<'static, io::Result<Vec<u8>>> {
         self.run(|f| f.read_at(offset, len))
     }
 
     fn write_at(&self, offset: u64, data: Bytes) -> BoxFuture<'static, io::Result<()>> {
         self.run(|f| f.write_at(offset, data))
+    }
+
+    fn write_tracked(
+        &self,
+        offset: u64,
+        data: Bytes,
+        previous: Option<FileRevision>,
+    ) -> BoxFuture<'static, io::Result<Option<(FileRevision, FileRevision)>>> {
+        self.run(|f| f.write_tracked(offset, data, previous))
     }
 
     fn set_len(&self, len: u64) -> BoxFuture<'static, io::Result<()>> {

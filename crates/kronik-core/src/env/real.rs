@@ -25,6 +25,9 @@ use crate::env::{
 };
 
 #[cfg(target_os = "linux")]
+use super::FileRevision;
+
+#[cfg(target_os = "linux")]
 mod exchange;
 
 mod authorized;
@@ -201,10 +204,75 @@ struct RealFile {
     h: Handle,
 }
 
+#[cfg(target_os = "linux")]
+fn identity(m: &std::fs::Metadata) -> (u64, u64, i64, i64, i64, i64) {
+    use std::os::unix::fs::MetadataExt;
+    (
+        m.dev(),
+        m.ino(),
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+impl FileRevision {
+    fn current(&self, m: &std::fs::Metadata) -> bool {
+        if rustix::io::ioctl_fionread(self.0.watch.as_ref()) != Ok(0) {
+            return false;
+        }
+        self.0.size == m.len() && self.0.identity == identity(m)
+    }
+
+    fn watch(file: &std::fs::File, m: &std::fs::Metadata) -> Option<Self> {
+        use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
+        use std::os::fd::AsRawFd;
+        let fd = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).ok()?;
+        let path = format!("/proc/self/fd/{}", file.as_raw_fd());
+        inotify::add_watch(&fd, path, WatchFlags::MODIFY).ok()?;
+        Some(Self(Arc::new(super::FileStamp {
+            size: m.len(),
+            identity: identity(m),
+            watch: Arc::new(fd),
+        })))
+    }
+
+    fn after_write(&self, file: &std::fs::File) -> Option<Self> {
+        use rustix::fs::inotify::{ReadFlags, Reader};
+        let mut buffer = [std::mem::MaybeUninit::uninit(); 64];
+        let mut events = Reader::new(self.0.watch.as_ref(), &mut buffer);
+        if events.next().ok()?.events() != ReadFlags::MODIFY || !events.is_buffer_empty() {
+            return None;
+        }
+        let m = file.metadata().ok()?;
+        Some(Self(Arc::new(super::FileStamp {
+            size: m.len(),
+            identity: identity(&m),
+            watch: self.0.watch.clone(),
+        })))
+    }
+}
+
 impl File for RealFile {
     fn len(&self) -> BoxFuture<'static, io::Result<u64>> {
         let f = self.f.clone();
         blocking(&self.h, move || Ok(f.metadata()?.len()))
+    }
+    #[cfg(target_os = "linux")]
+    fn extent(
+        &self,
+        previous: Option<FileRevision>,
+    ) -> BoxFuture<'static, io::Result<(u64, Option<FileRevision>)>> {
+        let f = self.f.clone();
+        blocking(&self.h, move || {
+            let m = f.metadata()?;
+            let rev = previous
+                .filter(|rev| rev.current(&m))
+                .or_else(|| FileRevision::watch(&f, &m));
+            Ok((m.len(), rev))
+        })
     }
     fn read_at(&self, offset: u64, len: usize) -> BoxFuture<'static, io::Result<Vec<u8>>> {
         let f = self.f.clone();
@@ -225,6 +293,23 @@ impl File for RealFile {
     fn write_at(&self, offset: u64, data: Bytes) -> BoxFuture<'static, io::Result<()>> {
         let f = self.f.clone();
         blocking(&self.h, move || f.write_all_at(&data, offset))
+    }
+    #[cfg(target_os = "linux")]
+    fn write_tracked(
+        &self,
+        offset: u64,
+        data: Bytes,
+        previous: Option<FileRevision>,
+    ) -> BoxFuture<'static, io::Result<Option<(FileRevision, FileRevision)>>> {
+        let f = self.f.clone();
+        blocking(&self.h, move || {
+            let before = f.metadata().ok().and_then(|m| match previous {
+                Some(rev) => rev.current(&m).then_some(rev),
+                None => FileRevision::watch(&f, &m),
+            });
+            f.write_all_at(&data, offset)?;
+            Ok(before.and_then(|rev| rev.after_write(&f).map(|after| (rev, after))))
+        })
     }
     fn set_len(&self, len: u64) -> BoxFuture<'static, io::Result<()>> {
         let f = self.f.clone();

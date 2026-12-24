@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
-use super::{BoxFuture, File, Fs, OpenMode};
+use super::{BoxFuture, File, FileRevision, Fs, OpenMode};
 
 /// One call to a [`hooked`] file system or to a file it opened. A file call
 /// carries the path the file was opened at; a secure write carries only its
@@ -203,6 +203,16 @@ impl File for HookFile {
         })
     }
 
+    fn extent(
+        &self,
+        previous: Option<FileRevision>,
+    ) -> BoxFuture<'static, io::Result<(u64, Option<FileRevision>)>> {
+        let inner = self.inner.clone();
+        run(&self.hook, FsCall::Len(self.path.clone()), move || {
+            inner.extent(previous)
+        })
+    }
+
     fn read_at(&self, offset: u64, len: usize) -> BoxFuture<'static, io::Result<Vec<u8>>> {
         let inner = self.inner.clone();
         let call = FsCall::ReadAt {
@@ -221,6 +231,23 @@ impl File for HookFile {
             len: data.len(),
         };
         run(&self.hook, call, move || inner.write_at(offset, data))
+    }
+
+    fn write_tracked(
+        &self,
+        offset: u64,
+        data: Bytes,
+        previous: Option<FileRevision>,
+    ) -> BoxFuture<'static, io::Result<Option<(FileRevision, FileRevision)>>> {
+        let inner = self.inner.clone();
+        let call = FsCall::WriteAt {
+            path: self.path.clone(),
+            offset,
+            len: data.len(),
+        };
+        run(&self.hook, call, move || {
+            inner.write_tracked(offset, data, previous)
+        })
     }
 
     fn set_len(&self, len: u64) -> BoxFuture<'static, io::Result<()>> {

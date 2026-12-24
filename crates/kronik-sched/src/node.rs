@@ -1054,7 +1054,7 @@ impl Node {
                 "truncated a torn tail of the active log segment"
             );
         }
-        let reader = LogReader::new(env.clone(), log_dir, config.branch.clone());
+        let reader = LogReader::new(env.clone(), log_dir, config.branch.clone()).with_writer(&log);
         let applied = store.applied.get();
         let last = opened.next_lsn - 1;
         if applied > last {
