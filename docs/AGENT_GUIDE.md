@@ -129,11 +129,10 @@ Call `propose_change` with `{"wasm_base64": "<base64>", "reason": "..."}`.
 When the change spans several actor kinds (one starts calling a new message
 of another), pass every changed component in one call as a list,
 `{"wasm_base64": ["<a>", "<b>"], ...}`: they are verified together in one
-fork, and promoted and rolled back together. Proposed one at a time, the
-caller's proposal fails against the running callee. A component whose code
-already runs, and ran at the fork point, is skipped and listed in
-`proposal.unchanged`; if every one is, the call fails with
-`NOTHING_TO_PROPOSE`.
+fork and promoted together. Proposed one at a time, the caller's proposal
+fails against the running callee. A component whose code already runs, and
+ran at the fork point, is skipped and listed in `proposal.unchanged`; if
+every one is, the call fails with `NOTHING_TO_PROPOSE`.
 If such a kind changes code before you promote, promote answers
 `PROPOSAL_STALE`: propose again.
 Optionally add `window_ms`, how much logical time to replay back from the
@@ -279,6 +278,13 @@ returns.
 
 ### 6. Ask for approval
 
+**Check the rollback plan.** Compare `proposal.kinds` with the deployments
+in `kronik://config`. If the change adds a new kind, tell the reviewer:
+Kronik refuses rollback of the whole deployment, even by replay, because
+a deployment cannot remove a kind. A guard that attempts automatic rollback
+reports `rollback_failed`. For example, if you update `counter` and add
+`notes`, both keep running the promoted code.
+
 If the outcome is `require_approval`, call `request_approval` with
 `{"proposal": "<id>", "reason": "..."}`. Put your evidence in `reason`: what
 changed, why, and what you checked in the diff. Kronik records a pending
@@ -313,16 +319,25 @@ code and propose again; `policy.fired` and `errors.items` say what to fix.
 
 ### 7. Afterwards
 
-`list_actors`, `query_history` and `kronik://config` show what runs now. A
-promoted change can be undone with `rollback` and the deployment's epoch,
-which also needs the `promote` scope. When that deployment migrated state,
-`rollback` with `by_replay` (a JSON boolean; any other value is refused with
-`BAD_REQUEST`) creates a rollback via replay instead (`propose`
-and `pii:read` scopes: it replays on full data, so a token without `pii:read`
-gets `SCOPE_MISSING` and a human creates it): a rebase proposal `r-...` whose diff shows the old code's state and
-the effects that cannot be undone; it needs a human's approval, then
-`promote`. `mode` and `threads` are arguments of that replay only: without
-`by_replay: true` they are refused with `BAD_REQUEST`, and nothing switches.
+`list_actors`, `query_history` and `kronik://config` show what runs now.
+If the deployment added a kind, `rollback` returns `BAD_REQUEST` even with
+`by_replay: true`. To restore the existing kinds, pass their previous
+components together to `propose_change` and have the proposal reviewed and
+promoted. The added kind keeps running.
+
+Otherwise, pass the deployment's epoch as `deployment` to `rollback`
+(`promote` scope) to switch all its kinds back to their previous code.
+This does not rewind state. If the switch would lower any schema version,
+it fails with `ROLLBACK_SCHEMA_CHANGED`.
+
+Only main's newest deployment can be rolled back by replay. After a schema
+change, use `rollback` with `by_replay: true` to create a rebase proposal
+`r-...` instead of switching code immediately. It needs `propose` and
+`pii:read` because it replays on full data. Without `pii:read` you get
+`SCOPE_MISSING`: ask a human to create it. The diff shows the old code's
+state and the effects that cannot be undone. A human must approve the
+proposal before `promote`. A non-boolean `by_replay`, or `mode` or `threads`
+without `by_replay: true`, gives `BAD_REQUEST` and nothing switches.
 On a cluster review all of `proposal.cluster.windows`. After `UNAVAILABLE`
 at the switch, check the deployment before retrying: it may have committed.
 
@@ -398,7 +413,7 @@ deletes what nothing keeps, and the bytes are for an operator
 | `propose_change` | `propose` | Replays recent traffic through new code; returns the proposal and its diff summary |
 | `get_diff` | `read` | The whole behavior diff of a proposal or a fork |
 | `request_approval` | `propose` | A pending request with the exact command for a human |
-| `promote`, `rollback` | `promote` | Switch code; promote runs catch-up first; `rollback` with `by_replay` creates a rebase proposal and needs `propose` and `pii:read` instead of `promote` |
+| `promote`, `rollback` | `promote` | Promote runs catch-up first. Rollback requires a previous component for every kind. `by_replay: true` creates a rebase proposal for the newest deployment only and needs `propose` and `pii:read` instead of `promote` |
 | `explain` | `read` | Concepts and error codes |
 
 Resources: `kronik://agent-guide` (this page), `kronik://concepts`,
