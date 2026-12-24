@@ -1219,20 +1219,22 @@ fn replay_from_a_snapshot_equals_replay_from_the_start() {
         .unwrap();
     assert_eq!(base.lsn, snap.lsn);
     let full = replay(&p, Some("counter-step2"), fork_lsn, &opts(Mode::Both), 2);
-    let based = replay_with(
-        &p,
-        Some("counter-step2"),
-        fork_lsn,
-        &opts(Mode::Both),
-        2,
-        Some(base),
-        None,
-    );
     assert!(full.diff.summary.changed);
-    assert_eq!(
-        String::from_utf8_lossy(&full.bytes),
-        String::from_utf8_lossy(&based.bytes)
-    );
+    for workers in [1, 4, 16] {
+        let based = replay_with(
+            &p,
+            Some("counter-step2"),
+            fork_lsn,
+            &opts(Mode::Both),
+            workers,
+            Some(base.clone()),
+            None,
+        );
+        assert_eq!(
+            full.bytes, based.bytes,
+            "{workers} workers give other bytes"
+        );
+    }
 }
 
 /// Identity replay is empty when production holds turns that failed with
