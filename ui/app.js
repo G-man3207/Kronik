@@ -618,7 +618,8 @@
           // and keeps its retry (#1909).
           if (!body.dry_run && error.unanswered) {
             completed = true;
-            lost = lostAnswer(action, options.refresh, error.unanswered);
+            const refresh = form.isConnected ? options.refresh : options.detachedRefresh ?? options.refresh;
+            lost = lostAnswer(action, refresh, error.unanswered);
             if (form.isConnected) {
               report(lost.error);
               $("status").textContent = lost.status;
@@ -627,7 +628,9 @@
             return;
           }
           if (!body.dry_run && !form.isConnected) {
-            keepMutation({ status: `${action} failed. See the error above.`, error });
+            const failure = `${action} failed.`;
+            const detail = name === "resend" ? error : new Error(`${failure}\n${error.message}`);
+            keepMutation({ status: `${failure} See the error above.`, error: detail });
             return;
           }
           if (!body.dry_run && options.onError) await options.onError(error);
@@ -1105,6 +1108,7 @@
     if (closed) return;
 
     const refresh = "Refresh this proposal to see its status.";
+    const detachedRefresh = `Refresh proposal ${id} to see its status.`;
     const approved = approvals.some((approval) => approval.diff_hash === proposal.diff_hash);
     const outcome = proposal.policy?.outcome;
     if (outcome === "require_approval" && !approved) {
@@ -1113,9 +1117,11 @@
       // later diff: refused then, and the page reloads to the current one.
       const coverage = proposal.cluster ? "each shard's verified-through LSN shown in the diff summary" : "the verified-through LSN";
       mutation(content, "approve", "Approve proposal", "approve", `/v1/proposals/${encodeURIComponent(id)}/approve`, `Approval binds the diff hash on this page and ${coverage} to your authenticated principal. When the proposal's diff has changed since this page loaded, the approval is refused and the proposal is reloaded. Verified OIDC issuer and subject are stored encrypted and revealed only with pii:read.`, undefined, `Approve ${proposal.id}: record my approval`, {
+        detachedLabel: `Approve proposal ${id}`,
         fields: { diff_hash: proposal.diff_hash },
         done: "Your approval of this diff has been recorded.",
         refresh,
+        detachedRefresh,
         reviver: receiptValue,
         validReceipt({ approval, dry_run }) {
           return approval?.proposal_id === id && proposal.id === id
@@ -1129,8 +1135,10 @@
       notice(content, "Rollback via replay requires approval even when policy allows it. Review the diff and use kronik approve with --diff-hash before promoting.");
     }
     mutation(content, "promote", "Promote proposal", "promote", `/v1/proposals/${encodeURIComponent(id)}/promote`, "Promotion catches up to main and atomically switches code. The server enforces policy, approval and freshness; a real promotion changes production.", undefined, `Promote ${proposal.id}: production will change`, {
+      detachedLabel: `Promote proposal ${id}`,
       done: "This proposal has been promoted.",
       refresh,
+      detachedRefresh,
       reviver: receiptValue,
       validReceipt({ deployment, dry_run }) {
         const minimum = dry_run ? 0 : 1;

@@ -65,11 +65,11 @@ const forbidden = () => fail(403, 'SCOPE_MISSING', 'Synthetic scope failure.');
 function policy(code) {
   return fail(403, code, 'The change was refused.', 'Read the diff.', `kronik explain ${code}`);
 }
-function proposal(status) {
+function proposal(status, id = 'p-1') {
   return {
     status: 200,
     body: {
-      id: 'p-1', status, fork: 'f-1', fork_lsn: 1, verified_through_lsn: 1,
+      id, status, fork: 'f-1', fork_lsn: 1, verified_through_lsn: 1,
       diff_hash: 'abc', kinds: [], unchanged: false, approvals: [], approval_requests: [],
       policy: status === 'running' || status === 'failed' ? null : { outcome: 'require_approval', fired: [], errors: [] },
       error: status === 'failed' ? 'Synthetic replay failure.' : undefined,
@@ -160,6 +160,19 @@ const cases = [
   { name: 'promote-refresh-invalid-receipt', recipe: 'refresh-mutation', hash: '#proposals/p-1', hold: true, settle: 'during', outcome: 'invalid', leave: 'refresh', session: okSession, proposal: okProposal, promote: () => ({ status: 200, body: { dry_run: false } }) },
   { name: 'promote-hash-failed', recipe: 'refresh-mutation', hash: '#proposals/p-1', hold: true, settle: 'after', outcome: 'failed', leave: 'hash', session: () => okSession(), proposal: () => okProposal(), actors: () => okActors(), promote: () => fail(500, 'UNAVAILABLE', 'Synthetic promote failure.') },
   { name: 'promote-refresh-lost', recipe: 'refresh-mutation', hash: '#proposals/p-1', hold: true, settle: 'during', outcome: 'lost', leave: 'refresh', session: () => okSession(), proposal: () => okProposal(), promote: () => ({ status: 200, body: { dry_run: false } }) },
+  ...['approve', 'promote'].flatMap((form) => {
+    const change = {
+      recipe: 'refresh-mutation', hash: '#proposals/p-1', hold: true, settle: 'after', leave: 'another-proposal',
+      form, session: okSession, proposal: okProposal,
+    };
+    const receipt = form === 'approve' ? { approval } : { deployment: { epoch: 2, lsn: 3 } };
+    const refusal = form === 'approve' ? fail(409, 'APPROVAL_DIFF_MISMATCH', 'The diff changed.') : policy('POLICY_DENIED');
+    return [
+      { ...change, name: `${form}-away-completed`, outcome: 'completed', promote: () => ({ status: 200, body: { dry_run: false, ...receipt } }) },
+      { ...change, name: `${form}-away-refused`, outcome: 'failed', code: refusal.body.error.code, promote: () => refusal },
+      { ...change, name: `${form}-away-unreadable`, outcome: 'unreadable', promote: () => invalid(200) },
+    ];
+  }),
   { ...failedRefresh, name: 'promote-completed-refresh-fails', outcome: 'completed' },
   { ...failedRefresh, name: 'promote-refused-refresh-fails', outcome: 'failed', promote: () => policy('POLICY_DENIED') },
   { ...failedRefresh, name: 'promote-lost-refresh-fails', outcome: 'lost' },
@@ -552,22 +565,22 @@ async function run() {
     }
   } else if (recipe === 'refresh-mutation') {
     await waitFor(() => status().includes('OIDC: ' + PRINCIPAL), 'session');
-    await waitFor(() => {
-      const button = document.getElementById('promote-button');
-      return button && !button.disabled;
-    }, 'promote');
-    const dry = document.getElementById('promote-dry-run');
+    const form = detail.form || 'promote';
+    const id = (part) => document.getElementById(form + '-' + part);
+    await waitFor(() => id('button') && !id('button').disabled, form);
+    const dry = id('dry-run');
     const real = detail.outcome !== 'dry';
     if (real) {
       dry.checked = false;
       dry.dispatchEvent(new Event('change'));
     }
-    document.getElementById('promote-reason').value = real ? 'Synthetic refresh promote' : 'Synthetic dry refresh';
-    const result = document.getElementById('promote-result');
-    document.getElementById('promote-form').requestSubmit();
+    id('reason').value = real ? 'Synthetic refresh ' + form : 'Synthetic dry refresh';
+    const result = id('result');
+    id('form').requestSubmit();
     await held('promote');
     assertPending(result);
     if (detail.leave === 'hash') location.hash = '#history';
+    else if (detail.leave === 'another-proposal') location.hash = '#proposals/p-2';
     else document.getElementById('refresh-button').click();
     const viewFails = detail.leave === 'failed-refresh';
     const viewStatus = viewFails ? 'Could not load Proposals.' : detail.leave === 'hash' ? 'History loaded.' : 'Proposals loaded.';
@@ -586,25 +599,30 @@ async function run() {
       assert(document.getElementById('status').textContent === 'Proposals loaded.', 'dry run status ' + document.getElementById('status').textContent);
       assert(errorBox().hidden, 'dry run error');
     } else {
-      const phrase = detail.outcome === 'completed' ? 'Promote proposal completed.' : detail.outcome === 'failed' ? 'Promote proposal failed.' : 'Promote proposal may have been sent.';
-      await waitFor(() => {
-        const text = document.getElementById('status').textContent;
-        return text.includes(phrase) && text.includes(viewStatus);
-      }, 'outcome');
+      const label = form === 'approve' ? 'Approve proposal p-1' : 'Promote proposal p-1';
+      const page = document.getElementById('status');
+      await waitFor(() => page.textContent.includes(viewStatus), 'new view');
+      if (detail.outcome === 'completed') {
+        assert(page.textContent.includes(label + ' completed.'), 'missing completion: ' + page.textContent);
+      } else if (detail.outcome === 'failed') {
+        assert(page.textContent.includes(label + ' failed.'), 'missing refusal: ' + page.textContent);
+        assert(errorBox().textContent.includes(label), 'refusal lacks the original action');
+        assert(errorBox().textContent.includes(expected || (viewFails ? 'POLICY_DENIED' : 'UNAVAILABLE')), 'lost the API error');
+      } else assertLost(label, 'Refresh proposal p-1 to see its status.');
+      if (!viewFails && detail.outcome === 'completed') {
+        assert(errorBox().hidden && !errorBox().textContent, 'success showed an error');
+        assert(document.activeElement === document.getElementById('view-title'), 'success moved focus');
+      } else assert(!errorBox().hidden && document.activeElement === errorBox(), 'error not visible and focused');
       if (viewFails) {
-        assert(!errorBox().hidden && document.activeElement === errorBox(), 'load error not visible and focused');
         assert(errorBox().textContent.includes('Synthetic load failure.'), 'lost the load failure');
-        if (detail.outcome === 'failed') assert(errorBox().textContent.includes('POLICY_DENIED'), 'lost the promotion refusal');
-        if (detail.outcome === 'lost') assertLost('Promote proposal', 'Refresh this proposal to see its status.');
         await accessible();
         refresh().click();
         await waitFor(() => document.getElementById('status').textContent === 'Proposals loaded.', 'retry repeated the outcome');
         assert(errorBox().hidden, 'retry left a stale error');
-      } else if (detail.outcome === 'completed') assert(errorBox().hidden, 'success showed an error');
-      else {
-        const needle = detail.outcome === 'failed' ? 'UNAVAILABLE' : 'may have been sent';
-        await waitFor(() => document.activeElement === errorBox() && errorBox().textContent.includes(needle), 'focused error');
-        if (detail.outcome !== 'failed') assertLost('Promote proposal', 'this proposal');
+      }
+      if (detail.leave === 'another-proposal') {
+        assert(location.hash === '#proposals/p-2' && document.getElementById('proposal-detail-title').textContent === 'Proposal p-2', 'left the second proposal');
+        await accessible();
       }
     }
   } else if (recipe === 'lost-answer') {
@@ -755,11 +773,12 @@ function expects(item, seen) {
   if (item.recipe === 'refresh-mutation') {
     const body = seen.promoteBodies && seen.promoteBodies[0];
     const real = item.outcome !== 'dry';
-    const reason = real ? 'Synthetic refresh promote' : 'Synthetic dry refresh';
+    const reason = real ? `Synthetic refresh ${item.form || 'promote'}` : 'Synthetic dry refresh';
     if (!(none && seen.pages === 1 && seen.session >= 1 && seen.promote === 1 && body && body.dry_run === !real && body.reason === reason)) return false;
     if (item.outcome === 'dry') return seen.promoteAborted && seen.proposal >= 2;
     if (item.outcome === 'lost') return seen.proposal >= 2 && seen.promoteAborted;
     if (item.leave === 'hash') return seen.actors >= 1 && seen.proposal === 1 && seen.promoteReplied && !seen.promoteAborted;
+    if (item.leave === 'another-proposal') return seen.proposal === 2 && seen.promoteReplied && !seen.promoteAborted;
     return seen.proposal >= 2 && seen.promoteReplied && !seen.promoteAborted;
   }
   if (item.recipe === 'held-mutation') {
@@ -926,8 +945,8 @@ async function main() {
     const route = url.pathname === '/v1/auth/session' ? 'session'
       : url.pathname === '/v1/auth/logout' && req.method === 'POST' ? 'logout'
       : url.pathname === '/v1/actors' ? 'actors'
-      : url.pathname === '/v1/proposals/p-1' && req.method === 'GET' ? 'proposal'
-      : url.pathname === '/v1/proposals/p-1/diff' && req.method === 'GET' ? 'diff'
+      : ['/v1/proposals/p-1', '/v1/proposals/p-2'].includes(url.pathname) && req.method === 'GET' ? 'proposal'
+      : ['/v1/proposals/p-1/diff', '/v1/proposals/p-2/diff'].includes(url.pathname) && req.method === 'GET' ? 'diff'
       : ['/v1/proposals/p-1/promote', '/v1/proposals/p-1/approve'].includes(url.pathname) && req.method === 'POST' ? 'promote'
       : '';
     if (!route) {
@@ -956,7 +975,9 @@ async function main() {
       res.destroy();
       return;
     }
-    const reply = route === 'diff' ? okDiff() : current[route](seen[route], req.headers);
+    const reply = route === 'diff' ? okDiff()
+      : url.pathname === '/v1/proposals/p-2' ? proposal('evaluated', 'p-2')
+      : current[route](seen[route], req.headers);
     if (reply.drop) {
       res.destroy();
       return;
