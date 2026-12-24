@@ -129,7 +129,7 @@ const band = { p50: 1, p95: 1, p99: 1 };
 const sampleIds = (n) => Array.from({ length: 20 }, (_, k) => `p-000000000001:r${n + k}.0`);
 const previews = [1, 2].map((n) => ({ turn: `p-000000000001:r${n}.0`, method: 'POST', route: '/orders/{id}', status: 200, outcome: 'ok' }));
 const diff = {
-  summary: { root_inputs: 205, changed: true }, base: null, code: null, options: null, kinds: [], grounding: [], causes: [],
+  summary: { root_inputs: 205, changed: true }, base: null, code: null, options: { mode: 'both' }, kinds: [], grounding: [], causes: [],
   responses: { changed: 250, unchanged: 5, items: responses },
   frames,
   effects: { added: 1, removed: 0, changed: 2, items: [charge(1), charge(2), audit] },
@@ -177,6 +177,19 @@ const READ_GROUPS = `(() => {
     height: Math.round(document.getElementById('diff-responses').getBoundingClientRect().height),
   };
 })()`;
+const READ_REPLAY = `(() => {
+  const label = [...document.querySelectorAll('#diff-summary > dl dt')].find((dt) => dt.innerText === 'replay mode');
+  const state = (title) => {
+    const area = [...document.querySelectorAll('#view-content > section')].find((s) => s.querySelector('h2').innerText === title);
+    const values = area.querySelectorAll('[aria-label="Key-value changes"] td pre');
+    return values.length ? [...values].map((value) => JSON.parse(value.textContent).text) : area.querySelector('p').innerText;
+  };
+  return {
+    mode: label?.nextElementSibling.innerText,
+    isolated: state('State — isolated replay'), continuous: state('State — continuous replay'),
+    count: document.querySelector('#diff-cumulative dd')?.innerText, drift: state('Cumulative drift'),
+  };
+})()`;
 const READ_FRAMES = `(() => {
   const area = document.getElementById('diff-frames');
   const card = area.querySelector('.change-group:nth-of-type(3) article');
@@ -202,6 +215,7 @@ const READ_SAMPLES = `(() => {
 
 async function main() {
   if (!fs.existsSync(chromeBin)) throw new Error(`chrome not found: ${chromeBin}`);
+  const diffs = new Map([[proposal.id, diff], [multi.id, clusterDiff]]);
   const server = http.createServer((req, res) => {
     if (serveUi(req, res, '')) return;
     const url = new URL(req.url, 'http://127.0.0.1');
@@ -209,9 +223,7 @@ async function main() {
     const changes = proposals.find((entry) => url.pathname === `/v1/proposals/${entry.id}/diff`);
     const body = url.pathname === '/v1/auth/session' ? { authenticated: true, oidc_enabled: false, scopes: ['read', 'approve', 'promote'], principal: 'fixture-reviewer', csrf_token: null, expires_at_ms: null }
       : url.pathname === '/v1/proposals' ? { proposals }
-        : changes === multi ? clusterDiff
-          : changes === proposal ? diff
-            : changes ? { ...diff, frames: undefined } : item;
+        : changes ? diffs.get(changes.id) ?? { ...diff, frames: undefined } : item;
     res.writeHead(body ? 200 : 404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
     res.end(JSON.stringify(body || { error: { code: 'NOT_FOUND', message: url.pathname } }));
   });
@@ -393,6 +405,33 @@ async function main() {
       await page.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...tab });
       await page.send('Input.dispatchKeyEvent', { type: 'keyUp', ...tab });
       assert.ok(await evaluate(`document.activeElement.matches('#${section} .replay-windows [role="region"]:focus-visible')`), `Tab reaches ${section} coverage`);
+    }
+
+    const identity = require('../docs/design/fixtures/diff-identity.json');
+    const counterChange = require('../docs/design/fixtures/diff-counter-plus-2.json');
+    for (const mode of ['isolated', 'continuous', 'both']) {
+      for (const example of [identity, counterChange]) {
+        const { changed } = example.summary;
+        const id = `p-${mode}-${changed ? 'changed' : 'empty'}`;
+        proposals.push({ ...allowed, id });
+        diffs.set(id, {
+          ...example, options: { ...example.options, mode },
+          state: {
+            isolated: mode === 'continuous' ? [] : example.state.isolated,
+            continuous: mode === 'isolated' ? [] : example.state.continuous,
+          },
+          cumulative: mode === 'isolated' ? identity.cumulative : example.cumulative,
+        });
+        await openProposal(id);
+        const replay = await evaluate(READ_REPLAY);
+        const isolated = changed ? ['1', '2'] : 'No state differences.';
+        const continuous = changed ? ['100', '200'] : 'No state differences.';
+        assert.equal(replay.mode, mode, id);
+        assert.deepEqual(replay.isolated, mode === 'continuous' ? 'Not run.' : isolated, id);
+        assert.deepEqual(replay.continuous, mode === 'isolated' ? 'Not run.' : continuous, id);
+        assert.equal(replay.count, mode === 'isolated' ? undefined : String(example.cumulative.actors_changed), id);
+        assert.deepEqual(replay.drift, mode === 'isolated' ? 'Not measured without continuous replay.' : continuous, id);
+      }
     }
   } finally {
     page.close();

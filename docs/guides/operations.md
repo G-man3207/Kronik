@@ -875,6 +875,13 @@ or, if the older page was empty, "No further turns." Next on the actor
 list or the dead-letter list says "No further actors." or "No further dead
 letters." in that case.
 
+Check **replay mode** in a proposal's **Diff summary**. Isolated replay
+compares state changes for each root input. Continuous replay compares
+each actor's final state and measures **Cumulative drift**. The mode `both`
+runs both comparisons. **Not run** means the proposal skipped that pass,
+not that the states matched. In `isolated` mode, drift is unmeasured,
+not zero.
+
 A proposal's diff groups its responses, effects and state changes by what
 changed, not by the values. A response's change is its route, its status,
 the headers that were added, removed or changed and the body operations

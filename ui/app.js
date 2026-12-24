@@ -830,8 +830,7 @@
 
   // Grouped by actor kind and the keys and tables that changed, as the
   // brief's summary reads "billing/* key invoice.total".
-  function stateChanges(parent, title, entries, [one, many], total) {
-    const area = section(parent, title);
+  function stateChanges(area, entries, [one, many], total) {
     if (!entries.length) area.append(element("p", "No state differences."));
     changeGroups(area, entries, total, {
       one, many, firstLabel: `First ${many}`,
@@ -937,9 +936,10 @@
     const summary = section(parent, "Diff summary", "diff-summary");
     const cluster = diff.base?.cluster;
     if (cluster) replayWindows(summary, "Replay coverage by shard", cluster);
-    summary.append(fields(cluster || diff.base?.shards
-      ? { ...diff.summary, verified_through_lsn: `Shard 0: ${diff.summary.verified_through_lsn}` }
-      : diff.summary));
+    const mode = diff.options?.mode;
+    const overview = { replay_mode: mode, ...diff.summary };
+    if (cluster || diff.base?.shards) overview.verified_through_lsn = `Shard 0: ${diff.summary.verified_through_lsn}`;
+    summary.append(fields(overview));
     raw(summary, "Replay base, code and options", { base: diff.base, code: diff.code, options: diff.options });
     if (diff.kinds?.length) raw(summary, "Per-kind summaries", diff.kinds);
     const grounding = section(parent, "Grounding per target", "diff-grounding");
@@ -998,11 +998,22 @@
     });
     // One entry per actor a root input's tree changed, at most 200; the
     // continuous state lists every actor whose final state differs.
-    stateChanges(parent, "State — isolated replay", diff.state.isolated, ["state change", "state changes"]);
-    stateChanges(parent, "State — continuous replay", diff.state.continuous, ["actor", "actors"], diff.state.continuous.length);
+    const isolated = section(parent, "State — isolated replay");
+    if (mode === "isolated" || mode === "both") {
+      stateChanges(isolated, diff.state.isolated, ["state change", "state changes"]);
+    } else {
+      notice(isolated, "Not run.");
+    }
+    const continuous = section(parent, "State — continuous replay");
     const cumulative = section(parent, "Cumulative drift", "diff-cumulative");
-    cumulative.append(fields({ actors_changed: diff.cumulative.actors_changed }));
-    stateChanges(cumulative, "Cumulative actor changes", diff.cumulative.items, ["actor", "actors"], diff.cumulative.actors_changed);
+    if (mode === "continuous" || mode === "both") {
+      stateChanges(continuous, diff.state.continuous, ["actor", "actors"], diff.state.continuous.length);
+      cumulative.append(fields({ actors_changed: diff.cumulative.actors_changed }));
+      stateChanges(section(cumulative, "Cumulative actor changes"), diff.cumulative.items, ["actor", "actors"], diff.cumulative.actors_changed);
+    } else {
+      notice(continuous, "Not run.");
+      notice(cumulative, "Not measured without continuous replay.");
+    }
     const causes = section(parent, "Causes", "diff-causes");
     table(causes, "Origins and consequences by input", [["Kind", (row) => row.kind], ["Input", (row) => row.input], ["Origins", (row) => row.origins], ["Consequences", (row) => row.consequences], ["Root inputs", (row) => row.root_inputs], ["Sample turns", (row) => sampleLinks(row.samples, link)]], diff.causes);
     const errors = section(parent, "Errors", "diff-errors");

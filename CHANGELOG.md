@@ -14,6 +14,10 @@ until the v1.0 compatibility promise takes effect.
   build failed and a later build could publish stale Wasm. Kronik now builds
   the actor and reports its compile errors instead.
 
+- **Admin UI proposal diffs (#2740).** The summary now shows the replay
+  mode. State comparisons that did not run no longer report a match, and
+  isolated replay alone no longer reports zero cumulative drift.
+
 - **Admin UI session renewal (#2712).** Before your OIDC session expires,
   choose **Extend session (new tab)** to sign in again without losing your
   view, typed reasons or keyboard focus. Return to the original tab and
