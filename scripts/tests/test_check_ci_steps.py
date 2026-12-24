@@ -1,7 +1,7 @@
 """The check that ci.yml runs every default step of scripts/ci.sh once, in order per job."""
-from pathlib import Path
 import runpy
 import unittest
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 CHECK = runpy.run_path(str(ROOT / "scripts/check-ci-steps.py"))
@@ -11,7 +11,7 @@ SMALL = 'if [ "$#" -eq 0 ]; then\n    set -- fmt test action\nfi\n'
 
 def workflow(**jobs):
     """A workflow whose jobs run `scripts/ci.sh` with the given steps, one line each."""
-    text = "name: CI\non:\n  workflow_dispatch:\njobs:\n"
+    text = "name: CI\non:\n  workflow_dispatch:\nenv:\n  KRONIK_TEST_MUSL: require\njobs:\n"
     for name, runs in jobs.items():
         text += f"  {name}:\n    steps:\n"
         for steps in runs:
@@ -38,6 +38,10 @@ class CheckCiSteps(unittest.TestCase):
         with self.assertRaises(ValueError):
             CHECK["check"](SCRIPT, workflow(lint=["clippy fmt"], test=["test"], musl=["musl"],
                                             action=["action"]))
+
+    def test_musl_must_not_skip_in_ci(self):
+        with self.assertRaisesRegex(ValueError, "KRONIK_TEST_MUSL=require"):
+            CHECK["check"]("set -- musl\n", "run: scripts/ci.sh musl\n")
 
     def test_a_step_that_skips_needs_its_require_variable(self):
         script = 'if [ "$#" -eq 0 ]; then\n    set -- test s3 foreign\nfi\n'
@@ -70,10 +74,10 @@ class CheckCiSteps(unittest.TestCase):
                     f"  s3:\n{s3_job}")
         guarded = "      - name: s3\n        run: scripts/ci.sh s3\n"
         for case, (job, top) in {
-            "the step's env": ("    steps:\n      - name: s3\n        env:\n"
-                               "          KRONIK_TEST_S3: require\n        run: scripts/ci.sh s3\n", ""),
-            "the step's run": ("    steps:\n      - run: |\n          export KRONIK_TEST_S3=require\n"
-                               "          scripts/ci.sh s3\n", ""),
+            "the step's env": (("    steps:\n      - name: s3\n        env:\n"
+                                "          KRONIK_TEST_S3: require\n        run: scripts/ci.sh s3\n"), ""),
+            "the step's run": (("    steps:\n      - run: |\n          export KRONIK_TEST_S3=require\n"
+                                "          scripts/ci.sh s3\n"), ""),
             "the job's env": ("    env:\n      KRONIK_TEST_S3: require\n    steps:\n" + guarded, ""),
             "the workflow's env": ("    steps:\n" + guarded, "env:\n  KRONIK_TEST_S3: require\n"),
         }.items():
@@ -87,8 +91,8 @@ class CheckCiSteps(unittest.TestCase):
             "a later sibling's env": ("    steps:\n" + guarded + "      - env:\n"
                                       "          KRONIK_TEST_S3: require\n        run: echo late\n", ""),
             "the step's env overrides the job's": (
-                "    env:\n      KRONIK_TEST_S3: require\n    steps:\n      - env:\n"
-                "          KRONIK_TEST_S3: skip\n        run: scripts/ci.sh s3\n", ""),
+                ("    env:\n      KRONIK_TEST_S3: require\n    steps:\n      - env:\n"
+                 "          KRONIK_TEST_S3: skip\n        run: scripts/ci.sh s3\n"), ""),
             "the job's env overrides the workflow's": (
                 "    env:\n      KRONIK_TEST_S3: skip\n    steps:\n" + guarded,
                 "env:\n  KRONIK_TEST_S3: require\n"),

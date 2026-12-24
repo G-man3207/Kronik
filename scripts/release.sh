@@ -25,6 +25,11 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
+if [ "$(uname -s)" != Linux ]; then
+    echo "release: building release candidates requires a Linux host" >&2
+    exit 1
+fi
+
 # rustup may be installed without being added to PATH.
 if ! command -v cargo >/dev/null 2>&1 && [ -f "${CARGO_HOME:-$HOME/.cargo}/env" ]; then
     # shellcheck source=/dev/null

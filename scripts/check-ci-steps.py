@@ -4,9 +4,9 @@
 The steps may be spread over parallel jobs. Each job runs its steps in the
 order ci.sh lists them, since a later step of a job can use what an earlier
 one built. A step that skips with a message where its environment is missing
-(foreign without root and runsc, s3 without docker, identity's todo-ts
-without libfaketime) must run with its variable set to `require`, so that CI
-never passes by skipping. Check literal commands in `run:` with their own
+(musl off Linux, foreign without root and runsc, s3 without docker, identity's
+todo-ts without libfaketime) must run with its variable set to `require`, so
+that CI never passes by skipping. Check literal commands in `run:` with their own
 assignments, preceding exports and inherited `env:` values. The workflow is
 read as text, so the check needs no YAML library.
 """
@@ -69,8 +69,8 @@ def job_steps(job):
     return found
 
 
-REQUIRED = {"foreign": "KRONIK_FOREIGN_TESTS", "s3": "KRONIK_TEST_S3",
-            "identity": "KRONIK_TEST_FAKETIME"}
+REQUIRED = {"musl": "KRONIK_TEST_MUSL", "foreign": "KRONIK_FOREIGN_TESTS",
+            "s3": "KRONIK_TEST_S3", "identity": "KRONIK_TEST_FAKETIME"}
 
 
 def environment(fields):
@@ -160,7 +160,7 @@ def job_calls(text, defaults):
 
 
 def check(script, workflow):
-    match = re.search(r"^\s*set -- ([a-z0-9 -]+)$", script, re.M)
+    match = re.search(r"^\s*set -- ([a-z0-9 -]+)$", script, re.MULTILINE)
     if match is None:
         raise ValueError("scripts/ci.sh has no default step inventory")
     steps = match.group(1).split()

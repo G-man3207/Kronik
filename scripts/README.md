@@ -44,7 +44,7 @@ Each installs a pinned version and verifies its checksum.
 | --- | --- |
 | `install-mdbook.sh` | mdBook, for `ci.sh book` |
 | `install-actionlint.sh` | actionlint, for `ci.sh action` |
-| `install-zig.sh` | zig and cargo-zigbuild, for `ci.sh musl` and releases |
+| `install-zig.sh` | zig and cargo-zigbuild on Linux hosts, for `ci.sh musl` and releases |
 | `install-sdk-tools.sh` | The Python and Go SDK toolchains, for `ci.sh sdks` |
 | `install-runsc.sh` | gVisor's `runsc`, for `ci.sh foreign` |
 
@@ -52,7 +52,7 @@ Each installs a pinned version and verifies its checksum.
 
 | Script | Purpose |
 | --- | --- |
-| `release.sh` | Builds the release candidates into `dist/release/` |
+| `release.sh` | Builds the release candidates into `dist/release/` on Linux hosts |
 | `install.sh` | The installer that a release publishes |
 | `package-release.py`, `licenses/` | Packages a binary with its license notices |
 | `reproduce-release.py` | Builds one source twice and compares the output |

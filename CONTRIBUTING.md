@@ -277,18 +277,25 @@ of 2026-12-04 does for 50.0.1 to 50.0.3.
 CI runs the steps of `scripts/ci.sh` in parallel jobs, each step once: fmt,
 clippy, hygiene, docs, book and deny; test; dst; musl; foreign; s3; examples, ts,
 sdks and identity, in one job because identity replays the examples the others
-build; and action. The musl step links `kronik` for the static release target
-(`x86_64-unknown-linux-musl`) with the release's pinned zig and cargo-zigbuild
-(`scripts/install-zig.sh`, which `scripts/release.sh` uses too), in a debug
-build: a libc function that zig's musl does not have, which compiles and works
-on glibc, is an undefined symbol there and not first in the release. A job runs its steps in the script's order. The hygiene
-step checks both with `scripts/check-ci-steps.py`, so a new default step in
-`scripts/ci.sh` must also go into one of the jobs. It also checks that the
-workflow step running `foreign`, `s3` or `identity` sets
-`KRONIK_FOREIGN_TESTS`, `KRONIK_TEST_S3` or `KRONIK_TEST_FAKETIME` to
-exactly `require` so that CI never passes by skipping them. Set it on the
-command itself, export it earlier in the same `run:` block, or set it in an
-`env:` that reaches the command (the step's, its job's or the workflow's).
+build; and action. A job runs its steps in the script's order.
+
+The pinned Zig archives are for x86_64 and aarch64 Linux hosts. On macOS
+and other non-Linux hosts, `scripts/ci.sh` skips `musl` with a message unless
+`KRONIK_TEST_MUSL=require` makes the skip an error, as in CI.
+`scripts/release.sh` and `scripts/install-zig.sh` refuse non-Linux hosts
+before downloading tools. On Linux, `musl` links `kronik` for the static
+release target (`x86_64-unknown-linux-musl`) with the release's pinned Zig
+and cargo-zigbuild in a debug build. A libc function available on glibc but
+missing from Zig's musl fails to link here, not first in the release.
+
+The hygiene step checks step coverage and order with `scripts/check-ci-steps.py`,
+so a new default step in `scripts/ci.sh` must also go into one of the jobs.
+It also checks that the workflow step running `musl`, `foreign`, `s3` or
+`identity` sets `KRONIK_TEST_MUSL`, `KRONIK_FOREIGN_TESTS`, `KRONIK_TEST_S3`
+or `KRONIK_TEST_FAKETIME` to exactly `require` so that CI never passes by
+skipping them. Set it on the command itself, export it earlier in the same
+`run:` block, or set it in an `env:` that reaches the command (the step's,
+its job's or the workflow's).
 An assignment on another command, such as `KRONIK_TEST_S3=require echo
 preparing`, does not carry over to `scripts/ci.sh s3`.
 

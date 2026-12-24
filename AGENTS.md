@@ -91,7 +91,9 @@ maintainer runs `ci.yml` on the commit to be tagged before each release
   shallow clone) and HTTPS access. It checks for the first three before it
   starts and fails without them, and it fails when one of its Python tests
   is skipped.
-- `musl` links `kronik` for `x86_64-unknown-linux-musl` as the release does,
+- `musl` skips with a message on non-Linux hosts unless
+  `KRONIK_TEST_MUSL=require`, as in CI. On Linux it links
+  `kronik` for `x86_64-unknown-linux-musl` as the release does,
   with the release's pinned zig and cargo-zigbuild
   (`scripts/install-zig.sh`, into `target/tools`, checksum-verified; network
   access on first use), so a libc function that musl lacks fails here.

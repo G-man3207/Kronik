@@ -17,6 +17,10 @@ zig_sha256_aarch64=9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234
 zigbuild_version=0.24.0
 
 tools="${1:?usage: scripts/install-zig.sh TOOLS}"
+if [ "$(uname -s)" != Linux ]; then
+    echo "install-zig: the pinned Zig toolchain requires a Linux host" >&2
+    exit 1
+fi
 host="$(uname -m)"
 zig_sha256_var="zig_sha256_$host"
 if [ -z "${!zig_sha256_var:-}" ]; then
