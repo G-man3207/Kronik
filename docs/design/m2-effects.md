@@ -448,10 +448,11 @@ count as an exhausted `UNAVAILABLE` re-run.
   stays ahead of that turn's messages. Older records and turns a fork
   recomputes have no release time, so the node uses the message's sent time.
 - **Local delivery.** The actor queue keeps a message ID, not a second
-  copy of the input. The worker reads the input and causal key from the
-  mailbox when the message reaches the head of the queue. At start and on a
-  rebase reload, one scan restores the IDs in release order, reading inputs
-  only for rows without a release time (#2374).
+  copy of the input. At the head of the queue, the worker takes a turn
+  permit before reading the input and causal key from the mailbox. It still
+  checks the delivery receipt before running the message (#2744). At start
+  and on a rebase reload, one scan restores the IDs in release order,
+  reading inputs only for rows without a release time (#2374).
 - **Mailbox order.** When a callee commits and releases a held
   compensation, the node queues it after the callee's own messages at
   `timed_out_calls.released_lsn` (#1745). Its release time therefore cannot

@@ -1100,6 +1100,100 @@ async fn entropy_failure_keeps_a_durable_input_ahead_of_the_next_one() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn mailbox_workers_wait_for_a_turn_permit_before_reading_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = NodeConfig {
+        concurrency: 1,
+        ..NodeConfig::default()
+    };
+    let node = start_local(env(), dir.path(), config).await.unwrap();
+    let schema1 = std::path::Path::new(COUNTER).with_file_name("counter-schema1.wasm");
+    node.deploy(
+        &std::fs::read(schema1).unwrap(),
+        audit(),
+        false,
+        node.local_operator_authority().unwrap(),
+    )
+    .await
+    .unwrap();
+    let actors: Vec<_> = (0..16)
+        .map(|i| ActorRef::parse(&format!("counter/{i}")).unwrap())
+        .collect();
+    for actor in &actors {
+        for sent in [100, 200] {
+            let id = format!("{}-{sent}", actor.key);
+            node.commit(sending(&id, &actor.key, sent, sent))
+                .await
+                .unwrap();
+        }
+    }
+    let from = node.applied_lsn() + 1;
+    let drain = node.drain(Duration::from_secs(5)).await.unwrap();
+    let reads = count_reads(&node);
+    node.store()
+        .db()
+        .conn()
+        .execute_batch(
+            "CREATE TEMP VIEW mailbox AS SELECT message_id, to_kind, to_key, lsn, ordinal, \
+             count_read(input) AS input, causal, subject, released_ms FROM main.mailbox",
+        )
+        .unwrap();
+    node.reload_after_rebase().unwrap();
+    let permit = node.permits.acquire().await.unwrap();
+    drop(drain);
+    until(&node, "all workers waiting for a permit", || {
+        actors.iter().all(|actor| node.queued_jobs(actor) == 1)
+    })
+    .await;
+    assert_eq!(reads.load(Ordering::Relaxed), 0);
+
+    let commits = node.gate.switch_commits().await;
+    drop(permit);
+    until(&node, "the first migration waiting to commit", || {
+        node.probe.turns_run.load(Ordering::Relaxed) != 0
+    })
+    .await;
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
+    node.store()
+        .db()
+        .conn()
+        .execute_batch("DROP VIEW temp.mailbox")
+        .unwrap();
+    drop(commits);
+    until(&node, "all mailbox turns", || node.actors_idle()).await;
+    for actor in actors {
+        let migration = format!("{}-100", actor.key);
+        assert_eq!(kv(&node, &actor.key, "n").unwrap(), b"2");
+        assert_eq!(
+            ran_since(&node, from, &actor.key).await,
+            [migration.as_str(), "message@100", "message@200"]
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_admitted_mailbox_message_still_checks_for_prior_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = start_local(env(), dir.path(), NodeConfig::default())
+        .await
+        .unwrap();
+    let lsn = node.commit(sending("sender", "a", 100, 120)).await.unwrap();
+    let drain = node.drain(Duration::from_secs(5)).await.unwrap();
+    node.store()
+        .db()
+        .conn()
+        .execute_batch(
+            "INSERT INTO deliveries (message_id, lsn) SELECT message_id, lsn FROM mailbox",
+        )
+        .unwrap();
+    node.reload_after_rebase().unwrap();
+    drop(drain);
+    until(&node, "the duplicate delivery check", || node.actors_idle()).await;
+    assert!(node.fatal().is_none());
+    assert_eq!(node.applied_lsn(), lsn);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn an_unreadable_mailbox_head_stops_delivery_before_the_next_message() {
     let dir = tempfile::tempdir().unwrap();
     let node = start_local(env(), dir.path(), NodeConfig::default())
