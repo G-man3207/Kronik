@@ -2,8 +2,8 @@
 
 - **Status:** Accepted
 - **Date:** 2026-10-25, amended 2026-12-03 (the mutation suite, its
-  `no-truncate-tail` check on 2026-12-09) and 2026-12-04 (the trace variable,
-  the tokio check)
+  `no-truncate-tail` check on 2026-12-09), 2026-12-04 (the trace variable,
+  the tokio check) and 2026-12-24 (ingress replies after a restart)
 
 ## Current decision
 
@@ -579,3 +579,25 @@ Two statements of the decision describe the spike, and the code has moved on:
   `tokio/rt`, `tokio/time` and the optional HTTP and TLS crates); the
   crate's ordinary tokio dependency stays at `sync` and `macros`. The same
   step rejects a `select!` without `biased;`.
+
+## Amendment 2026-12-24: ingress replies after a restart
+
+Counting turns cannot detect a wrong reply to a retry (#2742). In the
+counter, effects (including `wasi-http` and `rebuild`) and webhook workloads,
+two clients repeat their first POST with its original key and payload. They
+wait for the next restart if the seed still has a crash scheduled. The first
+client compares both answers. The second loses its first answer, so only the
+log can tell it what the retry should have returned. Each POST still counts
+as one request and must have just one turn.
+
+The simulator checks each acknowledged response against the actor and key's
+`TurnRecord`: HTTP status, body bytes and `kronik-turn-id` from the record's
+LSN. A webhook that committed a 502 must still return 502, even if a timer
+has since delivered it. The `retry-status`, `retry-body` and `retry-turn-id`
+mutations change only the retry reply, not the turn or the state.
+
+To see both retries, run `KRONIK_DST_TRACE=1 cargo test --locked --release
+-p kronik-sim --test dst -- --scenario webhook --seed 42`. Add `--mutation
+retry-status` to see the simulator reject a 200 with the right body and turn
+id. The extra requests change the schedule, so the seed counts in the
+2026-12-03 amendment describe the earlier workload.

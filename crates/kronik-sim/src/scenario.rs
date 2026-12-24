@@ -11,6 +11,11 @@
 //! is its `wasi:http` build and the charges go through
 //! `wasi:http/outgoing-handler` (ADR 0070).
 //!
+//! The first two clients repeat their first request, waiting for the next
+//! restart if a crash is still scheduled. One remembers the first answer;
+//! the other loses it. Every acknowledged status, body and turn id must
+//! match the committed turn, including a webhook that answered 502.
+//!
 //! Invariants: every request commits exactly once under its
 //! `Idempotency-Key` and every retry gets the same response; every message
 //! is delivered exactly once; final counters match the workload; logical
@@ -41,7 +46,7 @@ use std::time::{Duration, Instant};
 use kronik_core::authority::AuthLease;
 use kronik_core::env::{BoxFuture, Clock, Env};
 use kronik_core::ids::{ActorRef, Lsn, hex};
-use kronik_gateway::{Gateway, GatewayConfig, HttpRequest, HttpResponse};
+use kronik_gateway::{Gateway, GatewayConfig, HttpRequest, HttpResponse, TURN_ID_HEADER};
 use kronik_log::{LogConfig, LogError};
 use kronik_proto::Record;
 use kronik_proto::log::v1 as pb;
@@ -92,13 +97,16 @@ pub fn webhook_relay() -> Result<&'static [u8], String> {
 /// The signing key the webhook workload stores as `relay-signing-key`.
 const SIGNING_KEY: &[u8] = b"dst-signing-key";
 
-/// A deliberate bug, in the part of the node that has it. The harness
-/// (`tests/dst.rs`) names each and says which violation must catch it.
+/// A deliberate bug. The harness (`tests/dst.rs`) names each and says
+/// which violation must catch it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mutation {
     Log(kronik_log::Mutation),
     Node(kronik_sched::Mutation),
     Blob(BlobMutation),
+    RetryStatus,
+    RetryBody,
+    RetryTurnId,
 }
 
 /// One run's knobs, derived from the seed.
@@ -475,7 +483,7 @@ struct State {
     crashes: u32,
     start_failures: Vec<String>,
     clients_done: usize,
-    responses: BTreeMap<String, Vec<u8>>,
+    responses: BTreeMap<(String, String), HttpResponse>,
     expected: BTreeMap<String, u64>,
     requests: usize,
     turns: u64,
@@ -1172,13 +1180,21 @@ impl World {
                 peer: None,
             };
             let mut attempt = 0u32;
-            loop {
+            let mut retry_from = None;
+            let mut first_response = None;
+            let response = loop {
                 attempt += 1;
                 if attempt > 2_000 {
                     self.violation(format!("{idem} never succeeded"));
                     return;
                 }
-                let conn = self.st().conn.clone();
+                let (node_id, conn) = {
+                    let st = self.st();
+                    let conn = st.conn.as_ref().filter(|_| {
+                        retry_from != Some(st.node_id) || st.crashes >= self.cfg.max_crashes
+                    });
+                    (st.node_id, conn.cloned())
+                };
                 let Some(conn) = conn else {
                     self.sleep(Duration::from_millis(10)).await;
                     continue;
@@ -1192,37 +1208,57 @@ impl World {
                 match resp {
                     // webhook-relay answers its hook record, with 502 when
                     // the target has not taken it (yet); the turn committed.
-                    Some(Ok(resp))
+                    Some(Ok(mut resp))
                         if resp.status == 200
                             || (webhook
                                 && resp.status == 502
                                 && resp.body.starts_with(b"{\"id\"")) =>
                     {
+                        if let Some(first) = retry_from {
+                            self.mutate_retry(&mut resp);
+                            self.event(format!("{idem} retry from node {first} on node {node_id}"));
+                        } else if r == 0 && client < 2 {
+                            retry_from = Some(node_id);
+                            if client == 1 {
+                                self.event(format!("{idem} lost first answer on node {node_id}"));
+                                continue;
+                            }
+                            self.event(format!(
+                                "{idem} acknowledged {} on node {node_id}",
+                                resp.status
+                            ));
+                            first_response = Some(resp);
+                            continue;
+                        }
                         self.event(format!(
-                            "{idem} {op} {actor} -> 200 {} (attempt {attempt})",
+                            "{idem} {op} {actor} -> {} {} (attempt {attempt})",
+                            resp.status,
                             String::from_utf8_lossy(&resp.body)
                         ));
-                        let mut st = self.st();
-                        match st.responses.get(&idem) {
-                            Some(prev) if *prev != resp.body => {
-                                let v = format!(
-                                    "{idem}: retry got {:?}, first response was {:?}",
-                                    String::from_utf8_lossy(&resp.body),
-                                    String::from_utf8_lossy(prev)
-                                );
-                                drop(st);
-                                self.violation(v);
+                        if let Some(first) = first_response {
+                            if first != resp {
+                                self.violation(format!(
+                                    "{idem}: retry got {}, first response was {}",
+                                    describe_reply(&resp),
+                                    describe_reply(&first)
+                                ));
+                            } else {
+                                self.event(format!("{idem} retry matched first response"));
                             }
-                            _ => {
-                                st.responses.insert(idem.clone(), resp.body);
-                            }
+                            break first;
                         }
-                        break;
+                        break resp;
                     }
                     Some(Ok(resp)) => {
                         let body = String::from_utf8_lossy(&resp.body).into_owned();
                         self.event(format!("{idem} -> {} {body}", resp.status));
-                        if body.contains("TURN_FAILED") || body.contains("IDEMPOTENCY_KEY_REUSED") {
+                        if resp
+                            .headers
+                            .iter()
+                            .any(|(k, _)| k.eq_ignore_ascii_case(TURN_ID_HEADER))
+                            || body.contains("TURN_FAILED")
+                            || body.contains("IDEMPOTENCY_KEY_REUSED")
+                        {
                             self.violation(format!("{idem}: {} {body}", resp.status));
                             return;
                         }
@@ -1234,9 +1270,30 @@ impl World {
                     .work
                     .duration(Duration::from_millis(5), Duration::from_millis(60));
                 self.sleep(backoff).await;
-            }
+            };
+            let kind = if webhook { "webhook-relay" } else { "counter" };
+            self.st()
+                .responses
+                .insert((format!("{kind}/{actor}"), idem), response);
         }
         self.st().clients_done += 1;
+    }
+
+    fn mutate_retry(&self, response: &mut HttpResponse) {
+        match self.cfg.mutation {
+            Some(Mutation::RetryStatus) => {
+                response.status = if response.status == 502 { 200 } else { 502 };
+            }
+            Some(Mutation::RetryBody) => response.body.push(b' '),
+            Some(Mutation::RetryTurnId) => {
+                for (name, value) in &mut response.headers {
+                    if name.eq_ignore_ascii_case(TURN_ID_HEADER) {
+                        *value = "main:1".into();
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     async fn clock_timeout<T>(
@@ -1738,9 +1795,9 @@ impl World {
                 self.violation(format!("webhook {id}: attempts carry different bodies"));
             }
         }
-        let responses: Vec<Vec<u8>> = self.st().responses.values().cloned().collect();
+        let responses = std::mem::take(&mut self.st().responses);
         let mut delivered = 0;
-        for body in responses {
+        for HttpResponse { body, .. } in responses.into_values() {
             let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) else {
                 self.violation(format!(
                     "unparsable hook record {}",
@@ -1896,6 +1953,18 @@ impl World {
                             return self.violation(format!("ingress key at lsn {}: {e}", c.lsn));
                         }
                     };
+                    let ingress = (actor.to_string(), key.clone());
+                    let response = self.st().responses.get(&ingress).cloned();
+                    if let Some(response) = response {
+                        let id = node.turn_id(c.lsn);
+                        let output = t.outcome.as_ref().and_then(|o| o.output.as_ref());
+                        if let Err(why) = check_commit(&response, &id.to_string(), output) {
+                            self.violation(format!(
+                                "{actor} key {key}: {why} differs from committed turn {id}: {}",
+                                describe_reply(&response)
+                            ));
+                        }
+                    }
                     // The subject of the saved response, as the store takes
                     // it: the response's, else the request's.
                     let tagged = |body: Option<&pb::Body>, headers: &[pb::Header]| {
@@ -1919,7 +1988,7 @@ impl World {
                         self.erased_in_flight(h),
                     );
                     if let Some((first, execution, time, subject, in_flight)) =
-                        keys.insert((actor.to_string(), key.clone()), turn)
+                        keys.insert(ingress, turn)
                     {
                         // An erasure deletes its subject's saved responses
                         // (docs/design/m8-privacy.md §6.3): a retry after it
@@ -1963,6 +2032,17 @@ impl World {
                 _ => {}
             }
         }
+        let missing = self
+            .st()
+            .responses
+            .keys()
+            .find(|&k| !keys.contains_key(k))
+            .cloned();
+        if let Some((actor, key)) = missing {
+            self.violation(format!(
+                "{actor} key {key}: no turn for acknowledged response"
+            ));
+        }
         let requests = self.st().requests;
         if keys.len() != requests {
             self.violation(format!(
@@ -1995,6 +2075,45 @@ impl World {
             .collect();
         self.event(format!("final {} lsn={applied}", summary.join(" ")));
     }
+}
+
+fn describe_reply(response: &HttpResponse) -> String {
+    format!(
+        "{} {:?} {:?}",
+        response.status,
+        response.headers,
+        String::from_utf8_lossy(&response.body)
+    )
+}
+
+fn check_commit(
+    response: &HttpResponse,
+    id: &str,
+    output: Option<&pb::outcome::Output>,
+) -> Result<(), &'static str> {
+    let Some(pb::outcome::Output::Http(http)) = output else {
+        return Err("HTTP output");
+    };
+    let Some(pb::body::Value::Inline(body)) = http.body.as_ref().and_then(|b| b.value.as_ref())
+    else {
+        return Err("inline body");
+    };
+    if u32::from(response.status) != http.status {
+        return Err("status");
+    }
+    if Some(response.body.as_slice()) != body.plain() {
+        return Err("body");
+    }
+    if !response
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case(TURN_ID_HEADER))
+        .map(|(_, v)| v.as_str())
+        .eq([id])
+    {
+        return Err("turn id");
+    }
+    Ok(())
 }
 
 /// The SQL condition on a `blob_pins` row `p` of a saved call outcome that
@@ -2279,6 +2398,86 @@ pub fn run(seed: u64, cfg: ScenarioConfig) -> Report {
 mod tests {
     use super::*;
     use kronik_core::error::{ApiError, ErrorCode};
+
+    #[test]
+    fn retry_after_restart_is_one_increment_and_one_turn() {
+        let seed = 42;
+        let cfg = ScenarioConfig {
+            clients: 1,
+            requests_per_client: 1,
+            forward_p: 0.0,
+            max_crashes: 1,
+            crash_mean: Duration::from_secs(1),
+            fsync_error: 0.0,
+            keep_store_p: 0.0,
+            ..ScenarioConfig::for_seed(seed)
+        };
+        let report = run(seed, cfg.clone());
+        assert!(report.ok(), "{report:?}");
+        assert_eq!((report.requests, report.turns, report.crashes), (1, 1, 1));
+        let trace = report.recent.join("\n");
+        assert!(
+            trace.contains("c0-r0 retry from node 1 on node 2"),
+            "{trace}"
+        );
+        assert!(
+            trace.contains("c0-r0 retry matched first response"),
+            "{trace}"
+        );
+        assert_eq!(report.trace_hash, run(seed, cfg).trace_hash);
+    }
+
+    #[test]
+    fn webhook_retries_match_the_committed_502_even_when_the_first_answer_was_lost() {
+        let seed = 42;
+        let mut cfg = ScenarioConfig {
+            clients: 2,
+            requests_per_client: 1,
+            max_crashes: 1,
+            crash_mean: Duration::from_secs(3),
+            fsync_error: 0.0,
+            keep_store_p: 0.0,
+            ..ScenarioConfig::webhook_for_seed(seed)
+        };
+        cfg.effects.as_mut().unwrap().faults.connect_fail = 1.0;
+        let clean = run(seed, cfg.clone());
+        assert!(clean.ok(), "{clean:?}");
+        assert_eq!(clean.requests, 2);
+        let trace = clean.recent.join("\n");
+        assert!(
+            trace.contains("c0-r0 acknowledged 502 on node 1"),
+            "{trace}"
+        );
+        assert!(
+            trace.contains("c1-r0 lost first answer on node 1"),
+            "{trace}"
+        );
+        assert!(
+            trace.contains("c1-r0 retry from node 1 on node 2"),
+            "{trace}"
+        );
+        assert_eq!(trace.matches("-> 502").count(), 2, "{trace}");
+        for (mutation, field) in [
+            (Mutation::RetryStatus, "status"),
+            (Mutation::RetryBody, "body"),
+            (Mutation::RetryTurnId, "turn id"),
+        ] {
+            cfg.mutation = Some(mutation);
+            let report = run(seed, cfg.clone());
+            assert_eq!(report.requests, clean.requests);
+            assert_eq!(report.turns, clean.turns);
+            assert_eq!(report.violations.len(), 2, "{report:?}");
+            assert!(
+                report.violations[0].contains("c0-r0: retry got"),
+                "{report:?}"
+            );
+            assert!(
+                report.violations[1]
+                    .contains(&format!("key c1-r0: {field} differs from committed turn")),
+                "{report:?}"
+            );
+        }
+    }
 
     #[test]
     fn a_start_failed_by_the_injected_fsync_is_excused_whichever_error_carries_it() {

@@ -183,6 +183,7 @@ pub(super) struct SecretState {
     warmed: bool,
     phase: Phase,
     observed: Vec<Observed>,
+    responses: BTreeMap<String, Vec<u8>>,
     rotations: u32,
     /// Pairs of first uses the director made at once after a rotation.
     concurrent: u32,
@@ -315,7 +316,7 @@ impl World {
             "{idem} hmac {actor} -> {status} (attempt {attempt})"
         ));
         let mut st = self.st();
-        if let Some(prev) = st.responses.get(idem)
+        if let Some(prev) = st.secrets.responses.get(idem)
             && *prev != body.as_bytes()
         {
             let v = format!("{idem}: retry got {body:?}");
@@ -323,7 +324,8 @@ impl World {
             self.violation(v);
             return None;
         }
-        st.responses
+        st.secrets
+            .responses
             .insert(idem.to_owned(), body.clone().into_bytes());
         st.secrets.observed.push(Observed {
             client,
