@@ -93,6 +93,8 @@ jobs:
 
       # The same command as scripts/ci.sh runs locally.
       - name: musl
+        env:
+          KRONIK_TEST_MUSL: require
         run: scripts/ci.sh musl
 
   test:

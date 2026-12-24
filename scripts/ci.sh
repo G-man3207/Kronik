@@ -580,7 +580,17 @@ step_identity() {
 # one). x86_64 only: musl's set of functions does not depend on the
 # architecture.
 step_musl() {
-    local tools zig_dir
+    local system tools zig_dir
+    system="$(uname -s)"
+    if [ "$system" != Linux ]; then
+        local why="the musl check needs a Linux host, not $system"
+        if [ "${KRONIK_TEST_MUSL:-}" = require ]; then
+            echo "error: KRONIK_TEST_MUSL=require, but $why" >&2
+            return 1
+        fi
+        echo "skipped: $why"
+        return 0
+    fi
     tools="$(mkdir -p "${CARGO_TARGET_DIR:-target}/tools" && cd "${CARGO_TARGET_DIR:-target}/tools" && pwd)"
     zig_dir="$(scripts/install-zig.sh "$tools")"
     rustup target add x86_64-unknown-linux-musl
