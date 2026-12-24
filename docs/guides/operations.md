@@ -741,8 +741,10 @@ line says the action completed, failed, or may have been sent. If the new
 view fails to load, the UI shows that error alongside the action's outcome.
 A failed load does not mean the action failed. Check the proposal or Dead
 letters before repeating an unconfirmed action. A failure moves focus to
-the error. A background resend announcement names the original dead letter,
-even if you have since selected another one.
+the error. For a background approval or promotion, the status line and any
+error identify the proposal you submitted, even if another one is open.
+A background resend announcement names the original dead letter, even if
+you have since selected another one.
 
 The UI checks that each receipt matches the requested dry-run mode.
 For a real change, it also checks:
@@ -767,9 +769,9 @@ UI cannot tell the two apart. A success status (2xx) whose body is not JSON,
 such as a proxy's page or a body cut short, is an answer that cannot be read
 and says no more. A real mutation with either answer is reported
 as one that **may have been sent**, never as not sent and never with "try
-again". The status line and the error name the view to refresh for its
-status: this proposal for an approval or a promotion, the Dead letters view
-for a resend, where a resent letter is marked and shows its new turn.
+again". The status line and the error tell you what to refresh: the original
+proposal for an approval or a promotion, or the Dead letters view for a
+resend, where a resent letter is marked and shows its new turn.
 A dry run changes nothing and keeps its retry.
 
 If another shard's reply to a real resend is lost, the API returns
