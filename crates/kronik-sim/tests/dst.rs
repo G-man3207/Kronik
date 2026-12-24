@@ -68,6 +68,24 @@ const NONDETERMINISM: &str = "nondeterminism";
 /// Every deliberate bug: what `--mutation` accepts and `--mutants` runs.
 const MUTANTS: &[Mutant] = &[
     Mutant {
+        name: "retry-status",
+        mutation: Mutation::RetryStatus,
+        scenario: "webhook",
+        caught_by: "differs from committed turn",
+    },
+    Mutant {
+        name: "retry-body",
+        mutation: Mutation::RetryBody,
+        scenario: "counter",
+        caught_by: "first response was",
+    },
+    Mutant {
+        name: "retry-turn-id",
+        mutation: Mutation::RetryTurnId,
+        scenario: "effects",
+        caught_by: "first response was",
+    },
+    Mutant {
         name: "effect-before-turn-begin",
         mutation: Mutation::Node(kronik_sched::Mutation::EffectBeforeTurnBegin),
         scenario: "effects",
