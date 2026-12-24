@@ -236,3 +236,4 @@
 - [ADR 0233: Restore every shard from off-host storage](adr/0233-off-host-cluster-recovery.md)
 - [ADR 0234: A durable decision for rollback by replay across shards](adr/0234-cluster-rebase.md)
 - [ADR 0235: Publish a compacted log without losing the previous backup](adr/0235-publish-a-compacted-log.md)
+- [ADR 0236: Reuse verified frame boundaries for log point reads](adr/0236-bounded-log-point-reads.md)

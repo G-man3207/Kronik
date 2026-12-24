@@ -49,7 +49,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use kronik_core::authority::AuthLease;
-use kronik_core::env::{Env, File, OpenMode};
+use kronik_core::env::{Env, File, FileRevision, OpenMode};
 use kronik_core::error::{ApiError, ErrorCode};
 use kronik_core::ids::Lsn;
 use kronik_proto::Record;
@@ -59,6 +59,7 @@ mod native_lifecycle;
 pub use native_lifecycle::NativeWriterState;
 use native_lifecycle::{NativeInbox, WriterTask};
 
+mod point;
 mod readset;
 pub use readset::CapturedLogReadset;
 
@@ -480,7 +481,7 @@ fn utf8_at(payload: &[u8], off: &mut usize, n: usize) -> Result<String, LogError
         .map_err(|_| corrupt("segment footer actor is not utf-8"))
 }
 
-fn turn_index_from_image(image: &[u8]) -> Result<FooterIndex, LogError> {
+fn turn_index_from_image(image: &[u8], points: &mut point::Scan) -> Result<FooterIndex, LogError> {
     let header = parse_header(image).ok_or_else(|| corrupt("segment has no valid header"))?;
     let mut index = BTreeMap::new();
     let mut off = header.len;
@@ -498,6 +499,7 @@ fn turn_index_from_image(image: &[u8]) -> Result<FooterIndex, LogError> {
                 .map_err(|err| corrupt(format!("record at lsn {}: {err}", e.lsn)))?;
             remember_turn(&mut index, &record, off as u64);
         }
+        points.advance(expected + 1, off as u64, e.end as u64);
         expected += 1;
         off = e.end;
     }
@@ -1062,6 +1064,7 @@ pub struct Log {
     tx: mpsc::UnboundedSender<Append>,
     capacity: Arc<Semaphore>,
     native_writer: Arc<NativeWriterState>,
+    positions: point::Index,
     /// The writer task's fsynced head, shared so readers can tell whether
     /// the applier has drained every committed record.
     committed_head: Arc<AtomicU64>,
@@ -1077,6 +1080,7 @@ struct Segment {
     /// `TurnBegin` and `TurnRecord` offsets in this segment, for the footer
     /// written when it rolls. Empty actor strings are not recorded.
     index: FooterIndex,
+    positions: point::Index,
 }
 
 async fn create_segment(env: &Env, cfg: &LogConfig, start_lsn: Lsn) -> Result<Segment, LogError> {
@@ -1101,6 +1105,7 @@ async fn create_segment(env: &Env, cfg: &LogConfig, start_lsn: Lsn) -> Result<Se
         offset,
         opened_at: env.clock.monotonic(),
         index: BTreeMap::new(),
+        positions: point::Index::default(),
     })
 }
 
@@ -1220,7 +1225,9 @@ pub(crate) async fn recover(env: &Env, cfg: &LogConfig) -> Result<(Segment, Open
         }
         Some(&start) => {
             let path = cfg.dir.join(segment_name(start));
-            let image = read_file(env, path.clone()).await?;
+            let source = env.fs.open(path.clone(), OpenMode::Read).await?;
+            let (len, mut revision) = source.extent(None).await?;
+            let image = source.read_at(0, len as usize).await?;
             match scan_active(cfg, &path, start, &image)? {
                 None => {
                     // Not longer than a header, so it cannot hold a record:
@@ -1266,13 +1273,20 @@ pub(crate) async fn recover(env: &Env, cfg: &LogConfig) -> Result<(Segment, Open
                             truncated_bytes = image.len() as u64 - scan.valid_end;
                             file.set_len(scan.valid_end).await?;
                             file.sync_data().await?;
+                            revision = source.extent(None).await.ok().and_then(|(_, rev)| rev);
                         }
                         let end = scan.valid_end as usize;
+                        let positions = point::Index::default();
+                        let mut points = point::Scan::default();
                         let index = turn_index_from_image(
                             image
                                 .get(..end)
                                 .ok_or_else(|| corrupt("segment valid end is past the file"))?,
+                            &mut points,
                         )?;
+                        if let Some(revision) = revision {
+                            positions.remember(start, revision, points);
+                        }
                         (
                             Segment {
                                 start_lsn: start,
@@ -1280,6 +1294,7 @@ pub(crate) async fn recover(env: &Env, cfg: &LogConfig) -> Result<(Segment, Open
                                 offset,
                                 opened_at: env.clock.monotonic(),
                                 index,
+                                positions,
                             },
                             scan.next_lsn,
                         )
@@ -1345,6 +1360,7 @@ impl Log {
         fatal: oneshot::Sender<Stop>,
     ) -> Result<(Log, Opened), LogError> {
         let (segment, opened) = recover(env, &cfg).await?;
+        let positions = segment.positions.clone();
         let next_lsn = opened.next_lsn;
         let (tx, rx) = mpsc::unbounded_channel();
         let native_writer = Arc::new(NativeWriterState::new());
@@ -1372,6 +1388,7 @@ impl Log {
                 tx,
                 capacity: Arc::new(Semaphore::new(IN_FLIGHT_BYTES)),
                 native_writer,
+                positions,
                 committed_head,
                 max_record,
             },
@@ -1710,8 +1727,16 @@ async fn write_footer(seg: &Segment) -> Result<(), LogError> {
     let payload = footer_payload(&seg.index)?;
     let mut buf = Vec::new();
     encode_raw_entry(0, FOOTER_KIND, &payload, &mut buf);
-    seg.file.write_at(seg.offset, Bytes::from(buf)).await?;
+    let mut points = point::Scan::default();
+    points.end = seg.offset + buf.len() as u64;
+    let revision = seg.positions.revision(seg.start_lsn);
+    let versions = seg
+        .file
+        .write_tracked(seg.offset, Bytes::from(buf), revision)
+        .await?;
     seg.file.sync_data().await?;
+    seg.positions
+        .append(seg.start_lsn, seg.offset, false, versions, points);
     Ok(())
 }
 
@@ -1740,18 +1765,24 @@ async fn write_batch(
             return Err(format!("segment footer failed: {e}").into());
         }
         match create_segment(env, cfg, *next_lsn).await {
-            Ok(new) => *seg = new,
+            Ok(mut new) => {
+                new.positions = seg.positions.clone();
+                *seg = new;
+            }
             Err(e) => return Err(format!("segment roll failed: {e}").into()),
         }
     }
     let first_lsn = *next_lsn;
     let mut lsn = first_lsn;
     let mut buf = Vec::with_capacity(batch.bytes);
+    let mut points = point::Scan::default();
     for a in &batch.appends {
         if let Some(record) = &a.record {
-            remember_turn(&mut seg.index, record, seg.offset + buf.len() as u64);
+            let offset = seg.offset + buf.len() as u64;
+            remember_turn(&mut seg.index, record, offset);
             encode_entry(lsn, record, &mut buf);
             lsn += 1;
+            points.advance(lsn, offset, seg.offset + buf.len() as u64);
         }
     }
     let written = lsn - first_lsn;
@@ -1784,6 +1815,8 @@ async fn write_batch(
                 let mut bytes = Vec::new();
                 encode_entry(first_lsn, &record, &mut bytes);
                 buf = Bytes::from(bytes);
+                points = point::Scan::default();
+                points.advance(lsn, seg.offset, seg.offset + buf.len() as u64);
                 a.record = Some(record);
                 replaced = true;
             }
@@ -1794,22 +1827,28 @@ async fn write_batch(
         }
     }
     let len = buf.len() as u64;
-    let mut res = seg.file.write_at(seg.offset, buf).await;
+    let revision = seg.positions.revision(seg.start_lsn);
+    let mut res = seg.file.write_tracked(seg.offset, buf, revision).await;
     if cfg.mutation == Some(Mutation::AckBeforeFsync) && replicated.is_none() && res.is_ok() {
         batch.deliver(seg, first_lsn, committed, None, false);
     }
     if res.is_ok() {
         let started = env.clock.monotonic();
-        res = seg.file.sync_data().await;
+        res = seg.file.sync_data().await.and(res);
         kronik_metrics::observe(
             "kronik_log_fsync_duration_seconds",
             &[],
             env.clock.monotonic().saturating_sub(started),
         );
     }
-    if let Err(e) = res {
-        return Err(Stop::Failed(format!("log write/fsync failed: {e}")));
-    }
+    let versions = res.map_err(|e| Stop::Failed(format!("log write/fsync failed: {e}")))?;
+    seg.positions.append(
+        seg.start_lsn,
+        seg.offset,
+        first_lsn == seg.start_lsn,
+        versions,
+        points,
+    );
     batch.deliver(
         seg,
         first_lsn,
@@ -1877,6 +1916,7 @@ pub struct LogReader {
     env: Env,
     dir: PathBuf,
     branch: String,
+    positions: point::Index,
 }
 
 impl LogReader {
@@ -1885,6 +1925,7 @@ impl LogReader {
             env,
             dir,
             branch: branch.into(),
+            positions: point::Index::default(),
         }
     }
 
@@ -1934,15 +1975,20 @@ impl LogReader {
     async fn open_segment(
         &self,
         start: Lsn,
-    ) -> Result<(PathBuf, Arc<dyn File>, u64, Header), LogError> {
+        track: bool,
+    ) -> Result<(PathBuf, Arc<dyn File>, u64, Header, Option<FileRevision>), LogError> {
         // The native writer has one configured namespace. Never allocate a
         // header buffer from an untrusted on-disk branch length.
         let path = self.dir.join(segment_name(start));
         let file = self.env.fs.open(path.clone(), OpenMode::Read).await?;
-        let length = file.len().await?;
+        let (length, revision) = if track {
+            file.extent(self.positions.revision(start)).await?
+        } else {
+            (file.len().await?, None)
+        };
         let image = file.read_at(0, 24 + self.branch.len()).await?;
         let header = self.segment_header(&image, start, &path)?;
-        Ok((path, file, length, header))
+        Ok((path, file, length, header, revision))
     }
 
     /// Calls `f` for every record with `from <= lsn <= upto`, in LSN order.
@@ -1952,6 +1998,10 @@ impl LogReader {
     /// already have seen earlier records. `Lsn::MAX` reads the valid prefix
     /// of a torn active tail. Empty ranges (`from > upto` or `upto == 0`)
     /// do no I/O.
+    ///
+    /// A finite single-LSN read or [`Self::lookup`] uses sparse positions from
+    /// [`Self::with_writer`] or earlier reads. Without a verified position it
+    /// checks the prefix in bounded chunks, not a whole segment image.
     pub async fn read(
         &self,
         from: Lsn,
@@ -1982,6 +2032,13 @@ impl LogReader {
         upto: Lsn,
         mut f: impl FnMut(Committed) -> Result<(), LogError>,
     ) -> Result<Option<Lsn>, LogError> {
+        if from == upto && upto != Lsn::MAX {
+            let Some(record) = Box::pin(self.point(upto)).await? else {
+                return Ok(None);
+            };
+            f(record)?;
+            return Ok(Some(upto + 1));
+        }
         let starts = list_segments(&self.env, &self.dir).await?;
         let mut expected: Option<Lsn> = None;
         for (i, &start) in starts.iter().enumerate() {
@@ -2111,7 +2168,7 @@ impl LogReader {
             if start > upto {
                 break;
             }
-            let (path, file, length, header) = self.open_segment(start).await?;
+            let (path, file, length, header, _) = self.open_segment(start, false).await?;
             let mut resume = at
                 .filter(|at| at.segment == start)
                 .map(|at| (at.offset, from));
@@ -2128,6 +2185,7 @@ impl LogReader {
                     expected,
                     resume.take(),
                     chunk_size,
+                    None,
                     &mut f,
                 )
                 .await?;

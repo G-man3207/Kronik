@@ -178,13 +178,59 @@ pub trait Fs: Send + Sync + 'static {
     }
 }
 
+/// A hint for invalidating cached file positions, never the contents of a read.
+#[derive(Clone, Debug)]
+pub struct FileRevision(Arc<FileStamp>);
+
+#[derive(Debug)]
+struct FileStamp {
+    size: u64,
+    #[cfg(all(feature = "real", target_os = "linux"))]
+    identity: (u64, u64, i64, i64, i64, i64),
+    #[cfg(all(feature = "real", target_os = "linux"))]
+    watch: Arc<std::os::fd::OwnedFd>,
+}
+
+impl FileRevision {
+    pub fn size(&self) -> u64 {
+        self.0.size
+    }
+}
+
+impl PartialEq for FileRevision {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for FileRevision {}
+
 /// An open file. Buffers are owned (`Bytes`/`Vec<u8>`) so real
 /// implementations can hand them to a blocking thread.
 #[allow(clippy::len_without_is_empty)] // async length of an open file
 pub trait File: Send + Sync + 'static {
     fn len(&self) -> BoxFuture<'static, io::Result<u64>>;
+    /// Length and a revision of this open file. Returns `previous` only if
+    /// still current. Without change tracking, returns the length and `None`.
+    fn extent(
+        &self,
+        _previous: Option<FileRevision>,
+    ) -> BoxFuture<'static, io::Result<(u64, Option<FileRevision>)>> {
+        let len = self.len();
+        Box::pin(async move { Ok((len.await?, None)) })
+    }
     fn read_at(&self, offset: u64, len: usize) -> BoxFuture<'static, io::Result<Vec<u8>>>;
     fn write_at(&self, offset: u64, data: Bytes) -> BoxFuture<'static, io::Result<()>>;
+    /// As `write_at`, optionally reporting the revisions on either side of the write.
+    fn write_tracked(
+        &self,
+        offset: u64,
+        data: Bytes,
+        _previous: Option<FileRevision>,
+    ) -> BoxFuture<'static, io::Result<Option<(FileRevision, FileRevision)>>> {
+        let write = self.write_at(offset, data);
+        Box::pin(async move { write.await.map(|()| None) })
+    }
     fn set_len(&self, len: u64) -> BoxFuture<'static, io::Result<()>>;
     /// `fdatasync`. An error is fatal for the caller: after a failed fsync the
     /// page-cache state is unknown and must never be retried (fsyncgate).

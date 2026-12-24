@@ -565,6 +565,8 @@ async fn bounded_reads_decode_only_the_requested_and_visited_records() {
     encode_raw_entry(3, kronik_proto::kind::TURN_RECORD, &[0xff], &mut image);
     std::fs::write(h.cfg.dir.join(segment_name(1)), &image).unwrap();
     let reader = LogReader::new(h.env.clone(), h.cfg.dir.clone(), "main");
+    assert_eq!(reader.lookup(2).await.unwrap(), Some(samples()[2].clone()));
+    assert!(matches!(reader.lookup(3).await, Err(LogError::Corrupt(_))));
     let mut seen = Vec::new();
     reader
         .read_while(2, 3, |c| {
@@ -590,6 +592,7 @@ async fn bounded_reads_decode_only_the_requested_and_visited_records() {
     encode_raw_entry(1, 0, &[], &mut unknown);
     encode_entry(2, &samples()[2], &mut unknown);
     std::fs::write(h.cfg.dir.join(segment_name(1)), &unknown).unwrap();
+    assert!(matches!(reader.lookup(2).await, Err(LogError::Corrupt(_))));
     assert!(matches!(
         reader.read_while(2, 2, |_| Ok(true)).await,
         Err(LogError::Corrupt(_))
@@ -665,6 +668,98 @@ async fn a_finite_read_rejects_a_log_ending_cleanly_before_its_endpoint() {
 }
 
 #[tokio::test]
+async fn point_reads_check_the_prefix_again_after_a_change() {
+    let h = harness();
+    let (log, _, mut rx) = h.open().await.unwrap();
+    let large = effect_result_with(vec![5; 128 << 10]);
+    let target = finished("a");
+    log.append_all(vec![begin("a"), large, target.clone()])
+        .await
+        .unwrap();
+    let first = rx.recv().await.unwrap();
+    let second = rx.recv().await.unwrap();
+    let last = rx.recv().await.unwrap();
+    let path = h.cfg.dir.join(segment_name(1));
+    let reader = LogReader::new(h.env.clone(), h.cfg.dir.clone(), "main").with_writer(&log);
+    assert_eq!(reader.lookup(3).await.unwrap(), Some(target.clone()));
+    assert_eq!(reader.lookup(2).await.unwrap(), Some(second.record));
+    assert!(
+        matches!(reader.read(3, 3, |_| Err(corrupt("callback"))).await,
+        Err(LogError::Corrupt(m)) if m == "callback")
+    );
+    assert!(reader.lookup(4).await.unwrap().is_none());
+    assert!(matches!(
+        reader.read(4, 4, no_records).await,
+        Err(LogError::Corrupt(_))
+    ));
+    let foreign = LogReader::new(h.env.clone(), h.cfg.dir.clone(), "fork").with_writer(&log);
+    assert!(matches!(foreign.lookup(3).await, Err(LogError::Corrupt(_))));
+    let original = std::fs::read(&path).unwrap();
+    let mut damaged = original.clone();
+    damaged[first.pos.offset as usize + 4] ^= 1;
+    std::fs::write(&path, damaged).unwrap();
+    assert_eq!(log.append(target.clone()).await.unwrap(), 4);
+    assert!(matches!(reader.lookup(4).await, Err(LogError::Corrupt(_))));
+    drop(log);
+    std::fs::write(&path, original).unwrap();
+
+    let rewrite = rewrite_segment(&path, longer_id).unwrap();
+    let (_, moved) = rewrite.offsets[2];
+    assert_ne!(moved, last.pos.offset);
+    assert_ne!(second.pos.offset, rewrite.offsets[1].1);
+    reader
+        .read(3, 3, |c| {
+            assert_eq!(c.pos.offset, moved);
+            assert_eq!(c.record, target);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let good = std::fs::read(&path).unwrap();
+    for offset in [first.pos.offset, rewrite.offsets[1].1, moved] {
+        let mut bad = good.clone();
+        bad[offset as usize + 4] ^= 1;
+        std::fs::write(&path, &bad).unwrap();
+        assert!(matches!(reader.lookup(3).await, Err(LogError::Corrupt(_))));
+        assert!(matches!(
+            reader.read(3, 3, |_| panic!("damaged prefix")).await,
+            Err(LogError::Corrupt(_))
+        ));
+        std::fs::write(&path, &good).unwrap();
+        assert_eq!(reader.lookup(3).await.unwrap(), Some(target.clone()));
+    }
+}
+
+#[tokio::test]
+async fn point_reads_distinguish_a_clean_miss_from_a_hole_or_torn_footer() {
+    let h = harness();
+    std::fs::create_dir_all(&h.cfg.dir).unwrap();
+    let reader = LogReader::new(h.env.clone(), h.cfg.dir.clone(), "main");
+    let path = h.cfg.dir.join(segment_name(10));
+    let mut image = header_bytes("main", 10);
+    let target = finished("b");
+    encode_entry(10, &target, &mut image);
+    let end = image.len();
+    encode_raw_entry(0, FOOTER_KIND, b"torn", &mut image);
+    image.pop();
+    std::fs::write(&path, &image).unwrap();
+    assert!(reader.lookup(9).await.unwrap().is_none());
+    assert_eq!(reader.lookup(10).await.unwrap(), Some(target.clone()));
+    assert!(matches!(reader.lookup(11).await, Err(LogError::Corrupt(_))));
+    std::fs::write(h.cfg.dir.join(segment_name(12)), header_bytes("main", 12)).unwrap();
+    assert!(matches!(
+        reader.read(10, 10, |_| panic!("torn closed footer")).await,
+        Err(LogError::Corrupt(_))
+    ));
+    image.truncate(end);
+    std::fs::write(&path, &image).unwrap();
+    assert!(reader.lookup(11).await.unwrap().is_none());
+    encode_entry(12, &target, &mut image);
+    std::fs::write(&path, image).unwrap();
+    assert!(matches!(reader.lookup(11).await, Err(LogError::Corrupt(_))));
+}
+
+#[tokio::test]
 async fn bounded_reads_crc_check_large_skipped_payloads_in_small_chunks() {
     let mut h = harness();
     std::fs::create_dir_all(&h.cfg.dir).unwrap();
@@ -700,8 +795,18 @@ async fn bounded_reads_crc_check_large_skipped_payloads_in_small_chunks() {
             image.len()
         );
     }
+    calls.lock().unwrap().clear();
+    assert_eq!(reader.lookup(2).await.unwrap(), Some(samples()[2].clone()));
+    assert!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|&(_, len)| len <= 32 << 10)
+    );
     image[header_len + ENVELOPE_LEN + (128 << 10)] ^= 1;
     std::fs::write(&path, &image).unwrap();
+    assert!(matches!(reader.lookup(2).await, Err(LogError::Corrupt(_))));
     assert!(matches!(
         reader
             .read_while(2, 2, |_| panic!("corrupt skipped prefix"))
@@ -2173,6 +2278,7 @@ async fn an_incomplete_entry_is_torn_and_its_length_sizes_no_read() {
         reader.read_at(pos).await,
         Err(LogError::Corrupt(_))
     ));
+    assert!(matches!(reader.lookup(2).await, Err(LogError::Corrupt(_))));
     assert!(
         calls
             .lock()

@@ -63,7 +63,7 @@ impl LogReader {
             if start > through {
                 break;
             }
-            let (path, file, length, header) = self.open_segment(start).await?;
+            let (path, file, length, header, _) = self.open_segment(start, false).await?;
             files.push(CapturedSegment {
                 start,
                 path,
@@ -141,6 +141,7 @@ impl CapturedLogReadset {
                 expected,
                 None,
                 None,
+                None,
                 &mut consume,
             )
             .await?;
@@ -201,6 +202,7 @@ impl CapturedLogReadset {
                 segment.last,
                 chain,
                 resume.take(),
+                None,
                 None,
                 &mut consume,
             )
@@ -284,6 +286,7 @@ pub(super) async fn read_segment(
     expected: Option<Lsn>,
     resume_at: Option<(u64, Lsn)>,
     chunk_size: Option<usize>,
+    mut point: Option<&mut point::Scan>,
     consume: &mut impl FnMut(&str, Committed) -> Result<bool, LogError>,
 ) -> Result<SegmentProgress, LogError> {
     if let Some(expected) = expected
@@ -317,6 +320,10 @@ pub(super) async fn read_segment(
             });
         }
     }
+    if let Some((lsn, offset)) = point.as_ref().and_then(|p| p.resume) {
+        next_lsn = lsn;
+        off = offset;
+    }
     let mut input = FrameInput {
         file,
         length: file_len,
@@ -325,7 +332,7 @@ pub(super) async fn read_segment(
         buffered: Bytes::new(),
     };
     while off < file_len {
-        if next_lsn > through {
+        if next_lsn > through && (last || point.as_ref().is_none_or(|p| off < p.verified_end)) {
             return Ok(SegmentProgress {
                 next_lsn,
                 stopped: true,
@@ -357,7 +364,7 @@ pub(super) async fn read_segment(
         }
         let mut crc = crc32c::crc32c(&envelope[8..]);
         let mut payload = Bytes::new();
-        if kind != FOOTER_KIND && lsn >= from {
+        if kind != FOOTER_KIND && (from..=through).contains(&lsn) {
             payload = input.take(len as usize).await?;
             if payload.len() != len as usize {
                 break;
@@ -381,9 +388,26 @@ pub(super) async fn read_segment(
         if crc != stored_crc {
             break;
         }
+        let end = off + ENVELOPE_LEN as u64 + u64::from(len);
         if kind == FOOTER_KIND {
-            off += ENVELOPE_LEN as u64 + len as u64;
+            if let Some(scan) = &mut point {
+                scan.advance(next_lsn, off, end);
+            }
+            off = end;
             continue;
+        }
+        if lsn > through {
+            if let Some(scan) = &mut point
+                && kind != 0
+                && kronik_proto::kind::ALL.contains(&kind)
+            {
+                scan.advance(lsn.saturating_add(1), off, end);
+            }
+            return Ok(SegmentProgress {
+                next_lsn,
+                stopped: true,
+                moved: false,
+            });
         }
         if lsn >= from {
             let record = Record::decode(kind, &payload)
@@ -409,9 +433,13 @@ pub(super) async fn read_segment(
             return Err(corrupt(format!("record at lsn {lsn} has kind {kind}")));
         }
         next_lsn += 1;
-        off += ENVELOPE_LEN as u64 + len as u64;
+        if let Some(scan) = &mut point {
+            scan.advance(next_lsn, off, end);
+        }
+        off = end;
     }
-    if (off < file_len && !last) || (last && through != Lsn::MAX && next_lsn <= through) {
+    let missing = through != Lsn::MAX && next_lsn <= through;
+    if (off < file_len && (!last || missing)) || (last && point.is_none() && missing) {
         return Err(corrupt(format!(
             "segment {} is invalid at offset {off}",
             path.display()

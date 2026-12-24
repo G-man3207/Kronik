@@ -329,6 +329,7 @@ impl Replica {
                     image
                         .get(..off)
                         .ok_or_else(|| corrupt("segment cut is past the file"))?,
+                    &mut crate::point::Scan::default(),
                 )?;
                 self.seg = Segment {
                     start_lsn: start,
@@ -336,6 +337,7 @@ impl Replica {
                     offset: off as u64,
                     opened_at: self.env.clock.monotonic(),
                     index,
+                    positions: crate::point::Index::default(),
                 };
             }
             None => {
