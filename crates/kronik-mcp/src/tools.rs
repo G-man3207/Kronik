@@ -353,8 +353,10 @@ const SPECS: &[Spec] = &[
         description: "Propose new code: Kronik forks, replays the window's real root inputs \
             through the component and evaluates the policy against the behavior diff. Pass the \
             components of every actor kind the change touches in one list: they are replayed \
-            together in one fork, the diff reports each kind under `kinds`, and promote and \
-            rollback switch them as one. A component whose code already runs is skipped and \
+            together in one fork and `promote` switches them as one. The diff reports each kind \
+            under `kinds`. If the change adds a new kind, Kronik refuses rollback of the whole \
+            deployment, even by replay. A guard that attempts automatic rollback reports \
+            `rollback_failed`. A component whose code already runs is skipped and \
             listed in `proposal.unchanged`. Review `proposal.cluster.windows` on a cluster: the \
             scalar LSNs describe shard 0 only. Tell the reviewer about any shortened window \
             and any `proposal.warnings`. Multi-shard replay uses recordings only. On one shard, \
@@ -479,10 +481,15 @@ const SPECS: &[Spec] = &[
         name: "rollback",
         title: "Roll back a deployment",
         scope: "promote",
-        description: "Switch back to the code that ran before a deployment. With `by_replay` \
-            (a deployment that migrated state), instead create a rollback via replay: a rebase \
-            proposal `r-...` whose diff shows the old code's state and the irreversible effects; \
-            a human approves it, then `promote` switches main. A switch back requires the \
+        description: "Switch back to the code that ran before a deployment, all kinds or none. \
+            If the deployment added a kind, rollback returns `BAD_REQUEST` even with \
+            `by_replay: true`. Pass the previous components of the existing kinds together to \
+            `propose_change` and promote that proposal. The added kind keeps running. \
+            A plain rollback that would lower any schema version fails with \
+            `ROLLBACK_SCHEMA_CHANGED`. Only for main's newest deployment, `by_replay: true` \
+            creates a rebase proposal `r-...` even after a schema change. Its diff shows \
+            the old code's state and the irreversible effects; a \
+            human approves it, then `promote` switches main. A switch back requires the \
             `promote` scope. `by_replay` requires the `propose` and `pii:read` scopes instead: it \
             replays on full data. With several shards, review every window in `proposal.cluster`.",
         mutates: true,
@@ -1188,6 +1195,29 @@ mod tests {
             assert_eq!(error["error"]["code"], "BAD_REQUEST", "{value}");
             let message = error["error"]["message"].as_str().unwrap();
             assert!(message.contains(&format!("`{key}`")), "{value}: {message}");
+        }
+    }
+
+    #[test]
+    fn guide_and_tools_explain_rollback_limits_before_promotion() {
+        let guide = kronik_core::explain::lookup("agent").unwrap().text;
+        let guide = guide.split_whitespace().collect::<Vec<_>>().join(" ");
+        let (review, recovery) = guide.split_once("kronik promote ").unwrap();
+        let tools = list();
+        let description = |name: &str| {
+            let tool = tools.iter().find(|t| t.name == name).unwrap();
+            tool.description.as_deref().unwrap()
+        };
+        for text in [review, description("propose_change")] {
+            assert!(text.contains("new kind"));
+            assert!(text.contains("refuses rollback of the whole deployment"));
+            assert!(text.contains("`rollback_failed`"));
+        }
+        for text in [recovery, description("rollback")] {
+            assert!(text.contains("`BAD_REQUEST` even with `by_replay: true`"));
+            assert!(text.contains("newest deployment"));
+            assert!(text.contains("previous components"));
+            assert!(text.contains("added kind keeps running"));
         }
     }
 
