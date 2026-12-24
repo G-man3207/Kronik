@@ -382,7 +382,7 @@ struct BlobRetry {
 /// The worker keeps this across attempts of one job, including blob retries.
 struct JobProgress<'a> {
     node: &'a Node,
-    admitted_timer: Option<tokio::sync::SemaphorePermit<'a>>,
+    turn_permit: Option<tokio::sync::SemaphorePermit<'a>>,
     /// Who waits for the job's result, until it is answered.
     reply: Option<Reply>,
     /// The log can have a record of the input: its own turn's guest started,
@@ -2065,20 +2065,23 @@ impl Node {
                 changed.await;
                 continue;
             };
-            let mut admitted_timer = None;
+            let turn_permit = if job.ready().is_some() {
+                None
+            } else {
+                let Ok(permit) = self.permits.acquire().await else {
+                    self.hold_actor(&actor, ActorHold::Restart);
+                    self.gate.turn_ended();
+                    return;
+                };
+                Some(permit)
+            };
             let (job, pending) = match job {
                 Queued::Ready(job) => (*job, None),
                 Queued::Timer(id, due_ms) => {
-                    let Ok(permit) = self.permits.acquire().await else {
-                        self.hold_actor(&actor, ActorHold::Restart);
-                        self.gate.turn_ended();
-                        return;
-                    };
                     let Some(job) = self.load_timer(&actor, id, due_ms) else {
                         self.gate.turn_ended();
                         continue;
                     };
-                    admitted_timer = Some(permit);
                     (job, Some(Queued::Timer(id, due_ms)))
                 }
                 Queued::Mailbox(id) => match self.load_mailbox(&id) {
@@ -2116,7 +2119,7 @@ impl Node {
             );
             let mut progress = JobProgress {
                 node: &self,
-                admitted_timer,
+                turn_permit,
                 reply: job.reply,
                 may_have_run: job.rerun.is_some(),
                 begun: job.rerun.is_some(),
@@ -3031,7 +3034,9 @@ impl Node {
         progress.may_have_run = rerun.is_some();
         origin.check()?;
         self.check_alive()?;
-        if progress.admitted_timer.is_none()
+        let checked_timer =
+            progress.turn_permit.is_some() && matches!(input.kind, Some(pb::input::Kind::Timer(_)));
+        if !checked_timer
             && let Some(answered) = self.check_new_input(actor, &input, rerun.as_ref())?
         {
             return Ok(answered);
@@ -3188,6 +3193,7 @@ impl Node {
                 Ok(r) => r,
                 Err(error) => {
                     if error.code == ErrorCode::BlobStoreFull {
+                        progress.turn_permit = None;
                         progress.blob_input = Some(Box::new(input));
                     }
                     return Err(error);
@@ -3653,15 +3659,16 @@ impl Node {
             actor: actor.clone(),
             sealer: self.sealer.clone(),
         });
-        let permit = match progress.admitted_timer.take() {
-            Some(permit) => permit,
-            None => tokio::select! {
+        let permit = match &progress.turn_permit {
+            Some(_) if migrate => None,
+            Some(_) => progress.turn_permit.take(),
+            None => Some(tokio::select! {
                 biased;
                 () = async { match &origin { OperationOrigin::Internal => std::future::pending::<()>().await, OperationOrigin::Request(authority) => authority.cancelled().await } } => {
                     return Err(ApiError::new(ErrorCode::Unauthenticated, "queued actor request revoked"));
                 }
                 permit = self.permits.acquire() => permit.map_err(|_| ApiError::new(ErrorCode::Unavailable, "the node is stopping"))?,
-            },
+            }),
         };
         origin.check()?;
         self.check_alive()?;

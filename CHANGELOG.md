@@ -39,6 +39,10 @@ until the v1.0 compatibility promise takes effect.
   attached blobs now counts as a divergent turn and sets `summary.changed`
   for policy rules, even if the reply body and the actor's state are unchanged.
 
+- **Local message delivery (#2744).** Workers now wait for a turn permit
+  before loading a mailbox message. A backlog across many actors no longer
+  keeps one message body per waiting actor in memory.
+
 - **SQL actor recovery (#2672).** A restart can now finish an interrupted
   first open of an empty actor database. If a populated database has lost
   its replay position, Kronik refuses to open it rather than replaying
