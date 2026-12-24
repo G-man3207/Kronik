@@ -59,6 +59,10 @@ async function main() {
   if (!fs.existsSync(chromeBin)) throw new Error(`chrome not found: ${chromeBin}`);
   let expires = null;
   let rejectApproval = false;
+  let principal = null;
+  let scopes = ['read', 'approve', 'promote'];
+  let failSessionCheck = false;
+  let lastCsrf;
   const logins = [];
   const server = http.createServer((req, res) => {
     if (serveUi(req, res, '')) return;
@@ -95,6 +99,7 @@ async function main() {
           gets.diff = 0;
           return reply(200, {});
         }
+        lastCsrf = req.headers['x-kronik-csrf'];
         posts.push({ route: url.pathname.endsWith('/promote') ? 'promote' : 'approve', body });
         if (rejectApproval) return reply(401, { error: { code: 'UNAUTHENTICATED' } });
         const [status, sent] = answer(posts.at(-1));
@@ -105,11 +110,19 @@ async function main() {
     if (url.pathname === '/v1/auth/login') {
       logins.push(req.url);
       expires = Date.now() + 3600000;
+      if (!url.search) {
+        res.writeHead(200, { 'Set-Cookie': 'session=renewed; Path=/; HttpOnly', 'Content-Type': 'text/plain' });
+        return res.end('Signed in');
+      }
       held = CAUGHT_UP;
       res.writeHead(303, { Location: `/ui/#${url.searchParams.get('view')}` });
       return res.end();
     }
-    if (url.pathname === '/v1/auth/session') return reply(200, { authenticated: true, oidc_enabled: true, scopes: ['read', 'approve', 'promote'], principal: null, csrf_token: 'fixture-csrf', expires_at_ms: expires });
+    if (url.pathname === '/v1/auth/session') {
+      if (failSessionCheck) return reply(503, { error: { code: 'UNAVAILABLE' } });
+      const csrf = req.headers.cookie === 'session=renewed' ? 'renewed-csrf' : 'fixture-csrf';
+      return reply(200, { authenticated: true, oidc_enabled: true, scopes, principal, csrf_token: csrf, expires_at_ms: expires });
+    }
     if (url.pathname === `/v1/proposals/${ID}`) {
       gets.proposal += 1;
       return reply(200, proposal());
@@ -312,6 +325,63 @@ async function main() {
     assert.deepEqual(logins, [login, login]);
     assert.deepEqual({ ...gets }, { proposal: 3, diff: 3 });
     assert.equal(posts.length, 1, 'retried the refused approval');
+
+    rejectApproval = false;
+    principal = 'oidc:reviewer';
+    const extend = `document.getElementById('extend-session')`;
+    const resume = `document.getElementById('resume-session')`;
+    async function startRenewal() {
+      expires = Date.now() + 60000;
+      await fresh();
+      await waitFor(`${extend}?.checkVisibility()`, 'extend session before expiry');
+      assert.deepEqual(await accessible(page.send, extend), { role: 'button', name: 'Extend session (new tab)' });
+      await evaluate(`document.getElementById('logout-reason').value = 'still working';
+        document.getElementById('approve-reason').focus()`);
+      await page.send('Input.insertText', { text: 'review in progress' });
+      await evaluate(`document.activeElement.setSelectionRange(3, 7); ${extend}.focus()`);
+      await enter();
+      await waitFor(`document.cookie === '' && document.activeElement === ${resume}`, 'resume control focused');
+      const start = Date.now();
+      let popup;
+      while (!popup && Date.now() - start < 8000) {
+        const { targetInfos } = await page.send('Target.getTargets');
+        popup = targetInfos.find((target) => target.url === origin + '/v1/auth/login');
+        if (!popup) await sleep(20);
+      }
+      assert.ok(popup, 'login opened separately, without the draft or view in the URL');
+      await page.send('Target.closeTarget', { targetId: popup.targetId });
+      await page.send('Page.bringToFront');
+    }
+    await startRenewal();
+    failSessionCheck = true;
+    await enter();
+    await waitFor(`document.getElementById('renewal-status').textContent.includes('UNAVAILABLE')`, 'retryable check');
+    failSessionCheck = false;
+    await enter();
+    await waitFor(`document.activeElement.id === 'approve-reason'`, 'focus returned to the draft');
+    assert.deepEqual(await evaluate(`[document.activeElement.value, document.activeElement.selectionStart, document.activeElement.selectionEnd]`), ['review in progress', 3, 7]);
+    assert.equal(await evaluate(`document.getElementById('logout-reason').value`), 'still working');
+    assert.equal(await evaluate(`${alert}.textContent`), '');
+    assert.equal(await evaluate('location.hash'), `#proposals/${ID}`);
+    assert.equal(await evaluate(SHOWN_HASH), READ);
+    assert.deepEqual(gets, { proposal: 1, diff: 1 });
+    assert.deepEqual(posts, []);
+    await enter();
+    await enter();
+    await waitFor(settled('approve'), 'explicit dry run with the new session');
+    assert.equal(lastCsrf, 'renewed-csrf');
+    assert.deepEqual(sent('approve'), [{ reason: 'review in progress', dry_run: true, diff_hash: READ }]);
+
+    for (const change of ['account', 'scopes']) {
+      await startRenewal();
+      if (change === 'account') principal = 'oidc:another-reviewer';
+      else scopes = ['read'];
+      await enter();
+      await waitFor(`document.activeElement.id === 'error'`, `changed ${change}`);
+      assert.equal(await evaluate(`document.getElementById('view-content').childElementCount`), 0);
+      assert.equal(await evaluate(`document.getElementById('logout-reason').value`), '');
+      assert.deepEqual(posts, []);
+    }
   } finally {
     page.close();
     try { process.kill(-child.pid, 'SIGKILL'); } catch {}

@@ -13,13 +13,22 @@
   <a class="skip-link" href="#main">Skip to content</a>
   <aside id="session-warning" aria-label="Session expiry">
     <span id="session-alert" role="alert" aria-atomic="true"></span>
+    <button id="extend-session" type="button" aria-haspopup="dialog" aria-describedby="session-alert" hidden>Extend session (new tab)</button>
     <a id="sign-in-again" href="/v1/auth/login" hidden>Sign in again</a>
   </aside>
+  <dialog id="renewal" aria-labelledby="renewal-title" aria-describedby="renewal-help">
+    <h2 id="renewal-title">Extend session</h2>
+    <p id="renewal-help">Sign in with the same account in the new tab. When Kronik opens, close that tab and continue here. If no tab opened or you cancelled, you can continue while your original session is valid.</p>
+    <p id="renewal-status" role="status"></p>
+    <button id="resume-session" type="button" autofocus>Continue here</button>
+    <p><a id="renewal-restart" href="/v1/auth/login">Sign in here instead and discard work</a></p>
+  </dialog>
   <header>
     <p class="brand">Kronik <span>Operations & review</span></p>
     <section aria-labelledby="auth-title" id="authentication">
       <h2 id="auth-title" tabindex="-1">Authentication</h2>
       <p id="session-status">Checking session…</p>
+      <div id="renewal-result" role="status"></div>
       <a id="login-link" href="/v1/auth/login" hidden>Sign in with OIDC</a>
       <details id="token-alternative">
         <summary>Use a bearer token instead</summary>

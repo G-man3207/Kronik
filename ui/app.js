@@ -15,6 +15,8 @@
   let authVersion = 0;
   let oidcEnabled = false;
   let expiryTimer;
+  const renewal = $("renewal");
+  let resumeFocus = "view-title";
   const warningMs = 5 * 60 * 1000;
   const oidcReasons = {
     not_configured: "OIDC has no admitted enabled profile.",
@@ -225,6 +227,7 @@
     authVersion += 1;
     token = "";
     session = null;
+    resumeFocus = "view-title";
     $("bearer-token").value = "";
     clearLogoutReason();
     $("error").textContent = "";
@@ -303,6 +306,7 @@
     const href = known ? `/v1/auth/login?view=${encodeURIComponent(view)}` : "/v1/auth/login";
     $("login-link").href = href;
     $("sign-in-again").href = href;
+    $("renewal-restart").href = href;
   }
 
   // The provider can give us less than five minutes to start with. Recheck
@@ -312,22 +316,27 @@
     clearTimeout(expiryTimer);
     const expires = session?.expires_at_ms;
     let message = "";
+    let canExtend = false;
     if (!token && oidcEnabled && session?.authenticated && Number.isFinite(expires)) {
       const remaining = expires - Date.now();
       if (remaining > warningMs) {
         expiryTimer = setTimeout(updateSessionWarning, remaining - warningMs);
       } else {
         message = remaining > 0 ? `Your session expires at ${new Date(expires).toLocaleTimeString()}.` : "Your session has expired.";
-        message += " Sign in again to continue. Typed reasons will be cleared.";
+        canExtend = remaining > 0 && Boolean(session.principal && session.csrf_token);
+        message += canExtend ? " To keep your work, sign in with the same account and return here." : " Sign in again to continue. Typed reasons will be cleared.";
         if (remaining > 0) expiryTimer = setTimeout(updateSessionWarning, remaining);
       }
     }
-    $("sign-in-again").hidden = !message;
+    $("extend-session").hidden = !canExtend;
+    $("sign-in-again").hidden = !message || canExtend;
     if ($("session-alert").textContent !== message) $("session-alert").textContent = message;
   }
 
   function updateAuth() {
+    renewal.close();
     updateSessionWarning();
+    $("renewal-result").textContent = "";
     const authenticated = Boolean(session?.authenticated);
     $("login-link").hidden = !oidcEnabled && !sessionCheckFailed;
     $("session-retry-form").hidden = !sessionCheckFailed;
@@ -342,14 +351,22 @@
     }
   }
 
-  async function checkSession(bearer = "") {
+  async function checkSession({ bearer = "", renewing = false } = {}) {
     const version = authVersion;
     const data = await request("/v1/auth/session", { signal: null, bearer });
     if (version !== authVersion) return false;
     if (typeof data?.authenticated !== "boolean" || !Array.isArray(data.scopes)) {
       throw new Error("The API returned an invalid session response.");
     }
-    if (bearer) {
+    if (renewing) {
+      if (!data.authenticated || typeof data.csrf_token !== "string" || !data.csrf_token || !Number.isFinite(data.expires_at_ms)
+          || data.principal !== session.principal || data.scopes.length !== session.scopes.length
+          || !session.scopes.every((scope) => data.scopes.includes(scope))) {
+        clearAuth();
+        throw new Error("Your session ended or your account or permissions changed. Work cleared. Reload to check your current session.");
+      }
+      if (data.csrf_token !== session.csrf_token) authVersion += 1;
+    } else if (bearer) {
       if (!data.authenticated) throw new Error("The bearer token was not authenticated.");
       authVersion += 1;
       token = bearer;
@@ -363,6 +380,34 @@
     return true;
   }
 
+  $("extend-session").addEventListener("click", () => {
+    $("renewal-status").textContent = "";
+    renewal.showModal();
+    window.open("/v1/auth/login", "_blank", "noopener,noreferrer");
+  });
+  const resume = $("resume-session");
+  renewal.addEventListener("cancel", (event) => {
+    event.preventDefault();
+    resume.click();
+  });
+  resume.addEventListener("click", async () => {
+    if (resume.hasAttribute("aria-disabled")) return;
+    const previousExpiry = session.expires_at_ms;
+    resume.setAttribute("aria-disabled", "true");
+    $("renewal-status").textContent = "Checking session…";
+    try {
+      if (!await checkSession({ renewing: true })) return;
+      $("renewal-result").textContent = session.expires_at_ms > previousExpiry
+        ? `Session extended until ${new Date(session.expires_at_ms).toLocaleTimeString()}.` : "Session not extended. Check the expiry time before continuing.";
+      ($(resumeFocus) || $("view-title")).focus();
+    } catch (error) {
+      if (renewal.open) $("renewal-status").textContent = `${error.message} Choose Continue here to retry.`;
+      else report(error);
+    } finally {
+      resume.removeAttribute("aria-disabled");
+    }
+  });
+
   function bindReason(input, submit) {
     const error = element("span", null, { id: `${input.id}-error`, class: "reason-error", "aria-live": "polite" });
     input.after(error);
@@ -371,6 +416,7 @@
       validateReason(input);
     });
     input.addEventListener("input", () => {
+      resumeFocus = input.id;
       if (error.textContent) validateReason(input, false);
     });
     input.addEventListener("keydown", (event) => {
@@ -1275,6 +1321,7 @@
   }
 
   async function navigate(focus = true) {
+    resumeFocus = "view-title";
     const gen = ++navGen;
     navRunning = gen;
     controller?.abort();
@@ -1354,7 +1401,7 @@
     let verified = false;
     let target;
     try {
-      verified = await checkSession(supplied);
+      verified = await checkSession({ bearer: supplied });
       if (!verified) return;
       $("token-alternative").open = false;
       await navigate(false);

@@ -14,14 +14,19 @@ header { background: #fff; border-bottom: 2px solid #596779; }
 #auth-title { font-size: 1.1rem; margin: 0; }
 #session-status { margin: .5rem 0; overflow-wrap: anywhere; }
 /* Keep the warning in sight even at the end of a long diff. */
-#session-warning:has(a:not([hidden])) {
+#session-warning:has(#session-alert:not(:empty)) {
   padding: .8rem 1rem; background: #fff0ef; color: #631717;
   border-bottom: 2px solid #a22222;
 }
 #session-warning a { font-weight: 650; }
+#renewal { max-width: min(32rem, 90vw); color: inherit; border: 2px solid #596779; overflow-wrap: anywhere; }
+#renewal::backdrop { background: #f4f6f8; }
 @media (min-height: 20rem) {
   #session-warning { position: sticky; top: 0; z-index: 1; }
-  html:has(#sign-in-again:not([hidden])) { scroll-padding-top: 8rem; }
+  html:has(#session-alert:not(:empty)) { scroll-padding-top: 8rem; }
+}
+@media (min-height: 20rem) and (max-width: 40rem) {
+  html:has(#session-alert:not(:empty)) { scroll-padding-top: 12rem; }
 }
 nav { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: 1rem; }
 a { color: #17459f; text-underline-offset: .2em; }
