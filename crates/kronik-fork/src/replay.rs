@@ -997,7 +997,7 @@ impl Runner {
                 timer_id: t.timer_id,
                 due_ms: t.due_ms,
                 msg: Some(t.msg),
-                ordinal: 0,
+                ordinal: t.causal_key.path.last().map_or(0, |step| step.ordinal),
             };
             // A fork turn of an earlier round scheduled it: its id and flags,
             // as when the timer is queued in that turn's round (review
@@ -1017,6 +1017,7 @@ impl Runner {
                 &t.actor,
                 t.causal_key,
                 &op,
+                t.lsn,
                 &by,
                 (sql, personal, unverified),
             );
@@ -1093,6 +1094,7 @@ impl Runner {
         actor: &ActorRef,
         key: pb::CausalKey,
         op: &pb::TimerOp,
+        scheduled_at: Lsn,
         scheduled_by: &str,
         (sql, personal, unverified): (bool, bool, bool),
     ) {
@@ -1109,9 +1111,13 @@ impl Runner {
                     0,
                     self.timer_seq.fetch_add(1, Ordering::Relaxed),
                 ],
+                Some(r) if scheduled_at > self.base => {
+                    vec![r.lsn - 1, u64::MAX, scheduled_at, u64::from(op.ordinal)]
+                }
                 Some(r) => vec![
                     r.lsn - 1,
                     u64::MAX,
+                    0,
                     self.timer_seq.fetch_add(1, Ordering::Relaxed),
                 ],
                 None => return,
@@ -1727,7 +1733,7 @@ impl Runner {
         }
         let flags = (real_rows, personal, erased);
         if committed {
-            self.push_committed_followers(&p, &record, &order, &id, time, flags);
+            self.push_committed_followers(&p, &record, &order, lsn, &id, flags);
         } else {
             self.push_compensations(&p, &record, &order, lsn, time, flags)?;
         }
@@ -1783,11 +1789,12 @@ impl Runner {
         p: &Pending,
         record: &pb::TurnRecord,
         order: &[u64],
+        lsn: Lsn,
         id: &str,
-        time: u64,
         flags: (bool, bool, bool),
     ) {
         let (real_rows, personal, erased) = flags;
+        let time = record.logical_time_ms;
         for m in &record.messages {
             let Some(to) = m.to.as_ref().map(ActorRef::from_pb) else {
                 continue;
@@ -1814,7 +1821,7 @@ impl Runner {
         for t in &record.timers {
             if t.kind == pb::TimerOpKind::Schedule as i32 {
                 let key = causal::child(&p.key, &p.actor, t.ordinal);
-                self.schedule_timer(&p.actor, key, t, id, flags);
+                self.schedule_timer(&p.actor, key, t, lsn, id, flags);
             } else {
                 self.cancel_timer(&p.actor, t.timer_id);
             }

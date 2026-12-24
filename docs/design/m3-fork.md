@@ -183,13 +183,16 @@ the root id).
   late call and resolves the orphan for a successful compensation. A lost
   acknowledgement does not cause another execution.
 - **Fork-only timers** (continuous): a timer due at `d` fires at the first
-  production position whose logical time is ≥ `d`, before that root input:
-  its order key is `[that root input's LSN - 1, u64::MAX, seq]`, which sorts
-  after everything at the previous LSN and before the root input. The first
-  qualifying root is the earliest in LSN order, even when actors commit
-  with equal or decreasing logical times (ADR 0006). A timer still pending
-  at the end of the window is considered again on catch-up; a recorded
-  firing then takes precedence over placement by deadline.
+  production position whose logical time is ≥ `d`, before that root input.
+  The first qualifying root is the earliest in LSN order, even when actors
+  commit with equal or decreasing logical times (ADR 0006). On a single
+  node, timers the fork schedules for the same position fire in scheduling
+  order, even for equal deadlines. Their order key is `[root LSN - 1,
+  u64::MAX, scheduling turn's fork LSN, operation ordinal]`. Timers already
+  pending at the fork point come first there, in the store's deadline order.
+  Catch-up recovers the scheduling LSN and ordinal from the stored timer
+  and its causal key. A recorded firing still takes precedence over
+  placement by deadline.
 - **Effect matching**, per external effect of a fork turn (`http.fetch`,
   `foreign.http`, `crypto.*`, `secret.reveal`; `connection.send-now` is
   matched outside `grounding`, ADR 0116):

@@ -1717,6 +1717,109 @@ fn future_timer_deadlines_scale_with_the_replay_window() {
     }
 }
 
+#[tokio::test]
+async fn fork_only_timers_keep_scheduling_order_across_catch_up() {
+    use kronik_fork::diff::{ContinuousView, DiffInput, build};
+    use kronik_fork::index::input_label;
+    use kronik_fork::replay::production_store;
+    use kronik_log::{Committed, Position};
+    use kronik_proto::log::v1 as pb;
+    use kronik_runtime::{CodeStore, PoolSize, build_engine};
+
+    let code = CodeStore::new(build_engine(PoolSize::instances(1)).unwrap(), None).unwrap();
+    let (hash, program) = code.add(&std::fs::read(guest("counter")).unwrap()).unwrap();
+    let counter = ForkKind {
+        hash,
+        program,
+        schema_version: 0,
+    };
+    let root = |lsn: u64, logical_time_ms, name, body| Committed {
+        lsn,
+        pos: Position {
+            segment: 1,
+            offset: 0,
+        },
+        record: kronik_proto::Record::TurnRecord(pb::TurnRecord {
+            actor: Some(pb::ActorRef {
+                kind: "counter".into(),
+                key: "t".into(),
+            }),
+            causal_key: Some(kronik_core::causal::root(lsn.to_string())),
+            logical_time_ms,
+            input: Some(pb::Input {
+                kind: Some(pb::input::Kind::Message(pb::MessageInput {
+                    source: pb::MessageSource::Operator as i32,
+                    msg: Some(msg(name, body)),
+                    ..Default::default()
+                })),
+            }),
+            outcome: Some(pb::Outcome {
+                kind: pb::OutcomeKind::Committed as i32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    };
+    for second in ["10 flaky", "19 flaky"] {
+        let records = [
+            root(1, 100, "schedule", "20 allow"),
+            root(2, 101, "schedule", second),
+            root(3, 130, "get", ""),
+        ];
+        let setup = |end: usize| {
+            let index = ProductionIndex::from_records(records[..end].to_vec(), 0, end as u64);
+            Arc::new(ReplaySetup::recorded(
+                "f-test".into(),
+                Arc::new(index),
+                [("counter".into(), counter.clone())].into(),
+                Default::default(),
+                None,
+            ))
+        };
+        let full = setup(3);
+        let prod = production_store(&full.index).unwrap();
+        let diff = |replay: &Continuous| {
+            build(DiffInput {
+                fork: &full.fork,
+                proposal_id: None,
+                index: &full.index,
+                before: vec![],
+                after: vec![],
+                options: &opts(Mode::Continuous),
+                isolated: None,
+                continuous: Some(ContinuousView {
+                    turns: &replay.turns(),
+                    fork: &replay.store,
+                    prod: &prod,
+                    skipped: &replay.skipped(),
+                }),
+                rebase: false,
+            })
+            .unwrap()
+            .to_bytes()
+        };
+        let mut whole = Continuous::start(full.clone(), &[]).unwrap();
+        whole.run().await.unwrap();
+        let turns = whole.turns();
+        assert_eq!(input_label(turns[2].record.input.as_ref()), "timer allow");
+        assert_eq!(input_label(turns[3].record.input.as_ref()), "timer flaky");
+        assert_eq!(fork_reply(&turns[4]), "1");
+        let state = whole.store.state_hash().unwrap();
+        let bytes = diff(&whole);
+        for cuts in [&[1][..], &[2], &[1, 2]] {
+            let mut split = Continuous::start(setup(cuts[0]), &[]).unwrap();
+            split.run().await.unwrap();
+            for &end in &cuts[1..] {
+                split.extend(setup(end)).await.unwrap();
+            }
+            split.extend(full.clone()).await.unwrap();
+            assert_eq!(split.turns(), turns, "{second}, cuts {cuts:?}");
+            assert_eq!(split.store.state_hash().unwrap(), state);
+            assert_eq!(diff(&split), bytes);
+        }
+    }
+}
+
 #[test]
 fn extending_replay_fires_pending_timers_in_order_and_keeps_recorded_matches() {
     use kronik_core::ids::ActorRef;
