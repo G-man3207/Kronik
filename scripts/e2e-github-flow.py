@@ -30,8 +30,8 @@ PROMOTE_ACTION = ROOT / "pinned/action"
 REPOSITORY = "G-man3207/Kronik"
 BINARY_SHA256 = "ae42c5abb7fd885b7fc202662b8d3a0c146261b8f01a4adad5efc49cefb4faab"
 COMPONENTS = {
-    "counter.wasm": "747c8630dfe34766b8b29f81787145b0c5061acef875be5c2c04c8da4ea70fb5",
-    "counter-step2.wasm": "ea98978176bc2a2304cac9cd85f6e40636a9ed43980f722607403f6a4f30a8df",
+    "counter.wasm": "2559c51e22ddb9d36f8e2fb52935089e67f2cce6ffbf51b2cf12019728061f22",
+    "counter-step2.wasm": "21d3c12d3f8cd836f05f9d8cd649b25419796372aa61847dae69b765786ade54",
 }
 # A public synthetic-fixture seed, never a production master key or artifact input.
 FIXTURE_KEY = "4d" * 32
