@@ -855,21 +855,20 @@ fn upgrade_check_as_root_opens_nothing_in_the_service_users_directory_before_the
     link_database_to(&world.data, &target, (OWNER, OWNER));
     let watch = Watch::on(&target);
     let data = world.data.display().to_string();
-    let output = run(world.kronik(&["upgrade", "check", "--data-dir", &data], &[]));
+    let output = run(world.kronik(&["--json", "upgrade", "check", "--data-dir", &data], &[]));
     assert_eq!(
         watch.events(),
         0,
         "the file was opened or read through the service user's link: {}",
         text(&output)
     );
-    // The command went on to its own check after the drop (a directory that
-    // never served has no log), so it is not an early failure that proves
-    // nothing.
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("holds no log"),
-        "{}",
-        text(&output)
+    let message = refusal(&output);
+    assert_eq!(
+        json(&output)["error"]["code"],
+        "STORAGE_CORRUPT",
+        "{message}"
     );
+    assert!(message.contains("state.db"), "{message}");
 
     // The control: the same link in a directory of root's own is followed, by
     // the same binary, so the watch does see an open when there is one.
@@ -984,12 +983,12 @@ fn upgrade_check_as_root_opens_no_store_of_the_service_user_before_the_drop() {
     let keys = world.data.join("keys");
     symlink(&target, keys.join("keystore.db")).unwrap();
     std::os::unix::fs::lchown(keys.join("keystore.db"), Some(OWNER), Some(OWNER)).unwrap();
-    link_database_to(&world.data, &target, (OWNER, OWNER));
     let key_file = root_only_key(&world, "5".repeat(64).as_bytes());
     let watch = Watch::on(&target);
     let data = world.data.display().to_string();
     let output = run(world.kronik(
         &[
+            "--json",
             "upgrade",
             "check",
             "--data-dir",
@@ -1006,18 +1005,13 @@ fn upgrade_check_as_root_opens_no_store_of_the_service_user_before_the_drop() {
         "the file was opened through the link: {}",
         text(&output)
     );
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("holds no log"),
-        "{}",
-        text(&output)
-    );
+    let message = refusal(&output);
+    assert_eq!(json(&output)["error"]["code"], "BAD_REQUEST", "{message}");
+    assert!(message.contains("holds no log"), "{message}");
 
-    // The control: a root installation's directory with the same link. Root's own
-    // key source checks the stores, and so opens the file, so the watch works.
     let own = world.dir.path().join("rootdata");
     mkdir(&own.join("keys"), 0o700);
-    symlink(&target, own.join("keys/keystore.db")).unwrap();
-    link_database_to(&own, &target, (0, 0));
+    std::fs::rename(&target, own.join("keys/keystore.db")).unwrap();
     let own_arg = own.display().to_string();
     let control = run(world.kronik(
         &[

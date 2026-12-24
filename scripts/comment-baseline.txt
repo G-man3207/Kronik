@@ -410,7 +410,7 @@
 46 3d5b3ef23fac93b77bac crates/kronik/tests/privacy_mode.rs
 13 2ca6ed7dc7418d6c2713 crates/kronik/tests/proof_guard.rs
 16 e435ef25d69ddf5ee8b2 crates/kronik/tests/remote.rs
-65 6aefbf5b82ef6a580280 crates/kronik/tests/restore_drop.rs
+60 9298c01322567a4993a1 crates/kronik/tests/restore_drop.rs
 12 b5cec2025815d7c063c5 crates/kronik/tests/robustness.rs
 12 805bb8d9a297c669cb40 crates/kronik/tests/rootless_boundary.rs
 23 0d9ab682cdc0f1ce67f3 crates/kronik/tests/schemas.rs
