@@ -1258,12 +1258,15 @@ and the bundle (including imports outside the project) before reusing a
 component. If the inputs are unchanged, it skips the Wasm build and keeps
 the same code hash, unless you pass `--force`. `--entry` builds another
 entry than `package.json`'s `kronik.entry` as a variant:
-`--entry src/step2.ts` gives `dist/<name>-step2.wasm`. A Rust project (it has
-a `Cargo.toml`) is built with `cargo build --release --target wasm32-wasip2`,
-and the same sources give the same component wherever they are. With `--dir`,
-Kronik runs Cargo in the project directory. It copies the component to
-`dist/` from the target directory selected by Cargo, including overrides in
-`.cargo/config.toml` or `CARGO_TARGET_DIR`. If the Cargo workspace root
+`--entry src/step2.ts` gives `dist/<name>-step2.wasm`.
+
+For Rust, Kronik runs
+`cargo build --release --target wasm32-wasip2 --package <name>` in `<DIR>`.
+It builds the package defined in `<DIR>/Cargo.toml`, even if the workspace's
+`default-members` excludes it. The same sources give the same component
+wherever they are. Kronik copies the component to `dist/` from the target
+directory selected by Cargo, including overrides in `.cargo/config.toml` or
+`CARGO_TARGET_DIR`. If the Cargo workspace root
 contains `Cargo.lock`, Kronik passes `--locked` so the build fails rather
 than rewriting the lockfile. If there is no lockfile, Cargo creates one
 on the first build.

@@ -9,9 +9,9 @@
 //! so the hash of every input goes into a custom section of the component,
 //! and a build whose inputs are unchanged keeps the previous component.
 //!
-//! Rust: `cargo build --release --target wasm32-wasip2`, with the project
-//! and Cargo home paths remapped so the component's hash does not depend on
-//! where the sources are.
+//! Rust: `cargo build --release --target wasm32-wasip2 --package <name>`,
+//! with the project and Cargo home paths remapped so the component's hash
+//! does not depend on where the sources are.
 //!
 //! Both check the component's imports against the deploy allowlist, as
 //! `kronik deploy` does (`IMPORT_NOT_ALLOWED`).
@@ -404,6 +404,7 @@ fn rust(dir: &Path) -> Result<PathBuf, Failure> {
     let mut cargo = Command::new("cargo");
     cargo
         .args(["build", "--release", "--target", "wasm32-wasip2"])
+        .args(["--package", &name])
         .env("RUSTFLAGS", rustflags.trim_start())
         .stdout(Stdio::from(std::io::stderr()))
         .current_dir(dir);

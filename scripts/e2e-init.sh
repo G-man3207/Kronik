@@ -71,6 +71,7 @@ assert c["next"][-2:] == ["kronik build", "kronik deploy dist/shop-rs.wasm --rea
     unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR
     artifact=wasm32-wasip2/release/shop_rs.wasm
     dist=shop-rs/dist/shop-rs.wasm
+    sed -i.bak '/^\[workspace\]$/a default-members = ["vendor/kronik-sdk"]' shop-rs/Cargo.toml
     mkdir shop-rs/.cargo
     printf '[build]\ntarget-dir = "target-v2"\n' >shop-rs/.cargo/config.toml
     "$bin" build --dir shop-rs
@@ -86,6 +87,15 @@ assert c["next"][-2:] == ["kronik build", "kronik deploy dist/shop-rs.wasm --rea
         exit 1
     fi
 
+    rm "$dist"
+    printf 'compile_error!("actor not buildable");\n' >shop-rs/src/lib.rs
+    if output=$("$bin" --json build --dir shop-rs) || [[ -e "$dist" ]]; then
+        echo "error: build accepted a stale Rust component: $output" >&2
+        exit 1
+    fi
+    expect "Rust actor compile error" "cargo build failed" "$(json 'd["error"]["message"]' <<<"$output")"
+
+    mv shop-rs/Cargo.toml.bak shop-rs/Cargo.toml
     mv shop-rs/src/lib.rs.bak shop-rs/src/lib.rs
     rm shop-rs/.cargo/config.toml
     (cd shop-rs && KRONIK_BIN="$bin" "$scripts/cargo-test-ran.sh" && "$bin" build)
