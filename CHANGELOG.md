@@ -31,6 +31,10 @@ until the v1.0 compatibility promise takes effect.
   `-o FILE` instead of writing binary data to stdout. Omit `--json` to
   pipe the blob's bytes to another command.
 
+- **Replay (#2738).** A change to a non-HTTP reply's content type or
+  attached blobs now counts as a divergent turn and sets `summary.changed`
+  for policy rules, even if the reply body and the actor's state are unchanged.
+
 - **SQL actor recovery (#2672).** A restart can now finish an interrupted
   first open of an empty actor database. If a populated database has lost
   its replay position, Kronik refuses to open it rather than replaying

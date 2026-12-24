@@ -1476,9 +1476,17 @@ fn view(t: &pb::TurnRecord, n: &Norm) -> TurnView {
     let output = match o.and_then(|o| o.output.as_ref()) {
         Some(pb::outcome::Output::Reply(m)) if !http_input(t) => {
             let mut v = b"reply\0".to_vec();
-            v.extend_from_slice(m.name.as_bytes());
-            v.push(0);
-            v.extend(n.body_key(m.body.as_ref()));
+            let mut put = |bytes: &[u8]| {
+                v.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+                v.extend_from_slice(bytes);
+            };
+            put(m.name.as_bytes());
+            put(m.content_type.as_bytes());
+            put(&n.body_key(m.body.as_ref()));
+            for blob in &m.blobs {
+                put(blob.hash.as_bytes());
+                put(&blob.size.to_le_bytes());
+            }
             v
         }
         None if !http_input(t) => Vec::new(),
@@ -4138,7 +4146,7 @@ fn finish(
 mod tests {
     use super::*;
 
-    fn http_turn(output: Option<pb::outcome::Output>) -> pb::TurnRecord {
+    fn root_turn(input: pb::input::Kind, output: Option<pb::outcome::Output>) -> pb::TurnRecord {
         pb::TurnRecord {
             actor: Some(pb::ActorRef {
                 kind: "counter".into(),
@@ -4148,13 +4156,7 @@ mod tests {
                 root: "1".into(),
                 path: vec![],
             }),
-            input: Some(pb::Input {
-                kind: Some(pb::input::Kind::Http(pb::HttpInput {
-                    method: "POST".into(),
-                    route: "/counter/{key}/{op}".into(),
-                    ..Default::default()
-                })),
-            }),
+            input: Some(pb::Input { kind: Some(input) }),
             outcome: Some(pb::Outcome {
                 kind: pb::OutcomeKind::Committed as i32,
                 output,
@@ -4164,6 +4166,17 @@ mod tests {
         }
     }
 
+    fn http_turn(output: Option<pb::outcome::Output>) -> pb::TurnRecord {
+        root_turn(
+            pb::input::Kind::Http(pb::HttpInput {
+                method: "POST".into(),
+                route: "/counter/{key}/{op}".into(),
+                ..Default::default()
+            }),
+            output,
+        )
+    }
+
     fn reply(content_type: &str, body: &str) -> pb::TurnRecord {
         http_turn(Some(pb::outcome::Output::Reply(pb::Message {
             name: "reply".into(),
@@ -4171,6 +4184,114 @@ mod tests {
             body: Some(pb::Sealable::new_plain(None, body)),
             ..Default::default()
         })))
+    }
+
+    fn turn_diff(store: &Store, mode: Mode, prod: pb::TurnRecord, record: pb::TurnRecord) -> Diff {
+        let index = ProductionIndex::from_records(
+            vec![kronik_log::Committed {
+                lsn: 1,
+                pos: kronik_log::Position {
+                    segment: 1,
+                    offset: 0,
+                },
+                record: Record::TurnRecord(prod),
+            }],
+            0,
+            1,
+        );
+        let trees = [TreeResult {
+            root_lsn: 1,
+            turns: vec![ForkTurn {
+                id: "f:1".into(),
+                record,
+                ..Default::default()
+            }],
+        }];
+        build(DiffInput {
+            fork: "f",
+            proposal_id: None,
+            index: &index,
+            before: vec![],
+            after: vec![],
+            options: &DiffOptions {
+                mode,
+                ..Default::default()
+            },
+            isolated: mode.isolated().then_some(&trees),
+            continuous: mode.continuous().then_some(ContinuousView {
+                turns: &trees[0].turns,
+                prod: store,
+                fork: store,
+                skipped: &[],
+            }),
+            rebase: false,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn non_http_reply_changes_reach_the_turn_and_policy_in_each_mode() {
+        use kronik_policy::{Action, RuleSet};
+        let rules = RuleSet::parse_toml(
+            r#"[[rule]]
+name = "turn-change"
+when = "diff.summary.changed"
+action = "deny"
+"#,
+        )
+        .unwrap();
+        let store = Store::memory().unwrap();
+        let reply = |content_type: &str, blobs: &[(u8, u64)]| {
+            root_turn(
+                pb::input::Kind::Message(pb::MessageInput {
+                    source: pb::MessageSource::Operator as i32,
+                    msg: Some(pb::Message {
+                        name: "get".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                Some(pb::outcome::Output::Reply(pb::Message {
+                    name: "done".into(),
+                    content_type: content_type.into(),
+                    body: Some(pb::Sealable::new_plain(None, "ok")),
+                    blobs: blobs
+                        .iter()
+                        .map(|&(id, size)| pb::BlobRef {
+                            hash: format!("b3:{id:064x}"),
+                            size,
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                })),
+            )
+        };
+        let plain = |blobs: &[_]| reply("text/plain", blobs);
+        let a = (1, 10);
+        let b = (2, 10);
+        for mode in [Mode::Isolated, Mode::Continuous, Mode::Both] {
+            let compare = |prod, record, changed: bool| {
+                let diff = turn_diff(&store, mode, prod, record);
+                assert_eq!(diff.summary.changed, changed, "{mode:?}");
+                assert_eq!(diff.summary.divergent_turns, u64::from(changed));
+                assert_eq!((diff.responses.changed, diff.responses.unchanged), (0, 0));
+                assert!(diff.responses.items.is_empty());
+                let policy = rules.evaluate(&serde_json::to_value(&diff).unwrap());
+                assert!(policy.errors.is_empty(), "{policy:?}");
+                assert_eq!(
+                    policy.outcome,
+                    if changed { Action::Deny } else { Action::Allow }
+                );
+            };
+            compare(plain(&[a, b]), plain(&[a, b]), false);
+            compare(plain(&[]), reply("text/html", &[]), true);
+            compare(plain(&[]), plain(&[a]), true);
+            compare(plain(&[a]), plain(&[]), true);
+            compare(plain(&[a]), plain(&[b]), true);
+            compare(plain(&[a]), plain(&[(1, 11)]), true);
+            compare(plain(&[a, b]), plain(&[b, a]), true);
+        }
     }
 
     #[test]
@@ -4186,46 +4307,7 @@ action = "deny"
         .unwrap();
         let store = Store::memory().unwrap();
         let compare = |mode: Mode, prod, record, changed: bool| {
-            let index = ProductionIndex::from_records(
-                vec![kronik_log::Committed {
-                    lsn: 1,
-                    pos: kronik_log::Position {
-                        segment: 1,
-                        offset: 0,
-                    },
-                    record: Record::TurnRecord(prod),
-                }],
-                0,
-                1,
-            );
-            let trees = [TreeResult {
-                root_lsn: 1,
-                turns: vec![ForkTurn {
-                    id: "f:1".into(),
-                    record,
-                    ..Default::default()
-                }],
-            }];
-            let diff = build(DiffInput {
-                fork: "f",
-                proposal_id: None,
-                index: &index,
-                before: vec![],
-                after: vec![],
-                options: &DiffOptions {
-                    mode,
-                    ..Default::default()
-                },
-                isolated: mode.isolated().then_some(&trees),
-                continuous: mode.continuous().then_some(ContinuousView {
-                    turns: &trees[0].turns,
-                    prod: &store,
-                    fork: &store,
-                    skipped: &[],
-                }),
-                rebase: false,
-            })
-            .unwrap();
+            let diff = turn_diff(&store, mode, prod, record);
             let count = u64::from(changed);
             assert_eq!(diff.summary.changed, changed, "{mode:?}");
             assert_eq!(diff.summary.divergent_turns, count);

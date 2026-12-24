@@ -283,7 +283,7 @@ the root id).
 ## 4. Comparison
 
 A fork turn and its production turn **differ** when any of these differ:
-outcome kind and error code; output (status, headers, body); state writes
+outcome kind and error code; output; state writes
 (key, operation, value); outgoing messages (target, name, body); timer
 operations (op, due time relative to the turn's time, message); external
 effects (kind, target, fingerprint); SQL changes (row-level, §5.4). Fuel and
@@ -291,6 +291,12 @@ memory are compared separately (§5.10); a fuel change under 2 % is not a
 change. **Noise filters**: per proposal, `ignore_headers` (names) and
 `ignore_json_paths` (JSONPath subset `$.a.b[*].c`) are removed from bodies
 and headers before comparison.
+
+**Output.** For HTTP inputs, compare the status, headers and body the
+gateway sends (§5.4). For a non-HTTP reply, compare the message name,
+content type, normalized body and ordered list of attached blobs. Each
+attachment is compared by hash and size, without reading its contents or
+requiring a change to the actor's blob holds.
 
 **Effects are compared per ordinal.** A turn's external effects are paired
 with production's effect at the same operation ordinal (§3.5), not as a
