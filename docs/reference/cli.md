@@ -2547,6 +2547,9 @@ fragments also read `[redacted]`
   after noise filters. A reply is a `200` with the message body and its
   `Content-Type` (default `application/octet-stream`). A committed turn
   with no output is a `204`, not a missing or failed turn.
+  For non-HTTP inputs such as `kronik send`, changes to the reply name,
+  content type, body or ordered blob attachments (hash and size) count as
+  divergent turns, not HTTP responses.
 - **Effects**: external effects added, removed or changed, paired with
   production by the turn's operation ordinal, per target. A call inserted
   or removed before another call appears as `changed` at each shifted
