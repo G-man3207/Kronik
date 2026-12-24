@@ -161,7 +161,7 @@ below it was is unknown, and `frames_written` is null.
 | `kronik blobs status` | [`BlobsStatusResponse`](#blobsstatusresponse) (`GET /v1/blobs`) |
 | `kronik blobs inspect` | [`BlobInspectResponse`](#blobinspectresponse) (`GET /v1/blobs/{hash}`) |
 | `kronik blobs list` | [`ActorBlobsResponse`](#actorblobsresponse) (`GET /v1/actors/{kind}/{key}/blobs`) |
-| `kronik blobs get` | no JSON: writes the blob's bytes; with -o, --json prints the hash, path and bytes |
+| `kronik blobs get` | with `-o FILE`: `hash`, `path` and `bytes` written; without `-o`: `BAD_REQUEST` |
 | `kronik blobs gc` | [`BlobGcResponse`](#blobgcresponse) (`POST /v1/blobs/gc`); with --dry-run without --reason: [`BlobGcPlanResponse`](#blobgcplanresponse) (`GET /v1/blobs/gc`) |
 | `kronik export status` | [`ExportStatusResponse`](#exportstatusresponse) (`GET /v1/export`) |
 | `kronik export rewind` | [`ExportRewindResponse`](#exportrewindresponse) (`POST /v1/export/{stream}/rewind`) |
