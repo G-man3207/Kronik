@@ -585,7 +585,9 @@ A cookie-authenticated `/v1/events/ws` handshake requires the exact Origin too.
 Do not copy raw tokens or authorization codes into logs; proxies must not log
 the callback query. A refused login or callback redirects the browser to
 `/ui/?sign_in=refused`. The page says that sign-in failed and links to sign-in
-again; the authorization code and state are not left in the address bar. The
+again. For a turn or dead letter, the link keeps the selected ID if login
+could not start or the callback matched the pending login in this browser.
+The authorization code and state are not left in the address bar. The
 daemon logs the cause class (`no_binding`, `expired_or_reused`,
 `provider_error` or `unavailable`) and not the code, state, cookie or subject.
 Responses are no-store/no-referrer. Logout clears the UI.
@@ -598,11 +600,12 @@ You can also sign in with OIDC if available or use a bearer token.
 
 Activity does not extend an OIDC session. Five minutes before expiry (or
 immediately for a shorter session), the UI announces the deadline and offers
-**Sign in again**. From a proposal, that link and **Sign in with OIDC** in
-the header both return you to the proposal after a successful sign-in, even
-if the old session has expired. Review the freshly loaded diff before acting:
-it may have changed. The UI does not save typed reasons, restore checkbox
-settings or retry a refused action.
+**Sign in again**. That link and **Sign in with OIDC** in the header both
+return you to the selected proposal, turn or dead letter after a successful
+sign-in, even if the old session has expired. Only generated fork IDs are
+preserved, not custom fork names. Review the freshly loaded data before
+acting: it may have changed. The UI does not save typed reasons, restore
+checkbox settings or retry a refused action.
 
 Cookies are scoped to a hostname, **not a port**. Use a dedicated trusted admin
 hostname; do not share it with untrusted services on another port. Gateway

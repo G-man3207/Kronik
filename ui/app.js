@@ -296,8 +296,10 @@
   // Only navigation metadata goes to login, never an arbitrary fragment,
   // form contents or a URL. The daemon checks the same allowlist.
   function updateLoginLinks() {
-    const view = location.hash.slice(1);
-    const known = Object.hasOwn(titles, view) || /^proposals\/p-[0-9a-f]{12}$/.test(view);
+    const view = location.hash.slice(1).replace(/%3a/gi, ":");
+    const [, route, id] = /^(turn|deadletters)\/(.+)$/.exec(view) || [];
+    const known = Object.hasOwn(titles, view) || /^proposals\/p-[0-9a-f]{12}$/.test(view)
+      || validMainTurn(id) || (route === "turn" && validForkTurn(id));
     const href = known ? `/v1/auth/login?view=${encodeURIComponent(view)}` : "/v1/auth/login";
     $("login-link").href = href;
     $("sign-in-again").href = href;
@@ -452,10 +454,20 @@
     return (Number.isSafeInteger(value) || typeof value === "bigint") && value >= minimum && value < 2n ** 64n;
   }
 
-  function validResendTurn(id) {
+  function validMainTurn(id) {
     if (typeof id !== "string") return false;
     const turn = /^main:(?:([1-9]\d{0,9}):)?([1-9]\d{0,19})$/.exec(id);
     return turn !== null && (turn[1] === undefined || Number(turn[1]) < 2 ** 32) && validU64(BigInt(turn[2]), 1);
+  }
+
+  function validForkTurn(id) {
+    const [, shard, turn] = /^[fpv]-[0-9a-f]{12}:(?:(0|[1-9]\d{0,9}):)?(.+)$/.exec(id) || [];
+    if (!turn || (shard !== undefined && Number(shard) >= 2 ** 32)) return false;
+    if (/^[1-9]\d{0,19}$/.test(turn)) return validU64(BigInt(turn), 1);
+    const [, rootShard, root, index] = /^r(?:(0|[1-9]\d{0,9})-)?([1-9]\d{0,19})\.(0|[1-9]\d{0,19})$/.exec(turn) || [];
+    if (!root || (shard === undefined) !== (rootShard === undefined)) return false;
+    return (rootShard === undefined || Number(rootShard) < 2 ** 32)
+      && validU64(BigInt(root), 1) && validU64(BigInt(index), 0);
   }
 
   // `options.fields` joins the request body. `options.onError(error)` sees
@@ -543,7 +555,7 @@
           const action = form.isConnected ? label : detachedLabel;
           if (!body.dry_run && options.onReplyError && error.headers) {
             const turnId = error.headers.get("Kronik-Turn-Id");
-            if (validResendTurn(turnId)) {
+            if (validMainTurn(turnId)) {
               completed = true;
               const status = `${action} completed as ${turnId}. Reply unavailable.`;
               if (form.isConnected) report(error, status);
@@ -1188,7 +1200,7 @@
           refresh: "Refresh the Dead letters view to see whether the letter is marked resent.",
           validReceipt({ dry_run, turn_id, outcome, reply }) {
             if (dry_run) return turn_id == null && outcome == null && reply == null;
-            return validResendTurn(turn_id) && turn_id !== letter.id && turnOutcomes.includes(outcome?.kind);
+            return validMainTurn(turn_id) && turn_id !== letter.id && turnOutcomes.includes(outcome?.kind);
           },
           onStart() {
             resends.set(letter.id, { note: "Resend in progress. Wait for the result." });
@@ -1405,7 +1417,7 @@
     const query = params.toString();
     history.replaceState(null, "", `${location.pathname}${query ? `?${query}` : ""}${location.hash}`);
     const box = $("error");
-    const link = element("a", "Sign in with OIDC", { href: "/v1/auth/login" });
+    const link = element("a", "Sign in with OIDC", { href: $("login-link").getAttribute("href") });
     box.replaceChildren(
       document.createTextNode("Sign-in failed. Sign in again. If this account should have access, an operator must map it to a live token. "),
       link

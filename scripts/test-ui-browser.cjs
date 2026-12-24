@@ -1013,6 +1013,31 @@ async function main() {
   check(privateResponse.status === 200 && privateResponse.text === 'Synthetic credential-header fixture', 'real-credential-response-produced-before-replay');
   await send('m27-deadletter', 'flaky');
   await send('m27-deadletter', 'allow');
+  const deadletters = await api('GET', '/v1/dead-letters?limit=50');
+  const deadRows = deadletters.dead_letters || deadletters.deadletters;
+  check(Array.isArray(deadRows) && deadRows.length > 0, 'real-dead-letter-created');
+  for (const [view, id, heading] of [
+    ['turn', turn.turn_id, '#turn-detail-title'],
+    ['deadletters', deadRows[0].id, '#deadletter-detail-title'],
+  ]) {
+    await context.clearCookies();
+    await mode('expired');
+    const fragment = '#' + view + '/' + (view === 'turn' ? id : encodeURIComponent(id));
+    await page.goto('about:blank');
+    await page.goto(origin + '/ui/' + fragment);
+    await page.locator('#login-link').click();
+    const retry = page.locator('#error a');
+    await retry.waitFor({state: 'visible'});
+    const href = '/v1/auth/login?view=' + encodeURIComponent(view + '/' + id);
+    check(await retry.getAttribute('href') === href && !(await session()).authenticated,
+      'refused-deep-link-offers-fresh-sign-in-' + view);
+    await mode('valid');
+    await retry.click();
+    await page.locator(heading).waitFor({state: 'visible'});
+    await page.locator('#view-content[aria-busy="false"]').waitFor({state: 'attached'});
+    check((await page.locator(heading).textContent()).endsWith(' ' + id), 'sign-in-reopens-' + view);
+  }
+  await page.goto(origin + '/ui/');
   const effectSeed = await send('m27-effect', 'fetch-ok', 'GET ' + config.effect + '/synthetic');
   check(effectSeed.outcome?.kind === 'committed' && effectSeed.reply?.text?.startsWith('200 '),
     'real-owned-http-effect-response');
@@ -1060,9 +1085,6 @@ async function main() {
   check(recordedGrounding && recordedGrounding.exact > 0 && recordedGrounding.approximate === 0 &&
     recordedGrounding.synthetic === 0 && recordedGrounding.live === 0 &&
     recordedGrounding.forked === 0 && recordedGrounding.confidence === 1, 'real-recorded-target-has-exact-not-synthetic-grounding');
-  const deadletters = await api('GET', '/v1/dead-letters?limit=50');
-  const deadRows = deadletters.dead_letters || deadletters.deadletters;
-  check(Array.isArray(deadRows) && deadRows.length > 0, 'real-dead-letter-created');
   await page.reload();
   await page.locator('#view-content[aria-busy="false"]').waitFor({state: 'attached'});
   const actors = await navigate('#nav-history', '/v1/actors', 'actor-history-list');
