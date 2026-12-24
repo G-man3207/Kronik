@@ -9,6 +9,11 @@ until the v1.0 compatibility promise takes effect.
 - **GitHub Action.** The example workflows now pin v0.7.1. Update the
   Action commit, `KRONIK_BASE_URL` and `KRONIK_VERSION` together.
 
+- **Admin UI session renewal (#2712).** Before your OIDC session expires,
+  choose **Extend session (new tab)** to sign in again without losing your
+  view, typed reasons or keyboard focus. Return to the original tab and
+  choose **Continue here**.
+
 - **Admin UI sign-in (#2711).** Signing in with OIDC from a turn or dead
   letter now reopens that record instead of History. If the provider refuses
   sign-in, the retry link keeps the destination.

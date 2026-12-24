@@ -599,13 +599,27 @@ focus to its heading unless you moved focus elsewhere while waiting.
 You can also sign in with OIDC if available or use a bearer token.
 
 Activity does not extend an OIDC session. Five minutes before expiry (or
-immediately for a shorter session), the UI announces the deadline and offers
-**Sign in again**. That link and **Sign in with OIDC** in the header both
-return you to the selected proposal, turn or dead letter after a successful
-sign-in, even if the old session has expired. Only generated fork IDs are
-preserved, not custom fork names. Review the freshly loaded data before
-acting: it may have changed. The UI does not save typed reasons, restore
-checkbox settings or retry a refused action.
+immediately for a shorter session), the UI announces the deadline. To keep
+working without losing a draft:
+
+1. Choose **Extend session (new tab)** before expiry.
+2. Sign in with the same account. When Kronik opens, close the new tab.
+3. In the original tab choose **Continue here**. The UI checks the session
+   and returns focus to the last reason you edited or the view heading.
+   Check the new deadline under **Authentication**. Cancelling sign-in does
+   not extend it.
+
+The original tab keeps your view, typed reasons and checkboxes in memory.
+Nothing is submitted. The displayed diff is still the one you reviewed.
+If the session check cannot reach the daemon, choose **Continue here** to
+retry. If authentication fails or your account or scopes changed, the UI
+clears the old work instead.
+
+**Sign in again** after expiry and **Sign in with OIDC** in the header
+reload the selected proposal, turn or dead letter after a successful sign-in.
+Only generated fork IDs are preserved, not custom fork names. These links
+discard drafts and checkbox settings. Review the freshly loaded data before
+acting: it may have changed. The UI never retries a refused action.
 
 Cookies are scoped to a hostname, **not a port**. Use a dedicated trusted admin
 hostname; do not share it with untrusted services on another port. Gateway

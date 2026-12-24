@@ -1037,6 +1037,26 @@ async function main() {
     await page.locator('#view-content[aria-busy="false"]').waitFor({state: 'attached'});
     check((await page.locator(heading).textContent()).endsWith(' ' + id), 'sign-in-reopens-' + view);
   }
+  const letterUrl = page.url();
+  const draft = page.locator('#resend-reason');
+  await draft.fill('Synthetic unfinished resend');
+  await mode('long');
+  const signIn = context.waitForEvent('page', {timeout: 10000});
+  await page.locator('#extend-session').press('Enter');
+  const tab = await signIn;
+  await tab.locator('#session-status').filter({hasText: approvalIdentity}).waitFor();
+  await tab.locator('#view-content[aria-busy="false"]').waitFor({state: 'attached'});
+  check(await tab.evaluate(() => window.opener === null), 'renewal-has-no-opener');
+  await drain();
+  await tab.close();
+  await page.bringToFront();
+  await accessibility('session-renewal');
+  check(await page.locator('#resume-session:focus').count() === 1, 'renewal-continue-focused');
+  await page.keyboard.press('Enter');
+  await page.locator('#resend-reason:focus').waitFor();
+  check(page.url() === letterUrl && await draft.inputValue() === 'Synthetic unfinished resend' &&
+    await page.locator('#extend-session').isHidden(), 'renewal-preserves-dead-letter-and-focus');
+  await logout(true);
   await page.goto(origin + '/ui/');
   const effectSeed = await send('m27-effect', 'fetch-ok', 'GET ' + config.effect + '/synthetic');
   check(effectSeed.outcome?.kind === 'committed' && effectSeed.reply?.text?.startsWith('200 '),
